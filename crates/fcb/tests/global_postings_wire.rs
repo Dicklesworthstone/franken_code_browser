@@ -48,7 +48,7 @@ fn exact_global_wire_image_matches_independent_struct_and_sha256_vector() {
     let encoded = global.encode(&budget, id(8), || false).unwrap();
     assert_eq!(encoded.bytes().len(), 352);
     let mut qualified = bytes(POSTINGS);
-    qualified[56..60].copy_from_slice(&2u32.to_le_bytes());
+    qualified[56..60].copy_from_slice(&3u32.to_le_bytes());
     for tag in [76, 125, 174] { qualified[tag] = 4; }
     let qualified_pin = resign(&mut qualified);
     assert_eq!(encoded.bytes(), qualified);
@@ -85,7 +85,7 @@ fn a_valid_checksum_and_matching_pin_do_not_admit_invalid_posting_structure() {
     let budget = budget(); let archive = archive(&budget); let original = bytes(POSTINGS);
     let baseline = budget.accounting().reserved().get();
     let mut mutants = Vec::new();
-    for (offset, value) in [(4usize, 0u64), (56, 3), (60, 65537), (68, 0), (77, 999), (117, 0)] {
+    for (offset, value) in [(4usize, 0u64), (56, 4), (60, 65537), (68, 0), (77, 999), (117, 0)] {
         let mut mutant = original.clone();
         let width = if offset == 4 || offset == 56 { 4 } else { 8 };
         mutant[offset..offset + width].copy_from_slice(&value.to_le_bytes()[..width]);

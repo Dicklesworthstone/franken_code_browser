@@ -197,8 +197,8 @@ fn gram_cooccurrence_is_not_a_match_and_fallbacks_merge_once_in_source_order() {
     let inverse = index.invert(&b, id(6), || false).unwrap();
     let (result, stats) = run(&mut archive, None, Some(&inverse), b"abcd", true, 10, &b);
     assert_eq!(result.hits.iter().map(|h| h.0).collect::<Vec<_>>(), [0, 2, 3]);
-    assert_eq!(stats.files_searched, 4); assert_eq!(stats.index_fallback_files, 2);
-    assert_eq!(stats.index_candidates, 2);
+    assert_eq!(stats.files_searched, 4); assert_eq!(stats.index_fallback_files, 0);
+    assert_eq!(stats.index_candidates, 4);
 }
 
 #[test]

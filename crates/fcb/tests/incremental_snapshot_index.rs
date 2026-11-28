@@ -114,7 +114,7 @@ fn refreshed_queries_equal_unfiltered_queries_across_encodings_short_needles_and
             }
         }
     }
-    assert_eq!(next.index().text_decision(1, Some("banana")), IndexDecision::Fallback);
+    assert_eq!(next.index().text_decision(1, Some("banana")), IndexDecision::Verify);
     assert_eq!(next.index().text_decision(2, Some("banana")), IndexDecision::Fallback);
 }
 

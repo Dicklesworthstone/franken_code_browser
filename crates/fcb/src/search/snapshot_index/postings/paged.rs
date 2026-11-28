@@ -126,7 +126,8 @@ pub struct PagedPostings<R: Read + Seek> {
     pin: Sha256Digest,
     rows: Vec<Row>,
     pages: Vec<PageMeta>,
-    captured: Vec<u32>, raw_fallback: Vec<u32>, text_fallback: Vec<u32>, lowercase_fallback: Vec<u32>,
+    captured: Vec<u32>, raw_fallback: Vec<u32>, text_fallback: Vec<u32>,
+    utf8_fallback: Vec<u32>, lowercase_fallback: Vec<u32>,
     total: usize, body_offset: u64, file_bytes: u64,
     cache: Vec<u8>, slots: Vec<Option<usize>>, replacement: usize,
     stats: SavedIndexStats, io: PostingPageIo,
@@ -187,7 +188,8 @@ impl<R: Read + Seek> PagedPostings<R> {
             let length = reader.get_u64()?;
             let digest = get_digest(&mut reader)?;
             let n = usize::try_from(reader.get_u64()?).map_err(|_| SnapshotIndexError::Limits)?;
-            if n > total.saturating_sub(sum) || (!coverage.indexed() && n != 0) || n as u64 > length.saturating_sub(2) {
+            if n > total.saturating_sub(sum) || (!coverage.indexed() && n != 0)
+                || !coverage.valid_length(length) || n as u64 > length.saturating_sub(2) {
                 return Err(SnapshotIndexError::Format.into());
             }
             sum += n;
@@ -220,11 +222,11 @@ impl<R: Read + Seek> PagedPostings<R> {
         if input.seek(SeekFrom::End(0)).map_err(|_| PagedPostingError::Io)? != file_bytes {
             return Err(SnapshotIndexError::Format.into());
         }
-        let (captured, raw_fallback, text_fallback, lowercase_fallback) = fallbacks(&rows, &mut canceled)?;
+        let (captured, raw_fallback, text_fallback, utf8_fallback, lowercase_fallback) = fallbacks(&rows, &mut canceled)?;
         let mut cache = reserve(cache_pages * POSTING_PAGE_BYTES)?; cache.resize(cache_pages * POSTING_PAGE_BYTES, 0);
         let mut slots = reserve(cache_pages)?; slots.resize(cache_pages, None);
         if canceled() { return Err(SnapshotIndexError::Canceled.into()); }
-        Ok(Self { input, owner: directory.owner(), archive, pin, rows, pages, captured, raw_fallback, text_fallback, lowercase_fallback,
+        Ok(Self { input, owner: directory.owner(), archive, pin, rows, pages, captured, raw_fallback, text_fallback, utf8_fallback, lowercase_fallback,
             total, body_offset: (HEADER_BYTES + manifest_len) as u64, file_bytes, cache, slots, replacement: 0,
             stats, io, failed: None, _lease: lease })
     }
@@ -250,8 +252,24 @@ impl<R: Read + Seek> PagedPostings<R> {
         self.candidates_matching(needle, text, true)
     }
     pub(crate) fn candidates_matching(&mut self, needle: &[u8], text: bool, case_sensitive: bool) -> PagedPostingCandidates<'_> {
-        let policy = if text { MatchPolicy::text(case_sensitive) } else { MatchPolicy::Bytes };
+        let policy = if text { MatchPolicy::text(needle, case_sensitive, self.utf8_fallback.len() != self.text_fallback.len()) }
+            else { MatchPolicy::Bytes };
         PagedPostingCandidates::new(self, needle, policy)
+    }
+    /// Conservative metadata-only planning hint. Page fences bound list sizes;
+    /// no page is read and this estimate never supplies a negative certificate.
+    pub(crate) fn text_candidate_estimate(&self, needle: &str, case_sensitive: bool) -> (usize, usize) {
+        let policy = MatchPolicy::text(needle.as_bytes(), case_sensitive,
+            self.utf8_fallback.len() != self.text_fallback.len());
+        let probes = GramProbes::new(needle.as_bytes(), policy);
+        if probes.fallback_all() { return (self.captured.len(), 0); }
+        let lists = std::array::from_fn(|i| if i < probes.count {
+            let lower = self.bracket(pack(probes.keys[i], 0));
+            let upper = self.bracket(pack(probes.keys[i] + 1, 0));
+            lower.start..upper.end
+        } else { 0..0 });
+        let union = probes.rarest(&lists).map(|i| lists[i].len()).sum::<usize>();
+        ((union + self.fallback(policy, false).len()).min(self.captured.len()), probes.count)
     }
     fn load_page(&mut self, page: usize, slot: usize, canceled: &mut dyn FnMut() -> bool) -> Result<(), PagedPostingError> {
         let meta = self.pages[page];
@@ -322,6 +340,7 @@ impl<R: Read + Seek> PairSource for PagedPostings<R> {
     fn fallback(&self, policy: MatchPolicy, all: bool) -> &[u32] {
         if all { &self.captured } else { match policy {
             MatchPolicy::Bytes => &self.raw_fallback,
+            MatchPolicy::Utf8Text => &self.utf8_fallback,
             MatchPolicy::ExactText => &self.text_fallback,
             MatchPolicy::AsciiLowercase => &self.lowercase_fallback,
         } }

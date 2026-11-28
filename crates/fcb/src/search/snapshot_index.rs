@@ -33,9 +33,10 @@ pub const INDEX_SCHEMA: EnvelopeSchema = EnvelopeSchema::with_magic(*b"FCBI", 0x
 pub const MAX_INDEX_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_INDEX_GRAMS: usize = 2 * 1024 * 1024;
 pub const MAX_INDEX_MEMBERS: usize = 65_536;
-// v2 retains the raw gram representation and adds an ASCII source certificate.
-// v1 remains readable; its UTF-8 rows cannot exclude lowercase candidates.
-const SEMANTICS: u32 = 2;
+// All versions retain ORIGINAL-byte grams. v2 adds an ASCII certificate;
+// v3 adds validated UTF-16 byte order. Legacy rows keep their old coverage:
+// reopening/reusing raw grams alone never invents a decoded-text certificate.
+const SEMANTICS: u32 = 3;
 const ROW_BYTES: usize = 1 + 8 + 32 + 8;
 const PREFIX_BYTES: usize = 32 + 4 + 8 + 8;
 
@@ -87,19 +88,24 @@ pub struct SavedIndexStats {
     pub build_source_bytes: u64,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Coverage { Unavailable, Uncovered, Utf8, Bytes, Ascii }
+enum Coverage { Unavailable, Uncovered, Utf8, Bytes, Ascii, Utf16Le, Utf16Be }
 impl Coverage {
-    fn tag(self) -> u8 { match self { Self::Unavailable => 0, Self::Uncovered => 1, Self::Utf8 => 2, Self::Bytes => 3, Self::Ascii => 4 } }
+    fn tag(self) -> u8 { match self { Self::Unavailable => 0, Self::Uncovered => 1,
+        Self::Utf8 => 2, Self::Bytes => 3, Self::Ascii => 4, Self::Utf16Le => 5, Self::Utf16Be => 6 } }
     fn parse(tag: u8, semantics: u32) -> Result<Self, SnapshotIndexError> {
         match tag { 0 => Ok(Self::Unavailable), 1 => Ok(Self::Uncovered), 2 => Ok(Self::Utf8),
-            3 => Ok(Self::Bytes), 4 if semantics >= 2 => Ok(Self::Ascii), _ => Err(SnapshotIndexError::Format) }
+            3 => Ok(Self::Bytes), 4 if semantics >= 2 => Ok(Self::Ascii),
+            5 if semantics >= 3 => Ok(Self::Utf16Le), 6 if semantics >= 3 => Ok(Self::Utf16Be),
+            _ => Err(SnapshotIndexError::Format) }
     }
-    fn indexed(self) -> bool { matches!(self, Self::Utf8 | Self::Bytes | Self::Ascii) }
+    fn indexed(self) -> bool { !matches!(self, Self::Unavailable | Self::Uncovered) }
     fn utf8(self) -> bool { matches!(self, Self::Utf8 | Self::Ascii) }
+    fn utf16(self) -> bool { matches!(self, Self::Utf16Le | Self::Utf16Be) }
+    fn valid_length(self, length: u64) -> bool { !self.utf16() || (length >= 2 && length % 2 == 0) }
     fn accepts_gram(self, gram: u32) -> bool { self != Self::Ascii || gram & 0x0080_8080 == 0 }
 }
 fn validate_semantics(value: u32) -> Result<u32, SnapshotIndexError> {
-    if matches!(value, 1 | SEMANTICS) { Ok(value) } else { Err(SnapshotIndexError::Version) }
+    if matches!(value, 1 | 2 | SEMANTICS) { Ok(value) } else { Err(SnapshotIndexError::Version) }
 }
 #[derive(Clone, Debug)]
 struct Row { coverage: Coverage, length: u64, digest: Sha256Digest, start: usize, count: usize }
@@ -133,8 +139,9 @@ impl SnapshotIndex {
         if self.archive != directory.digest() || self.rows.len() != directory.len() { return Err(SnapshotIndexError::SourceMismatch); }
         Ok(())
     }
-    /// Exact UTF-8 only. UTF-16, malformed encodings and absent text declarations
-    /// must use the ordinary decoder/scanner, even when their raw grams differ.
+    /// Exact text uses compatible UTF-8 or validated UTF-16 necessary grams.
+    /// Malformed, legacy unqualified and too-short members retain fallback;
+    /// every candidate still goes through the ordinary decoder/scanner.
     pub fn text_decision(&self, ordinal: usize, text: Option<&str>) -> IndexDecision {
         self.text_decision_matching(ordinal, text, true)
     }
@@ -143,7 +150,7 @@ impl SnapshotIndex {
     pub fn text_decision_matching(&self, ordinal: usize, text: Option<&str>, case_sensitive: bool) -> IndexDecision {
         let Some(row) = self.rows.get(ordinal) else { return IndexDecision::Fallback; };
         let Some(text) = text else { return IndexDecision::Fallback; };
-        let policy = MatchPolicy::text(case_sensitive);
+        let policy = MatchPolicy::text(text.as_bytes(), case_sensitive, row.coverage.utf16());
         if !policy.compatible(row.coverage) { return IndexDecision::Fallback; }
         self.probe(row, text.as_bytes(), policy)
     }
@@ -232,7 +239,7 @@ impl SnapshotIndex {
             let digest = get_digest(&mut reader)?;
             let n = usize::try_from(reader.get_u64()?).map_err(|_| SnapshotIndexError::Limits)?;
             if n > total.saturating_sub(grams.len()) || (!coverage.indexed() && n != 0)
-                || n as u64 > length.saturating_sub(2) { return Err(SnapshotIndexError::Format); }
+                || !coverage.valid_length(length) || n as u64 > length.saturating_sub(2) { return Err(SnapshotIndexError::Format); }
             let member = directory.member(ordinal).ok_or(SnapshotIndexError::SourceMismatch)?;
             if length != member.observed_bytes { return Err(SnapshotIndexError::SourceMismatch); }
             match member.data {

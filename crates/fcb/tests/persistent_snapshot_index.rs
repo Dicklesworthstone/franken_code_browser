@@ -117,16 +117,16 @@ fn exact_limit_lookahead_crosses_eliminated_files_without_inventing_truncation()
 }
 
 #[test]
-fn utf16_and_malformed_text_always_reach_the_real_decoder() {
+fn utf16_candidates_and_malformed_fallback_reach_the_real_decoder() {
     let budget = budget(); let utf16 = utf16("needle");
     let mut archive = archive(&[entry(b"a", &utf16), entry(b"b", b"bad\xff"), entry(b"c", b"nothing")], true, &budget);
     let index = build(&mut archive, IndexLimits::default(), &budget);
-    assert_eq!(index.text_decision(0, Some("needle")), IndexDecision::Fallback);
+    assert_eq!(index.text_decision(0, Some("needle")), IndexDecision::Verify);
     assert_eq!(index.text_decision(1, Some("needle")), IndexDecision::Fallback);
     let report = run(&mut archive, Some(&index), b"needle", true, 100, &budget);
     assert_eq!(coordinates(&report), [(0, 2, 14)]);
     assert_eq!(report.stats().unsupported_files, 1); assert!(!report.is_complete());
-    assert_eq!(report.stats().index_fallback_files, 2);
+    assert_eq!(report.stats().index_fallback_files, 1);
 }
 
 #[test]

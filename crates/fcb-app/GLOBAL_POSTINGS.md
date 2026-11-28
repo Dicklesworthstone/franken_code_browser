@@ -38,22 +38,26 @@ archive member names never become filesystem paths to open.
 The previous saved index probes every member's own gram set. Global postings
 transpose those SAME trusted complete segments into a sorted table of
 `(gram, member ordinal)` pairs. Construction adds no source parser or matcher.
-Each query locates the first, middle and last trigram lists, chooses the smallest
-list, and checks membership in the other lists. It does not walk file ordinals
-that the posting lists already exclude.
+Each query locates three groups of necessary trigram lists, chooses the smallest
+group union, and checks membership in the other groups. Exact text can use
+UTF-8/UTF-16 encoding alternatives; ASCII lowercase matching can use case variants.
+It does not walk file ordinals that the posting lists already exclude.
 
 Candidate preparation allocates no file-universe-sized vector or bitset. A
 resumable step inspects at most one driver posting and one fallback-list member,
-with at most three binary membership lookups. Fallbacks merge in the original
+with at most 24 binary membership lookups. Fallbacks merge in the original
 member order. Thus the first retained hits and limit lookahead do not change
 because a different trigram list was selected. Co-occurring grams are only
 candidates: every candidate still receives member-digest and exact-match checks.
 
-UTF-16 and malformed text cannot borrow UTF-8 negative certificates. Their text
-queries take the original scanner route; byte search can use compatible byte
-postings. Uncovered files also remain in the fallback lists. Short needles scan
-captured membership rather than inventing an empty candidate set. Unavailable
-members and unfinished saved discovery continue to prevent false completeness.
+Semantics version 3 preserves raw-byte postings and adds validated UTF-16 LE/BE
+coverage. Exact text probes bounded necessary UTF-8 and UTF-16 spellings without
+allocating decoded source copies. Malformed, legacy unqualified, uncovered and
+case-insensitive UTF-16 members remain in fallback lists. Needles shorter than
+three UTF-8 bytes scan captured membership; single BMP scalars also retain UTF-16
+fallback. Versions 1 and 2 remain readable with their original qualifications.
+Byte search continues to query original-byte postings. Unavailable members and
+unfinished saved discovery continue to prevent false completeness.
 
 For a rare query, work after opening the index depends on its rarest posting
 list and fallback membership, rather than all saved files. Common grams and

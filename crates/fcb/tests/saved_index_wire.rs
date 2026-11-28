@@ -43,7 +43,7 @@ fn production_builder_and_decoder_match_the_independent_fcbi1_vector() {
         [allocation(3), allocation(4), allocation(5), allocation(6)], || false).unwrap();
     let encoded = built.encode(&budget, allocation(7), || false).unwrap();
     let mut qualified = expected.clone();
-    qualified[56..60].copy_from_slice(&2u32.to_le_bytes()); qualified[76] = 4;
+    qualified[56..60].copy_from_slice(&3u32.to_le_bytes()); qualified[76] = 4;
     rechecksum(&mut qualified);
     assert_eq!(encoded.bytes(), qualified);
     assert_eq!(encoded.digest(), Sha256::digest(&qualified));
@@ -85,7 +85,7 @@ fn a_forged_complete_segment_with_a_valid_internal_checksum_cannot_use_the_old_p
 fn trusted_bytes_still_need_valid_schema_counts_order_lengths_and_source_bindings() {
     let budget = budget(); let archive = archive(&budget); let original = unhex(GOLDEN);
     for (offset, value) in [(0, 0), (4, 0), (8, 2), (10, 1), (12, 1), (14, 1), (16, 1),
-        (24, 0), (56, 3), (60, 2), (68, 255), (76, 4), (76, 7), (77, 255), (85, 0), (117, 255), (128, 255)] {
+        (24, 0), (56, 4), (60, 2), (68, 255), (76, 4), (76, 7), (77, 255), (85, 0), (117, 255), (128, 255)] {
         let mut changed = original.clone(); changed[offset] = value; rechecksum(&mut changed);
         // Supplying newly computed pins is limited to this adversarial decoder
         // test, to exercise checks BEHIND the trusted-digest boundary itself.

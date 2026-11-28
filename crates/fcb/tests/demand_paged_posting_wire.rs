@@ -37,7 +37,13 @@ fn canonical_pages_match_independent_bytes_and_manifest_pin_is_not_full_file_has
     let forward = SnapshotIndex::build(&mut source, IndexLimits::default(), &b, [id(2), id(3), id(4), id(5)], || false).unwrap();
     let inverse = forward.invert(&b, id(6), || false).unwrap();
     let encoded = inverse.encode_paged(&b, id(7), || false).unwrap();
-    assert_eq!(encoded.bytes(), golden); assert_eq!(encoded.digest(), pin());
+    let mut qualified = golden.clone();
+    qualified[88..92].copy_from_slice(&3u32.to_le_bytes());
+    qualified[120] = 4; qualified[169] = 4;
+    let checksum = Sha256::digest(&qualified[32..BODY - 32]);
+    qualified[BODY - 32..BODY].copy_from_slice(checksum.as_bytes());
+    let qualified_pin = Sha256::digest(&qualified[32..BODY]);
+    assert_eq!(encoded.bytes(), qualified); assert_eq!(encoded.digest(), qualified_pin);
     assert_eq!(encoded.manifest_bytes(), BODY - 32);
     let mut index = PagedPostings::open_pinned(Cursor::new(&golden), pin(), source.directory(), 1, &b, id(8), || false).unwrap();
     assert_eq!(index.io_stats().page_bytes_read, 0);
@@ -82,7 +88,7 @@ fn resigned_malformed_metadata_cannot_escape_shape_order_or_source_binding_check
     let b = budget(); let source = archive(&b); let golden = hex(GOLDEN);
     // Explicit forged expected pins here exercise structural checks, NOT a
     // suggested way to trust an untrusted index. All offsets are wire positions.
-    for (position, value) in [(40, 2), (42, 1), (44, 1), (88, 2), (92, 1), (96, 4), (104, 4),
+    for (position, value) in [(40, 2), (42, 1), (44, 1), (88, 4), (92, 1), (96, 4), (104, 4),
         (112, 2), (120, 9), (121, 7), (129, 0), (161, 2), (210, 1), (267, 3), (283, 2)] {
         let mut changed = golden.clone(); changed[position] = value;
         assert_ne!(changed, golden, "negative control must change bytes");

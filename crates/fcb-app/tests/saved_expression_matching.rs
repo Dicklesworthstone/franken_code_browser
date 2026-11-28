@@ -63,10 +63,13 @@ fn lowercase_predicates_preserve_paging_index_and_utf16_reader_witnesses() {
     assert_eq!(page.get("index_generation").number(), 1);
     assert_eq!(page.get("index_pin").text(), pin.to_hex());
     assert_eq!(page.get("index_policy").text(), "ascii-case-variants-with-source-fallback");
-    assert_eq!(page.get("fallback_files").number(), 4);
-    assert_eq!(page.get("index_candidates").number(), 0);
+    // The short primary stays a source witness, while the mandatory ASCII
+    // predicate supplies the posting driver. Unicode and UTF-16 members still
+    // use exact fallback; the ASCII member is verified and then excluded.
+    assert_eq!(page.get("fallback_files").number(), 3);
+    assert_eq!(page.get("index_candidates").number(), 1);
     assert_eq!(page.get("index_eliminated_files").number(), 0);
-    assert_eq!(page.get("posting_entries_visited").number(), 0);
+    assert!(page.get("posting_entries_visited").number() > 0);
     assert_eq!(saved.accepted_generation(), Some(1));
     assert_eq!(saved.index_generation(), Some(1));
     assert_eq!(

@@ -226,6 +226,14 @@ the same original-byte matches, counts and result-window order. Older indexes
 remain readable; rebuilding enables the new pruning. See
 [the host and CLI contract](crates/fcb-app/README.md#indexed-case-insensitive-search-in-saved-repositories).
 
+**Saved indexes accelerate exact UTF-16 text search.** Fresh builds preserve
+validated UTF-16 little- and big-endian coverage in all three saved index
+layouts. Searches use necessary original-byte trigrams in the matching encoding,
+then verify candidates with the existing decoder and exact captured source.
+Old indexes remain readable; malformed, unqualified, short and case-insensitive
+UTF-16 queries keep conservative fallback scans. Rebuilding enables the new
+coverage. Independent executable verification remains pending.
+
 **Saved text and expression searches now keep their selected folder or file.**
 The Saved Repository search scope applies to Literal, Expression, Symbols,
 Headings and Occurrences. Direct and indexed text searches select raw archive
@@ -242,7 +250,11 @@ This source addition awaits executable and physical-Mac verification.
 
 **Saved expression searches now use attached indexes.**
 Multi-term expressions use the same saved posting indexes as literal search to
-skip members whose required primary term is provably absent. Candidate members
+skip members whose mandatory positive terms are provably absent. Per-member
+indexes check every required term; global and demand-paged postings select a
+necessary term using bounded metadata estimates. A short or common primary
+term can therefore benefit from a more selective required term, while result
+ranges still identify the primary term. Candidate members
 still verify every required and excluded term against the same captured bytes;
 short queries, unsupported index semantics and uncovered members retain direct
 verification. Counts, later windows and exact readers keep their query-time

@@ -6,7 +6,7 @@
 //! One observed member stream feeds every predicate and the primary matcher in
 //! one decoding pass. Results remain private until that entire stream matches its
 //! saved digest. Indexes may exclude only complete compatible negatives for the
-//! mandatory primary literal; other predicates still use that same verified pass.
+//! mandatory positive literals; every predicate still uses that same verified pass.
 //! Global posting cursors inspect bounded candidates, and disk cursors load at
 //! most one index page per step. No runtime, source grant, or filesystem path is inferred.
 
@@ -94,6 +94,41 @@ impl ExpressionPlan {
     pub const fn case_sensitive(&self) -> bool { self.case_sensitive }
     pub const fn realized_mode(&self) -> &'static str { realized_mode(self.case_sensitive) }
     fn predicate_count(&self) -> usize { self.syntax.exclusion_terms.len() + self.syntax.conjunction_terms.len() }
+    /// Every positive content term is necessary for a qualifying member. A
+    /// compatible negative for any one of them can avoid source I/O; an
+    /// exclusion term can never provide that certificate. Unsupported terms
+    /// leave the ordinary verifier responsible for their semantics.
+    fn index_decision(&self, index: &SnapshotIndex, ordinal: usize) -> IndexDecision {
+        let mut compatible = false;
+        for term in std::iter::once(&self.syntax.primary_needle).chain(&self.syntax.conjunction_terms) {
+            match index.text_decision_matching(ordinal, Some(term), self.case_sensitive) {
+                IndexDecision::Excluded => return IndexDecision::Excluded,
+                IndexDecision::Verify => compatible = true,
+                IndexDecision::Fallback => {},
+            }
+        }
+        if compatible { IndexDecision::Verify } else { IndexDecision::Fallback }
+    }
+    /// Choose a single mandatory-term driver from resident metadata. Estimates
+    /// affect work only, never membership or source qualification. Keep the
+    /// primary on equal estimates unless it has no usable grams. No source or
+    /// posting page is read, no candidate vector is allocated, and the parser's
+    /// existing token bound limits all planning work.
+    fn posting_needle(&self, mut estimate: impl FnMut(&str) -> (usize, usize)) -> (&str, usize) {
+        let mut needle = self.syntax.primary_needle.as_str();
+        if self.syntax.conjunction_terms.is_empty() { return (needle, 0); }
+        let (mut best, mut best_lookups) = estimate(needle);
+        let mut lookups = best_lookups;
+        for term in &self.syntax.conjunction_terms {
+            if term.as_str() == needle { continue; }
+            let (count, probes) = estimate(term);
+            lookups += probes;
+            if count < best || (count == best && best_lookups == 0 && probes != 0) {
+                needle = term; best = count; best_lookups = probes;
+            }
+        }
+        (needle, lookups)
+    }
     fn admits(&self, native: &[u8]) -> bool {
         // Match the established SearchDocument key convention. Escaped labels
         // are filter keys ONLY; output/activation always use native identities.
@@ -144,13 +179,14 @@ pub struct ExpressionStats {
     pub scanned_bytes: u64,
     pub last_step_scanned_bytes: u64,
     /// Captured members admitted by both raw scope and metadata filters that
-    /// the primary literal's compatible index proves negative. Global posting
+    /// a mandatory positive literal's compatible index proves negative. Global posting
     /// cursors leave this zero until exhausted; it is not a pending total.
     pub index_eliminated: usize,
-    /// Selected primary candidates and fallbacks admitted before source work.
+    /// Selected mandatory-term candidates and fallbacks admitted before source work.
     /// A work-limit stop can leave one admitted member not yet loaded.
     pub index_candidates: usize,
     pub index_fallbacks: usize,
+    /// Includes metadata-only driver planning and the selected posting cursor.
     pub posting_list_lookups: usize,
     pub posting_entries_visited: usize,
     pub posting_membership_lookups: usize,
@@ -274,9 +310,9 @@ impl<'archive, 'plan, R: Read + Seek> ExpressionQuery<'archive, 'plan, R> {
         let mut query = Self::new(archive, plan, options, budget, allocations)?;
         query.count_all_matches = true; Ok(query)
     }
-    /// Only the mandatory positive primary literal can prove exclusion. NOT
-    /// terms are never used as a negative prefilter. Incompatible representations
-    /// and uncovered segments take the complete decoder/predicate route.
+    /// Every mandatory positive literal can prove exclusion. NOT terms are
+    /// never used as a negative prefilter. Incompatible representations and
+    /// uncovered segments take the complete decoder/predicate route.
     pub fn new_indexed(archive: &'archive mut PagedSnapshot<R>, plan: &'plan ExpressionPlan,
         index: &'plan SnapshotIndex, options: ExpressionOptions, budget: &ResourceBudget,
         allocations: [ResourceAllocationId; 3]) -> Result<Self, ExpressionError> {
@@ -306,9 +342,10 @@ impl<'archive, 'plan, R: Read + Seek> ExpressionQuery<'archive, 'plan, R> {
             skip_matches, count_all_matches, budget, allocations)?;
         query.index = Some(index); Ok(query)
     }
-    /// Intersect the mandatory primary literal's global posting candidates,
-    /// then verify every surviving member with the shared expression matcher.
-    /// Required and excluded terms never manufacture index-negative evidence.
+    /// Drive the existing global posting cursor with the most selective
+    /// mandatory positive literal estimated from resident metadata, then verify
+    /// every surviving member with the unchanged expression matcher. The
+    /// primary still supplies all occurrence ranges; exclusions never drive.
     pub fn new_postings(archive: &'archive mut PagedSnapshot<R>, plan: &'plan ExpressionPlan,
         index: &'plan SnapshotPostings, options: ExpressionOptions, budget: &ResourceBudget,
         allocations: [ResourceAllocationId; 3]) -> Result<Self, ExpressionError> {
@@ -336,8 +373,10 @@ impl<'archive, 'plan, R: Read + Seek> ExpressionQuery<'archive, 'plan, R> {
         index.validate_directory(archive.directory()).map_err(PagedSearchError::from)?;
         let mut query = Self::new_scoped_page(archive, plan, options, scope,
             skip_matches, count_all_matches, budget, allocations)?;
-        let candidates = index.candidates_matching(plan.syntax.primary_needle.as_bytes(), true, plan.case_sensitive);
-        query.stats.posting_list_lookups = candidates.stats().list_lookups;
+        let (needle, planning_lookups) = plan.posting_needle(|term|
+            index.text_candidate_estimate(term, plan.case_sensitive));
+        let candidates = index.candidates_matching(needle.as_bytes(), true, plan.case_sensitive);
+        query.stats.posting_list_lookups = planning_lookups + candidates.stats().list_lookups;
         query.postings = Some(candidates);
         Ok(query)
     }
@@ -371,8 +410,10 @@ impl<'archive, 'plan, R: Read + Seek> ExpressionQuery<'archive, 'plan, R> {
         index.validate_directory(archive.directory()).map_err(PagedSearchError::from)?;
         let mut query = Self::new_scoped_page(archive, plan, options, scope,
             skip_matches, count_all_matches, budget, allocations)?;
-        let candidates = index.candidates_matching(plan.syntax.primary_needle.as_bytes(), true, plan.case_sensitive);
-        query.stats.posting_list_lookups = candidates.stats().list_lookups;
+        let (needle, planning_lookups) = plan.posting_needle(|term|
+            index.text_candidate_estimate(term, plan.case_sensitive));
+        let candidates = index.candidates_matching(needle.as_bytes(), true, plan.case_sensitive);
+        query.stats.posting_list_lookups = planning_lookups + candidates.stats().list_lookups;
         query.paged_postings = Some(candidates);
         Ok(query)
     }
@@ -455,8 +496,7 @@ impl<'archive, 'plan, R: Read + Seek> ExpressionQuery<'archive, 'plan, R> {
             }
             let decision = match (posting_decision, self.index) {
                 (Some(decision), _) => Some(decision),
-                (None, Some(index)) => Some(index.text_decision_matching(ordinal,
-                    Some(self.plan.syntax.primary_needle.as_str()), self.plan.case_sensitive)),
+                (None, Some(index)) => Some(self.plan.index_decision(index, ordinal)),
                 _ => None,
             };
             if let Some(decision) = decision {

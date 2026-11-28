@@ -31,6 +31,7 @@ pub struct SnapshotPostings {
     captured: Vec<u32>,
     raw_fallback: Vec<u32>,
     text_fallback: Vec<u32>,
+    utf8_fallback: Vec<u32>,
     lowercase_fallback: Vec<u32>,
     stats: SavedIndexStats,
     _lease: ResourceLease,
@@ -54,10 +55,10 @@ impl SnapshotIndex {
             }
         }
         pairs.sort_unstable(); // Bounded worker operation; no UI callback claim.
-        let (captured, raw_fallback, text_fallback, lowercase_fallback) = fallbacks(&rows, &mut canceled)?;
+        let (captured, raw_fallback, text_fallback, utf8_fallback, lowercase_fallback) = fallbacks(&rows, &mut canceled)?;
         if canceled() { return Err(SnapshotIndexError::Canceled); }
         Ok(SnapshotPostings { owner: self.owner, archive: self.archive, rows, pairs,
-            captured, raw_fallback, text_fallback, lowercase_fallback, stats: self.stats, _lease: lease })
+            captured, raw_fallback, text_fallback, utf8_fallback, lowercase_fallback, stats: self.stats, _lease: lease })
     }
 }
 
@@ -86,19 +87,36 @@ impl SnapshotPostings {
         self.candidates_matching(needle, text, true)
     }
     pub(crate) fn candidates_matching(&self, needle: &[u8], text: bool, case_sensitive: bool) -> PostingCandidates<'_> {
-        let policy = if text { MatchPolicy::text(case_sensitive) } else { MatchPolicy::Bytes };
+        let policy = if text { MatchPolicy::text(needle, case_sensitive, self.utf8_fallback.len() != self.text_fallback.len()) }
+            else { MatchPolicy::Bytes };
         let probes = GramProbes::new(needle, policy);
         let lists = std::array::from_fn(|i| if i < probes.count { self.gram_range(probes.keys[i]) } else { 0..0 });
         let rarest = probes.rarest(&lists);
         let driver_count = rarest.len();
         let drivers = std::array::from_fn(|i| if i < driver_count { lists[rarest.start + i].clone() } else { 0..0 });
-        let fallback = if probes.fallback_all() { &self.captured } else { match policy {
-            MatchPolicy::Bytes => &self.raw_fallback, MatchPolicy::ExactText => &self.text_fallback,
-            MatchPolicy::AsciiLowercase => &self.lowercase_fallback,
-        } };
+        let fallback = self.fallback(policy, probes.fallback_all());
         let stats = PostingProbeStats { list_lookups: probes.count, ..Default::default() };
         PostingCandidates { index: self, probes, lists, drivers, driver_count, fallback, fallback_next: 0,
             policy, last_examined: None, stats }
+    }
+    /// Planning hint only: union bounds include fallback and may overcount.
+    /// No source reads or allocation; the chosen cursor supplies all evidence.
+    pub(crate) fn text_candidate_estimate(&self, needle: &str, case_sensitive: bool) -> (usize, usize) {
+        let policy = MatchPolicy::text(needle.as_bytes(), case_sensitive,
+            self.utf8_fallback.len() != self.text_fallback.len());
+        let probes = GramProbes::new(needle.as_bytes(), policy);
+        if probes.fallback_all() { return (self.captured.len(), 0); }
+        let lists = std::array::from_fn(|i| if i < probes.count { self.gram_range(probes.keys[i]) } else { 0..0 });
+        let union = probes.rarest(&lists).map(|i| lists[i].len()).sum::<usize>();
+        ((union + self.fallback(policy, false).len()).min(self.captured.len()), probes.count)
+    }
+    fn fallback(&self, policy: MatchPolicy, all: bool) -> &[u32] {
+        if all { &self.captured } else { match policy {
+            MatchPolicy::Bytes => &self.raw_fallback,
+            MatchPolicy::Utf8Text => &self.utf8_fallback,
+            MatchPolicy::ExactText => &self.text_fallback,
+            MatchPolicy::AsciiLowercase => &self.lowercase_fallback,
+        } }
     }
     fn gram_range(&self, gram: u32) -> Range<usize> {
         let start = self.pairs.partition_point(|pair| *pair < pack(gram, 0));
@@ -175,7 +193,7 @@ impl SnapshotPostings {
             let digest = get_digest(&mut reader)?;
             let n = usize::try_from(reader.get_u64()?).map_err(|_| SnapshotIndexError::Limits)?;
             if n > total.saturating_sub(expected_total) || (!coverage.indexed() && n != 0)
-                || n as u64 > length.saturating_sub(2) { return Err(SnapshotIndexError::Format); }
+                || !coverage.valid_length(length) || n as u64 > length.saturating_sub(2) { return Err(SnapshotIndexError::Format); }
             expected_total += n;
             let member = directory.member(ordinal).ok_or(SnapshotIndexError::SourceMismatch)?;
             if length != member.observed_bytes { return Err(SnapshotIndexError::SourceMismatch); }
@@ -209,10 +227,10 @@ impl SnapshotPostings {
         }
         if rows.iter().any(|row| row.start != row.count) { return Err(SnapshotIndexError::Format); }
         reader.finish()?;
-        let (captured, raw_fallback, text_fallback, lowercase_fallback) = fallbacks(&rows, &mut canceled)?;
+        let (captured, raw_fallback, text_fallback, utf8_fallback, lowercase_fallback) = fallbacks(&rows, &mut canceled)?;
         if canceled() { return Err(SnapshotIndexError::Canceled); }
         Ok(Self { owner: directory.owner(), archive, rows, pairs, captured, raw_fallback, text_fallback,
-            lowercase_fallback, stats, _lease: lease })
+            utf8_fallback, lowercase_fallback, stats, _lease: lease })
     }
 
     /// Compatibility for the existing refresh engine. Decodes a pinned inverse
@@ -255,8 +273,8 @@ pub enum PostingStep {
 }
 
 /// Allocation-free intersection of three complete gram groups, ordered by
-/// source member. Each group contains one exact gram or at most eight ASCII
-/// case variants. The smallest group's union drives candidate verification;
+/// source member. Each group contains necessary encoding alternatives or at
+/// most eight ASCII case variants. The smallest group's union drives candidate verification;
 /// duplicate posting/fallback members emit once and consume one posting per
 /// step. Unsupported queries never claim index exclusions.
 pub struct PostingCandidates<'index> {
@@ -325,24 +343,26 @@ fn encoded_length(count: usize, postings: usize) -> Result<usize, SnapshotIndexE
 fn charge(owner: ArenaOwnerId, count: usize, postings: usize, conversion: bool,
     budget: &ResourceBudget, allocation: ResourceAllocationId) -> Result<ResourceLease, SnapshotIndexError> {
     encoded_length(count, postings)?;
-    let bytes = count.checked_mul(size_of::<Row>() + 4 * size_of::<u32>())
+    let bytes = count.checked_mul(size_of::<Row>() + 5 * size_of::<u32>())
         .and_then(|n| postings.checked_mul(if conversion { 12 } else { 8 }).and_then(|p| n.checked_add(p)))
         .and_then(|n| n.checked_add(size_of::<SnapshotPostings>() + size_of::<SnapshotIndex>()))
         .ok_or(SnapshotIndexError::Limits)?;
     budget.try_reserve_managed(owner, allocation, ByteLength::new(bytes as u64)).map_err(|_| SnapshotIndexError::ResourceDenied)
 }
 fn fallbacks(rows: &[Row], canceled: &mut impl FnMut() -> bool)
-    -> Result<(Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>), SnapshotIndexError> {
+    -> Result<(Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>), SnapshotIndexError> {
     let mut captured = reserve(rows.len())?;
     let mut raw = reserve(rows.len())?;
     let mut text = reserve(rows.len())?;
+    let mut utf8 = reserve(rows.len())?;
     let mut lowercase = reserve(rows.len())?;
     for (ordinal, row) in rows.iter().enumerate() {
         if canceled() { return Err(SnapshotIndexError::Canceled); }
         if row.coverage != Coverage::Unavailable { captured.push(ordinal as u32); }
         if row.coverage == Coverage::Uncovered { raw.push(ordinal as u32); }
         if matches!(row.coverage, Coverage::Uncovered | Coverage::Bytes) { text.push(ordinal as u32); }
+        if row.coverage != Coverage::Unavailable && !row.coverage.utf8() { utf8.push(ordinal as u32); }
         if row.coverage != Coverage::Unavailable && row.coverage != Coverage::Ascii { lowercase.push(ordinal as u32); }
     }
-    Ok((captured, raw, text, lowercase))
+    Ok((captured, raw, text, utf8, lowercase))
 }

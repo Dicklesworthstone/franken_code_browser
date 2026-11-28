@@ -36,8 +36,10 @@ Commands without `--paged` retain their existing behavior.
 
 Build options remain `--max-grams`, `--max-file-bytes`, and `--max-source-bytes`.
 Search accepts `--limit`; text is an exact case-sensitive literal, not advanced
-query syntax. Short literals, UTF-16 text, malformed text and uncovered members
-follow the existing compatibility/fallback semantics. Insufficient index quotas
+query syntax. Validated UTF-16 LE/BE rows can prune exact text through necessary
+encoded grams. Short literals, single BMP scalars in UTF-16, malformed text,
+legacy unqualified rows and uncovered members retain decoder fallback.
+Case-insensitive UTF-16 queries also retain fallback. Insufficient index quotas
 leave entire members uncovered; they do not create partial negative certificates.
 Missing sources and incomplete saved membership still prevent false completeness.
 
@@ -52,8 +54,9 @@ from that pinned metadata; index-provided offsets are not blindly followed.
 
 Globally sorted `(trigram, member ordinal)` pairs use the same eight-byte packing
 as the resident global index. Pages contain at most 2,048 pairs / 16 KiB. Page
-fences locate the three sampled trigram ranges; the rarest list drives the same
-intersection and original-member-order fallback merge as the resident route.
+fences locate three groups of necessary trigram ranges; the rarest group union
+drives the same intersection and original-member-order fallback merge as the
+resident route.
 A metadata fence can sometimes prove a boundary without reading any page.
 
 A resumable cursor step loads at most **one index page**, and retains binary-search
@@ -110,6 +113,12 @@ posting/page counts, 49-byte member rows and 56-byte page descriptions. All inte
 are little endian. Page descriptors include digest and first/last pair, not an
 unchecked arbitrary file offset. Global sorting is fixed by trusted page fences;
 local sorting is checked when the corresponding page is loaded.
+
+New manifests use semantics version 3, recording validated UTF-16 byte order
+alongside the existing UTF-8/ASCII qualifications. Posting pairs still represent
+original bytes. Readers accept semantics versions 1 and 2 without promoting
+legacy rows to new encoding certificates; trusted pin and page-verification
+requirements remain unchanged.
 
 Limits remain 65,536 members and 2,097,152 gram/member pairs, with a 24 MiB index-file
 ceiling and 4 MiB metadata ceiling. The existing snapshot archive/source limits

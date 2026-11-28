@@ -84,14 +84,23 @@ production streaming matcher/decoder. A positive gram probe is never a hit.
 Coverage is explicit for each member:
 
 - Complete UTF-8 byte segments can filter exact UTF-8 text and raw bytes.
-- Complete non-UTF-8 byte segments can filter raw bytes; text uses the decoder.
+- Validated BOM-marked UTF-16 segments record LE or BE coverage and can filter
+  exact decoded text through necessary encoded grams, as well as raw bytes.
+- Other complete byte segments can filter raw bytes; text keeps decoder fallback.
 - Unindexed or quota-refused captures always take the direct-scan route.
 - Unavailable members remain unavailable members, not empty files.
 
-Needles shorter than three bytes always scan. UTF-16 and malformed source text
-always reach the existing text decoder, even when the raw grams cannot match a
-UTF-8 needle. This keeps unsupported-text coverage visible and avoids a false
-complete negative. A raw-byte search can still use those files' byte segments.
+All stored grams remain original bytes. New artifacts use semantics version 3;
+readers also accept versions 1 and 2 without upgrading their old coverage.
+Rebuilding enables UTF-16 qualification. Digest reuse preserves the previous
+certificate and does not infer an encoding from old unqualified raw grams.
+
+Needles shorter than three UTF-8 bytes always scan. A single BMP scalar has only
+two UTF-16 bytes, so UTF-16 members also retain fallback for that query. Malformed
+source, legacy unqualified rows and case-insensitive UTF-16 queries keep the
+ordinary decoder path. Compatible candidates still pass exact decoding and
+verification; unsupported-text coverage remains visible. Raw-byte search uses
+the same original-byte segments and never substitutes decoded UTF-8 grams.
 
 `IndexedNeedle` binds the prefilter pattern to the exact immutable literal used
 by the matcher. Hosts cannot provide one candidate-filter needle and a different
@@ -184,6 +193,9 @@ reservations. `saved_index_wire` pins the exact FCBI/1 bytes to an independently
 generated Python struct/hashlib vector and tests self-consistent forged omissions.
 `snapshot_index_cli` covers actual files and subprocesses, source-root moves,
 no-overwrite effects, lost receipts, trusted-pin failure and read-only fallback.
+The additive `persisted_utf16_index` suite compares all three saved layouts with
+unfiltered scans across byte order, non-BMP matches, malformed input, chunk
+boundaries, result windows, quotas, legacy reuse and actual source-read pruning.
 These committed tests are not a Rust execution receipt.
 
 Remaining work includes automatic trusted manifest management, persistent global

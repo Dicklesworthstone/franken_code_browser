@@ -251,14 +251,21 @@ Patterns, metadata scratch, hit tables, member buffers, and matcher state have
 separate managed-resource reservations. Caller-supplied owners, source intervals,
 query generations, and allocation IDs are checked before publication.
 
-`ExpressionQuery::new_indexed` additionally accepts the existing pinned per-file
-`SnapshotIndex`. Only a mandatory positive primary term can certify exclusion;
-NOT terms never act as unsafe negative prefilters. Lowercase plans bypass exact
-index exclusions rather than treating an incompatible negative as proof. UTF-16, malformed text, short
-needles, and uncovered segments take their normal exact scan path. That indexed
-constructor is currently a public-library option: the new snapshot CLI expression
-route does not consume an index artifact. Existing `snapshot index search` retains
-its literal/raw query routes, including resident and demand-paged postings.
+`ExpressionQuery::new_indexed` accepts the pinned per-file `SnapshotIndex`.
+Every mandatory positive term can certify a member's exclusion before source
+loading. Resident and demand-paged posting constructors choose one mandatory
+positive driver using conservative metadata-only candidate estimates, including
+fallback. A short primary can therefore use an indexable required term. Planning
+range lookups are included in posting-work counters; paged planning reads no
+posting pages. Estimates select work and never supply exclusion evidence.
+
+The first positive term still supplies returned occurrences, counts, ordering
+and result windows. Every admitted candidate passes the existing shared decoder
+and full expression verifier. Excluded terms never provide a negative prefilter.
+ASCII-qualified rows can prune lowercase terms, and newly qualified UTF-16 rows
+can prune compatible exact text. Malformed, legacy unqualified, too-short and
+other incompatible members retain their ordinary scan path. A required term
+does not replace or multiply the primary term's hits.
 
 ## Work, completeness, and identity
 

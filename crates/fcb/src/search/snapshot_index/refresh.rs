@@ -7,6 +7,7 @@
 //! The old index remains untouched; publication and retirement belong to hosts.
 
 use super::*;
+use fcb_source::DetectedEncoding;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct RefreshStats {
@@ -163,7 +164,12 @@ pub(super) fn construct<R: Read + Seek>(archive: &mut PagedSnapshot<R>, limits: 
             let image = index.segment_image(0).ok_or(SnapshotIndexError::Format)?;
             if image.coverage() == SegmentCoverage::Indexed {
                 row.coverage = if image.source_is_utf8() && verified.bytes().is_ascii() { Coverage::Ascii }
-                    else if image.source_is_utf8() { Coverage::Utf8 } else { Coverage::Bytes };
+                    else if image.source_is_utf8() { Coverage::Utf8 }
+                    else { match image.source_utf16_encoding() {
+                        Some(DetectedEncoding::Utf16Le) => Coverage::Utf16Le,
+                        Some(DetectedEncoding::Utf16Be) => Coverage::Utf16Be,
+                        _ => Coverage::Bytes,
+                    } };
                 row.count = image.grams().len();
                 grams.extend_from_slice(image.grams());
                 refreshed.rebuilt_files += 1;

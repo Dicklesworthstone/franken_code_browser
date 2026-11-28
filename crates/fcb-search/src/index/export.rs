@@ -13,12 +13,14 @@ pub use owned::builder::OwnedIndexBuilder;
 
 use super::{EphemeralIndex, SegmentCoverage};
 use fcb_core::{FileId, SourceRevision};
+use fcb_source::DetectedEncoding;
 
 #[derive(Clone, Copy, Debug)]
 pub struct SegmentImage<'index> {
     file: FileId,
     revision: SourceRevision,
     utf8: bool,
+    valid_utf16: Option<DetectedEncoding>,
     coverage: SegmentCoverage,
     grams: &'index [u32],
 }
@@ -26,6 +28,9 @@ impl SegmentImage<'_> {
     pub const fn file(self) -> FileId { self.file }
     pub const fn revision(self) -> SourceRevision { self.revision }
     pub const fn source_is_utf8(self) -> bool { self.utf8 }
+    /// Validated detected UTF-16 byte order, certified only for a complete
+    /// indexed segment. Grams remain ORIGINAL bytes, never decoded UTF-8.
+    pub const fn source_utf16_encoding(self) -> Option<DetectedEncoding> { self.valid_utf16 }
     pub const fn coverage(self) -> SegmentCoverage { self.coverage }
     /// Sorted unique 24-bit byte trigrams. An empty UNcovered segment is not
     /// evidence of absence; callers must retain coverage separately.
@@ -36,7 +41,7 @@ impl EphemeralIndex<'_> {
         let segment = self.segments.get(document_index)?;
         let document = self.manifest.documents.get(document_index)?;
         Some(SegmentImage { file: document.file_id, revision: document.capture.request().revision(),
-            utf8: segment.utf8, coverage: segment.coverage,
+            utf8: segment.utf8, valid_utf16: segment.valid_utf16, coverage: segment.coverage,
             grams: &self.grams[segment.start..segment.start + segment.len] })
     }
 }

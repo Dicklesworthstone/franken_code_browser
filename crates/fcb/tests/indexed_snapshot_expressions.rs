@@ -169,10 +169,15 @@ fn ascii_index_negatives_save_source_budget_while_all_predicates_are_verified() 
         assert_eq!(report.state(), ExpressionState::Complete); assert!(!report.is_complete());
         assert_eq!(report.matches_seen(), 1); assert_eq!(report.selected_members(), 6);
         assert_eq!((stats.scope_files, stats.metadata_excluded, stats.unavailable_files), (4, 2, 0));
-        assert_eq!((stats.index_candidates, stats.index_fallbacks, stats.index_eliminated), (3, 0, 1));
-        assert_eq!((stats.members_loaded, stats.primary_scans, stats.predicate_scans), (3, 3, 6));
-        assert_eq!(stats.predicate_rejections, 2);
-        assert_eq!(stats.scanned_bytes, work); assert_eq!(stats.loaded_bytes, work);
+        // Per-member segments can reject on any mandatory term. A global
+        // cursor retains a single selected driver, then verifies all predicates.
+        let (loaded, eliminated, rejected, scanned) = if route == 0 {
+            (2, 2, 1, (accepted.len() + excluded.len()) as u64)
+        } else { (3, 1, 2, work) };
+        assert_eq!((stats.index_candidates, stats.index_fallbacks, stats.index_eliminated), (loaded, 0, eliminated));
+        assert_eq!((stats.members_loaded, stats.primary_scans, stats.predicate_scans), (loaded, loaded, loaded * 2));
+        assert_eq!(stats.predicate_rejections, rejected);
+        assert_eq!(stats.scanned_bytes, scanned); assert_eq!(stats.loaded_bytes, scanned);
         indexed_accounting(&report, route != 0);
     }
 }
