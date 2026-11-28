@@ -17,8 +17,9 @@ use std::{mem::size_of, path::Path, sync::Arc};
 use fcb::{ArenaOwnerId, ByteLength, ByteRange, FileId, QueryGeneration, SourceRevision};
 use fcb::document::reader::{DocumentReadError, DocumentReadOptions, DocumentReader, MAX_HEADING_SEARCH_SOURCE_BYTES};
 use fcb::search::{CapturedSymbols, CompleteCapture, SymbolError, SymbolLanguage,
-    SearchMode, SymbolNameMode, UnicodeNormalization, MAX_SYMBOL_ITEMS, MAX_SYMBOL_SOURCE_BYTES};
-use fcb::search::normalized::{NormalizedCursor, SourceScalar, matched_text_capacity};
+    SymbolNameMode, MAX_SYMBOL_ITEMS, MAX_SYMBOL_SOURCE_BYTES};
+use fcb::search::symbols::{QualifiedSymbolName, SYMBOL_QUALIFICATION_BASIS,
+    symbol_name_matches, symbol_name_match_scratch_bytes};
 use fcb::source::{CaptureRequest, NormalizedPath, RootGrant, SourceError};
 use fcb::store::{Sha256, Sha256Digest};
 use fcb_core::{DocumentGeneration, DocumentId, ResourceLease};
@@ -127,6 +128,7 @@ struct RetainedSource { path: NormalizedPath, capture: CompleteCapture, digest: 
 struct Row {
     occurrence: u64, candidate_id: u64, selected: ByteRange, evidence: ByteRange,
     name: String, kind: &'static str, language: &'static str, heading_slug: Option<String>,
+    qualified_name: Option<String>,
 }
 struct Hit { source: Arc<RetainedSource>, row: Row }
 #[derive(Clone, Copy)]
@@ -197,12 +199,8 @@ impl CatalogStructureSearchSession {
         // Contains uses the shared normalized cursor with needle-sized tables
         // and source-scalar provenance. Admit that scratch before allocation;
         // lowercasing never creates another copy of a complete source/name.
-        let matching_charge = if !options.scope.case_sensitive() && options.name_mode == SymbolNameMode::Contains {
-            matched_text_capacity(query, lowercase_mode()).map_err(|_| AppError::Admission)?
-                .checked_mul(size_of::<char>() + size_of::<usize>() + size_of::<SourceScalar>())
-                .and_then(|bytes| bytes.checked_add(size_of::<NormalizedCursor>()))
-                .ok_or(AppError::Admission)?
-        } else { 0 };
+        let matching_charge = symbol_name_match_scratch_bytes(query, options.name_mode, options.scope.case_sensitive())
+            .map_err(symbol_query_error)?;
         let state_charge = STATE_BYTES.checked_add(size_of::<Self>() as u64)
             .and_then(|bytes| bytes.checked_add(matching_charge as u64)).ok_or(AppError::Admission)?;
         let lease = catalog.budget.try_reserve_managed(owner, id,
@@ -379,11 +377,15 @@ impl CatalogStructureSearchSession {
                         if symbols.output_limited() { extracted.limited = Some("STRUCTURE_EXTRACTION_ITEM_LIMIT"); }
                         for symbol in symbols.candidates() {
                             check(canceled)?;
-                            if !matches_name(symbol.name(), &self.needle, self.options.name_mode,
-                                self.options.scope.case_sensitive(), canceled)? { continue; }
+                            if !symbols.matches_qualified_name(symbol.id(), &self.needle, self.options.name_mode,
+                                self.options.scope.case_sensitive(), &mut *canceled).map_err(symbol_query_error)? { continue; }
+                            let qualification_required = !symbol_name_matches(symbol.name(), &self.needle,
+                                self.options.name_mode, self.options.scope.case_sensitive(), &mut *canceled)
+                                .map_err(symbol_query_error)?;
+                            let qualified = symbols.qualified_name(symbol.id(), &mut *canceled).map_err(symbol_query_error)?;
                             self.stage_row(&mut extracted, remaining, capture.bytes().len(), symbol.id(),
                                 symbol.name_range().unwrap_or(symbol.original_range()), symbol.original_range(),
-                                symbol.name(), symbol.kind().label(), language.name(), None)?;
+                                symbol.name(), symbol.kind().label(), language.name(), None, qualified.as_ref(), qualification_required)?;
                         }
                         Ok(())
                     }
@@ -409,7 +411,7 @@ impl CatalogStructureSearchSession {
                                     let range = document.original_span(heading.source_span)
                                         .map_err(|_| CatalogStructureSearchError::InvalidLimits)?;
                                     self.stage_row(&mut extracted, remaining, capture.bytes().len(), ordinal as u64 + 1,
-                                        range, range, &heading.title, "heading", "markdown", Some(&heading.slug))?;
+                                        range, range, &heading.title, "heading", "markdown", Some(&heading.slug), None, false)?;
                                 }
                                 Ok(())
                             }
@@ -452,13 +454,23 @@ impl CatalogStructureSearchSession {
     #[allow(clippy::too_many_arguments)]
     fn stage_row(&self, result: &mut Extracted, remaining: usize, source_bytes: usize,
         candidate_id: u64, selected: ByteRange, evidence: ByteRange, name: &str, kind: &'static str,
-        language: &'static str, heading_slug: Option<&str>) -> Result<(), CatalogStructureSearchError> {
+        language: &'static str, heading_slug: Option<&str>, qualified: Option<&QualifiedSymbolName<'_>>,
+        qualification_required: bool)
+        -> Result<(), CatalogStructureSearchError> {
         result.matches = add(result.matches, 1)?;
         let occurrence = add(self.matches_seen, result.matches)?;
         if occurrence <= self.options.start_after { return Ok(()); }
         result.window_matches = add(result.window_matches, 1)?;
         if result.rows.len() == remaining { return Ok(()); }
-        let bytes = name.len().checked_add(heading_slug.map_or(0, str::len)).ok_or(AppError::Admission)?;
+        // Preserve bare leaf matches without oversized optional labels, but
+        // require the ancestry receipt for rows matched only by qualification.
+        if qualification_required && qualified.is_none_or(|name| name.byte_len() > MAX_NAME_BYTES) {
+            result.metadata_omitted = add(result.metadata_omitted, 1)?; return Ok(());
+        }
+        let qualified = qualified.filter(|name| name.byte_len() <= MAX_NAME_BYTES);
+        let bytes = name.len().checked_add(heading_slug.map_or(0, str::len))
+            .and_then(|bytes| bytes.checked_add(qualified.map_or(0, QualifiedSymbolName::byte_len)))
+            .ok_or(AppError::Admission)?;
         if name.len() > MAX_NAME_BYTES || heading_slug.is_some_and(|slug| slug.len() > MAX_NAME_BYTES)
             || bytes > MAX_METADATA_BYTES - self.metadata_bytes - result.metadata_bytes {
             result.metadata_omitted = add(result.metadata_omitted, 1)?; return Ok(());
@@ -469,7 +481,8 @@ impl CatalogStructureSearchSession {
         }
         result.metadata_bytes += bytes;
         result.rows.push(Row { occurrence, candidate_id, selected, evidence, name: name.to_owned(),
-            kind, language, heading_slug: heading_slug.map(str::to_owned) });
+            kind, language, heading_slug: heading_slug.map(str::to_owned),
+            qualified_name: qualified.map(copy_qualified_name).transpose()? });
         Ok(())
     }
     fn problem(&mut self, file: FileId, problem: Problem, code: &'static str) -> Result<(), CatalogStructureSearchError> {
@@ -490,36 +503,23 @@ fn document_problem(error: DocumentReadError) -> Problem {
         _ => Problem::Unsupported,
     }
 }
-fn lowercase_mode() -> SearchMode {
-    SearchMode::DecodedText { case_sensitive: false, normalization: UnicodeNormalization::Exact }
-}
 fn matches_name(name: &str, needle: &str, mode: SymbolNameMode, case_sensitive: bool,
     canceled: &mut impl FnMut() -> bool) -> Result<bool, CatalogStructureSearchError> {
-    check(canceled)?;
-    if case_sensitive {
-        return Ok(match mode { SymbolNameMode::Exact => name == needle,
-            SymbolNameMode::Prefix => name.starts_with(needle), SymbolNameMode::Contains => name.contains(needle) });
+    symbol_name_matches(name, needle, mode, case_sensitive, canceled).map_err(symbol_query_error)
+}
+fn symbol_query_error(error: SymbolError) -> CatalogStructureSearchError {
+    match error {
+        SymbolError::Canceled => CatalogStructureSearchError::Canceled,
+        SymbolError::ResourceDenied => AppError::Admission.into(),
+        _ => CatalogStructureSearchError::InvalidLimits,
     }
-    if mode != SymbolNameMode::Contains {
-        let mut source = name.chars().flat_map(char::to_lowercase);
-        for (index, unit) in needle.chars().flat_map(char::to_lowercase).enumerate() {
-            if index % 256 == 0 { check(canceled)?; }
-            if source.next() != Some(unit) { return Ok(false); }
-        }
-        return Ok(mode == SymbolNameMode::Prefix || source.next().is_none());
-    }
-    let mut cursor = NormalizedCursor::new(needle, lowercase_mode())
-        .map_err(|_| AppError::Admission)?.ok_or(CatalogStructureSearchError::InvalidLimits)?;
-    for (index, (start, ch)) in name.char_indices().enumerate() {
-        if index % 256 == 0 { check(canceled)?; }
-        let end = (start + ch.len_utf8()) as u64;
-        let scalar = SourceScalar { ch, raw_start: start as u64, raw_end: end,
-            decoded_start: start as u64, decoded_end: end };
-        for unit in cursor.units(ch) {
-            if cursor.push(unit, scalar).is_some() { return Ok(true); }
-        }
-    }
-    Ok(false)
+}
+fn copy_qualified_name(name: &QualifiedSymbolName<'_>) -> Result<String, CatalogStructureSearchError> {
+    let mut value = String::new();
+    value.try_reserve_exact(name.byte_len()).map_err(|_| AppError::Admission)?;
+    if value.capacity() > name.byte_len() { return Err(AppError::Admission.into()); }
+    name.append_to(&mut value).map_err(symbol_query_error)?;
+    Ok(value)
 }
 fn is_markdown(path: &[u8]) -> bool {
     let basename = path.rsplit(|&byte| byte == b'/').next().unwrap_or(path);

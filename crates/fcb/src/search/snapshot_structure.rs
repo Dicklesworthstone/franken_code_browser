@@ -11,13 +11,12 @@
 //! never consults a path from the archived workspace.
 
 use std::{io::{Read, Seek}, mem::size_of, ops::Range};
-use fcb_search::{SearchMode, UnicodeNormalization};
-use fcb_search::normalized::{NormalizedCursor, SourceScalar, matched_text_capacity};
 use fcb_core::{ByteLength, ByteRange, FileId, QueryGeneration, ResourceAllocationId,
     ResourceBudget, ResourceLease, SourceRevision};
 use super::{CaptureRequest, SymbolLanguage, SymbolNameMode};
 use super::snapshot_scope::SnapshotScope;
 use super::symbols::{CapturedReferences, CapturedSymbols, ReferenceError, SymbolError,
+    QualifiedSymbolName, symbol_name_matches, symbol_name_match_scratch_bytes,
     MAX_REFERENCE_SOURCE_BYTES, MAX_SYMBOL_ITEMS, MAX_SYMBOL_SOURCE_BYTES, validate_reference_name};
 use super::paged_snapshot::{PagedCapture, PagedMemberData, PagedSearchError,
     PagedSnapshot, PagedSnapshotError, Sha256Digest};
@@ -154,6 +153,7 @@ pub struct StructureHit {
     range: ByteRange,
     evidence: ByteRange,
     name: String,
+    qualified_name: Option<String>,
     kind: &'static str,
     language: &'static str,
     candidate: u64,
@@ -169,6 +169,7 @@ impl StructureHit {
     pub const fn original_range(&self) -> ByteRange { self.range }
     pub const fn evidence_range(&self) -> ByteRange { self.evidence }
     pub fn name(&self) -> &str { &self.name }
+    pub fn qualified_name(&self) -> Option<&str> { self.qualified_name.as_deref() }
     pub const fn kind(&self) -> &'static str { self.kind }
     pub const fn language(&self) -> &'static str { self.language }
     pub const fn candidate_id(&self) -> u64 { self.candidate }
@@ -289,12 +290,8 @@ impl<'archive, R: Read + Seek> StructureQuery<'archive, R> {
         // Contains reuses the shared incremental matcher one name at a time.
         // Reserve its needle-sized tables/ring and transient growth before any
         // allocation; never build a source-sized lowercase string.
-        let matching_charge = if !case_sensitive && options.name_mode == SymbolNameMode::Contains {
-            matched_text_capacity(needle, lowercase_mode()).map_err(|_| StructureError::ResourceDenied)?
-                .checked_mul(size_of::<char>() + size_of::<usize>() + size_of::<SourceScalar>())
-                .and_then(|n| n.checked_add(size_of::<NormalizedCursor>()))
-                .ok_or(StructureError::ResourceDenied)?
-        } else { 0 };
+        let matching_charge = symbol_name_match_scratch_bytes(needle, options.name_mode, case_sensitive)
+            .map_err(symbol_query_error)?;
         let charge = options.max_matches.checked_mul(size_of::<StructureHit>())
             .and_then(|n| n.checked_add(metadata_limit + needle.len() + size_of::<Self>() + size_of::<StructureReport>()))
             .and_then(|n| n.checked_add(matching_charge).and_then(|n| n.checked_add(occurrence_name_bytes)))
@@ -377,11 +374,14 @@ impl<'archive, R: Read + Seek> StructureQuery<'archive, R> {
                 if symbols.output_limited() { self.stats.extraction_limited_files += 1; }
                 for symbol in symbols.candidates() {
                     check(canceled)?;
-                    if !matches_name(symbol.name(), &self.needle, self.options.name_mode, self.case_sensitive, canceled)? {
-                        continue;
-                    }
+                    if !symbols.matches_qualified_name(symbol.id(), &self.needle, self.options.name_mode,
+                        self.case_sensitive, &mut *canceled).map_err(symbol_query_error)? { continue; }
+                    let qualification_required = !symbol_name_matches(symbol.name(), &self.needle,
+                        self.options.name_mode, self.case_sensitive, &mut *canceled).map_err(symbol_query_error)?;
+                    let qualified = symbols.qualified_name(symbol.id(), &mut *canceled).map_err(symbol_query_error)?;
                     if !self.append(identity, symbol.name_range().unwrap_or(symbol.original_range()),
-                        symbol.original_range(), symbol.name(), symbol.kind().label(), language.name(), symbol.id(), None)? { break; }
+                        symbol.original_range(), symbol.name(), symbol.kind().label(), language.name(),
+                        symbol.id(), None, qualified.as_ref(), qualification_required)? { break; }
                 }
             }
             StructureMode::Occurrences => {
@@ -407,7 +407,7 @@ impl<'archive, R: Read + Seek> StructureQuery<'archive, R> {
                     check(canceled)?;
                     let range = occurrence.original_range();
                     references.write_source_text(occurrence.id(), &mut source_name)?;
-                    self.append(identity, range, range, &source_name, "identifier-occurrence", "text", occurrence.id(), None)?;
+                    self.append(identity, range, range, &source_name, "identifier-occurrence", "text", occurrence.id(), None, None, false)?;
                 }
                 let later = (references.total_matches_counted() as u64)
                     .checked_sub(skipped).and_then(|n| n.checked_sub(references.candidates().len() as u64))
@@ -458,7 +458,7 @@ impl<'archive, R: Read + Seek> StructureQuery<'archive, R> {
             }
             let range = document.original_span(heading.source_span).map_err(|_| StructureError::InvalidHit)?;
             if !self.append(identity, range, range, &heading.title, "heading", "markdown",
-                ordinal as u64 + 1, Some(&heading.slug))? { break; }
+                ordinal as u64 + 1, Some(&heading.slug), None, false)? { break; }
         }
         Ok(())
     }
@@ -480,7 +480,8 @@ impl<'archive, R: Read + Seek> StructureQuery<'archive, R> {
 
     #[allow(clippy::too_many_arguments)]
     fn append(&mut self, identity: MemberIdentity, selected: ByteRange, evidence: ByteRange,
-        name: &str, kind: &'static str, language: &'static str, candidate: u64, slug: Option<&str>)
+        name: &str, kind: &'static str, language: &'static str, candidate: u64, slug: Option<&str>,
+        qualified: Option<&QualifiedSymbolName<'_>>, qualification_required: bool)
         -> Result<bool, StructureError> {
         if selected.is_empty() || evidence.is_empty() || evidence.start() > selected.start()
             || evidence.end() < selected.end() || evidence.end().get() > identity.bytes as u64 || candidate == 0 {
@@ -493,7 +494,15 @@ impl<'archive, R: Read + Seek> StructureQuery<'archive, R> {
             if !self.count_all_matches { self.state = StructureState::Truncated; }
             return Ok(self.count_all_matches);
         }
-        let bytes = name.len().checked_add(slug.map_or(0, str::len)).ok_or(StructureError::ResourceDenied)?;
+        // A qualified-only row needs its bounded ancestry receipt. Bare leaf
+        // matches remain useful when optional full ancestry cannot be retained.
+        if qualification_required && qualified.is_none_or(|name| name.byte_len() > MAX_STRUCTURE_NAME_BYTES) {
+            self.stats.metadata_omitted += 1; return Ok(true);
+        }
+        let qualified = qualified.filter(|name| name.byte_len() <= MAX_STRUCTURE_NAME_BYTES);
+        let bytes = name.len().checked_add(slug.map_or(0, str::len))
+            .and_then(|bytes| bytes.checked_add(qualified.map_or(0, QualifiedSymbolName::byte_len)))
+            .ok_or(StructureError::ResourceDenied)?;
         if name.is_empty() || name.len() > MAX_STRUCTURE_NAME_BYTES
             || slug.is_some_and(|s| s.is_empty() || s.len() > MAX_STRUCTURE_NAME_BYTES)
             || bytes > self.metadata_limit - self.stats.metadata_bytes {
@@ -502,7 +511,8 @@ impl<'archive, R: Read + Seek> StructureQuery<'archive, R> {
         let row = StructureHit { ordinal: identity.ordinal, file: identity.file, revision: identity.revision,
             generation: self.options.generation, archive: self.archive.directory().digest(), source: identity.digest,
             range: selected, evidence, name: copy_text(name)?, kind, language, candidate,
-            slug: slug.map(copy_text).transpose()? };
+            slug: slug.map(copy_text).transpose()?,
+            qualified_name: qualified.map(copy_qualified_name).transpose()? };
         self.stats.metadata_bytes += bytes;
         self.hits.push(row);
         Ok(true)
@@ -597,34 +607,24 @@ fn copy_text(text: &str) -> Result<String, StructureError> {
 fn check(canceled: &mut impl FnMut() -> bool) -> Result<(), StructureError> {
     if canceled() { Err(StructureError::Canceled) } else { Ok(()) }
 }
-fn lowercase_mode() -> SearchMode {
-    SearchMode::DecodedText { case_sensitive: false, normalization: UnicodeNormalization::Exact }
-}
 fn matches_name(name: &str, needle: &str, mode: SymbolNameMode, case_sensitive: bool,
     canceled: &mut impl FnMut() -> bool) -> Result<bool, StructureError> {
-    if case_sensitive {
-        return Ok(match mode { SymbolNameMode::Exact => name == needle,
-            SymbolNameMode::Prefix => name.starts_with(needle), SymbolNameMode::Contains => name.contains(needle) });
+    symbol_name_matches(name, needle, mode, case_sensitive, canceled).map_err(symbol_query_error)
+}
+fn symbol_query_error(error: SymbolError) -> StructureError {
+    match error {
+        SymbolError::Canceled => StructureError::Canceled,
+        SymbolError::ResourceDenied => StructureError::ResourceDenied,
+        SymbolError::InvalidLimits => StructureError::InvalidLimits,
+        _ => StructureError::InvalidHit,
     }
-    if mode != SymbolNameMode::Contains {
-        let mut source = name.chars().flat_map(char::to_lowercase);
-        for unit in needle.chars().flat_map(char::to_lowercase) {
-            if source.next() != Some(unit) { return Ok(false); }
-        }
-        return Ok(mode == SymbolNameMode::Prefix || source.next().is_none());
-    }
-    let mut cursor = NormalizedCursor::new(needle, lowercase_mode())
-        .map_err(|_| StructureError::ResourceDenied)?.ok_or(StructureError::InvalidLimits)?;
-    for (index, (start, ch)) in name.char_indices().enumerate() {
-        if index % 256 == 0 { check(canceled)?; }
-        let end = (start + ch.len_utf8()) as u64;
-        let scalar = SourceScalar { ch, raw_start: start as u64, raw_end: end,
-            decoded_start: start as u64, decoded_end: end };
-        for unit in cursor.units(ch) {
-            if cursor.push(unit, scalar).is_some() { return Ok(true); }
-        }
-    }
-    Ok(false)
+}
+fn copy_qualified_name(name: &QualifiedSymbolName<'_>) -> Result<String, StructureError> {
+    let mut value = String::new();
+    value.try_reserve_exact(name.byte_len()).map_err(|_| StructureError::ResourceDenied)?;
+    if value.capacity() > name.byte_len() { return Err(StructureError::ResourceDenied); }
+    name.append_to(&mut value).map_err(symbol_query_error)?;
+    Ok(value)
 }
 /// Filename eligibility for Markdown heading searches over repository membership.
 pub fn is_markdown_path(path: &[u8]) -> bool {

@@ -578,3 +578,36 @@ fn unqualified_markdown_and_exhausted_source_budget_remain_partial() {
         assert_eq!(invoke(&flags, || false).0, EXIT_ERROR);
     }
 }
+
+#[test]
+fn qualified_cli_symbols_share_leaf_evidence_across_file_workspace_and_offline_archive() {
+    let fixture = Fixture::new();
+    let text = "// 🦀\nmod api { fn run() {} }\nmod other { fn run() {} }\n";
+    let source = utf16(text, false);
+    fixture.file("main.rs", &source);
+    for mut args in [fixture.file_args("main.rs"), fixture.workspace_args()] {
+        values(&mut args, &["--name", "api::run"]);
+        let (exit, page) = invoke(&args, || false);
+        assert_eq!(exit, EXIT_OK);
+        assert!(page.get("processing_complete").flag());
+        assert_eq!(page.get("candidates").array().len(), 1);
+        let row = &page.get("candidates").array()[0];
+        assert_eq!(row.get("name").text(), "run");
+        assert_eq!(row.get("qualified_name").text(), "api::run");
+        assert_eq!(row.get("qualification_basis").text(), "lexical-named-ancestors-v1");
+        let range = row.get("name_range");
+        assert_eq!(&source[range.get("start").number() as usize..range.get("end").number() as usize],
+            &utf16("run", false)[2..]);
+    }
+    fixture.save();
+    fs::rename(fixture.root(), fixture.0.join("moved-root")).unwrap();
+    let mut args = fixture.saved_args();
+    values(&mut args, &["--name", "api::run"]);
+    let (exit, page) = invoke(&args, || false);
+    assert_eq!(exit, EXIT_OK);
+    assert_eq!(page.get("candidates").array()[0].get("qualified_name").text(), "api::run");
+    assert!(!page.get("compiler_resolved").flag());
+    let mut bare = fixture.saved_args();
+    values(&mut bare, &["--name", "run"]);
+    assert_eq!(invoke(&bare, || false).1.get("candidates").array().len(), 2);
+}

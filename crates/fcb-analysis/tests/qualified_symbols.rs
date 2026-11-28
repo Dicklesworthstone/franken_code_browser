@@ -1,0 +1,168 @@
+#![forbid(unsafe_code)]
+
+//! Lexical qualified lookup through real captured extractors (fcb-qtb.4).
+//! Code-first cases; executable qualification remains pending.
+use fcb_analysis::symbols::{CapturedSymbols, SymbolError, SymbolLanguage, SymbolNameMode,
+    MAX_SYMBOL_ITEMS, SYMBOL_QUALIFICATION_BASIS, symbol_name_matches, symbol_name_match_scratch_bytes};
+use fcb_core::{ArenaOwnerId, ByteLength, FileId, QueryGeneration, ResourceAllocationId,
+    ResourceBudget, SourceRevision};
+use fcb_source::CaptureRequest;
+
+fn owner() -> ArenaOwnerId { ArenaOwnerId::new(88451).unwrap() }
+fn budget() -> ResourceBudget {
+    ResourceBudget::new(owner(), ByteLength::new(256 * 1024 * 1024)).unwrap()
+}
+fn build<'a>(bytes: &'a [u8], language: SymbolLanguage, budget: &ResourceBudget) -> CapturedSymbols<'a> {
+    CapturedSymbols::build(bytes,
+        CaptureRequest::new(FileId::new(owner(), 1).unwrap(), SourceRevision::new(owner(), 1).unwrap()).unwrap(),
+        QueryGeneration::new(owner(), 1).unwrap(), language, None, MAX_SYMBOL_ITEMS,
+        budget, ResourceAllocationId::new(1).unwrap(), || false).unwrap()
+}
+fn matches(symbols: &CapturedSymbols<'_>, query: &str, mode: SymbolNameMode, case: bool) -> Vec<u64> {
+    symbols.candidates().iter().filter(|item|
+        symbols.matches_qualified_name(item.id(), query, mode, case, || false).unwrap())
+        .map(|item| item.id()).collect()
+}
+fn label(symbols: &CapturedSymbols<'_>, id: u64) -> Option<String> {
+    symbols.qualified_name(id, || false).unwrap().map(|name| {
+        let mut bytes = vec![0; name.byte_len()];
+        name.copy_to(&mut bytes).unwrap().to_owned()
+    })
+}
+fn utf16(text: &str, little: bool) -> Vec<u8> {
+    let mut out = if little { vec![0xff, 0xfe] } else { vec![0xfe, 0xff] };
+    for unit in text.encode_utf16() {
+        out.extend_from_slice(&if little { unit.to_le_bytes() } else { unit.to_be_bytes() });
+    }
+    out
+}
+
+#[test]
+fn real_languages_disambiguate_repeated_leaf_names_without_changing_source_evidence() {
+    for (language, source, query, leaf) in [
+        (SymbolLanguage::Rust, "mod api { fn run() {} } fn run() {}", "api::run", "run"),
+        (SymbolLanguage::Python, "class Service:\n    def run(self):\n        pass\n\ndef run():\n    pass\n", "Service.run", "run"),
+        (SymbolLanguage::JavaScript, "class Service { run() {} }\nfunction run() {}\n", "Service.run", "run"),
+        (SymbolLanguage::TypeScript, "class Service { run(): void {} }\nfunction run(): void {}\n", "Service.run", "run"),
+        (SymbolLanguage::Swift, "struct Service { func run() {} }\nfunc run() {}\n", "Service.run", "run"),
+        (SymbolLanguage::Cpp, "namespace api { void run() {} }\nvoid run() {}\n", "api::run", "run"),
+        (SymbolLanguage::Java, "class Service { void run() {} }\nclass Other { void run() {} }\n", "Service.run", "run"),
+        (SymbolLanguage::CSharp, "class Service { void Run() {} }\nclass Other { void Run() {} }\n", "Service.Run", "Run"),
+    ] {
+        let budget = budget();
+        let symbols = build(source.as_bytes(), language, &budget);
+        let bare = matches(&symbols, leaf, SymbolNameMode::Exact, true);
+        assert_eq!(bare.len(), 2, "{language:?}: {:?}", symbols.candidates());
+        let selected = matches(&symbols, query, SymbolNameMode::Exact, true);
+        assert_eq!(selected.len(), 1, "{language:?}: {query}");
+        let candidate = symbols.candidate(selected[0]).unwrap();
+        assert_eq!(candidate.name(), leaf);
+        assert_eq!(symbols.name_bytes(candidate.id()).unwrap().unwrap(), leaf.as_bytes());
+        assert_eq!(candidate.evidence_level(), "heuristic-outline-candidate");
+        assert_eq!(label(&symbols, candidate.id()).as_deref(), Some(query));
+        // The old leaf-only path cannot produce this qualified match.
+        assert!(!candidate.matches_name(query, SymbolNameMode::Exact));
+        assert_eq!(SYMBOL_QUALIFICATION_BASIS, "lexical-named-ancestors-v1");
+    }
+}
+
+#[test]
+fn suffix_qualification_requires_complete_ancestors_and_applies_name_mode_only_to_leaf() {
+    let source = b"class Outer:\n    class Service:\n        def Runner(self):\n            pass\n    class Other:\n        def Runner(self):\n            pass\n";
+    let budget = budget();
+    let symbols = build(source, SymbolLanguage::Python, &budget);
+    for query in ["Service.Runner", "Outer.Service.Runner"] {
+        let found = matches(&symbols, query, SymbolNameMode::Exact, true);
+        assert_eq!(found.len(), 1);
+        assert_eq!(label(&symbols, found[0]).as_deref(), Some("Outer.Service.Runner"));
+    }
+    assert_eq!(matches(&symbols, "Service.Run", SymbolNameMode::Prefix, true).len(), 1);
+    assert_eq!(matches(&symbols, "Service.unn", SymbolNameMode::Contains, true).len(), 1);
+    for query in ["vice.Runner", "Outer.Runner", "Service..Runner", ".Service.Runner", "Service."] {
+        assert!(matches(&symbols, query, SymbolNameMode::Contains, true).is_empty(), "{query}");
+    }
+    assert_eq!(matches(&symbols, "Runner", SymbolNameMode::Exact, true).len(), 2);
+    assert!(matches(&symbols, "service.runner", SymbolNameMode::Exact, true).is_empty());
+    assert_eq!(matches(&symbols, "outer.service.runner", SymbolNameMode::Exact, false).len(), 1);
+    assert_eq!(matches(&symbols, "service.run", SymbolNameMode::Prefix, false).len(), 1);
+    assert_eq!(matches(&symbols, "service.unn", SymbolNameMode::Contains, false).len(), 1);
+}
+
+#[test]
+fn utf16_qualified_names_keep_leaf_byte_ranges_after_non_bmp_prefixes() {
+    for little in [true, false] {
+        let source = utf16("// 🦀\r\nmod api { fn run() {} }\r\n", little);
+        let budget = budget();
+        let symbols = build(&source, SymbolLanguage::Rust, &budget);
+        let found = matches(&symbols, "api::run", SymbolNameMode::Exact, true);
+        assert_eq!(found.len(), 1);
+        let symbol = symbols.candidate(found[0]).unwrap();
+        assert_eq!(symbols.name_bytes(symbol.id()).unwrap().unwrap(), &utf16("run", little)[2..]);
+        assert!(symbol.name_range().unwrap().start().get() > 2);
+        assert_eq!(label(&symbols, symbol.id()).as_deref(), Some("api::run"));
+    }
+}
+
+#[test]
+fn synthetic_impl_parent_is_a_boundary_and_go_packages_are_not_inferred() {
+    let source = b"mod outer { struct Service; impl Service { fn run(&self) {} } fn run() {} }";
+    let budget = budget();
+    let symbols = build(source, SymbolLanguage::Rust, &budget);
+    let bare = matches(&symbols, "run", SymbolNameMode::Exact, true);
+    assert_eq!(bare.len(), 2);
+    let method = symbols.candidates().iter().find(|item| item.kind().label() == "method").unwrap();
+    assert_eq!(label(&symbols, method.id()), None);
+    for query in ["Service::run", "impl Service::run", "outer::Service::run"] {
+        assert!(matches(&symbols, query, SymbolNameMode::Exact, true).is_empty(), "{query}");
+    }
+    let outer = matches(&symbols, "outer::run", SymbolNameMode::Exact, true);
+    assert_eq!(outer.len(), 1);
+    assert_ne!(outer[0], method.id(), "do not skip the synthetic impl parent");
+    drop(symbols);
+    let go = build(b"package service\nfunc run() {}\n", SymbolLanguage::Go, &budget);
+    assert_eq!(matches(&go, "run", SymbolNameMode::Exact, true).len(), 1);
+    assert!(matches(&go, "service.run", SymbolNameMode::Exact, true).is_empty());
+}
+
+#[test]
+fn bounded_ancestry_checks_cancellation_and_never_allocates_unadmitted_labels() {
+    let source = format!("{}fn run() {{}}{}", "mod n {".repeat(127), "}".repeat(127));
+    let budget = budget();
+    let symbols = build(source.as_bytes(), SymbolLanguage::Rust, &budget);
+    let id = matches(&symbols, "n::run", SymbolNameMode::Exact, true)[0];
+    let name = symbols.qualified_name(id, || false).unwrap().unwrap();
+    assert_eq!(name.components().count(), 128);
+    let mut destination = String::new();
+    assert!(matches!(name.append_to(&mut destination), Err(SymbolError::ResourceDenied)));
+    assert!(destination.is_empty());
+    destination.try_reserve_exact(name.byte_len()).unwrap();
+    let before = destination.capacity();
+    name.append_to(&mut destination).unwrap();
+    assert_eq!(destination.capacity(), before);
+    assert_eq!(destination, format!("{}run", "n::".repeat(127)));
+    let mut tiny = [0xa5; 4];
+    assert_eq!(name.copy_to(&mut tiny), None);
+    assert_eq!(tiny, [0xa5; 4]);
+    let mut polls = 0;
+    assert!(matches!(symbols.qualified_name(id, || { polls += 1; polls == 3; }),
+        Err(SymbolError::Canceled)));
+    assert!(symbols.matches_qualified_name(id, "n::run", SymbolNameMode::Exact, true, || false).unwrap());
+    assert!(matches!(symbols.matches_qualified_name(id, "n::run", SymbolNameMode::Exact, true, || true),
+        Err(SymbolError::Canceled)));
+}
+
+#[test]
+fn shared_name_matching_preserves_lowercase_expansions_and_query_bounds() {
+    assert!(symbol_name_matches("İtem", "i\u{307}tem", SymbolNameMode::Exact, false, || false).unwrap());
+    assert!(symbol_name_matches("Kernel", "kernel", SymbolNameMode::Exact, false, || false).unwrap());
+    assert!(!symbol_name_matches("Straße", "strasse", SymbolNameMode::Exact, false, || false).unwrap());
+    assert!(!symbol_name_matches("é", "e\u{301}", SymbolNameMode::Exact, false, || false).unwrap());
+    let query = "a".repeat(1024);
+    assert!(symbol_name_matches(&query, &query, SymbolNameMode::Exact, true, || false).unwrap());
+    assert!(matches!(symbol_name_matches("a", &format!("{query}a"), SymbolNameMode::Exact, true, || false),
+        Err(SymbolError::InvalidLimits)));
+    assert!(matches!(symbol_name_match_scratch_bytes("", SymbolNameMode::Contains, false),
+        Err(SymbolError::InvalidLimits)));
+    assert_eq!(symbol_name_match_scratch_bytes("Service.run", SymbolNameMode::Exact, false).unwrap(), 0);
+    assert!(symbol_name_match_scratch_bytes("Service.run", SymbolNameMode::Contains, false).unwrap() > 0);
+}

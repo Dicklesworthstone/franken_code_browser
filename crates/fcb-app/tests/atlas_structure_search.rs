@@ -354,8 +354,10 @@ fn live_lowercase_occurrences_keep_original_names_and_retained_reader_evidence()
     assert!(receipt.as_str().contains("\"source_reopened\":false"));
     let hit = search.hit(&atlas, 1, 3).unwrap();
     assert_eq!(&source[hit.original_range.start().get() as usize..hit.original_range.end().get() as usize], "K".as_bytes());
-    // Name-policy support is intentionally confined to occurrences on this route.
-    assert_eq!(search.begin_structure(&atlas, 2, "K", AtlasSearchScope::all().with_case_sensitive(false),
-        options(AtlasStructureMode::Symbols), || false).err(), Some(AtlasSearchError::InvalidScope));
+    // Lowercase symbol admission preserves the old accepted occurrence until
+    // a successful replacement is published; this .txt capture is not retyped.
+    let pending = search.begin_structure(&atlas, 2, "K", AtlasSearchScope::all().with_case_sensitive(false),
+        options(AtlasStructureMode::Symbols), || false).unwrap();
+    assert!(pending.as_str().contains("\"case_sensitive\":false"));
     assert_eq!(search.hit(&atlas, 1, 3).unwrap(), hit);
 }

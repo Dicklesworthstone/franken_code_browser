@@ -244,3 +244,48 @@ fn missing_indexes_unsupported_sources_and_budget_stops_are_not_complete_absence
     assert_eq!(page.get("retained_hits").number(), 0);
     assert_eq!(page.get("source_bytes_read").number(), 0);
 }
+
+#[test]
+fn qualified_live_symbol_names_disambiguate_parents_and_keep_leaf_navigation_after_replace() {
+    let source = b"class Service:\n    def Run(self):\n        pass\nclass Other:\n    def Run(self):\n        pass\n";
+    let root = fixture(&[("main.py", source)]);
+    let mut repo = repository(&root);
+    repo.begin_structure(1, "service.run", AtlasSearchScope::all().with_case_sensitive(false),
+        options(AtlasStructureMode::Symbols), || false).unwrap();
+    let page = finish(&mut repo, 1);
+    assert!(page.get("search_complete").flag());
+    assert!(!page.get("case_sensitive").flag());
+    assert_eq!(page.get("name_case").text(), "unicode-lowercase");
+    assert_eq!(page.get("matches_seen").number(), 1);
+    let row = &page.get("hits").array()[0];
+    assert_eq!(row.get("structure").get("name").text(), "Run");
+    assert_eq!(row.get("structure").get("qualified_name").text(), "Service.Run");
+    assert_eq!(row.get("structure").get("qualification_basis").text(), "lexical-named-ancestors-v1");
+    assert_eq!(page.get("structure_metadata_bytes").number(), ("Run".len() + "Service.Run".len()) as u64);
+    let range = row.get("original_range");
+    assert_eq!(&source[range.get("start").number() as usize..range.get("end").number() as usize], b"Run");
+    fs::write(root.join("main.py"), b"class Replacement:\n    pass\n").unwrap();
+    let mut d = desk();
+    let opened = repo.open_hit(&mut d, 0, 1, 1, 1, || false).unwrap();
+    let pane = opened.change.active.unwrap();
+    assert_eq!(d.model().selected_bytes(pane, 1).unwrap(), b"Run");
+    repo.clear(2, || false).unwrap();
+    drop(repo);
+    assert_eq!(d.model().source(pane, 1).unwrap().bytes(), source);
+}
+
+#[test]
+fn live_heading_names_honor_the_same_lowercase_policy_as_saved_and_catalog_search() {
+    let root = fixture(&[("README.md", "# İDEA\n\n# Other\n".as_bytes())]);
+    let mut repo = repository(&root);
+    repo.begin_structure(1, "i\u{307}dea", AtlasSearchScope::all().with_case_sensitive(false),
+        options(AtlasStructureMode::Headings), || false).unwrap();
+    let page = finish(&mut repo, 1);
+    assert!(page.get("search_complete").flag());
+    assert_eq!(page.get("matches_seen").number(), 1);
+    let structure = page.get("hits").array()[0].get("structure");
+    assert_eq!(structure.get("name").text(), "İDEA");
+    let Json::Object(fields) = structure else { panic!("structural metadata object"); };
+    assert!(!fields.contains_key("qualified_name"));
+    assert!(!fields.contains_key("qualification_basis"));
+}

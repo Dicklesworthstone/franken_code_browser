@@ -11,6 +11,7 @@ use fcb::source::CancelFlag;
 use fcb::search::{CaptureRequest, DetectedEncoding, ExtentConsistency, ExtentReadState,
     ExtentStepBudget, FileRangeReader, ObservedExtent, RawPath, ResourceBudget, RootId, SearchManifestId};
 use fcb::search::symbols::{CapturedSymbols, SymbolError, SymbolLanguage, SymbolNameMode,
+    SYMBOL_QUALIFICATION_BASIS,
     MAX_SYMBOL_ITEMS, MAX_SYMBOL_SOURCE_BYTES, MAX_REFERENCE_SOURCE_BYTES, validate_reference_name};
 use fcb::search::paged_snapshot::{PagedMemberData, PagedSnapshot};
 use fcb::search::snapshot::SnapshotLimits;
@@ -43,6 +44,8 @@ Options: --language rust|python|javascript|typescript|jsx|tsx|go|cpp|swift|java|
          --include-excluded (workspace only)\n\
 Lists declaration candidates from bounded outline recognition, NOT compiler definitions.\n\
 Default name matching is exact and case-sensitive. Omit --name to list the outline.\n\
+Named lexical parents qualify queries: module::function (Rust/C++) or Class.method.\n\
+Ancestor components are exact; --match applies to the leaf. Synthetic parents stop qualification.\n\
 Outline input: at most 1 MiB original/decoded text and 65536 physical lines.\n\
 Declaration inventories remain bounded to 4096 candidates and 128 nesting levels.\n\
 --references searches exact whole tokens in all admitted text files (32 MiB/file).\n\
@@ -171,6 +174,9 @@ fn parse(args: &[OsString]) -> Result<Settings, Failure> {
         validate_reference_name(name).map_err(|error| Failure::new(error.code()))?;
     }
     Ok(settings)
+}
+fn symbol_query_failure(error: SymbolError) -> Failure {
+    if error == SymbolError::Canceled { Failure::canceled() } else { Failure::new(error.code()) }
 }
 fn member_hex(text: &str) -> Result<RawPath, Failure> {
     if text.is_empty() || text.len() % 2 != 0 || text.len() > 32_768 { return Err(Failure::new("CLI_INVALID_HEX")); }
@@ -455,9 +461,22 @@ fn analyze(settings: &Settings, request: CaptureRequest, path: &[u8], route: Ana
     if symbols.output_limited() { state.stats.limited += 1; state.notice(request.file(), path, "SYMBOL_ITEM_LIMIT"); }
     for candidate in symbols.candidates() {
         if canceled() { return Err(Failure::canceled()); }
-        if settings.name.as_ref().is_some_and(|name| !candidate.matches_name(name, settings.mode)) { continue; }
+        if let Some(name) = &settings.name {
+            if !symbols.matches_qualified_name(candidate.id(), name, settings.mode, true, &mut *canceled)
+                .map_err(symbol_query_failure)? { continue; }
+        }
         state.stats.matches += 1;
         if state.stats.emitted == settings.limit { continue; }
+        let qualified = symbols.qualified_name(candidate.id(), &mut *canceled).map_err(symbol_query_failure)?;
+        let mut qualified_buffer = [0u8; 4096];
+        let qualified_name = match qualified.as_ref() {
+            Some(name) => name.copy_to(&mut qualified_buffer), None => None,
+        };
+        if qualified_name.is_none() && settings.name.as_ref()
+            .is_some_and(|name| !candidate.matches_name(name, settings.mode)) {
+            state.notice(request.file(), path, "SYMBOL_QUALIFICATION_METADATA_LIMIT");
+            continue;
+        }
         if settings.json {
             if state.stats.emitted > 0 { out.literal(",")?; }
             out.literal("{\"file_id\":")?; out.integer(request.file().get())?;
@@ -468,6 +487,10 @@ fn analyze(settings: &Settings, request: CaptureRequest, path: &[u8], route: Ana
             out.literal(",\"depth\":")?; out.integer(candidate.depth() as u64)?;
             out.literal(",\"path\":")?; out.path(&RawPath::from_bytes(path).to_path_buf())?;
             out.literal(",\"name\":")?; out.quoted(candidate.name())?;
+            if let Some(name) = qualified_name {
+                out.literal(",\"qualified_name\":")?; out.quoted(name)?;
+                out.literal(",\"qualification_basis\":")?; out.quoted(SYMBOL_QUALIFICATION_BASIS)?;
+            }
             out.literal(",\"kind\":")?; out.quoted(candidate.kind().label())?;
             out.literal(",\"language\":")?; out.quoted(language.name())?;
             out.literal(",\"line\":")?; out.integer(candidate.line())?;
@@ -477,7 +500,7 @@ fn analyze(settings: &Settings, request: CaptureRequest, path: &[u8], route: Ana
             out.literal("}")?;
         } else {
             out.path(&RawPath::from_bytes(path).to_path_buf())?; out.literal(" ")?;
-            out.literal(candidate.kind().label())?; out.literal(" ")?; out.human_text(candidate.name())?;
+            out.literal(candidate.kind().label())?; out.literal(" ")?; out.human_text(qualified_name.unwrap_or(candidate.name()))?;
             out.literal(" at line ")?; out.literal(&candidate.line().to_string())?;
             out.literal(" bytes ")?; out.literal(&candidate.original_range().start().get().to_string())?;
             out.literal("..")?; out.literal(&candidate.original_range().end().get().to_string())?; out.literal(" [candidate]\n")?;

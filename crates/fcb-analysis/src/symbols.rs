@@ -30,6 +30,9 @@ mod javascript;
 mod go;
 mod python;
 mod cpp;
+mod qualified;
+pub use qualified::{QualifiedSymbolName, SYMBOL_QUALIFICATION_BASIS,
+    MAX_SYMBOL_QUERY_BYTES, symbol_name_matches, symbol_name_match_scratch_bytes};
 
 pub const MAX_SYMBOL_SOURCE_BYTES: usize = 1024 * 1024;
 pub const MAX_SYMBOL_ITEMS: usize = 4096;

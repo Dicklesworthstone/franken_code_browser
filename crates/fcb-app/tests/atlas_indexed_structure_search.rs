@@ -566,3 +566,42 @@ fn lowercase_captured_windows_keep_original_unicode_names_and_budget_wider_spell
         assert!(receipt.as_str().contains("\"source_reopened\":false"));
     }
 }
+
+#[test]
+fn qualified_captured_symbol_windows_keep_utf16_leaf_identity_and_ignore_changed_live_files() {
+    let text = "\u{feff}// 🦀\r\nmod api { fn Run() {} fn Runner() {} }\r\nmod other { fn Run() {} }\r\n";
+    for little in [true, false] {
+        let source: Vec<_> = text.encode_utf16()
+            .flat_map(|unit| if little { unit.to_le_bytes() } else { unit.to_be_bytes() }).collect();
+        let fixture = Fixture::new(&[("src/main.rs", &source), ("src-old/main.rs", &source)]);
+        let atlas = fixture.open();
+        let mut search = RetainedAtlasSearch::new(&atlas).unwrap();
+        search.prepare_index(&atlas, 1, index_options(), || false).unwrap();
+        fs::write(fixture.0.join("src/main.rs"), b"fn replaced() {}").unwrap();
+        let scope = AtlasSearchScope::all().with_case_sensitive(false)
+            .with_path(AtlasSearchPathKind::Directory, "src").unwrap();
+        let mut settings = options(AtlasStructureMode::Symbols);
+        settings.name_mode = SymbolNameMode::Prefix; settings.max_matches = 1;
+        search.begin_indexed_structure_window(&atlas, 2, 1, "api::ru", scope, settings,
+            AtlasResultWindow { result_offset: 1, count_all_matches: true }, || false).unwrap();
+        let page = finish(&mut search, &atlas, 2);
+        count(&page, "eligible_files", 1); count(&page, "excluded_files", 1);
+        count(&page, "matches_seen", 2); count(&page, "retained_hits", 1);
+        count(&page, "source_bytes_read", 0); count(&page, "read_calls", 0);
+        count(&page, "structure_metadata_bytes", ("Runner".len() + "api::Runner".len()) as u64);
+        assert!(page.contains("\"name\":\"Runner\""));
+        assert!(page.contains("\"qualified_name\":\"api::Runner\""));
+        assert!(page.contains("\"qualification_basis\":\"lexical-named-ancestors-v1\""));
+        assert!(page.contains("\"name_case\":\"unicode-lowercase\""));
+        assert!(page.contains("\"search_complete\":true"));
+        let hit = search.hit(&atlas, 2, 1).unwrap();
+        let expected: Vec<_> = "Runner".encode_utf16()
+            .flat_map(|unit| if little { unit.to_le_bytes() } else { unit.to_be_bytes() }).collect();
+        assert_eq!(&source[hit.original_range.start().get() as usize..hit.original_range.end().get() as usize], expected);
+        search.clear_index(&atlas, 3, || false).unwrap();
+        let (reader, receipt) = search.open_reader(&atlas, ArenaOwnerId::new(31651).unwrap(),
+            2, 1, || false).unwrap();
+        assert_eq!(reader.capture().bytes(), source);
+        assert!(receipt.as_str().contains("\"source_reopened\":false"));
+    }
+}

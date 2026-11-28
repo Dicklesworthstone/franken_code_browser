@@ -424,3 +424,23 @@ fn partial_discovery_closes_only_an_observed_singleton_and_unavailable_members_r
         assert!(matches!(result.get("error").get("code").text(), "STRUCTURE_INVALID_SCOPE" | "CLI_INCOMPATIBLE_OPTIONS"));
     }
 }
+
+#[test]
+fn saved_cli_qualified_symbol_scope_and_windows_preserve_leaf_names_and_metadata() {
+    let source = b"mod outer { mod api { fn Run() {} fn Runner() {} } mod other { fn Run() {} } }";
+    let f = Fixture::new(&[entry(b"src/main.rs", source), entry(b"src-old/main.rs", source)], true);
+    let (exit, page) = invoke(&args(&f, "symbols", "api::ru",
+        &["--directory", "src", "--name-mode", "prefix", "--ignore-case", "--count-all",
+            "--limit", "1", "--skip-matches", "1"]), || false);
+    assert_eq!(exit, EXIT_OK);
+    assert_eq!(page.get("matches_seen").number(), 2);
+    assert_eq!(page.get("retained_hits").number(), 1);
+    let row = &page.get("hits").array()[0];
+    assert_eq!(row.get("name").text(), "Runner");
+    assert_eq!(row.get("qualified_name").text(), "outer::api::Runner");
+    assert_eq!(row.get("qualification_basis").text(), "lexical-named-ancestors-v1");
+    let range = row.get("original_range");
+    assert_eq!(&source[range.get("start").number() as usize..range.get("end").number() as usize], b"Runner");
+    assert_eq!(page.get("metadata_bytes").number(), ("Runner".len() + "outer::api::Runner".len()) as u64);
+    assert!(!page.get("live_roots_accessed").flag());
+}

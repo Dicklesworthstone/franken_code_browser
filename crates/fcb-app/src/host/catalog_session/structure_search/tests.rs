@@ -469,3 +469,37 @@ fn raw_file_and_folder_targets_retire_the_walker_with_exact_search_and_reader_id
         assert_eq!(reader.capture().bytes(), bytes);
     }
 }
+
+#[test]
+fn progressive_qualified_symbol_windows_preserve_scope_case_and_exact_leaf_captures() {
+    let root = fixture("qualified-symbols");
+    fs::create_dir(root.join("src")).unwrap();
+    let text = "// 🦀\nmod api { fn Run() {} fn Runner() {} }\nmod other { fn Run() {} }\n";
+    let source = utf16(text, false);
+    fs::write(root.join("src/main.rs"), &source).unwrap();
+    fs::write(root.join("outside.rs"), &source).unwrap();
+    let mut options = symbols();
+    options.name_mode = SymbolNameMode::Prefix;
+    options.scope = AtlasSearchScope::all().with_case_sensitive(false)
+        .with_path(AtlasSearchPathKind::Directory, "src").unwrap();
+    options.max_matches = 1; options.start_after = 1;
+    let mut session = CatalogStructureSearchSession::open(owner(78801), &root, 1,
+        "api::ru", options, || false).unwrap();
+    drain(&mut session);
+    assert!(session.complete());
+    assert_eq!(session.examined, 1);
+    assert_eq!(session.matches_seen, 2);
+    assert_eq!(session.hits.len(), 1);
+    assert_eq!(session.hits[0].row.name, "Runner");
+    assert_eq!(session.hits[0].row.qualified_name.as_deref(), Some("api::Runner"));
+    assert_eq!(session.hits[0].row.occurrence, 2);
+    assert_eq!(session.metadata_bytes, "Runner".len() + "api::Runner".len());
+    assert_eq!(selected_bytes(&session.hits[0]), &utf16("Runner", false)[2..]);
+    let page = session.page(1, session.revision, 0, 32, || false).unwrap();
+    assert!(page.as_str().contains("\"qualified_name\":\"api::Runner\""));
+    assert!(page.as_str().contains("\"qualification_basis\":\"lexical-named-ancestors-v1\""));
+    fs::write(root.join("src/main.rs"), b"fn replaced() {}").unwrap();
+    let (reader, receipt) = session.open_hit_reader(owner(78802), 1, session.revision, 0, || false).unwrap();
+    assert_eq!(reader.capture().bytes(), source);
+    assert!(receipt.as_str().contains("\"additional_source_bytes_read\":\"0\""));
+}

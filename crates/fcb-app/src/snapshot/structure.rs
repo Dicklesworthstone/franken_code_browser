@@ -5,6 +5,7 @@
 //! source access. Trusted catalogs retain their explicit integrity boundary.
 
 use fcb::search::SymbolNameMode;
+use fcb::search::symbols::SYMBOL_QUALIFICATION_BASIS;
 use fcb::search::snapshot_structure::{StructureError, StructureMode, StructureOptions,
     StructureQuery, StructureScope, StructureState};
 use crate::{allocation, file_id, generation, revision, EXIT_OK, EXIT_NO_MATCH, EXIT_PARTIAL};
@@ -136,6 +137,10 @@ pub(super) fn execute(settings: &Settings, out: &mut Output, budget: &ResourceBu
             out.literal(",\"original_range\":")?; out.range(hit.original_range())?;
             out.literal(",\"evidence_range\":")?; out.range(hit.evidence_range())?;
             out.literal(",\"name\":")?; out.quoted(hit.name())?;
+            if let Some(name) = hit.qualified_name() {
+                out.literal(",\"qualified_name\":")?; out.quoted(name)?;
+                out.literal(",\"qualification_basis\":")?; out.quoted(SYMBOL_QUALIFICATION_BASIS)?;
+            }
             out.literal(",\"kind\":")?; out.quoted(hit.kind())?;
             out.literal(",\"language\":")?; out.quoted(hit.language())?;
             out.literal(",\"candidate_id\":")?; out.integer(hit.candidate_id())?;
@@ -145,7 +150,7 @@ pub(super) fn execute(settings: &Settings, out: &mut Output, budget: &ResourceBu
         } else {
             out.path(&path)?; out.literal(" bytes ")?; out.literal(&hit.original_range().start().get().to_string())?;
             out.literal("..")?; out.literal(&hit.original_range().end().get().to_string())?;
-            out.literal(" ")?; out.literal(hit.kind())?; out.literal(" ")?; out.human_text(hit.name())?; out.literal("\n")?;
+            out.literal(" ")?; out.literal(hit.kind())?; out.literal(" ")?; out.human_text(hit.qualified_name().unwrap_or(hit.name()))?; out.literal("\n")?;
         }
     }
     if settings.json { out.literal("]}\n")?; }

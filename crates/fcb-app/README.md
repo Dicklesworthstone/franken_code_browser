@@ -2053,6 +2053,52 @@ source. Target activation uses the selected retained capture or verified archive
 member; replacing the live file cannot rebind an accepted relationship to new
 bytes. Unavailable and ambiguous targets retain their explicit outcomes.
 
+## Qualified declaration names
+
+Symbol queries can use captured named lexical ancestors to distinguish repeated
+leaf names. Rust and C++ use `::`; Python, JavaScript/JSX, TypeScript/TSX, Swift,
+Java and C# use `.`. The recognizers must supply both a parent relationship and
+exact name evidence. This does not infer compiler bindings, Go package ownership,
+or the target type of a synthetic Rust `impl` label.
+
+```sh
+fcb symbols src --workspace --name 'api::run' --json
+fcb symbols service.py --name 'Service.ru' --match prefix --json
+fcb symbols saved.fcbs --snapshot --name 'api::run' --json
+```
+
+A query can match a suffix of known ancestry: `Service.run` can select
+`package.Service.run`. Every written ancestor component must match completely;
+Exact, Prefix or Contains applies to the final leaf. Bare-name queries retain
+their existing behavior. An unknown or synthetic parent stops the ancestry walk,
+so the resolver never skips a missing ownership relationship.
+
+The shared matcher serves direct CLI lookup, live atlas captures, progressive
+catalog search, and saved structural search. Live Symbols and Headings now honor
+the same Unicode-scalar lowercase case policy as catalog and saved searches.
+Original spelling and UTF-8/UTF-16 byte coordinates remain unchanged; lowercase
+matching does not add full case folding or canonical normalization.
+
+JSON symbol rows keep `name`, candidate identity and the exact selected source
+range. When retained, `qualified_name` carries the ancestry label and
+`qualification_basis` is `lexical-named-ancestors-v1`. These fields are paired
+and absent for a leaf without named ancestry. Reading a qualified result still
+selects the captured leaf bytes; the displayed ancestry is not substituted into
+source text.
+
+Labels are bounded to 4,096 UTF-8 bytes and charged alongside existing row
+metadata. A bare-name match remains available without an oversized optional
+label. A match that requires qualification is counted but its row is omitted if
+the ancestry receipt cannot fit; existing metadata-omission/listing-truncation
+receipts expose that limit. Query, extraction, source and result-window budgets
+are unchanged.
+
+Regression sources cover eight declaration languages, repeated names, suffix and
+leaf match modes, synthetic boundaries, Unicode lowercase, UTF-16 coordinates,
+raw archive paths, later counted windows, metadata limits, cancellation, and
+readers retained after live replacement or query closure. Independent executable
+verification remains pending.
+
 ## Larger source outlines and symbol search
 
 `symbols`, live and captured workspace Symbols, saved-repository Symbols, and

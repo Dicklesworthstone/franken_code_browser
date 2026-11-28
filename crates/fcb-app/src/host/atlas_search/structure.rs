@@ -11,6 +11,7 @@ use fcb::document::reader::{DocumentReadError, DocumentReadOptions, DocumentRead
 use fcb::search::{CaptureRequest, CapturedSymbols, QueryGeneration, SymbolError,
     SymbolLanguage, SymbolNameMode, MAX_SYMBOL_ITEMS, MAX_SYMBOL_SOURCE_BYTES};
 use fcb::search::symbols::{CapturedReferences, ReferenceError, MAX_REFERENCE_ITEMS,
+    QualifiedSymbolName, SYMBOL_QUALIFICATION_BASIS, symbol_name_matches, symbol_name_match_scratch_bytes,
     MAX_REFERENCE_SOURCE_BYTES, validate_reference_name};
 use fcb_core::{DocumentGeneration, DocumentId};
 use crate::workspace;
@@ -38,8 +39,9 @@ impl AtlasStructureMode {
     }
 }
 
-/// Symbol and heading matching is case-sensitive Unicode text over extracted
-/// names or upstream titles. Occurrences compare one complete token, optionally
+/// Symbol and heading matching uses extracted names or upstream titles, with
+/// lexical named-ancestor qualification for symbols. All modes honor the frozen
+/// scope's case policy. Occurrences compare one complete token, optionally
 /// through Unicode scalar lowercase selected by the query scope, under
 /// the shared reference engine's declared text policy, including comments and
 /// literals. Scope is frozen before source or match quotas. The file-byte limit
@@ -148,6 +150,7 @@ impl StructureQuery {
 
 pub(super) struct StructureRow {
     name: String,
+    qualified_name: Option<String>,
     kind: &'static str,
     language: &'static str,
     candidate_id: u64,
@@ -159,6 +162,10 @@ pub(super) struct StructureRow {
 impl StructureRow {
     pub(super) fn encode(&self, out: &mut Output) -> Result<(), AtlasSearchError> {
         out.literal(",\"structure\":{\"name\":")?; out.quoted(&self.name)?;
+        if let Some(name) = &self.qualified_name {
+            out.literal(",\"qualified_name\":")?; out.quoted(name)?;
+            out.literal(",\"qualification_basis\":")?; out.quoted(SYMBOL_QUALIFICATION_BASIS)?;
+        }
         out.literal(",\"kind\":")?; out.quoted(self.kind)?;
         out.literal(",\"language\":")?; out.quoted(self.language)?;
         out.literal(",\"candidate_id\":")?; out.integer(self.candidate_id)?;
@@ -238,11 +245,6 @@ impl RetainedAtlasSearch {
         indexed: Option<(u64, u64)>, window: Option<AtlasResultWindow>, mut canceled: impl FnMut() -> bool)
         -> Result<HostResponse, AtlasSearchError> {
         self.validate(atlas)?;
-        // Whole-token matching shares the public reference engine's lowercase
-        // policy. Symbol/heading extraction keeps its existing name contract.
-        if !scope.case_sensitive() && options.mode != AtlasStructureMode::Occurrences {
-            return Err(AtlasSearchError::InvalidScope);
-        }
         self.attempt(generation)?;
         let count_all_matches = window.is_some_and(|window| window.count_all_matches);
         if count_all_matches { options.limits.validate_counted()?; } else { options.limits.validate()?; }
@@ -284,6 +286,8 @@ impl RetainedAtlasSearch {
         let name_capacity = if options.mode == AtlasStructureMode::Occurrences {
             matched_text_capacity(needle, &scope)?.max(needle.len())
         } else { 0 };
+        let matching_charge = symbol_name_match_scratch_bytes(needle, options.name_mode, scope.case_sensitive())
+            .map_err(symbol_query_error)?;
         let (live_source_charge, mut metadata_limit) = if options.mode == AtlasStructureMode::Occurrences {
             (options.limits.max_source_bytes.checked_add(options.limits.max_file_bytes)
                 .ok_or(AppError::Admission)?,
@@ -304,6 +308,7 @@ impl RetainedAtlasSearch {
                 * (size_of::<AtlasSearchHit>() + size_of::<StructureRow>())))
             .and_then(|n| n.checked_add(metadata_limit))
             .and_then(|n| n.checked_add(name_capacity))
+            .and_then(|n| n.checked_add(matching_charge))
             .and_then(|n| n.checked_add(MAX_DIAGNOSTICS * size_of::<Unavailable>()
                 + needle.len() + size_of::<SearchWork>() + scope_bytes)).ok_or(AppError::Admission)?;
         let state_id = self.next_id()?;
@@ -448,11 +453,15 @@ impl RetainedAtlasSearch {
                 }
                 for symbol in symbols.candidates() {
                     check(canceled)?;
-                    if !symbol.matches_name(&candidate.needle, work.options.name_mode) { continue; }
+                    if !symbols.matches_qualified_name(symbol.id(), &candidate.needle, work.options.name_mode,
+                        candidate.scope.case_sensitive(), &mut *canceled).map_err(symbol_query_error)? { continue; }
+                    let qualification_required = !symbol_name_matches(symbol.name(), &candidate.needle,
+                        work.options.name_mode, candidate.scope.case_sensitive(), &mut *canceled).map_err(symbol_query_error)?;
+                    let qualified = symbols.qualified_name(symbol.id(), &mut *canceled).map_err(symbol_query_error)?;
                     let selection = symbol.name_range().unwrap_or(symbol.original_range());
                     if !append_row(candidate, work, file, revision, node, capture.bytes().len(), selection,
                         symbol.original_range(), symbol.name(), symbol.kind().label(), language.name(),
-                        symbol.id(), None)? { break; }
+                        symbol.id(), None, qualified.as_ref(), qualification_required)? { break; }
                 }
             }
             AtlasStructureMode::Occurrences => {
@@ -498,7 +507,7 @@ impl RetainedAtlasSearch {
                         .and_then(|n| n.checked_add(occurrence.id())).ok_or(AtlasSearchError::IdentityExhausted)?;
                     if !retain_row(candidate, work, file, revision, node, capture.bytes().len(), selected,
                         selected, &source_name, "identifier-occurrence", "text", occurrence.id(),
-                        occurrence_id, None)? { break; }
+                        occurrence_id, None, None, false)? { break; }
                 }
                 candidate.matches_seen = before_matches.checked_add(references.total_matches_counted() as u64)
                     .ok_or(AtlasSearchError::IdentityExhausted)?;
@@ -536,11 +545,12 @@ impl RetainedAtlasSearch {
                 candidate.scanned += 1;
                 for (ordinal, heading) in document.headings().iter().enumerate() {
                     check(canceled)?;
-                    if !matches_name(&heading.title, &candidate.needle, work.options.name_mode) { continue; }
+                    if !symbol_name_matches(&heading.title, &candidate.needle, work.options.name_mode,
+                        candidate.scope.case_sensitive(), &mut *canceled).map_err(symbol_query_error)? { continue; }
                     let range = document.original_span(heading.source_span)
                         .map_err(|_| AtlasSearchError::WrongAtlas)?;
                     if !append_row(candidate, work, file, revision, node, capture.bytes().len(), range,
-                        range, &heading.title, "heading", "markdown", ordinal as u64 + 1, Some(&heading.slug))? { break; }
+                        range, &heading.title, "heading", "markdown", ordinal as u64 + 1, Some(&heading.slug), None, false)? { break; }
                 }
             }
         }
@@ -569,18 +579,20 @@ impl RetainedAtlasSearch {
 fn append_row(candidate: &mut Snapshot, work: &StructureWork, file: FileId,
     revision: SourceRevision, node: AtlasNodeId, source_bytes: usize, selected: ByteRange,
     evidence: ByteRange, name: &str, kind: &'static str, language: &'static str,
-    candidate_id: u64, slug: Option<&str>) -> Result<bool, AtlasSearchError> {
+    candidate_id: u64, slug: Option<&str>, qualified: Option<&QualifiedSymbolName<'_>>,
+    qualification_required: bool) -> Result<bool, AtlasSearchError> {
     candidate.matches_seen = candidate.matches_seen.checked_add(1).ok_or(AtlasSearchError::IdentityExhausted)?;
     let occurrence_id = candidate.matches_seen;
     retain_row(candidate, work, file, revision, node, source_bytes, selected, evidence,
-        name, kind, language, candidate_id, occurrence_id, slug)
+        name, kind, language, candidate_id, occurrence_id, slug, qualified, qualification_required)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn retain_row(candidate: &mut Snapshot, work: &StructureWork, file: FileId,
     revision: SourceRevision, node: AtlasNodeId, source_bytes: usize, selected: ByteRange,
     evidence: ByteRange, name: &str, kind: &'static str, language: &'static str,
-    candidate_id: u64, occurrence_id: u64, slug: Option<&str>) -> Result<bool, AtlasSearchError> {
+    candidate_id: u64, occurrence_id: u64, slug: Option<&str>,
+    qualified: Option<&QualifiedSymbolName<'_>>, qualification_required: bool) -> Result<bool, AtlasSearchError> {
     let window = candidate.structure.as_ref().ok_or(AtlasSearchError::WrongAtlas)?.window;
     if let Some(window) = window {
         if occurrence_id <= window.result_offset { return Ok(true); }
@@ -593,7 +605,15 @@ fn retain_row(candidate: &mut Snapshot, work: &StructureWork, file: FileId,
         candidate.truncated = true; return Ok(false);
     }
     let query = candidate.structure.as_mut().ok_or(AtlasSearchError::WrongAtlas)?;
-    let bytes = name.len().checked_add(slug.map_or(0, str::len)).ok_or(AppError::Admission)?;
+    // Qualified-only rows require a bounded ancestry receipt; bare leaf rows
+    // can survive without this optional display metadata.
+    if qualification_required && qualified.is_none_or(|name| name.byte_len() > MAX_ATLAS_STRUCTURE_NAME_BYTES) {
+        query.metadata_omitted += 1; return Ok(true);
+    }
+    let qualified = qualified.filter(|name| name.byte_len() <= MAX_ATLAS_STRUCTURE_NAME_BYTES);
+    let bytes = name.len().checked_add(slug.map_or(0, str::len))
+        .and_then(|bytes| bytes.checked_add(qualified.map_or(0, QualifiedSymbolName::byte_len)))
+        .ok_or(AppError::Admission)?;
     let candidate_limit = if work.options.mode == AtlasStructureMode::Occurrences {
         MAX_REFERENCE_ITEMS
     } else { MAX_SYMBOL_ITEMS };
@@ -607,16 +627,28 @@ fn retain_row(candidate: &mut Snapshot, work: &StructureWork, file: FileId,
     }
     let row = StructureRow { name: copy_text(name)?, kind, language, candidate_id,
         occurrence_id: window.map(|_| occurrence_id),
-        heading_slug: slug.map(copy_text).transpose()?, evidence, level: work.options.mode.realized() };
+        heading_slug: slug.map(copy_text).transpose()?, qualified_name: qualified.map(copy_qualified_name).transpose()?,
+        evidence, level: work.options.mode.realized() };
     query.metadata_bytes += bytes;
     candidate.structure_rows.push(row);
     candidate.hits.push(AtlasSearchHit { id: candidate.hits.len() as u64 + 1,
         file, revision, node, original_range: selected, source_slot: candidate.files.len() });
     Ok(true)
 }
-fn matches_name(name: &str, needle: &str, mode: SymbolNameMode) -> bool {
-    match mode { SymbolNameMode::Exact => name == needle,
-        SymbolNameMode::Prefix => name.starts_with(needle), SymbolNameMode::Contains => name.contains(needle) }
+fn symbol_query_error(error: SymbolError) -> AtlasSearchError {
+    match error {
+        SymbolError::Canceled => AtlasSearchError::Canceled,
+        SymbolError::ResourceDenied => AppError::Admission.into(),
+        SymbolError::InvalidLimits => AtlasSearchError::InvalidLimits,
+        _ => AtlasSearchError::WrongAtlas,
+    }
+}
+fn copy_qualified_name(name: &QualifiedSymbolName<'_>) -> Result<String, AtlasSearchError> {
+    let mut value = String::new();
+    value.try_reserve_exact(name.byte_len()).map_err(|_| AppError::Admission)?;
+    if value.capacity() > name.byte_len() { return Err(AppError::Admission.into()); }
+    name.append_to(&mut value).map_err(symbol_query_error)?;
+    Ok(value)
 }
 fn is_markdown(path: &[u8]) -> bool {
     let basename = path.rsplit(|&byte| byte == b'/').next().unwrap_or(path);

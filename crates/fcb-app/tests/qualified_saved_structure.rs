@@ -1,0 +1,92 @@
+#![forbid(unsafe_code)]
+#![cfg(any(target_os = "macos", all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+
+//! Saved qualified navigation with exact captured leaf evidence (fcb-qtb.4).
+mod support;
+#[path = "support/saved_desk.rs"] mod saved_fixture;
+use std::fs;
+use saved_fixture::{entry, owner, Fixture};
+use support::{parse, Json};
+use fcb_app::host::HostResponse;
+use fcb::search::SymbolNameMode;
+use fcb::search::snapshot_structure::{StructureMode, StructureScope};
+
+fn json(response: &HostResponse) -> Json { parse(response.as_str().as_bytes()).unwrap() }
+fn utf16(text: &str, little: bool) -> Vec<u8> {
+    let mut out = if little { vec![0xff, 0xfe] } else { vec![0xfe, 0xff] };
+    for unit in text.encode_utf16() {
+        out.extend_from_slice(&if little { unit.to_le_bytes() } else { unit.to_be_bytes() });
+    }
+    out
+}
+fn hex(bytes: &[u8]) -> String { bytes.iter().map(|byte| format!("{byte:02x}")).collect() }
+
+#[test]
+fn saved_qualified_windows_preserve_raw_scope_utf16_leaf_selection_and_independent_readers() {
+    for little in [true, false] {
+        let text = "// 🦀\r\nmod outer { mod api { fn Run() {} fn Runner() {} } mod other { fn Run() {} } }\r\n";
+        let source = utf16(text, little);
+        let fixture = Fixture::new(&[entry(b"src/\xff.rs", &source), entry(b"src-old/other.rs", &source)], true);
+        let mut saved = fixture.open(88461);
+        let page = json(&saved.structure_search_scoped_page(1, StructureMode::Symbols, SymbolNameMode::Prefix,
+            "api::ru", 1, source.len() as u64, false, true, 1, StructureScope::Directory(b"src"), || false).unwrap());
+        assert!(page.get("complete").flag());
+        assert_eq!(page.get("matches_seen").number(), 2);
+        assert_eq!(page.get("retained_hits").number(), 1);
+        assert_eq!(page.get("members_loaded").number(), 1);
+        assert_eq!(page.get("member_bytes_read").number(), source.len() as u64);
+        assert_eq!(page.get("metadata_bytes").number(), ("Runner".len() + "outer::api::Runner".len()) as u64);
+        let row = &page.get("hits").array()[0];
+        assert_eq!(row.get("path").get("hex").text(), hex(b"src/\xff.rs"));
+        assert_eq!(row.get("structure").get("name").text(), "Runner");
+        assert_eq!(row.get("structure").get("qualified_name").text(), "outer::api::Runner");
+        assert_eq!(row.get("structure").get("qualification_basis").text(), "lexical-named-ancestors-v1");
+        let range = row.get("original_range");
+        let leaf = utf16("Runner", little);
+        assert_eq!(&source[range.get("start").number() as usize..range.get("end").number() as usize], &leaf[2..]);
+        let before = json(&saved.structure_results(1, 0, 64, || false).unwrap());
+        assert!(matches!(saved.structure_search_scoped_page(2, StructureMode::Symbols, SymbolNameMode::Exact,
+            "other::Run", 8, source.len() as u64, true, true, 0,
+            StructureScope::Directory(b"src"), || true), Err(error) if error.is_canceled()));
+        assert_eq!(json(&saved.structure_results(1, 0, 64, || false).unwrap()), before);
+        let (reader, receipt) = saved.open_structure_hit_reader(owner(88462), 1, 1, || false).unwrap();
+        assert_eq!(json(&receipt).get("selection").get("original_hex").text(), hex(&leaf[2..]));
+        assert!(!json(&receipt).get("live_source_reopened").flag());
+        saved.clear_structure(3, || false).unwrap();
+        drop(saved);
+        fs::rename(&fixture.path, fixture.root.join("moved.fcbs")).unwrap();
+        assert_eq!(reader.capture().bytes(), source);
+    }
+}
+
+#[test]
+fn oversized_ancestry_keeps_bare_leaf_rows_but_withholds_qualified_rows_without_receipts() {
+    let text = format!("mod {} {{ mod {} {{ mod short {{ fn run() {{}} }} }} }}",
+        "A".repeat(2050), "B".repeat(2050));
+    let fixture = Fixture::new(&[entry(b"long.rs", text.as_bytes())], true);
+    let mut saved = fixture.open(88471);
+    for (generation, query) in [(1, "run"), (2, "short::run")] {
+        let page = json(&saved.structure_search_scoped_page(generation, StructureMode::Symbols,
+            SymbolNameMode::Exact, query, 8, text.len() as u64, true, true, 0,
+            StructureScope::Archive, || false).unwrap());
+        assert_eq!(page.get("matches_seen").number(), 1);
+        if query == "short::run" {
+            assert_eq!(page.get("metadata_omitted").number(), 1);
+            assert_eq!(page.get("retained_hits").number(), 0);
+            assert!(page.get("hits").array().is_empty());
+            continue;
+        }
+        assert!(page.get("complete").flag());
+        assert_eq!(page.get("retained_hits").number(), 1);
+        assert_eq!(page.get("metadata_omitted").number(), 0);
+        assert_eq!(page.get("metadata_bytes").number(), 3);
+        let row = &page.get("hits").array()[0];
+        let structure = row.get("structure");
+        assert_eq!(structure.get("name").text(), "run");
+        let Json::Object(fields) = structure else { panic!("structural metadata object"); };
+        assert!(!fields.contains_key("qualified_name"));
+        assert!(!fields.contains_key("qualification_basis"));
+        let range = row.get("original_range");
+        assert_eq!(&text.as_bytes()[range.get("start").number() as usize..range.get("end").number() as usize], b"run");
+    }
+}
