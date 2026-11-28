@@ -444,8 +444,27 @@ path is absent. The same bounded policy supports `.jsx` → `.tsx`, `.mjs` →
 `.mts`/`.d.mts`, and `.cjs` → `.cts`/`.d.cts`. It works in live-project and saved
 repository relationships, including incoming links and exact source readers.
 The literal path wins when present; competing typed files remain ambiguous.
-These are labeled source candidates, without compiler ordering or `tsconfig`
-inference. Native regression execution remains pending.
+These are labeled source candidates, without compiler ordering. Native
+regression execution remains pending.
+
+**TypeScript aliases use captured project configuration.** Live-project and saved
+repository import navigation now read the nearest catalogued `tsconfig.json`
+for a bounded JSONC subset of `compilerOptions.paths` and explicit legacy
+`baseUrl`. Exact aliases and single-wildcard mappings can lead to retained
+source files, including typed extensions and directory indexes. The same
+relationships support incoming links, independent source readers and saved
+Desk history. Source evidence keeps original byte ranges, including UTF-16
+imports and native paths.
+
+An unavailable or unsupported nearest configuration remains explicit; the
+resolver does not skip it for an outer configuration. Competing targets and
+equally ranked patterns remain ambiguous. Configuration inheritance, escaped
+JSON strings and compiler-dependent overrides are outside this finite policy.
+The resolver reads captured metadata only and does not run TypeScript or claim
+compiler binding. The configuration limit is 64 KiB, with at most 128 mappings
+and 16 alternatives per mapping. See
+[project import navigation](native/macos/README.md#project-import-navigation)
+for the complete supported subset and pending independent verification.
 
 **Go imports connect captured package sources.** Project and saved-repository
 import navigation now recognize single/grouped imports and aliases. A retained

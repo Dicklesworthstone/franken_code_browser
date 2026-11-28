@@ -41,7 +41,7 @@ fn workspace_cargo_dependencies_use_captured_root_paths_and_retained_targets() {
     fs::write(f.root.join("dep/code/model.rs"), b"pub struct Replacement;\n").unwrap();
     let page = f.prepare(1, 1);
     assert!(page.get("relationships_complete").flag());
-    assert_eq!(page.get("resolver").text(), "fcb-closed-catalog-imports-v15");
+    assert_eq!(page.get("resolver").text(), "fcb-closed-catalog-imports-v16");
     assert_eq!(page.get("parsed_module_bytes").number(),
         (manifest.len() + workspace.len() + dependency.len()) as u64);
     let row = link(&page, b"app/src/main.rs", "dep_alias::model::Thing");
@@ -185,7 +185,7 @@ fn inline_rust_modules_resolve_nested_candidates_from_retained_captures() {
     assert!(page.get("relationships_complete").flag());
     assert_eq!(page.get("links_seen").number(), 3);
     assert_eq!(page.get("extractor").text(), "franken-markdown-d6fbd1d5/import-statements-v10");
-    assert_eq!(page.get("resolver").text(), "fcb-closed-catalog-imports-v15");
+    assert_eq!(page.get("resolver").text(), "fcb-closed-catalog-imports-v16");
     for (destination, statement, kind, basis) in [
         ("child", b"mod child;".as_slice(), "rust-module", "rust-module-file-candidate"),
         ("self::child::Thing", b"use self::child::Thing;", "rust-use", "rust-use-module-prefix-candidate"),
@@ -395,7 +395,7 @@ fn coverage(page: &Json) {
     assert_eq!(page.get("relationship_kind").text(), "lexical-import");
     assert_eq!(page.get("resolution_domain").text(), "declared-catalog-candidates");
     assert_eq!(page.get("extractor").text(), "franken-markdown-d6fbd1d5/import-statements-v10");
-    assert_eq!(page.get("resolver").text(), "fcb-closed-catalog-imports-v15");
+    assert_eq!(page.get("resolver").text(), "fcb-closed-catalog-imports-v16");
     assert_eq!(page.get("extraction_policy").text(), "rust-inline-modules-file-includes-use-tree-js-literal-loads-python-cpp-go-java-v10");
     assert!(!page.get("compiler_resolved").flag()); assert!(!page.get("semantic_complete").flag());
     assert_eq!(page.get("source_files").number(), page.get("captured_source_files").number()
@@ -613,7 +613,7 @@ fn cpp_angle_headers_navigate_unique_catalog_candidates_and_keep_ambiguity_expli
     f.build(1);
     let page = f.prepare(1, 1);
     assert!(page.get("relationships_complete").flag());
-    assert_eq!(page.get("resolver").text(), "fcb-closed-catalog-imports-v15");
+    assert_eq!(page.get("resolver").text(), "fcb-closed-catalog-imports-v16");
     assert_eq!(page.get("cpp_angle_include_policy").text(), "project-root-and-include-exact-candidates-v1");
     assert!(!page.get("compiler_resolved").flag());
     assert_eq!(page.get("links_seen").number(), 5);
@@ -659,7 +659,7 @@ fn cpp_angle_headers_navigate_unique_catalog_candidates_and_keep_ambiguity_expli
     assert_eq!(evidence.capture().bytes(), source);
     let (target, receipt) = f.search.open_import_reader(&f.atlas, owner(73042), 1, id, Side::Target, || false).unwrap();
     let receipt = json(&receipt);
-    assert_eq!(receipt.get("resolver").text(), "fcb-closed-catalog-imports-v15");
+    assert_eq!(receipt.get("resolver").text(), "fcb-closed-catalog-imports-v16");
     assert_eq!(receipt.get("cpp_angle_include_policy").text(), "project-root-and-include-exact-candidates-v1");
     assert_eq!(receipt.get("source_sha256").text(), Sha256::digest(project_header).to_hex());
     assert_eq!(receipt.get("additional_source_bytes_read").number(), 0);
@@ -1289,7 +1289,7 @@ fn python_relative_imports_share_incoming_navigation_and_exact_retained_readers(
     let page = f.prepare(1, 1);
     assert!(page.get("relationships_complete").flag(), "{page:?}");
     assert_eq!(page.get("retained_links").number(), 5);
-    assert_eq!(page.get("resolver").text(), "fcb-closed-catalog-imports-v15");
+    assert_eq!(page.get("resolver").text(), "fcb-closed-catalog-imports-v16");
 
     let row = link(&page, b"pkg/main.py", ".worker");
     assert_eq!(row.get("language").text(), "python");
@@ -1531,4 +1531,112 @@ fn maximum_import_source_reaches_the_final_statement_in_a_captured_project() {
     assert_eq!(range(row.get("evidence_range"), &source), b"import './target';");
     assert_eq!(row.get("resolution").text(), "captured");
     assert!(row.get("evidence_range").get("start").number() > 128 * 1024);
+}
+
+
+#[test]
+fn typescript_config_aliases_and_base_url_use_captured_metadata_and_retained_targets() {
+    let config = br#"{
+        // Explicit local source candidates; this never executes TypeScript.
+        "compilerOptions": {
+            "baseUrl": ".",
+            "paths": { "@core/*": ["src/core/*"], "@entry": ["src/entry.ts"], },
+        },
+    }"#;
+    let statement = b"import { tool } from '@core/tool';";
+    let source = [statement.as_slice(),
+        b"\nexport { entry } from '@entry';\nimport { basic } from 'helpers/basic';\n"].concat();
+    let tool = b"export const tool = 1;\n";
+    let entry = b"export const entry = 2;\n";
+    let basic = b"export const basic = 3;\n";
+    let mut f = Fixture::new(&[("tsconfig.json", config), ("main.ts", &source),
+        ("src/core/tool.ts", tool), ("src/entry.ts", entry), ("helpers/basic.ts", basic)]);
+    f.build(1);
+    fs::write(f.root.join("tsconfig.json"), b"{\"compilerOptions\":{\"baseUrl\":\"replacement\"}}").unwrap();
+    fs::write(f.root.join("src/core/tool.ts"), b"export const replacement = 9;\n").unwrap();
+    let page = f.prepare(1, 1);
+    assert!(page.get("relationships_complete").flag());
+    assert_eq!(page.get("parsed_module_bytes").number(), config.len() as u64);
+    assert_eq!(page.get("links_seen").number(), 3);
+    for (destination, target, basis) in [
+        ("@core/tool", b"src/core/tool.ts".as_slice(), "typescript-config-path-candidate"),
+        ("@entry", b"src/entry.ts".as_slice(), "typescript-config-path-candidate"),
+        ("helpers/basic", b"helpers/basic.ts".as_slice(), "typescript-base-url-candidate"),
+    ] {
+        let row = link(&page, b"main.ts", destination);
+        assert_eq!(row.get("resolution").text(), "captured");
+        assert_eq!(row.get("resolution_basis").text(), basis);
+        assert_eq!(row.get("target_path").get("hex").text(), hex(target));
+        let incoming = f.page(1, Direction::Incoming, Some(target), 0, 64);
+        assert_eq!(ids(&incoming), [row.get("link_id").number()]);
+        assert_eq!(incoming.get("parsed_module_bytes"), page.get("parsed_module_bytes"));
+        assert_eq!(incoming.get("source_bytes_read").number(), 0);
+    }
+    let row = link(&page, b"main.ts", "@core/tool");
+    assert_eq!(range(row.get("evidence_range"), &source), statement);
+    let (reader, receipt) = f.search.open_import_reader(&f.atlas, owner(73401), 1,
+        row.get("link_id").number(), Side::Target, || false).unwrap();
+    assert_eq!(json(&receipt).get("source_sha256").text(), Sha256::digest(tool).to_hex());
+    assert!(!json(&receipt).get("source_reopened").flag());
+    f.search.clear_index(&f.atlas, 2, || false).unwrap();
+    assert_eq!(reader.capture().bytes(), tool);
+}
+
+#[test]
+fn typescript_config_capture_scope_and_parse_budget_keep_ordinary_relative_imports() {
+    let config = br#"{"compilerOptions":{"paths":{"@tool":["z.ts"]}}}"#;
+    let source = b"import { tool } from '@tool';\nimport './z';\n";
+    let target = b"export const tool = 1;\n";
+    let mut f = Fixture::new(&[("tsconfig.json", config), ("main.ts", source), ("z.ts", target)]);
+    f.search.prepare_index_scoped(&f.atlas, 1, AtlasSearchScope::from_csv(Some("ts"), None).unwrap(),
+        index_options(), || false).unwrap();
+    let scoped = f.prepare(1, 1);
+    let unavailable = link(&scoped, b"main.ts", "@tool");
+    assert_eq!(unavailable.get("resolution_basis").text(), "typescript-config-context-unavailable");
+    assert_eq!(unavailable.get("target_file_id"), &Json::Null);
+    assert_eq!(scoped.get("parsed_module_bytes").number(), 0);
+    assert_eq!(link(&scoped, b"main.ts", "./z").get("resolution").text(), "captured");
+    f.build(2);
+    f.begin(2, 2, 64, source.len() as u64);
+    let capped = f.finish(2);
+    assert_eq!(capped.get("parsed_module_bytes").number(), 0);
+    assert_eq!(link(&capped, b"main.ts", "@tool").get("resolution_basis").text(),
+        "typescript-config-context-unavailable");
+    assert_eq!(link(&capped, b"main.ts", "./z").get("resolution").text(), "captured");
+    f.begin(3, 2, 64, (source.len() + config.len() + target.len()) as u64);
+    let exact = f.finish(3);
+    assert!(exact.get("relationships_complete").flag());
+    assert_eq!(exact.get("parsed_module_bytes").number(), config.len() as u64);
+    assert_eq!(link(&exact, b"main.ts", "@tool").get("resolution").text(), "captured");
+}
+
+#[test]
+fn typescript_nearest_config_and_ambiguous_paths_never_borrow_an_outer_target() {
+    let outer = br#"{"compilerOptions":{"paths":{"@tool":["shared/tool.ts"]}}}"#;
+    let source = b"import { tool } from '@tool';\nimport './local';\n";
+    let mut nested = Fixture::new(&[("tsconfig.json", outer),
+        ("nested/tsconfig.json", br#"{"extends":"../tsconfig.json"}"#),
+        ("nested/main.ts", source), ("nested/local.ts", b"export const local = 1;\n"),
+        ("shared/tool.ts", b"export const tool = 1;\n")]);
+    nested.build(1);
+    let page = nested.prepare(1, 1);
+    let row = link(&page, b"nested/main.ts", "@tool");
+    assert_eq!(row.get("resolution").text(), "unresolved");
+    assert_eq!(row.get("resolution_basis").text(), "typescript-config-context-unavailable");
+    assert_eq!(row.get("target_file_id"), &Json::Null);
+    assert_eq!(link(&page, b"nested/main.ts", "./local").get("resolution").text(), "captured");
+    assert!(nested.search.open_import_reader(&nested.atlas, owner(73402), 1,
+        row.get("link_id").number(), Side::Target, || false).is_err());
+
+    let config = br#"{"compilerOptions":{"paths":{"@tool":["a.ts","b.ts"]}}}"#;
+    let mut ambiguous = Fixture::new(&[("tsconfig.json", config), ("main.ts", b"import '@tool';\n"),
+        ("a.ts", b"export const a = 1;\n"), ("b.ts", b"export const b = 1;\n")]);
+    ambiguous.build(1);
+    let page = ambiguous.prepare(1, 1);
+    let row = link(&page, b"main.ts", "@tool");
+    assert_eq!(row.get("resolution").text(), "ambiguous");
+    assert_eq!(row.get("resolution_basis").text(), "ambiguous-catalog-target");
+    assert_eq!(row.get("target_file_id"), &Json::Null);
+    assert!(ambiguous.search.open_import_reader(&ambiguous.atlas, owner(73403), 1,
+        row.get("link_id").number(), Side::Target, || false).is_err());
 }

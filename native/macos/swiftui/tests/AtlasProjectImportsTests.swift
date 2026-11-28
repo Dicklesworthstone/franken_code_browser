@@ -411,7 +411,10 @@ import Foundation
         v15["cpp_angle_include_policy"] = "project-root-and-include-exact-candidates-v1"
         let continuedAllowance = try decode(v15, index: index)
         precondition(continuedAllowance.coverage.moduleBytes == fullAllowance.coverage.moduleBytes)
-        var unknown = workspace; unknown["resolver"] = "fcb-closed-catalog-imports-v16"
+        var v16 = v15; v16["resolver"] = "fcb-closed-catalog-imports-v16"
+        let configAllowance = try decode(v16, index: index)
+        precondition(configAllowance.coverage.moduleBytes == fullAllowance.coverage.moduleBytes)
+        var unknown = workspace; unknown["resolver"] = "fcb-closed-catalog-imports-v17"
         refuse(unknown, index: index)
 
         // Enough retained uses make the per-manifest allowance exceed 32 MiB;
@@ -605,7 +608,10 @@ import Foundation
             var path = ProjectLinksFixture.path(target); path["display"] = "include/project/widget.hpp"
             changed["target_path"] = path; bad["links"] = [changed]; refuse(bad, index: index)
         }
-        for version in ["v13", "v14", "v16"] {
+        var v16 = valid; v16["resolver"] = "fcb-closed-catalog-imports-v16"
+        let continuedHeader = try decode(v16, index: index).links[0]
+        precondition(continuedHeader.canOpenTarget && continuedHeader.importEvidence?.resolutionBasis == "cpp-project-include-candidate")
+        for version in ["v13", "v14", "v17"] {
             var bad = valid; bad["resolver"] = "fcb-closed-catalog-imports-" + version
             refuse(bad, index: index)
             bad.removeValue(forKey: "cpp_angle_include_policy"); refuse(bad, index: index)
@@ -879,6 +885,115 @@ import Foundation
         }
     }
 
+    /// Scripted host receipts validate navigation authority; Rust owns config parsing.
+    private static func typescriptConfigWire(_ index: AtlasPreparedIndex) throws {
+        let targetFields = ["target_file_id", "target_path", "target_revision", "target_sha256", "target_bytes"]
+        let localBases = ["typescript-config-path-candidate", "typescript-base-url-candidate"]
+        func vector(_ basis: String = "typescript-config-path-candidate",
+            language: String = "typescript", kind: String = "javascript-import",
+            destination: String = "@app/widget") -> [String: Any] {
+            var value = ProjectLinksFixture.importPage(owner: index.basis.owner, generation: 1, command: "imports-page")
+            var row = ProjectLinksFixture.importRow(1)
+            row["language"] = language; row["lexical_import_kind"] = kind
+            row["destination"] = destination; row["resolution_basis"] = basis
+            row["source_path"] = ProjectLinksFixture.path(language == "tsx" ? "app/main.tsx" : "app/main.ts")
+            row["target_path"] = ProjectLinksFixture.path("shared/widget.ts")
+            value["resolver"] = "fcb-closed-catalog-imports-v16"
+            value["cpp_angle_include_policy"] = "project-root-and-include-exact-candidates-v1"
+            value["links"] = [row]; value["next_offset"] = NSNull()
+            for key in ["links_seen", "retained_links", "matching_links"] { value[key] = "1" }
+            return value
+        }
+        let reference = try decode(ProjectLinksFixture.importPage(owner: index.basis.owner,
+            generation: 1, command: "imports-page"), index: index).links[0]
+        for basis in localBases {
+            for language in ["typescript", "tsx"] {
+                for kind in ["javascript-import", "javascript-export", "javascript-require", "javascript-dynamic-import"] {
+                    let value = vector(basis, language: language, kind: kind)
+                    let link = try decode(value, index: index).links[0]
+                    precondition(link.canOpenTarget && link.importEvidence?.language == language
+                        && link.importEvidence?.kind == kind && link.target?.path.bytes == Array("shared/widget.ts".utf8))
+                    precondition(link.source.id == reference.source.id && link.source.revision == reference.source.revision
+                        && link.source.digest == reference.source.digest && link.source.capturedBytes == reference.source.capturedBytes
+                        && link.evidenceRange == reference.evidenceRange && link.specifierRange == reference.specifierRange)
+                    precondition(link.evidenceLabel.contains("not compiler resolved")
+                        && link.label.contains(basis == localBases[0] ? "captured tsconfig paths" : "explicit legacy baseUrl")
+                        && link.label.contains("compiler binding is not resolved"))
+                }
+            }
+            for resolution in ["unavailable", "uncaptured", "outside-capture-scope"] {
+                var value = vector(basis), row = (value["links"] as! [[String: Any]])[0]
+                row["resolution"] = resolution
+                for key in ["target_revision", "target_sha256", "target_bytes"] { row[key] = NSNull() }
+                value["links"] = [row]
+                let retained = try decode(value, index: index).links[0]
+                precondition(!retained.canOpenTarget && retained.targetFile == 4
+                    && retained.targetPath?.bytes == Array("shared/widget.ts".utf8))
+            }
+            for resolution in ["missing", "ambiguous", "external", "unresolved"] {
+                var value = vector(basis), row = (value["links"] as! [[String: Any]])[0]
+                row["resolution"] = resolution
+                for key in targetFields { row[key] = NSNull() }
+                value["links"] = [row]; refuse(value, index: index)
+            }
+        }
+        let valid = vector()
+        for (resolution, basis) in [("unresolved", "typescript-config-context-unavailable"),
+            ("ambiguous", "typescript-config-pattern-ambiguous"), ("ambiguous", "ambiguous-catalog-target"),
+            ("missing", "no-catalog-target"), ("external", "external-specifier")] {
+            var value = valid, row = (valid["links"] as! [[String: Any]])[0]
+            row["resolution"] = resolution; row["resolution_basis"] = basis
+            for key in targetFields { row[key] = NSNull() }
+            value["links"] = [row]
+            let retained = try decode(value, index: index).links[0]
+            precondition(!retained.canOpenTarget && retained.targetFile == nil
+                && retained.evidenceRange == reference.evidenceRange && retained.specifierRange == reference.specifierRange)
+            if basis == "typescript-config-context-unavailable" { precondition(retained.label.contains("context is unavailable")) }
+            if basis == "typescript-config-pattern-ambiguous" { precondition(retained.label.contains("alias patterns")) }
+            row["target_file_id"] = "4"; row["target_path"] = ProjectLinksFixture.path("shared/widget.ts")
+            value["links"] = [row]; refuse(value, index: index)
+        }
+        for basis in AtlasProjectImportEvidence.typeScriptConfigBases {
+            var value = vector(basis), row = (value["links"] as! [[String: Any]])[0]
+            if !localBases.contains(basis) {
+                row["resolution"] = basis == "typescript-config-pattern-ambiguous" ? "ambiguous" : "unresolved"
+                for key in targetFields { row[key] = NSNull() }
+                value["links"] = [row]
+            }
+            _ = try decode(value, index: index)
+            for language in ["javascript", "jsx", "rust"] {
+                var bad = value, changed = row; changed["language"] = language
+                bad["links"] = [changed]; refuse(bad, index: index)
+            }
+            for destination in ["./widget", "../widget", "/widget", "a//b", "a/../b", "a/",
+                "node:fs", "a*b", "a?b", "a#b", "a%b", "a\\b", "a\nb", "a\u{0085}b"] {
+                var bad = value, changed = row; changed["destination"] = destination
+                bad["links"] = [changed]; refuse(bad, index: index)
+            }
+            var repeated = value; repeated.removeValue(forKey: "links"); repeated["relationship"] = row
+            try AtlasProjectImportEvidence.validateRoot(AtlasIndexWire.decode(ProjectLinksFixture.json(repeated)))
+            for version in ["v13", "v14", "v15", "v17"] {
+                var old = value, oldReader = repeated
+                old["resolver"] = "fcb-closed-catalog-imports-" + version
+                oldReader["resolver"] = "fcb-closed-catalog-imports-" + version
+                if ["v13", "v14"].contains(version) {
+                    old.removeValue(forKey: "cpp_angle_include_policy")
+                    oldReader.removeValue(forKey: "cpp_angle_include_policy")
+                }
+                refuse(old, index: index)
+                do {
+                    try AtlasProjectImportEvidence.validateRoot(AtlasIndexWire.decode(ProjectLinksFixture.json(oldReader)))
+                    preconditionFailure("Reader resolver acquired TypeScript config authority across a version boundary")
+                } catch {}
+            }
+        }
+        for key in ["compiler_resolved", "semantic_complete"] {
+            var bad = valid; bad[key] = true; refuse(bad, index: index)
+        }
+        var missingPolicy = valid; missingPolicy.removeValue(forKey: "cpp_angle_include_policy")
+        refuse(missingPolicy, index: index)
+    }
+
     private static func rustPathModuleWire(_ index: AtlasPreparedIndex) throws {
         var value = ProjectLinksFixture.importPage(owner: index.basis.owner,
             generation: 1, command: "imports-page")
@@ -1078,6 +1193,7 @@ import Foundation
         try javaWire(index)
         try javascriptLoadWire(index)
         try typescriptSourceWire(index)
+        try typescriptConfigWire(index)
         try rustUseWire(index)
         try inlineRustUseWire(index)
         try rustPathModuleWire(index)

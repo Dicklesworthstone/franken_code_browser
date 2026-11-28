@@ -5,10 +5,12 @@
 //! This independent projection does not alter Markdown relationships. No step,
 //! page or activation opens working-tree source or evaluates project tooling.
 
-use fcb::search::imports::{CapturedCargoManifest, CapturedGoModule, CapturedImports, ImportError, ImportLanguage, ImportKind,
+use fcb::search::imports::{CapturedCargoManifest, CapturedGoModule, CapturedTypeScriptConfig, CapturedImports, ImportError, ImportLanguage, ImportKind,
     ImportResolutionKind, find_cargo_manifest, find_cargo_workspace_manifest, find_go_module, go_package_source, is_rust_dependency_import,
+    find_typescript_config, is_typescript_config_import, resolve_typescript_import,
     resolve_go_import, resolve_import, resolve_rust_dependency_import_with_workspace,
-    MAX_CARGO_MANIFEST_SOURCE_BYTES, MAX_GO_MODULE_SOURCE_BYTES, MAX_IMPORT_SOURCE_BYTES, MAX_IMPORT_ITEMS, IMPORT_EXTRACTOR, IMPORT_POLICY};
+    MAX_CARGO_MANIFEST_SOURCE_BYTES, MAX_GO_MODULE_SOURCE_BYTES, MAX_TYPESCRIPT_CONFIG_SOURCE_BYTES,
+    MAX_IMPORT_SOURCE_BYTES, MAX_IMPORT_ITEMS, IMPORT_EXTRACTOR, IMPORT_POLICY};
 use fcb::store::Sha256Digest;
 use super::*;
 
@@ -328,6 +330,28 @@ impl RetainedAtlasSearch {
             cargo_manifest(atlas, index, snapshot, location.path(), location.target,
                 &self.budget, work.workspace_parser_id, canceled)?
         } else { None };
+        // A catalogued tsconfig remains the boundary even when its exact
+        // capture is unavailable, unsupported or outside the parse budget.
+        // Do not reopen metadata or borrow an enclosing project's aliases.
+        let typescript_location = if imports.facts().iter()
+            .any(|fact| is_typescript_config_import(path, fact)) {
+            find_typescript_config(path, |candidate| find_file(atlas, candidate))
+        } else { None };
+        let typescript = if let Some(location) = &typescript_location {
+            if let Some(metadata) = index.engine.capture(location.target).filter(|capture|
+                capture.bytes().len() <= MAX_TYPESCRIPT_CONFIG_SOURCE_BYTES
+                    && capture.bytes().len() as u64 <= snapshot.max_parse_bytes
+                        .saturating_sub(snapshot.parsed_bytes + snapshot.module_bytes)) {
+                snapshot.module_bytes += metadata.bytes().len() as u64;
+                match CapturedTypeScriptConfig::build(location.path(), metadata.bytes(), *metadata.request(),
+                    &self.budget, work.module_parser_id, || canceled() || atlas.validate_active().is_err()) {
+                    Ok(config) => Some(config),
+                    Err(ImportError::UnsupportedEncoding | ImportError::UnsupportedLexicalContext
+                        | ImportError::InvalidEvidence | ImportError::SourceLimit) => None,
+                    Err(error) => return Err(error.into()),
+                }
+            } else { None }
+        } else { None };
         snapshot.scanned += 1;
         snapshot.diagnostics = snapshot.diagnostics.checked_add(imports.diagnostics() as u64).ok_or(AtlasSearchError::IdentityExhausted)?;
         snapshot.links_seen = snapshot.links_seen.checked_add(imports.links_seen()).ok_or(AtlasSearchError::IdentityExhausted)?;
@@ -359,6 +383,9 @@ impl RetainedAtlasSearch {
             } else if is_rust_dependency_import(fact) {
                 resolve_rust_dependency_import_with_workspace(path, fact, cargo.as_ref(), workspace.as_ref(),
                     dependency.as_ref(), |candidate| find_file(atlas, candidate))
+            } else if typescript_location.is_some() && is_typescript_config_import(path, fact) {
+                resolve_typescript_import(path, fact, typescript.as_ref(),
+                    |candidate| find_file(atlas, candidate))
             } else { resolve_import(path, fact, |candidate| find_file(atlas, candidate)) };
             if lookup_canceled { return Err(AtlasSearchError::Canceled); }
             let (resolution, target_file) = match resolved.kind {

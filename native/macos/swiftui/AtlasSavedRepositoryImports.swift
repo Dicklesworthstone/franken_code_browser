@@ -10,9 +10,28 @@ enum AtlasSavedImportWire {
     // Verified snapshot reads count interrupted attempts as well as bytes.
     static let maximumMemberReadCalls: UInt64 = 1_048_576
 
+    static let typeScriptConfigBases = ["typescript-config-path-candidate", "typescript-base-url-candidate",
+        "typescript-config-context-unavailable", "typescript-config-pattern-ambiguous"]
+
+    /// Validate the wire spelling only; captured Rust configuration resolves
+    /// the target. Relative, escaped and runtime-specific names cannot acquire
+    /// configuration-candidate authority in a native receipt.
+    static func acceptsTypeScriptConfigDestination(_ destination: String) -> Bool {
+        let bytes = Array(destination.utf8)
+        return !bytes.isEmpty && bytes.count <= 1024 && bytes.first != 47
+            && !bytes.contains(where: { [42, 58, 63, 35, 37, 92].contains($0) })
+            && !destination.unicodeScalars.contains(where: { $0.value < 32 || (127...159).contains($0.value) })
+            && !bytes.split(separator: 47, omittingEmptySubsequences: false).contains(where: {
+                $0.isEmpty || $0.elementsEqual([46]) || $0.elementsEqual([46, 46])
+            })
+    }
+
     static func validateContract(_ data: Data) throws {
         struct ResolverClaim: Decodable {
             let lexical_import_kind, resolution_basis: String
+            var requiresTypeScriptConfigResolver: Bool {
+                AtlasSavedImportWire.typeScriptConfigBases.contains(resolution_basis)
+            }
             var requiresProjectIncludeResolver: Bool {
                 resolution_basis == "cpp-project-include-candidate"
                     || (lexical_import_kind == "cpp-angle-include" && resolution_basis == "ambiguous-catalog-target")
@@ -54,9 +73,10 @@ enum AtlasSavedImportWire {
               w.resolution_domain == "declared-catalog-candidates",
               w.extractor == "franken-markdown-d6fbd1d5/import-statements-v10",
               w.extraction_policy == "rust-inline-modules-file-includes-use-tree-js-literal-loads-python-cpp-go-java-v10",
-              ["fcb-closed-catalog-imports-v13", "fcb-closed-catalog-imports-v14", "fcb-closed-catalog-imports-v15"].contains(w.resolver),
+              ["fcb-closed-catalog-imports-v13", "fcb-closed-catalog-imports-v14",
+               "fcb-closed-catalog-imports-v15", "fcb-closed-catalog-imports-v16"].contains(w.resolver),
               !w.compiler_resolved, !w.semantic_complete else { throw AtlasSavedError.invalidResponse }
-        if w.resolver == "fcb-closed-catalog-imports-v15" {
+        if ["fcb-closed-catalog-imports-v15", "fcb-closed-catalog-imports-v16"].contains(w.resolver) {
             guard w.cpp_angle_include_policy == "project-root-and-include-exact-candidates-v1" else {
                 throw AtlasSavedError.invalidResponse
             }
@@ -64,6 +84,12 @@ enum AtlasSavedImportWire {
             guard !w.hasAngleIncludePolicy else { throw AtlasSavedError.invalidResponse }
             guard w.links?.contains(where: \.requiresProjectIncludeResolver) != true,
                   w.relationship?.requiresProjectIncludeResolver != true else { throw AtlasSavedError.invalidResponse }
+        }
+        // Both inventory rows and independent reader receipts require the
+        // configuration-aware resolver before accepting these new claims.
+        if w.resolver != "fcb-closed-catalog-imports-v16" {
+            guard w.links?.contains(where: \.requiresTypeScriptConfigResolver) != true,
+                  w.relationship?.requiresTypeScriptConfigResolver != true else { throw AtlasSavedError.invalidResponse }
         }
     }
 
@@ -141,6 +167,13 @@ struct AtlasSavedImport: Decodable, Sendable, Identifiable {
     var resolutionLabel: String {
         if resolutionBasis == "rust-dependency-context-unavailable" { return "Captured Cargo path dependency context is unavailable or unsupported" }
         if resolutionBasis == "go-module-context-unavailable" { return "Captured go.mod context is unavailable or unsupported" }
+        if resolutionBasis == "typescript-config-context-unavailable" { return "Captured tsconfig.json context is unavailable or unsupported" }
+        if resolutionBasis == "typescript-config-pattern-ambiguous" { return "Several TypeScript alias patterns match; no target selected" }
+        if ["typescript-config-path-candidate", "typescript-base-url-candidate"].contains(resolutionBasis) {
+            let context = resolutionBasis == "typescript-base-url-candidate" ? "explicit legacy baseUrl" : "captured tsconfig paths"
+            return (canOpenTarget ? "Captured TypeScript source candidate" : "TypeScript source candidate recorded without source bytes")
+                + "; " + context + "; compiler binding is not resolved"
+        }
         if resolutionBasis == "go-nested-module-boundary" { return "Import crosses a nested Go module; no target selected" }
         if resolutionBasis == "unresolved-java-wildcard" { return "Java on-demand import; no individual source target selected" }
         if resolutionBasis == "rust-use-inline-module-candidate" { return "Captured source containing the inline module; module position is not identified" }
@@ -222,7 +255,9 @@ struct AtlasSavedImport: Decodable, Sendable, Identifiable {
               specifier.start >= evidence.start, specifier.end <= evidence.end,
               !destination.isEmpty, destination.utf8.count <= 1024, kinds.contains(kind),
               ["captured", "unavailable", "missing", "ambiguous", "external", "unresolved"].contains(resolution),
-              ["exact-relative-path", "unique-relative-module-candidate", "typescript-source-extension-candidate", "rust-path-attribute-candidate", "rust-include-file-candidate", "rust-module-file-candidate",
+              ["exact-relative-path", "unique-relative-module-candidate", "typescript-source-extension-candidate",
+               "typescript-config-path-candidate", "typescript-base-url-candidate", "typescript-config-context-unavailable",
+               "typescript-config-pattern-ambiguous", "rust-path-attribute-candidate", "rust-include-file-candidate", "rust-module-file-candidate",
                "rust-use-module-file-candidate", "rust-use-module-prefix-candidate", "rust-use-inline-module-candidate", "ambiguous-rust-crate-root",
                "rust-path-dependency-file-candidate", "rust-path-dependency-prefix-candidate", "rust-dependency-context-unavailable",
                "python-relative-module-candidate", "python-absolute-module-candidate", "cpp-source-relative-include-candidate", "cpp-project-include-candidate",
@@ -254,12 +289,13 @@ struct AtlasSavedImport: Decodable, Sendable, Identifiable {
         if resolutionBasis == "python-absolute-module-candidate" && (language != "python" || destination.hasPrefix(".")) {
             throw AtlasSavedError.invalidResponse
         }
-        if resolutionBasis == "typescript-source-extension-candidate" && !["typescript", "tsx"].contains(language) {
+        if (resolutionBasis == "typescript-source-extension-candidate" || AtlasSavedImportWire.typeScriptConfigBases.contains(resolutionBasis))
+            && !["typescript", "tsx"].contains(language) {
             throw AtlasSavedError.invalidResponse
         }
         if ["javascript", "typescript", "jsx", "tsx"].contains(language)
-            && !["exact-relative-path", "unique-relative-module-candidate", "typescript-source-extension-candidate", "external-specifier",
-                "unsupported-specifier", "no-catalog-target", "ambiguous-catalog-target"].contains(resolutionBasis) {
+            && !(["exact-relative-path", "unique-relative-module-candidate", "typescript-source-extension-candidate", "external-specifier",
+                "unsupported-specifier", "no-catalog-target", "ambiguous-catalog-target"] + AtlasSavedImportWire.typeScriptConfigBases).contains(resolutionBasis) {
             throw AtlasSavedError.invalidResponse
         }
         if language == "python" && !["python-relative-module-candidate", "python-absolute-module-candidate", "external-specifier",
@@ -291,18 +327,22 @@ struct AtlasSavedImport: Decodable, Sendable, Identifiable {
         let acceptedBases: [String]
         switch resolution {
         case "captured", "unavailable": acceptedBases = ["exact-relative-path", "unique-relative-module-candidate", "typescript-source-extension-candidate",
+            "typescript-config-path-candidate", "typescript-base-url-candidate",
             "rust-path-attribute-candidate", "rust-include-file-candidate", "rust-module-file-candidate", "rust-use-module-file-candidate", "rust-use-module-prefix-candidate", "rust-use-inline-module-candidate",
             "rust-path-dependency-file-candidate", "rust-path-dependency-prefix-candidate",
             "python-relative-module-candidate", "python-absolute-module-candidate",
             "cpp-source-relative-include-candidate", "cpp-project-include-candidate", "go-module-package-file-candidate",
             "java-source-file-candidate", "java-enclosing-type-candidate"]
         case "missing": acceptedBases = ["no-catalog-target"]
-        case "ambiguous": acceptedBases = ["ambiguous-catalog-target", "ambiguous-rust-crate-root"]
+        case "ambiguous": acceptedBases = ["ambiguous-catalog-target", "ambiguous-rust-crate-root", "typescript-config-pattern-ambiguous"]
         case "external": acceptedBases = ["external-specifier"]
         default: acceptedBases = ["unsupported-specifier", "unresolved-rust-use", "unresolved-cpp-include", "rust-dependency-context-unavailable",
-            "go-module-context-unavailable", "go-nested-module-boundary", "unresolved-java-wildcard"]
+            "go-module-context-unavailable", "go-nested-module-boundary", "unresolved-java-wildcard", "typescript-config-context-unavailable"]
         }
         guard acceptedBases.contains(resolutionBasis) else { throw AtlasSavedError.invalidResponse }
+        if AtlasSavedImportWire.typeScriptConfigBases.contains(resolutionBasis) {
+            guard AtlasSavedImportWire.acceptsTypeScriptConfigDestination(destination) else { throw AtlasSavedError.invalidResponse }
+        }
         if resolution == "captured" || resolution == "unavailable" {
             guard let targetMember, targetMember < 65_536, targetFile == targetMember + 1,
                   targetPath?.isMember == true else { throw AtlasSavedError.invalidResponse }
@@ -411,7 +451,8 @@ struct AtlasSavedImports: Sendable {
                   w.matching_links.value <= w.retained_links.value, w.retained_source_payload_bytes.value == 0,
                   w.member_bytes_read.value <= w.max_source_bytes.value,
                   w.peak_source_bytes.value <= min(w.member_bytes_read.value, AtlasSavedImportWire.maximumMemberBytes),
-                  // v14 and v15 also admit one captured workspace manifest per source.
+                  // v14+ also admits one captured workspace manifest per source.
+                  // v16 TypeScript configuration stays inside the same envelope.
                   // Legacy v13 responses keep their original read-count envelope.
                   w.member_read_calls.value <= (readsPerSource * scanned + w.retained_links.value + unsupported)
                     * AtlasSavedImportWire.maximumMemberReadCalls,

@@ -1980,11 +1980,40 @@ extension or directory-index candidate. TypeScript/TSX sources also admit a
 unique typed source when a written runtime extension is absent: `.js` checks
 `.ts`, `.tsx`, and `.d.ts`; `.jsx` checks `.tsx`; `.mjs` checks `.mts` and
 `.d.mts`; `.cjs` checks `.cts` and `.d.cts`. These rows explicitly report
-`typescript-source-extension-candidate`; they do not infer compiler ordering,
-`tsconfig` aliases, or omitted `.mts`/`.cts` extensions. The exact written path
-still wins. Competing paths remain ambiguous. Bare package names stay
-external; the resolver does not read package manifests, follow Node resolution,
-or execute source.
+`typescript-source-extension-candidate`; they do not infer compiler ordering
+or omitted `.mts`/`.cts` extensions. The exact written path still wins.
+Competing paths remain ambiguous. Bare specifiers use the captured configuration
+policy below. The resolver does not read package manifests, follow Node
+resolution, or execute source.
+
+TypeScript/TSX bare imports can also navigate candidates declared by the nearest
+catalogued `tsconfig.json`. Project relationships use the retained index capture;
+Saved Repository imports use the verified archived config, and their targets
+transfer to Desk with the same retained source identity. The lookup inspects at
+most **64 ancestor directories**, stops at the nearest config boundary even when
+its bytes are unavailable, and never substitutes an enclosing config. A config
+admits at most **64 KiB** of UTF-8 JSONC with comments, trailing commas and
+unescaped strings, **128** path mappings and **16** target alternatives per
+mapping. Config reads and parsing share the existing cumulative metadata limits.
+
+Supported `compilerOptions.paths` keys are exact names or one-wildcard patterns.
+An exact key takes precedence; otherwise the longest matching prefix wins.
+Tied patterns, multiple existing targets and multiple successful alternatives
+(including repeated templates) stay ambiguous. Mappings are relative to an
+explicit `baseUrl`, or to the config directory when it is absent. An explicit
+legacy `baseUrl` also admits finite catalog source candidates for unmatched
+bare names. Rows label these as `typescript-config-path-candidate` or
+`typescript-base-url-candidate`; they do not claim a compiler's binding or search
+order. Ordinary JavaScript/JSX imports do not acquire config-candidate authority.
+
+A known config with unavailable, unsupported or over-budget bytes remains visible
+as `typescript-config-context-unavailable`. Config inheritance (`extends`), escaped
+strings, duplicate relevant keys, `rootDirs`, `moduleSuffixes`, and paths escaping
+the captured root are refused. An unavailable target stays a visible catalog
+candidate without an enabled target reader. Native inventory and repeated-reader
+receipts require resolver **v16** for the new TypeScript config evidence while
+retaining supported **v13–v15** receipts. Exact statement/specifier byte ranges,
+source digests and archive or index identities remain the navigation authority.
 
 Member calls such as `loader.require(...)`, constructors and `require.resolve`
 are outside the load-expression grammar. Computed expressions, template

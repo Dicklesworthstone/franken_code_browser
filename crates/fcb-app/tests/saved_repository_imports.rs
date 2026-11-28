@@ -65,7 +65,7 @@ fn saved_workspace_dependencies_keep_utf16_evidence_and_offline_raw_paths() {
         let mut saved = f.open(58340 + u64::from(big) * 10);
         let page = prepare(&mut saved, 1);
         assert!(page.get("imports_complete").flag());
-        assert_eq!(page.get("resolver").text(), "fcb-closed-catalog-imports-v15");
+        assert_eq!(page.get("resolver").text(), "fcb-closed-catalog-imports-v16");
         assert_eq!(page.get("member_bytes_read").number(),
             (source.len() + manifest.len() + workspace.len() + dependency.len() + root.len() + target.len()) as u64);
         assert_eq!(page.get("peak_source_bytes").number(),
@@ -251,7 +251,7 @@ fn saved_inline_rust_modules_keep_exact_nested_evidence_and_offline_targets() {
     assert!(page.get("imports_complete").flag());
     assert_eq!(page.get("links_seen").number(), 3);
     assert_eq!(page.get("extractor").text(), "franken-markdown-d6fbd1d5/import-statements-v10");
-    assert_eq!(page.get("resolver").text(), "fcb-closed-catalog-imports-v15");
+    assert_eq!(page.get("resolver").text(), "fcb-closed-catalog-imports-v16");
     for (destination, statement, kind, basis) in [
         ("child", "mod child;", "rust-module", "rust-module-file-candidate"),
         ("self::child::Thing", "use self::child::Thing;", "rust-use", "rust-use-module-prefix-candidate"),
@@ -554,7 +554,7 @@ fn saved_cpp_angle_candidates_keep_exact_utf16_evidence_and_offline_target_reade
         let page = prepare(&mut saved, 1);
         assert!(page.get("imports_complete").flag());
         assert_eq!(page.get("links_seen").number(), 2);
-        assert_eq!(page.get("resolver").text(), "fcb-closed-catalog-imports-v15");
+        assert_eq!(page.get("resolver").text(), "fcb-closed-catalog-imports-v16");
         assert_eq!(page.get("cpp_angle_include_policy").text(), "project-root-and-include-exact-candidates-v1");
         assert!(!page.get("compiler_resolved").flag());
         let row = link(&page, b"src/\xff/main.cpp", "project/café.hpp");
@@ -581,7 +581,7 @@ fn saved_cpp_angle_candidates_keep_exact_utf16_evidence_and_offline_target_reade
         let (mut target, receipt) = saved.open_import_reader(owner(58402 + u64::from(big) * 10),
             1, id, Side::Target, || false).unwrap();
         let receipt = json(&receipt);
-        assert_eq!(receipt.get("resolver").text(), "fcb-closed-catalog-imports-v15");
+        assert_eq!(receipt.get("resolver").text(), "fcb-closed-catalog-imports-v16");
         assert_eq!(receipt.get("cpp_angle_include_policy").text(), "project-root-and-include-exact-candidates-v1");
         assert_eq!(receipt.get("source_digest").text(), Sha256::digest(header).to_hex());
         assert!(!receipt.get("live_source_reopened").flag());
@@ -714,7 +714,7 @@ fn saved_rust_use_tree_pages_preserve_leaf_identity_and_original_utf16_evidence(
         let result = prepare(&mut saved, 1);
         assert!(result.get("imports_complete").flag());
         assert_eq!(result.get("links_seen").number(), 5);
-        assert_eq!(result.get("resolver").text(), "fcb-closed-catalog-imports-v15");
+        assert_eq!(result.get("resolver").text(), "fcb-closed-catalog-imports-v16");
         let rows = result.get("links").array();
         for (index, (destination, spelling)) in [
             ("crate::shared", "self"), ("crate::shared::Thing", "Thing"),
@@ -797,7 +797,7 @@ fn shared_language_extractors_publish_exact_occurrences_and_metadata_only_revers
     assert_eq!(result.get("import_generation").number(), 7);
     assert_eq!(result.get("projection").text(), "lexical-source-imports");
     assert_eq!(result.get("evidence_precision").text(), "exact-import-source-range");
-    assert_eq!(result.get("resolver").text(), "fcb-closed-catalog-imports-v15");
+    assert_eq!(result.get("resolver").text(), "fcb-closed-catalog-imports-v16");
     assert_eq!(result.get("extraction_policy").text(), "rust-inline-modules-file-includes-use-tree-js-literal-loads-python-cpp-go-java-v10");
     assert_eq!(result.get("completeness_scope").text(), "parsed-source-imports-in-saved-manifest");
     assert!(!result.get("compiler_resolved").flag());
@@ -1410,4 +1410,117 @@ fn maximum_utf16_import_source_keeps_decoded_expansion_in_saved_repository_budge
     let row = link(&page, b"main.ts", "./target");
     assert_eq!(range(&source, row.get("evidence_range")), &utf16("import './target';", false)[2..]);
     assert_eq!(row.get("resolution").text(), "captured");
+}
+
+
+#[test]
+fn saved_typescript_config_aliases_keep_utf16_ranges_raw_paths_and_offline_readers() {
+    let config = br#"{"compilerOptions":{"baseUrl":".","paths":{"@tool":["lib/tool"]}}}"#;
+    let statement = "import { tool } from '@tool';";
+    let target = b"export const tool = 7;\n";
+    for big in [false, true] {
+        let source = utf16(&format!("// saved \u{1f980}\r\n{statement}\r\n"), big);
+        let f = Fixture::new(&[entry(b"workspace/\xff/tsconfig.json", config),
+            entry(b"workspace/\xff/main.ts", &source), entry(b"workspace/\xff/lib/tool.ts", target)], true);
+        let mut saved = f.open(58500 + u64::from(big) * 10);
+        let page = prepare(&mut saved, 1);
+        assert!(page.get("imports_complete").flag());
+        assert_eq!(page.get("member_bytes_read").number(), (source.len() + config.len() + target.len()) as u64);
+        assert_eq!(page.get("peak_source_bytes").number(), (source.len() + config.len()) as u64);
+        let row = link(&page, b"workspace/\xff/main.ts", "@tool");
+        assert_eq!(row.get("resolution").text(), "captured");
+        assert_eq!(row.get("resolution_basis").text(), "typescript-config-path-candidate");
+        assert_eq!(row.get("target_path").get("hex").text(), hex(b"workspace/\xff/lib/tool.ts"));
+        assert_eq!(row.get("target_digest").text(), Sha256::digest(target).to_hex());
+        assert_eq!(range(&source, row.get("evidence_range")), &utf16(statement, big)[2..]);
+        assert_eq!(range(&source, row.get("specifier_range")), &utf16("@tool", big)[2..]);
+        let before = reads(&mut saved);
+        let incoming = json(&saved.import_page(1, Some(row.get("target_member").number().try_into().unwrap()),
+            Direction::Incoming, 0, 64, || false).unwrap());
+        assert_eq!(incoming.get("matching_links").number(), 1);
+        assert_eq!(&incoming.get("links").array()[0], row);
+        assert_eq!(reads(&mut saved), before);
+        let (mut evidence, _) = saved.open_import_reader(owner(58501 + u64::from(big) * 10),
+            1, row.get("link_id").number(), Side::Evidence, || false).unwrap();
+        let (mut reader, receipt) = saved.open_import_reader(owner(58502 + u64::from(big) * 10),
+            1, row.get("link_id").number(), Side::Target, || false).unwrap();
+        assert!(!json(&receipt).get("live_source_reopened").flag());
+        assert!(!json(&receipt).get("compiler_resolved").flag());
+        saved.clear_imports(2, || false).unwrap();
+        drop(saved);
+        fs::rename(&f.path, f.root.join("moved-typescript.fcbs")).unwrap();
+        assert_eq!(copy_all(&mut evidence).get("original_hex").text(), hex(&source));
+        assert_eq!(copy_all(&mut reader).get("original_hex").text(), hex(target));
+        assert!(!f.root.join("workspace").exists());
+    }
+}
+
+#[test]
+fn saved_typescript_config_quota_cancellation_and_corruption_preserve_accepted_navigation() {
+    let config = br#"{"compilerOptions":{"paths":{"@tool":["z.ts"]}}}"#;
+    let source = b"import { tool } from '@tool';\nimport './z';\n";
+    let target = b"export const tool = 7;\n";
+    let f = Fixture::new(&[entry(b"tsconfig.json", config), entry(b"main.ts", source), entry(b"z.ts", target)], true);
+    let mut saved = f.open(58520);
+    let capped = json(&saved.prepare_imports(1, 64, source.len() as u64, || false).unwrap());
+    assert_eq!(capped.get("member_bytes_read").number(), source.len() as u64);
+    assert_eq!(capped.get("source_limited_members").number(), 1);
+    let unresolved = link(&capped, b"main.ts", "@tool");
+    assert_eq!(unresolved.get("resolution_basis").text(), "typescript-config-context-unavailable");
+    assert_eq!(unresolved.get("target_member"), &Json::Null);
+    assert_eq!(link(&capped, b"main.ts", "./z").get("resolution").text(), "captured");
+    let exact = json(&saved.prepare_imports(2, 64,
+        (source.len() + config.len() + target.len()) as u64, || false).unwrap());
+    assert!(exact.get("imports_complete").flag());
+    assert_eq!(exact.get("member_bytes_read").number(), (source.len() + config.len() + target.len()) as u64);
+    let row = link(&exact, b"main.ts", "@tool");
+    assert_eq!(row.get("resolution").text(), "captured");
+    let (mut retained, _) = saved.open_import_reader(owner(58521), 2,
+        row.get("link_id").number(), Side::Target, || false).unwrap();
+    let accepted = json(&saved.import_page(2, None, Direction::All, 0, 64, || false).unwrap());
+    assert!(matches!(saved.prepare_imports(3, 64, 4096, || true), Err(error) if error.is_canceled()));
+    assert_eq!(saved.import_generation(), Some(2));
+    assert_eq!(json(&saved.import_page(2, None, Direction::All, 0, 64, || false).unwrap()), accepted);
+    let at = f.bytes.windows(config.len()).position(|bytes| bytes == config).unwrap();
+    let mut writer = OpenOptions::new().write(true).open(&f.path).unwrap();
+    writer.seek(SeekFrom::Start(at as u64)).unwrap();
+    writer.write_all(b"X").unwrap();
+    writer.flush().unwrap();
+    assert!(saved.prepare_imports(4, 64, 4096, || false).is_err());
+    assert_eq!(saved.import_generation(), Some(2));
+    assert_eq!(json(&saved.import_page(2, None, Direction::All, 0, 64, || false).unwrap()), accepted);
+    assert_eq!(copy_all(&mut retained).get("original_hex").text(), hex(target));
+}
+
+#[test]
+fn saved_typescript_nearest_unavailable_config_and_unavailable_targets_keep_distinct_evidence() {
+    let config = br#"{"compilerOptions":{"paths":{"@tool":["lib/tool.ts"]}}}"#;
+    let source = b"import '@tool';\nimport './local';\n";
+    let target = b"export const tool = 7;\n";
+    let f = Fixture::new(&[entry(b"tsconfig.json", config), entry(b"lib/tool.ts", target),
+        SnapshotEntry { path: b"nested/tsconfig.json", observed_bytes: 50,
+            data: SnapshotData::Unavailable("READ_DENIED") },
+        entry(b"nested/main.ts", source), entry(b"nested/local.ts", target)], true);
+    let mut saved = f.open(58530);
+    let page = prepare(&mut saved, 1);
+    let row = link(&page, b"nested/main.ts", "@tool");
+    assert_eq!(row.get("resolution").text(), "unresolved");
+    assert_eq!(row.get("resolution_basis").text(), "typescript-config-context-unavailable");
+    assert_eq!(row.get("target_member"), &Json::Null);
+    assert_eq!(link(&page, b"nested/main.ts", "./local").get("resolution").text(), "captured");
+    assert!(saved.open_import_reader(owner(58531), 1, row.get("link_id").number(), Side::Target, || false).is_err());
+
+    let f = Fixture::new(&[entry(b"tsconfig.json", config), entry(b"main.ts", b"import '@tool';\n"),
+        SnapshotEntry { path: b"lib/tool.ts", observed_bytes: 50, data: SnapshotData::Unavailable("READ_DENIED") }], true);
+    let mut saved = f.open(58532);
+    let page = prepare(&mut saved, 1);
+    let row = link(&page, b"main.ts", "@tool");
+    assert_eq!(row.get("resolution").text(), "unavailable");
+    assert_eq!(row.get("resolution_basis").text(), "typescript-config-path-candidate");
+    assert_ne!(row.get("target_member"), &Json::Null);
+    assert!(matches!(saved.open_import_reader(owner(58533), 1,
+        row.get("link_id").number(), Side::Target, || false), Err(Error::TargetUnavailable)));
+    let (mut reader, _) = saved.open_import_reader(owner(58534), 1,
+        row.get("link_id").number(), Side::Evidence, || false).unwrap();
+    assert_eq!(copy_all(&mut reader).get("original_hex").text(), hex(b"import '@tool';\n"));
 }

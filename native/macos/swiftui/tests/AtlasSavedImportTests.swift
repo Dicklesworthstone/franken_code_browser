@@ -494,7 +494,10 @@ private final class SavedImportFixture: @unchecked Sendable {
         v15["cpp_angle_include_policy"] = "project-root-and-include-exact-candidates-v1"
         let continuedAllowance = try decode(v15)
         precondition(continuedAllowance.readCalls == fullAllowance.readCalls)
-        var unknown = workspace; unknown["resolver"] = "fcb-closed-catalog-imports-v16"
+        var v16 = v15; v16["resolver"] = "fcb-closed-catalog-imports-v16"
+        let configAllowance = try decode(v16)
+        precondition(configAllowance.readCalls == fullAllowance.readCalls)
+        var unknown = workspace; unknown["resolver"] = "fcb-closed-catalog-imports-v17"
         reject { _ = try decode(unknown) }
 
         // Workspace metadata does not enlarge archive I/O or peak residency.
@@ -681,7 +684,10 @@ private final class SavedImportFixture: @unchecked Sendable {
             changed["target_path"] = f.base.path(Array(target.utf8), "include/project/widget.hpp")
             bad["links"] = [changed]; reject { _ = try decode(bad) }
         }
-        for version in ["v13", "v14", "v16"] {
+        var v16 = valid; v16["resolver"] = "fcb-closed-catalog-imports-v16"
+        let continuedHeader = try decode(v16).links[0]
+        precondition(continuedHeader.canOpenTarget && continuedHeader.resolutionBasis == "cpp-project-include-candidate")
+        for version in ["v13", "v14", "v17"] {
             var bad = valid; bad["resolver"] = "fcb-closed-catalog-imports-" + version
             reject { _ = try decode(bad) }
             bad.removeValue(forKey: "cpp_angle_include_policy"); reject { _ = try decode(bad) }
@@ -777,6 +783,114 @@ private final class SavedImportFixture: @unchecked Sendable {
             var old = value; old["resolver"] = "fcb-closed-catalog-imports-v8"
             reject { _ = try decode(old) }
         }
+    }
+
+    /// The native layer consumes bounded Rust receipts without resolving aliases.
+    private static func typescriptConfigWire(_ f: SavedImportFixture, identity: AtlasSavedIdentity) throws {
+        let decode: ([String: Any]) throws -> AtlasSavedImports = {
+            try AtlasSavedImports.decode(f.base.encode($0), identity: identity, generation: 1,
+                direction: .all, member: nil, start: 0, limit: 64)
+        }
+        let targetFields = ["target_member", "target_file_id", "target_path", "target_revision", "target_digest", "target_bytes"]
+        let localBases = ["typescript-config-path-candidate", "typescript-base-url-candidate"]
+        func vector(_ basis: String = "typescript-config-path-candidate",
+            language: String = "typescript", kind: String = "javascript-import",
+            destination: String = "@app/widget") -> [String: Any] {
+            var value = f.page(identity.owner, generation: 1), row = f.link(1)
+            row["language"] = language; row["lexical_import_kind"] = kind
+            row["destination"] = destination; row["resolution_basis"] = basis
+            let source = language == "tsx" ? "app/main.tsx" : "app/main.ts"
+            row["source_path"] = f.base.path(Array(source.utf8), source)
+            row["target_path"] = f.base.path(Array("shared/widget.ts".utf8), "shared/widget.ts")
+            value["resolver"] = "fcb-closed-catalog-imports-v16"
+            value["cpp_angle_include_policy"] = "project-root-and-include-exact-candidates-v1"
+            value["links"] = [row]; value["next_offset"] = NSNull()
+            for key in ["links_seen", "retained_links", "matching_links"] { value[key] = "1" }
+            return value
+        }
+        let reference = try decode(f.page(identity.owner, generation: 1)).links[0]
+        for basis in localBases {
+            for language in ["typescript", "tsx"] {
+                for kind in ["javascript-import", "javascript-export", "javascript-require", "javascript-dynamic-import"] {
+                    let link = try decode(vector(basis, language: language, kind: kind)).links[0]
+                    precondition(link.canOpenTarget && link.language == language && link.kind == kind
+                        && link.targetPath?.bytes == Array("shared/widget.ts".utf8))
+                    precondition(link.sourceMember == reference.sourceMember && link.sourceFile == reference.sourceFile
+                        && link.sourceRevision == reference.sourceRevision && link.sourceDigest == reference.sourceDigest
+                        && link.sourceBytes == reference.sourceBytes && link.sourceOccurrence == reference.sourceOccurrence
+                        && link.evidence == reference.evidence && link.specifier == reference.specifier)
+                    precondition(link.resolutionLabel.contains(basis == localBases[0] ? "captured tsconfig paths" : "explicit legacy baseUrl")
+                        && link.resolutionLabel.contains("compiler binding is not resolved"))
+                }
+            }
+            var unavailable = vector(basis), row = (unavailable["links"] as! [[String: Any]])[0]
+            row["resolution"] = "unavailable"
+            for key in ["target_revision", "target_digest", "target_bytes"] { row[key] = NSNull() }
+            unavailable["links"] = [row]
+            let retained = try decode(unavailable).links[0]
+            precondition(!retained.canOpenTarget && retained.targetMember == 3 && retained.targetFile == 4
+                && retained.targetPath?.bytes == Array("shared/widget.ts".utf8)
+                && retained.resolutionLabel.contains("without source bytes"))
+            for resolution in ["missing", "ambiguous", "external", "unresolved"] {
+                var value = vector(basis), row = (value["links"] as! [[String: Any]])[0]
+                row["resolution"] = resolution
+                for key in targetFields { row[key] = NSNull() }
+                value["links"] = [row]; reject { _ = try decode(value) }
+            }
+        }
+        let valid = vector()
+        for (resolution, basis) in [("unresolved", "typescript-config-context-unavailable"),
+            ("ambiguous", "typescript-config-pattern-ambiguous"), ("ambiguous", "ambiguous-catalog-target"),
+            ("missing", "no-catalog-target"), ("external", "external-specifier")] {
+            var value = valid, row = (valid["links"] as! [[String: Any]])[0]
+            row["resolution"] = resolution; row["resolution_basis"] = basis
+            for key in targetFields { row[key] = NSNull() }
+            value["links"] = [row]
+            let retained = try decode(value).links[0]
+            precondition(!retained.canOpenTarget && retained.targetMember == nil
+                && retained.evidence == reference.evidence && retained.specifier == reference.specifier)
+            if basis == "typescript-config-context-unavailable" { precondition(retained.resolutionLabel.contains("context is unavailable")) }
+            if basis == "typescript-config-pattern-ambiguous" { precondition(retained.resolutionLabel.contains("alias patterns")) }
+            row["target_member"] = "3"; row["target_file_id"] = "4"
+            row["target_path"] = f.base.path(Array("shared/widget.ts".utf8), "shared/widget.ts")
+            value["links"] = [row]; reject { _ = try decode(value) }
+        }
+        for basis in AtlasSavedImportWire.typeScriptConfigBases {
+            var value = vector(basis), row = (value["links"] as! [[String: Any]])[0]
+            if !localBases.contains(basis) {
+                row["resolution"] = basis == "typescript-config-pattern-ambiguous" ? "ambiguous" : "unresolved"
+                for key in targetFields { row[key] = NSNull() }
+                value["links"] = [row]
+            }
+            _ = try decode(value)
+            for language in ["javascript", "jsx", "rust"] {
+                var bad = value, changed = row; changed["language"] = language
+                bad["links"] = [changed]; reject { _ = try decode(bad) }
+            }
+            for destination in ["./widget", "../widget", "/widget", "a//b", "a/../b", "a/",
+                "node:fs", "a*b", "a?b", "a#b", "a%b", "a\\b", "a\nb", "a\u{0085}b"] {
+                var bad = value, changed = row; changed["destination"] = destination
+                bad["links"] = [changed]; reject { _ = try decode(bad) }
+            }
+            var repeated = value; repeated.removeValue(forKey: "links"); repeated["relationship"] = row
+            try AtlasSavedImportWire.validateContract(Data(f.base.encode(repeated).utf8))
+            for version in ["v13", "v14", "v15", "v17"] {
+                var old = value, oldReader = repeated
+                old["resolver"] = "fcb-closed-catalog-imports-" + version
+                oldReader["resolver"] = "fcb-closed-catalog-imports-" + version
+                if ["v13", "v14"].contains(version) {
+                    old.removeValue(forKey: "cpp_angle_include_policy")
+                    oldReader.removeValue(forKey: "cpp_angle_include_policy")
+                }
+                reject { _ = try decode(old) }
+                reject { try AtlasSavedImportWire.validateContract(Data(f.base.encode(oldReader).utf8)) }
+            }
+        }
+        for key in ["compiler_resolved", "semantic_complete"] {
+            var bad = valid; bad[key] = true; reject { _ = try decode(bad) }
+        }
+        var missingPolicy = valid; missingPolicy.removeValue(forKey: "cpp_angle_include_policy")
+        reject { _ = try decode(missingPolicy) }
     }
 
     private static func rustPathModuleWire(_ f: SavedImportFixture, identity: AtlasSavedIdentity) throws {
@@ -932,6 +1046,7 @@ private final class SavedImportFixture: @unchecked Sendable {
         try cppWire(f, identity: identity)
         try cppProjectIncludeWire(f, identity: identity)
         try typescriptSourceWire(f, identity: identity)
+        try typescriptConfigWire(f, identity: identity)
         try rustPathModuleWire(f, identity: identity)
         try goWire(f, identity: identity)
         try cargoDependencyWire(f, identity: identity)

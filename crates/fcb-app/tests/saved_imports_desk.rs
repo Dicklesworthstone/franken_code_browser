@@ -231,3 +231,35 @@ fn rust_path_dependency_candidates_keep_original_utf16_evidence_and_detached_des
         assert!(!f.root.join("worker/src/task.rs").exists());
     }
 }
+
+
+#[test]
+fn typescript_config_aliases_keep_exact_evidence_and_target_in_detached_desk_history() {
+    let config = br#"{"compilerOptions":{"paths":{"@tool":["lib/tool.ts"]}}}"#;
+    let statement = "import { tool } from '@tool';";
+    let source = utf16(&format!("// \u{1f600}\r\n{statement}\r\n"), false);
+    let target = b"export const tool = 7;\n";
+    let f = Fixture::new(&[entry(b"tsconfig.json", config), entry(b"main.ts", &source),
+        entry(b"lib/tool.ts", target)], true);
+    let mut saved = f.open(57550);
+    let mut d = desk();
+    prepare(&mut saved);
+    let evidence = saved.open_import_desk(&mut d, 0, 1, 1, 1, Side::Evidence, || false).unwrap();
+    let expected = utf16(statement, false);
+    assert_eq!(d.model().selected_bytes(evidence.imported.change.active.unwrap(), 1).unwrap(), &expected[2..]);
+    let opened = saved.open_import_desk(&mut d, 1, 2, 1, 1, Side::Target, || false).unwrap();
+    assert_eq!(opened.selection(), None);
+    assert_eq!(d.model().source(opened.imported.change.active.unwrap(), 2).unwrap().bytes(), target);
+    let receipt = json(&saved.desk_open_response(&d, &opened).unwrap());
+    assert_eq!(receipt.get("selection_namespace").text(), "saved-import");
+    assert_eq!(receipt.get("import_side").text(), "target");
+    assert!(!receipt.get("live_source_reopened").flag());
+    saved.clear_imports(2, || false).unwrap();
+    drop(saved);
+    fs::rename(&f.path, f.root.join("detached-typescript.fcbs")).unwrap();
+    d.apply(2, 3, DeskCommand::Back, || false).unwrap();
+    assert_eq!(d.model().selected_bytes(d.model().active().unwrap(), 3).unwrap(), &expected[2..]);
+    d.apply(3, 4, DeskCommand::Forward, || false).unwrap();
+    assert_eq!(d.model().source(d.model().active().unwrap(), 4).unwrap().bytes(), target);
+    assert!(!f.root.join("lib/tool.ts").exists());
+}
