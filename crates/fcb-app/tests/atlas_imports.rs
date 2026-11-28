@@ -41,7 +41,7 @@ fn workspace_cargo_dependencies_use_captured_root_paths_and_retained_targets() {
     fs::write(f.root.join("dep/code/model.rs"), b"pub struct Replacement;\n").unwrap();
     let page = f.prepare(1, 1);
     assert!(page.get("relationships_complete").flag());
-    assert_eq!(page.get("resolver").text(), "fcb-closed-catalog-imports-v16");
+    assert_eq!(page.get("resolver").text(), "fcb-closed-catalog-imports-v17");
     assert_eq!(page.get("parsed_module_bytes").number(),
         (manifest.len() + workspace.len() + dependency.len()) as u64);
     let row = link(&page, b"app/src/main.rs", "dep_alias::model::Thing");
@@ -185,7 +185,7 @@ fn inline_rust_modules_resolve_nested_candidates_from_retained_captures() {
     assert!(page.get("relationships_complete").flag());
     assert_eq!(page.get("links_seen").number(), 3);
     assert_eq!(page.get("extractor").text(), "franken-markdown-d6fbd1d5/import-statements-v10");
-    assert_eq!(page.get("resolver").text(), "fcb-closed-catalog-imports-v16");
+    assert_eq!(page.get("resolver").text(), "fcb-closed-catalog-imports-v17");
     for (destination, statement, kind, basis) in [
         ("child", b"mod child;".as_slice(), "rust-module", "rust-module-file-candidate"),
         ("self::child::Thing", b"use self::child::Thing;", "rust-use", "rust-use-module-prefix-candidate"),
@@ -395,7 +395,7 @@ fn coverage(page: &Json) {
     assert_eq!(page.get("relationship_kind").text(), "lexical-import");
     assert_eq!(page.get("resolution_domain").text(), "declared-catalog-candidates");
     assert_eq!(page.get("extractor").text(), "franken-markdown-d6fbd1d5/import-statements-v10");
-    assert_eq!(page.get("resolver").text(), "fcb-closed-catalog-imports-v16");
+    assert_eq!(page.get("resolver").text(), "fcb-closed-catalog-imports-v17");
     assert_eq!(page.get("extraction_policy").text(), "rust-inline-modules-file-includes-use-tree-js-literal-loads-python-cpp-go-java-v10");
     assert!(!page.get("compiler_resolved").flag()); assert!(!page.get("semantic_complete").flag());
     assert_eq!(page.get("source_files").number(), page.get("captured_source_files").number()
@@ -613,7 +613,7 @@ fn cpp_angle_headers_navigate_unique_catalog_candidates_and_keep_ambiguity_expli
     f.build(1);
     let page = f.prepare(1, 1);
     assert!(page.get("relationships_complete").flag());
-    assert_eq!(page.get("resolver").text(), "fcb-closed-catalog-imports-v16");
+    assert_eq!(page.get("resolver").text(), "fcb-closed-catalog-imports-v17");
     assert_eq!(page.get("cpp_angle_include_policy").text(), "project-root-and-include-exact-candidates-v1");
     assert!(!page.get("compiler_resolved").flag());
     assert_eq!(page.get("links_seen").number(), 5);
@@ -659,7 +659,7 @@ fn cpp_angle_headers_navigate_unique_catalog_candidates_and_keep_ambiguity_expli
     assert_eq!(evidence.capture().bytes(), source);
     let (target, receipt) = f.search.open_import_reader(&f.atlas, owner(73042), 1, id, Side::Target, || false).unwrap();
     let receipt = json(&receipt);
-    assert_eq!(receipt.get("resolver").text(), "fcb-closed-catalog-imports-v16");
+    assert_eq!(receipt.get("resolver").text(), "fcb-closed-catalog-imports-v17");
     assert_eq!(receipt.get("cpp_angle_include_policy").text(), "project-root-and-include-exact-candidates-v1");
     assert_eq!(receipt.get("source_sha256").text(), Sha256::digest(project_header).to_hex());
     assert_eq!(receipt.get("additional_source_bytes_read").number(), 0);
@@ -1289,7 +1289,7 @@ fn python_relative_imports_share_incoming_navigation_and_exact_retained_readers(
     let page = f.prepare(1, 1);
     assert!(page.get("relationships_complete").flag(), "{page:?}");
     assert_eq!(page.get("retained_links").number(), 5);
-    assert_eq!(page.get("resolver").text(), "fcb-closed-catalog-imports-v16");
+    assert_eq!(page.get("resolver").text(), "fcb-closed-catalog-imports-v17");
 
     let row = link(&page, b"pkg/main.py", ".worker");
     assert_eq!(row.get("language").text(), "python");
@@ -1535,6 +1535,116 @@ fn maximum_import_source_reaches_the_final_statement_in_a_captured_project() {
 
 
 #[test]
+fn typescript_inherited_aliases_use_captured_ancestry_and_independent_targets() {
+    let base = br#"{"compilerOptions":{"baseUrl":"../shared","paths":{"@tool":["tool.js"]}}}"#;
+    let config = br#"{"extends":"../config/base"}"#;
+    let statement = b"import { tool } from '@tool';";
+    let source = [statement.as_slice(), b"\n"].concat();
+    let target = b"export const tool = 7;\n";
+    let mut f = Fixture::new(&[("app/tsconfig.json", config), ("config/base.json", base),
+        ("app/main.ts", &source), ("shared/tool.ts", target),
+        ("app/shared/tool.ts", b"export const wrong = 1;\n")]);
+    f.build(1);
+    fs::write(f.root.join("app/tsconfig.json"), b"{}").unwrap();
+    fs::write(f.root.join("config/base.json"), b"{}").unwrap();
+    fs::write(f.root.join("shared/tool.ts"), b"export const replacement = 9;\n").unwrap();
+    let page = f.prepare(1, 1);
+    assert!(page.get("relationships_complete").flag());
+    assert_eq!(page.get("parsed_module_bytes").number(), (config.len() + base.len()) as u64);
+    assert_eq!(page.get("source_bytes_read").number(), 0);
+    let row = link(&page, b"app/main.ts", "@tool");
+    assert_eq!(row.get("resolution").text(), "captured");
+    assert_eq!(row.get("resolution_basis").text(), "typescript-config-path-candidate");
+    assert_eq!(row.get("target_path").get("hex").text(), hex(b"shared/tool.ts"));
+    assert_eq!(range(row.get("evidence_range"), &source), statement);
+    let incoming = f.page(1, Direction::Incoming, Some(b"shared/tool.ts"), 0, 64);
+    assert_eq!(incoming.get("matching_links").number(), 1);
+    assert_eq!(incoming.get("parsed_module_bytes"), page.get("parsed_module_bytes"));
+    let (reader, receipt) = f.search.open_import_reader(&f.atlas, owner(73410), 1,
+        row.get("link_id").number(), Side::Target, || false).unwrap();
+    assert_eq!(json(&receipt).get("source_sha256").text(), Sha256::digest(target).to_hex());
+    assert!(!json(&receipt).get("source_reopened").flag());
+    f.search.clear_index(&f.atlas, 2, || false).unwrap();
+    assert_eq!(reader.capture().bytes(), target);
+}
+
+#[test]
+fn typescript_inherited_metadata_obeys_the_total_parse_budget() {
+    let config = br#"{"extends":"./config/base"}"#;
+    let base = br#"{"compilerOptions":{"paths":{"@tool":["../z"]}}}"#;
+    let source = b"import { tool } from '@tool';\nimport './z';\n";
+    let target = b"export const tool = 7;\n";
+    let mut f = Fixture::new(&[("tsconfig.json", config), ("config/base.json", base),
+        ("main.ts", source), ("z.ts", target)]);
+    f.build(1);
+    f.begin(1, 1, 64, (source.len() + config.len()) as u64);
+    let capped = f.finish(1);
+    let unresolved = link(&capped, b"main.ts", "@tool");
+    assert_eq!(unresolved.get("resolution_basis").text(), "typescript-config-context-unavailable");
+    assert_eq!(unresolved.get("target_file_id"), &Json::Null);
+    assert_eq!(capped.get("parsed_module_bytes").number(), config.len() as u64);
+    assert_eq!(link(&capped, b"main.ts", "./z").get("resolution").text(), "captured");
+    assert!(f.search.open_import_reader(&f.atlas, owner(73411), 1,
+        unresolved.get("link_id").number(), Side::Target, || false).is_err());
+    f.begin(2, 1, 64, (source.len() + config.len() + base.len() + target.len()) as u64);
+    let complete = f.finish(2);
+    assert!(complete.get("relationships_complete").flag());
+    assert_eq!(complete.get("parsed_module_bytes").number(), (config.len() + base.len()) as u64);
+    assert_eq!(link(&complete, b"main.ts", "@tool").get("resolution").text(), "captured");
+}
+
+#[test]
+fn typescript_cycles_and_unsupported_exact_parent_boundaries_keep_relative_navigation() {
+    let config = br#"{"extends":"./config/base","compilerOptions":{"paths":{"@tool":["z"]}}}"#;
+    let source = b"import '@tool';\nimport './z';\n";
+    for base in [br#"{"extends":"../tsconfig.json"}"#.as_slice(), b"unsupported metadata"] {
+        let fallback = br#"{"compilerOptions":{"paths":{"@tool":["../z"]}}}"#;
+        let mut f = Fixture::new(&[("tsconfig.json", config), ("config/base", base),
+            ("config/base.json", fallback), ("main.ts", source), ("z.ts", b"export const tool = 7;\n")]);
+        f.build(1);
+        let page = f.prepare(1, 1);
+        let row = link(&page, b"main.ts", "@tool");
+        assert_eq!(row.get("resolution_basis").text(), "typescript-config-context-unavailable");
+        assert_eq!(row.get("target_file_id"), &Json::Null);
+        // A repeated cycle file and the bypassed .json fallback are not parsed.
+        assert_eq!(page.get("parsed_module_bytes").number(), (config.len() + base.len()) as u64);
+        assert_eq!(link(&page, b"main.ts", "./z").get("resolution").text(), "captured");
+    }
+}
+
+#[test]
+fn typescript_inheritance_host_depth_limit_stops_before_a_ninth_capture() {
+    use fcb::search::imports::MAX_TYPESCRIPT_CONFIG_CHAIN_FILES;
+    for layers in [MAX_TYPESCRIPT_CONFIG_CHAIN_FILES, MAX_TYPESCRIPT_CONFIG_CHAIN_FILES + 1] {
+        let source = b"import '@tool';\nimport './z';\n";
+        let target = b"export const tool = 7;\n";
+        let mut files = vec![("main.ts".to_string(), source.to_vec()), ("z.ts".to_string(), target.to_vec())];
+        let mut expected_metadata = 0usize;
+        for index in 0..layers {
+            let path = if index == 0 { "tsconfig.json".to_string() } else { format!("config{index}.json") };
+            let bytes = if index + 1 == layers { br#"{"compilerOptions":{"paths":{"@tool":["z"]}}}"#.to_vec() }
+                else { format!("{{\"extends\":\"./config{}.json\"}}", index + 1).into_bytes() };
+            if index < MAX_TYPESCRIPT_CONFIG_CHAIN_FILES { expected_metadata += bytes.len(); }
+            files.push((path, bytes));
+        }
+        let entries: Vec<_> = files.iter().map(|(path, bytes)| (path.as_str(), bytes.as_slice())).collect();
+        let mut f = Fixture::new(&entries);
+        f.build(1);
+        let page = f.prepare(1, 1);
+        assert_eq!(page.get("parsed_module_bytes").number(), expected_metadata as u64);
+        let row = link(&page, b"main.ts", "@tool");
+        if layers == MAX_TYPESCRIPT_CONFIG_CHAIN_FILES {
+            assert_eq!(row.get("resolution").text(), "captured");
+            assert_eq!(row.get("target_path").get("hex").text(), hex(b"z.ts"));
+        } else {
+            assert_eq!(row.get("resolution_basis").text(), "typescript-config-context-unavailable");
+            assert_eq!(row.get("target_file_id"), &Json::Null);
+        }
+        assert_eq!(link(&page, b"main.ts", "./z").get("resolution").text(), "captured");
+    }
+}
+
+#[test]
 fn typescript_config_aliases_and_base_url_use_captured_metadata_and_retained_targets() {
     let config = br#"{
         // Explicit local source candidates; this never executes TypeScript.
@@ -1615,7 +1725,7 @@ fn typescript_nearest_config_and_ambiguous_paths_never_borrow_an_outer_target() 
     let outer = br#"{"compilerOptions":{"paths":{"@tool":["shared/tool.ts"]}}}"#;
     let source = b"import { tool } from '@tool';\nimport './local';\n";
     let mut nested = Fixture::new(&[("tsconfig.json", outer),
-        ("nested/tsconfig.json", br#"{"extends":"../tsconfig.json"}"#),
+        ("nested/tsconfig.json", br#"{"extends":"@scope/config"}"#),
         ("nested/main.ts", source), ("nested/local.ts", b"export const local = 1;\n"),
         ("shared/tool.ts", b"export const tool = 1;\n")]);
     nested.build(1);

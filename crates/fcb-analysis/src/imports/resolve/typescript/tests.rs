@@ -102,7 +102,14 @@ fn nearest_config_boundary_must_match_the_supplied_capture() {
 #[test]
 fn unsupported_or_malformed_metadata_never_publishes_partial_options() {
     for text in [
-        r#"{"extends":"./base.json","compilerOptions":{"baseUrl":"src"}}"#,
+        r#"{"extends":"@scope/config","compilerOptions":{"baseUrl":"src"}}"#,
+        r#"{"extends":["./base.json"]}"#,
+        r#"{"extends":"./${configDir}/base.json"}"#,
+        r#"{"extends":"./."}"#,
+        r#"{"extends":"./base/.."}"#,
+        r#"{"extends":"./base/"}"#,
+        r#"{"extends":"../outside.json"}"#,
+        r#"{"extends":"./base.json","extends":"./other.json"}"#,
         r#"{"compilerOptions":{"paths":{"a":["src/a"]},"paths":{}}}"#,
         r#"{"compilerOptions":{"baseUrl":".","baseUrl":"src"}}"#,
         r#"{"compilerOptions":{},"compilerOptions":{}}"#,

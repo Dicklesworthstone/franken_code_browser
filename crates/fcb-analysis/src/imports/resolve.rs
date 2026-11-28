@@ -14,7 +14,7 @@ mod python;
 mod typescript;
 pub use typescript::{CapturedTypeScriptConfig, TypeScriptConfigLocation,
     find_typescript_config, is_typescript_config_import, resolve_typescript_import,
-    MAX_TYPESCRIPT_CONFIG_SOURCE_BYTES};
+    MAX_TYPESCRIPT_CONFIG_SOURCE_BYTES, MAX_TYPESCRIPT_CONFIG_CHAIN_FILES, MAX_TYPESCRIPT_CONFIG_CHAIN_BYTES};
 pub use go::{CapturedGoModule, GoModuleLocation, find_go_module, go_package_source,
     resolve_go_import, MAX_GO_MODULE_SOURCE_BYTES};
 

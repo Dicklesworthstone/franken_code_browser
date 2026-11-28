@@ -62,7 +62,6 @@ impl<'a> Grammar<'a> {
         -> Result<(), ImportError> {
         self.expect("{")?;
         if self.take("}") { return Ok(()); }
-        let mut paths_seen = false;
         loop {
             check(canceled)?;
             let key = self.string()?; self.expect(":")?;
@@ -74,8 +73,8 @@ impl<'a> Grammar<'a> {
                     config.base_url = Some(value);
                 }
                 "paths" => {
-                    if paths_seen { return Err(ImportError::InvalidEvidence); }
-                    paths_seen = true; self.paths(config, canceled)?;
+                    if config.paths_present { return Err(ImportError::InvalidEvidence); }
+                    config.paths_present = true; self.paths(config, canceled)?;
                 }
                 // These change effective filename mappings or configuration
                 // inheritance. Do not guess around an unmodeled override.
@@ -152,7 +151,18 @@ pub(super) fn parse(text: &str, tokens: &[Terminal], config: &mut CapturedTypeSc
             check(canceled)?;
             let key = grammar.string()?; grammar.expect(":")?;
             match key.text(text) {
-                "extends" => return Err(ImportError::InvalidEvidence),
+                "extends" => {
+                    if config.extends.is_some() { return Err(ImportError::InvalidEvidence); }
+                    let value = grammar.string()?;
+                    let path = value.text(text);
+                    if !(path.starts_with("./") || path.starts_with("../"))
+                        || !relative_value(path, false, false)
+                        || path.rsplit('/').next().is_none_or(|part| matches!(part, "" | "." | "..")) {
+                        return Err(ImportError::InvalidEvidence);
+                    }
+                    config.extends = Some(value);
+                    if config.base_path().is_none() { return Err(ImportError::InvalidEvidence); }
+                }
                 "compilerOptions" => {
                     if options_seen { return Err(ImportError::InvalidEvidence); }
                     options_seen = true; grammar.options(config, canceled)?;

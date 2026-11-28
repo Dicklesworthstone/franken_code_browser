@@ -2063,23 +2063,37 @@ admits at most **64 KiB** of UTF-8 JSONC with comments, trailing commas and
 unescaped strings, **128** path mappings and **16** target alternatives per
 mapping. Config reads and parsing share the existing cumulative metadata limits.
 
+A single relative `extends` string can inherit another captured configuration,
+including a file with a name other than `tsconfig.json`. Lookup tries the exact
+relative path and then its `.json` suffix; a known unavailable exact path remains
+a boundary. Chains admit at most **eight files** and **256 KiB** of configuration
+source. Each parent must be present and captured in the same catalog or archive.
+Cycles, absent parents and exhausted budgets leave the configuration context
+unavailable. Saved repositories resolve their archived ancestry without opening
+the live project.
+
 Supported `compilerOptions.paths` keys are exact names or one-wildcard patterns.
 An exact key takes precedence; otherwise the longest matching prefix wins.
 Tied patterns, multiple existing targets and multiple successful alternatives
-(including repeated templates) stay ambiguous. Mappings are relative to an
-explicit `baseUrl`, or to the config directory when it is absent. An explicit
+(including repeated templates) stay ambiguous. A child's `paths` replaces the
+entire inherited table, including an explicitly empty table; `baseUrl` inherits
+independently. Mappings are relative to the effective explicit `baseUrl`, or to
+the directory of the configuration declaring `paths` when it is absent. Each
+`baseUrl` is relative to the configuration declaring that value. An explicit
 legacy `baseUrl` also admits finite catalog source candidates for unmatched
 bare names. Rows label these as `typescript-config-path-candidate` or
 `typescript-base-url-candidate`; they do not claim a compiler's binding or search
 order. Ordinary JavaScript/JSX imports do not acquire config-candidate authority.
 
 A known config with unavailable, unsupported or over-budget bytes remains visible
-as `typescript-config-context-unavailable`. Config inheritance (`extends`), escaped
-strings, duplicate relevant keys, `rootDirs`, `moduleSuffixes`, and paths escaping
-the captured root are refused. An unavailable target stays a visible catalog
-candidate without an enabled target reader. Native inventory and repeated-reader
-receipts require resolver **v16** for the new TypeScript config evidence while
-retaining supported **v13–v15** receipts. Exact statement/specifier byte ranges,
+as `typescript-config-context-unavailable`. Package or array `extends`, escaped
+strings, duplicate relevant keys, `${configDir}` substitutions, `rootDirs`,
+`moduleSuffixes`, and paths escaping the captured root are refused. An unavailable
+target stays a visible catalog candidate without an enabled target reader.
+Resolver **v17** adds captured configuration inheritance and its bounded metadata
+allowance. Native inventory and repeated-reader receipts retain supported
+**v13–v16** behavior; TypeScript config evidence requires **v16** or later.
+Exact statement/specifier byte ranges,
 source digests and archive or index identities remain the navigation authority.
 
 Member calls such as `loader.require(...)`, constructors and `require.resolve`

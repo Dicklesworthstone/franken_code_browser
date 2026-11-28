@@ -5,11 +5,12 @@
 //! This independent projection does not alter Markdown relationships. No step,
 //! page or activation opens working-tree source or evaluates project tooling.
 
-use fcb::search::imports::{CapturedCargoManifest, CapturedGoModule, CapturedTypeScriptConfig, CapturedImports, ImportError, ImportLanguage, ImportKind,
+use fcb::search::imports::{CapturedCargoManifest, CapturedGoModule, CapturedTypeScriptConfig, TypeScriptConfigLocation, CapturedImports, ImportError, ImportLanguage, ImportKind,
     ImportResolutionKind, find_cargo_manifest, find_cargo_workspace_manifest, find_go_module, go_package_source, is_rust_dependency_import,
     find_typescript_config, is_typescript_config_import, resolve_typescript_import,
     resolve_go_import, resolve_import, resolve_rust_dependency_import_with_workspace,
     MAX_CARGO_MANIFEST_SOURCE_BYTES, MAX_GO_MODULE_SOURCE_BYTES, MAX_TYPESCRIPT_CONFIG_SOURCE_BYTES,
+    MAX_TYPESCRIPT_CONFIG_CHAIN_FILES, MAX_TYPESCRIPT_CONFIG_CHAIN_BYTES,
     MAX_IMPORT_SOURCE_BYTES, MAX_IMPORT_ITEMS, IMPORT_EXTRACTOR, IMPORT_POLICY};
 use fcb::store::Sha256Digest;
 use super::*;
@@ -81,6 +82,7 @@ pub(crate) struct ImportsSnapshot {
 pub(crate) struct ImportsWork {
     snapshot: ImportsSnapshot, parser_id: ResourceAllocationId, module_parser_id: ResourceAllocationId,
     dependency_parser_id: ResourceAllocationId, workspace_parser_id: ResourceAllocationId,
+    typescript_parser_ids: [ResourceAllocationId; MAX_TYPESCRIPT_CONFIG_CHAIN_FILES],
 }
 impl From<ImportError> for AtlasSearchError {
     fn from(error: ImportError) -> Self {
@@ -107,6 +109,8 @@ impl RetainedAtlasSearch {
         check(&mut canceled)?;
         let [state_id, parser_id, module_parser_id, dependency_parser_id, workspace_parser_id] =
             [self.next_id()?, self.next_id()?, self.next_id()?, self.next_id()?, self.next_id()?];
+        let mut typescript_parser_ids = [module_parser_id; MAX_TYPESCRIPT_CONFIG_CHAIN_FILES];
+        for id in &mut typescript_parser_ids[1..] { *id = self.next_id()?; }
         let index = self.index.as_ref().ok_or(AtlasSearchError::MissingIndex)?;
         if index.generation != index_generation { return Err(AtlasSearchError::StaleIndex); }
         let capacity = index.engine.captured_files();
@@ -139,7 +143,8 @@ impl RetainedAtlasSearch {
         }
         self.validate(atlas)?; check(&mut canceled)?;
         let response = self.import_response(atlas, &snapshot, "imports-begin", &mut canceled)?;
-        self.imports_pending = Some(ImportsWork { snapshot, parser_id, module_parser_id, dependency_parser_id, workspace_parser_id });
+        self.imports_pending = Some(ImportsWork { snapshot, parser_id, module_parser_id, dependency_parser_id,
+            workspace_parser_id, typescript_parser_ids });
         Ok(response)
     }
 
@@ -338,19 +343,8 @@ impl RetainedAtlasSearch {
             find_typescript_config(path, |candidate| find_file(atlas, candidate))
         } else { None };
         let typescript = if let Some(location) = &typescript_location {
-            if let Some(metadata) = index.engine.capture(location.target).filter(|capture|
-                capture.bytes().len() <= MAX_TYPESCRIPT_CONFIG_SOURCE_BYTES
-                    && capture.bytes().len() as u64 <= snapshot.max_parse_bytes
-                        .saturating_sub(snapshot.parsed_bytes + snapshot.module_bytes)) {
-                snapshot.module_bytes += metadata.bytes().len() as u64;
-                match CapturedTypeScriptConfig::build(location.path(), metadata.bytes(), *metadata.request(),
-                    &self.budget, work.module_parser_id, || canceled() || atlas.validate_active().is_err()) {
-                    Ok(config) => Some(config),
-                    Err(ImportError::UnsupportedEncoding | ImportError::UnsupportedLexicalContext
-                        | ImportError::InvalidEvidence | ImportError::SourceLimit) => None,
-                    Err(error) => return Err(error.into()),
-                }
-            } else { None }
+            typescript_config(atlas, index, snapshot, location.path(), location.target,
+                &self.budget, &work.typescript_parser_ids, canceled)?
         } else { None };
         snapshot.scanned += 1;
         snapshot.diagnostics = snapshot.diagnostics.checked_add(imports.diagnostics() as u64).ok_or(AtlasSearchError::IdentityExhausted)?;
@@ -415,6 +409,59 @@ impl RetainedAtlasSearch {
         Ok(())
     }
 }
+/// Load only the chosen captured ancestry. Each layer has its own retained
+/// parser lease and consumes the same cumulative parse quota as source files.
+/// Keep only boxed config pointers in the pending stack: native path buffers
+/// must not accumulate in recursive host frames on a worker's bounded stack.
+#[allow(clippy::too_many_arguments)]
+fn typescript_config(atlas: &AtlasSession, index: &RetainedIndex, snapshot: &mut ImportsSnapshot,
+    path: &[u8], file: FileId, budget: &ResourceBudget,
+    allocations: &[ResourceAllocationId; MAX_TYPESCRIPT_CONFIG_CHAIN_FILES],
+    canceled: &mut impl FnMut() -> bool) -> Result<Option<CapturedTypeScriptConfig>, AtlasSearchError> {
+    let mut pending: [Option<Box<CapturedTypeScriptConfig>>; MAX_TYPESCRIPT_CONFIG_CHAIN_FILES] =
+        std::array::from_fn(|_| None);
+    let mut ancestors = [None; MAX_TYPESCRIPT_CONFIG_CHAIN_FILES];
+    let mut next: Option<TypeScriptConfigLocation<FileId>> = None;
+    let mut depth = 0;
+    let mut retained_bytes = 0;
+    let mut config = loop {
+        check(canceled)?;
+        let path = next.as_ref().map_or(path, |location| location.path());
+        let file = next.as_ref().map_or(file, |location| location.target);
+        if depth >= MAX_TYPESCRIPT_CONFIG_CHAIN_FILES || ancestors[..depth].contains(&Some(file)) { return Ok(None); }
+        let Some(metadata) = index.engine.capture(file).filter(|capture|
+            capture.bytes().len() <= MAX_TYPESCRIPT_CONFIG_SOURCE_BYTES
+                && capture.bytes().len() <= MAX_TYPESCRIPT_CONFIG_CHAIN_BYTES.saturating_sub(retained_bytes)
+                && capture.bytes().len() as u64 <= snapshot.max_parse_bytes
+                    .saturating_sub(snapshot.parsed_bytes + snapshot.module_bytes)) else { return Ok(None); };
+        snapshot.module_bytes += metadata.bytes().len() as u64;
+        let config = match CapturedTypeScriptConfig::build(path, metadata.bytes(), *metadata.request(),
+            budget, allocations[depth], || canceled() || atlas.validate_active().is_err()) {
+            Ok(config) => config,
+            Err(ImportError::UnsupportedEncoding | ImportError::UnsupportedLexicalContext
+                | ImportError::InvalidEvidence | ImportError::SourceLimit) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        if config.extends().is_none() { break config; }
+        next = config.find_base(|candidate| find_file(atlas, candidate));
+        if next.is_none() { return Ok(None); }
+        retained_bytes += config.source_len();
+        ancestors[depth] = Some(file);
+        pending[depth] = Some(Box::new(config));
+        depth += 1;
+    };
+    while depth != 0 {
+        depth -= 1;
+        let child = pending[depth].take().ok_or(AtlasSearchError::WrongAtlas)?;
+        config = match child.with_base(config, || canceled() || atlas.validate_active().is_err()) {
+            Ok(config) => config,
+            Err(ImportError::InvalidEvidence | ImportError::SourceLimit) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+    }
+    Ok(Some(config))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn cargo_manifest(atlas: &AtlasSession, index: &RetainedIndex, snapshot: &mut ImportsSnapshot,
     path: &[u8], file: FileId, budget: &ResourceBudget, allocation: ResourceAllocationId,

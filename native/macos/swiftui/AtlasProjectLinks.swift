@@ -181,13 +181,13 @@ struct AtlasProjectImportEvidence: Equatable, Sendable {
               try w.text("evidence_precision") == "exact-import-source-range",
               try w.text("extractor") == "franken-markdown-d6fbd1d5/import-statements-v10",
               ["fcb-closed-catalog-imports-v13", "fcb-closed-catalog-imports-v14",
-               "fcb-closed-catalog-imports-v15", "fcb-closed-catalog-imports-v16"].contains(resolver),
+               "fcb-closed-catalog-imports-v15", "fcb-closed-catalog-imports-v16", "fcb-closed-catalog-imports-v17"].contains(resolver),
               try w.text("extraction_policy") == "rust-inline-modules-file-includes-use-tree-js-literal-loads-python-cpp-go-java-v10",
               try !w.flag("compiler_resolved"), try !w.flag("semantic_complete") else {
             throw AtlasProjectLinksError.invalidResponse
         }
-        let projectIncludes = ["fcb-closed-catalog-imports-v15", "fcb-closed-catalog-imports-v16"].contains(resolver)
-        let typeScriptConfig = resolver == "fcb-closed-catalog-imports-v16"
+        let projectIncludes = ["fcb-closed-catalog-imports-v15", "fcb-closed-catalog-imports-v16", "fcb-closed-catalog-imports-v17"].contains(resolver)
+        let typeScriptConfig = ["fcb-closed-catalog-imports-v16", "fcb-closed-catalog-imports-v17"].contains(resolver)
         if projectIncludes {
             guard try w.text("cpp_angle_include_policy") == "project-root-and-include-exact-candidates-v1" else {
                 throw AtlasProjectLinksError.invalidResponse
@@ -592,7 +592,9 @@ struct AtlasProjectLinksCoverage: Equatable, Sendable {
                   try w.number("max_markdown_source_bytes") == 262_144 else { throw AtlasProjectLinksError.invalidResponse }
         } else {
             try AtlasProjectImportEvidence.validateRoot(w)
-            if try ["fcb-closed-catalog-imports-v14", "fcb-closed-catalog-imports-v15", "fcb-closed-catalog-imports-v16"].contains(w.text("resolver")) {
+            if try w.text("resolver") == "fcb-closed-catalog-imports-v17" {
+                metadataManifestsPerSource = 4
+            } else if try ["fcb-closed-catalog-imports-v14", "fcb-closed-catalog-imports-v15", "fcb-closed-catalog-imports-v16"].contains(w.text("resolver")) {
                 metadataManifestsPerSource = 2
             }
             guard try w.number("max_source_bytes") == AtlasProjectImportEvidence.sourceLimit else { throw AtlasProjectLinksError.invalidResponse }
@@ -606,8 +608,8 @@ struct AtlasProjectLinksCoverage: Equatable, Sendable {
               retained <= 4096, retained <= linksSeen, steps <= 4097, lastStepFiles <= 1,
               moduleBytes <= 32 * 1024 * 1024, parseBytes <= 32 * 1024 * 1024 - moduleBytes,
               // v14+ may additionally inspect one workspace manifest per source.
-              // v16 TypeScript configuration fits within the same metadata cap.
-              // Keep the original v13 bound and the independent global byte cap.
+              // v17 TypeScript ancestry admits 256 KiB of metadata per source.
+              // Keep earlier resolver bounds and the independent global byte cap.
               moduleBytes <= (metadataManifestsPerSource * UInt64(scanned) + min(linksSeen, 4096)) * 65_536,
               parseBytes <= basis.sourceBytes, hashedBytes <= basis.sourceBytes,
               captureRegionComplete == (basis.captureScope.visibleMissingFiles == 0),

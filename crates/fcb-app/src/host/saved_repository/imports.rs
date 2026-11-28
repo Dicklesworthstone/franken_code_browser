@@ -9,12 +9,13 @@
 
 use std::mem::size_of;
 use fcb::ByteRange;
-use fcb::search::{CaptureRequest, imports::{CapturedCargoManifest, CapturedGoModule, CapturedTypeScriptConfig, CapturedImports, ImportError, ImportKind,
+use fcb::search::{CaptureRequest, imports::{CapturedCargoManifest, CapturedGoModule, CapturedTypeScriptConfig, TypeScriptConfigLocation, CapturedImports, ImportError, ImportKind,
     ImportLanguage, ImportResolutionKind, find_cargo_manifest, find_cargo_workspace_manifest, find_go_module, go_package_source, is_rust_dependency_import,
     find_typescript_config, is_typescript_config_import, resolve_typescript_import,
     resolve_go_import, resolve_import, resolve_rust_dependency_import_with_workspace,
     IMPORT_EXTRACTOR, IMPORT_POLICY, MAX_CARGO_MANIFEST_SOURCE_BYTES, MAX_GO_MODULE_SOURCE_BYTES,
-    MAX_TYPESCRIPT_CONFIG_SOURCE_BYTES, MAX_IMPORT_ITEMS, MAX_IMPORT_SOURCE_BYTES}};
+    MAX_TYPESCRIPT_CONFIG_SOURCE_BYTES, MAX_TYPESCRIPT_CONFIG_CHAIN_FILES, MAX_TYPESCRIPT_CONFIG_CHAIN_BYTES,
+    MAX_IMPORT_ITEMS, MAX_IMPORT_SOURCE_BYTES}};
 use super::{ArenaOwnerId, AppError, ByteLength, FileId, HostResponse, Output, OutputError,
     PagedCapture, PagedMemberData, PagedSearchError, QueryGeneration, RawPath,
     ReaderSession, ReaderSessionError, ResourceLease, SavedRepositoryError,
@@ -352,28 +353,63 @@ impl SavedRepositorySession {
     fn typescript_import_config(&mut self, path: &[u8], ordinal: usize, retained_source_bytes: usize,
         admitted_bytes: &mut u64, index: &mut AcceptedImports, canceled: &mut impl FnMut() -> bool)
         -> Result<Option<CapturedTypeScriptConfig>, SavedImportError> {
-        check(canceled)?;
-        let member = self.archive.directory().member(ordinal).ok_or(SavedImportError::MissingImport)?;
-        if member.path != path { return Err(SavedImportError::MissingImport); }
-        let PagedMemberData::Captured { byte_length, digest, .. } = member.data else { return Ok(None); };
-        if byte_length > MAX_TYPESCRIPT_CONFIG_SOURCE_BYTES
-            || byte_length > MAX_IMPORT_SOURCE_BYTES.saturating_sub(retained_source_bytes)
-            || byte_length as u64 > index.max_source_bytes.saturating_sub(*admitted_bytes) {
-            return Ok(None);
+        // The config leases account for their boxed storage. This fixed array
+        // holds only pointers, keeping large native path buffers off recursive
+        // worker frames even at the maximum admitted inheritance depth.
+        let mut pending: [Option<Box<CapturedTypeScriptConfig>>; MAX_TYPESCRIPT_CONFIG_CHAIN_FILES] =
+            std::array::from_fn(|_| None);
+        let mut ancestors = [None; MAX_TYPESCRIPT_CONFIG_CHAIN_FILES];
+        let mut next: Option<TypeScriptConfigLocation<usize>> = None;
+        let mut depth = 0;
+        let mut chain_bytes = 0;
+        let mut config = loop {
+            check(canceled)?;
+            let path = next.as_ref().map_or(path, |location| location.path());
+            let ordinal = next.as_ref().map_or(ordinal, |location| location.target);
+            if depth >= MAX_TYPESCRIPT_CONFIG_CHAIN_FILES || ancestors[..depth].contains(&Some(ordinal)) { return Ok(None); }
+            let member = self.archive.directory().member(ordinal).ok_or(SavedImportError::MissingImport)?;
+            if member.path != path { return Err(SavedImportError::MissingImport); }
+            let PagedMemberData::Captured { byte_length, digest, .. } = member.data else { return Ok(None); };
+            if byte_length > MAX_TYPESCRIPT_CONFIG_SOURCE_BYTES
+                || byte_length > MAX_TYPESCRIPT_CONFIG_CHAIN_BYTES.saturating_sub(chain_bytes)
+                || byte_length > MAX_IMPORT_SOURCE_BYTES.saturating_sub(retained_source_bytes + chain_bytes)
+                || byte_length as u64 > index.max_source_bytes.saturating_sub(*admitted_bytes) {
+                return Ok(None);
+            }
+            let proof = source_proof(self.owner(), ordinal, digest, byte_length as u64)?;
+            let [load_id, pin_id, parser_id] = self.allocations()?;
+            *admitted_bytes += byte_length as u64;
+            let metadata = PagedCapture::load(&mut self.archive, ordinal, proof.file, proof.revision,
+                &self.budget, [load_id, pin_id], &mut *canceled)?;
+            index.peak_source_bytes = index.peak_source_bytes.max((retained_source_bytes + chain_bytes + byte_length) as u64);
+            let request = CaptureRequest::new(proof.file, proof.revision).map_err(|_| AppError::InvalidRange)?;
+            let config = match CapturedTypeScriptConfig::build(path, metadata.bytes(), request, &self.budget, parser_id, &mut *canceled) {
+                Ok(config) => config,
+                Err(ImportError::UnsupportedEncoding | ImportError::UnsupportedLexicalContext
+                    | ImportError::InvalidEvidence | ImportError::SourceLimit) => return Ok(None),
+                Err(error) => return Err(error.into()),
+            };
+            // Parsed source owns its bytes; release archive page pins before
+            // the next member load, retaining all config allocation leases.
+            drop(metadata);
+            if config.extends().is_none() { break config; }
+            next = config.find_base(|candidate| self.archive.directory().find_path(candidate));
+            if next.is_none() { return Ok(None); }
+            chain_bytes += byte_length;
+            ancestors[depth] = Some(ordinal);
+            pending[depth] = Some(Box::new(config));
+            depth += 1;
+        };
+        while depth != 0 {
+            depth -= 1;
+            let child = pending[depth].take().ok_or(SavedImportError::MissingImport)?;
+            config = match child.with_base(config, &mut *canceled) {
+                Ok(config) => config,
+                Err(ImportError::InvalidEvidence | ImportError::SourceLimit) => return Ok(None),
+                Err(error) => return Err(error.into()),
+            };
         }
-        let proof = source_proof(self.owner(), ordinal, digest, byte_length as u64)?;
-        let [load_id, pin_id, parser_id] = self.allocations()?;
-        *admitted_bytes += byte_length as u64;
-        let metadata = PagedCapture::load(&mut self.archive, ordinal, proof.file, proof.revision,
-            &self.budget, [load_id, pin_id], &mut *canceled)?;
-        index.peak_source_bytes = index.peak_source_bytes.max((retained_source_bytes + byte_length) as u64);
-        let request = CaptureRequest::new(proof.file, proof.revision).map_err(|_| AppError::InvalidRange)?;
-        match CapturedTypeScriptConfig::build(path, metadata.bytes(), request, &self.budget, parser_id, &mut *canceled) {
-            Ok(config) => Ok(Some(config)),
-            Err(ImportError::UnsupportedEncoding | ImportError::UnsupportedLexicalContext
-                | ImportError::InvalidEvidence | ImportError::SourceLimit) => Ok(None),
-            Err(error) => Err(error.into()),
-        }
+        Ok(Some(config))
     }
 
     /// Metadata-only filtering and pagination. Occurrence IDs do not change
@@ -577,7 +613,7 @@ impl SavedRepositorySession {
 fn contract(out: &mut Output) -> Result<(), SavedImportError> {
     out.literal(",\"projection\":\"lexical-source-imports\",\"relationship_kind\":\"lexical-import\",\"evidence_precision\":\"exact-import-source-range\",\"resolution_domain\":\"declared-catalog-candidates\",\"compiler_resolved\":false,\"semantic_complete\":false,\"extractor\":")?;
     out.quoted(IMPORT_EXTRACTOR)?;
-    out.literal(",\"resolver\":\"fcb-closed-catalog-imports-v16\",\"extraction_policy\":")?; out.quoted(IMPORT_POLICY)?;
+    out.literal(",\"resolver\":\"fcb-closed-catalog-imports-v17\",\"extraction_policy\":")?; out.quoted(IMPORT_POLICY)?;
     out.literal(",\"cpp_angle_include_policy\":\"project-root-and-include-exact-candidates-v1\"")?;
     Ok(())
 }

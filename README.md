@@ -482,11 +482,16 @@ imports and native paths.
 
 An unavailable or unsupported nearest configuration remains explicit; the
 resolver does not skip it for an outer configuration. Competing targets and
-equally ranked patterns remain ambiguous. Configuration inheritance, escaped
-JSON strings and compiler-dependent overrides are outside this finite policy.
+equally ranked patterns remain ambiguous. Relative `extends` chains use captured
+configuration files, including extensionless references to `.json` files. Child
+`paths` replace inherited mappings; `baseUrl` inherits independently. An absent,
+unavailable, cyclic or unsupported parent leaves the relationship unresolved.
+Package-based or array inheritance, escaped JSON strings and compiler-dependent
+overrides are outside this finite policy.
 The resolver reads captured metadata only and does not run TypeScript or claim
-compiler binding. The configuration limit is 64 KiB, with at most 128 mappings
-and 16 alternatives per mapping. See
+compiler binding. Each configuration is limited to 64 KiB, with at most 128
+mappings and 16 alternatives per mapping. An inheritance chain admits at most
+eight files and 256 KiB of configuration source. See
 [project import navigation](native/macos/README.md#project-import-navigation)
 for the complete supported subset and pending independent verification.
 

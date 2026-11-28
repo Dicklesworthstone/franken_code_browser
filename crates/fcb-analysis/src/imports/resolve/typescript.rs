@@ -1,15 +1,18 @@
 #![forbid(unsafe_code)]
 
-//! Finite TypeScript alias navigation from an exact captured tsconfig.json.
+//! Finite TypeScript alias navigation from exact captured configuration files.
 //! FrankenMarkdown supplies JSONC string/comment boundaries. This module owns
 //! only a bounded configuration grammar and closed-catalog filename policy.
-//! It does not execute tooling, infer compiler inclusion, load extends, inspect
-//! packages, or establish compiler binding. Explicit baseUrl roots are a legacy
+//! Relative extends chains use only explicitly supplied captured metadata. It
+//! does not execute tooling, infer compiler inclusion, inspect packages, or
+//! establish compiler binding. Explicit baseUrl roots are a legacy
 //! filename convention; compiler-version-specific resolution is not inferred.
 
 mod grammar;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod inheritance_tests;
 
 use std::mem::size_of;
 use fcb_core::{ByteLength, ResourceAllocationId, ResourceBudget, ResourceLease};
@@ -21,6 +24,8 @@ use super::{CatalogPath, ImportFact, ImportKind, ImportLanguage, ImportResolutio
 use super::super::{ImportError, MAX_IMPORT_SPECIFIER_BYTES, Terminal, check, reserve, terminals};
 
 pub const MAX_TYPESCRIPT_CONFIG_SOURCE_BYTES: usize = 64 * 1024;
+pub const MAX_TYPESCRIPT_CONFIG_CHAIN_FILES: usize = 8;
+pub const MAX_TYPESCRIPT_CONFIG_CHAIN_BYTES: usize = 256 * 1024;
 const MAX_MAPPINGS: usize = 128;
 const MAX_TARGETS: usize = 16;
 const MAX_COMPONENTS: usize = 128;
@@ -61,20 +66,23 @@ struct Mapping { pattern: TextRange, targets: Vec<TextRange> }
 /// before resolving imports. The CaptureRequest still names the exact source.
 pub struct CapturedTypeScriptConfig {
     path: CatalogPath, text: String, request: CaptureRequest,
-    base_url: Option<TextRange>, mappings: Vec<Mapping>, _lease: ResourceLease,
+    base_url: Option<TextRange>, mappings: Vec<Mapping>, paths_present: bool,
+    extends: Option<TextRange>, base: Option<Box<Self>>, _lease: ResourceLease,
 }
 impl CapturedTypeScriptConfig {
     /// Recognize unescaped UTF-8 JSONC strings, comments, trailing commas,
     /// compilerOptions.baseUrl and exact/single-wildcard paths. Unrelated JSON
-    /// values are bounded and validated. Escaped strings, extends, duplicate
-    /// relevant fields, unsupported paths and malformed input refuse the whole
-    /// capture; partially parsed options never authorize a target.
+    /// values are bounded and validated. A single relative extends string is
+    /// parsed but cannot resolve imports until with_base() supplies its complete
+    /// captured ancestry. Escaped strings, package/array extends, duplicate
+    /// relevant fields, unsupported paths and malformed input refuse the capture.
+    /// Ancestors may have any literal filename; the import resolver still
+    /// requires the nearest catalogued tsconfig.json as the entry point.
     pub fn build(path: &[u8], source: &[u8], request: CaptureRequest,
         budget: &ResourceBudget, allocation: ResourceAllocationId, mut canceled: impl FnMut() -> bool)
         -> Result<Self, ImportError> {
         if source.len() > MAX_TYPESCRIPT_CONFIG_SOURCE_BYTES { return Err(ImportError::SourceLimit); }
-        if request.range().is_some() || !valid_source_path(path)
-            || path.rsplit(|&byte| byte == b'/').next() != Some(b"tsconfig.json".as_slice()) {
+        if request.range().is_some() || !valid_source_path(path) {
             return Err(ImportError::InvalidEvidence);
         }
         check(&mut canceled)?;
@@ -112,27 +120,18 @@ impl CapturedTypeScriptConfig {
         owned.try_reserve_exact(text.len()).map_err(|_| ImportError::ResourceDenied)?;
         if owned.capacity() > text.len() { return Err(ImportError::ResourceDenied); }
         owned.push_str(text);
-        let mut config_path = CatalogPath::parent(path).ok_or(ImportError::InvalidEvidence)?;
-        if !config_path.push(b"tsconfig.json") { return Err(ImportError::InvalidEvidence); }
+        let config_path = config_path(path).ok_or(ImportError::InvalidEvidence)?;
         let mut config = Self { path: config_path, text: owned, request, base_url: None,
-            mappings: reserve(MAX_MAPPINGS)?, _lease: lease };
+            mappings: reserve(MAX_MAPPINGS)?, paths_present: false, extends: None, base: None, _lease: lease };
         grammar::parse(text, &tokens, &mut config, &mut canceled)?;
-        // Validate every declared destination before publishing any mapping,
-        // including unused alternatives and root-escaping base directories.
+        // A baseUrl is relative to the file declaring it even when inherited.
+        // Paths may depend on an inherited baseUrl and are checked only after
+        // that ancestry is complete; pending options never authorize a target.
         let root = CatalogPath::parent(config.path()).ok_or(ImportError::InvalidEvidence)?;
-        let base = match config.base_url {
-            Some(value) => directory(&root, value.text(&config.text).as_bytes())
-                .ok_or(ImportError::InvalidEvidence)?,
-            None => root,
-        };
-        for mapping in &config.mappings {
-            check(&mut canceled)?;
-            for target in &mapping.targets {
-                if template_path(&base, target.text(&config.text), "fcb-wildcard").is_none() {
-                    return Err(ImportError::InvalidEvidence);
-                }
-            }
+        if config.base_url.is_some_and(|value| directory(&root, value.text(&config.text).as_bytes()).is_none()) {
+            return Err(ImportError::InvalidEvidence);
         }
+        if config.extends.is_none() { config.validate_targets(&mut canceled)?; }
         drop(tokens); drop(spans);
         let retained = size_of::<Self>().checked_add(config.text.capacity())
             .and_then(|n| n.checked_add(config.mappings.capacity() * size_of::<Mapping>()))
@@ -147,6 +146,104 @@ impl CapturedTypeScriptConfig {
     pub const fn request(&self) -> CaptureRequest { self.request }
     pub fn source_bytes(&self) -> &[u8] { self.text.as_bytes() }
     pub fn source_len(&self) -> usize { self.text.len() }
+    pub fn extends(&self) -> Option<&str> { self.extends.map(|value| value.text(&self.text)) }
+    pub fn base(&self) -> Option<&Self> { self.base.as_deref() }
+    pub fn chain_files(&self) -> usize { 1 + self.base().map_or(0, Self::chain_files) }
+    pub fn chain_source_bytes(&self) -> usize { self.source_len() + self.base().map_or(0, Self::chain_source_bytes) }
+
+    /// Find a relative parent in the same catalog, exact spelling first and
+    /// then a .json suffix. A known unavailable exact file is still a boundary.
+    /// This does not load bytes or consult parent-directory/project fallbacks.
+    pub fn find_base<T>(&self, mut lookup: impl FnMut(&[u8]) -> Option<T>)
+        -> Option<TypeScriptConfigLocation<T>> {
+        let mut path = self.base_path()?;
+        if let Some(target) = lookup(path.bytes()) { return Some(TypeScriptConfigLocation { target, path }); }
+        if path.bytes().ends_with(b".json") || !append_json(&mut path) { return None; }
+        lookup(path.bytes()).map(|target| TypeScriptConfigLocation { target, path })
+    }
+
+    /// Attach one already-complete captured parent, retaining its source and
+    /// allocation leases. Child paths replace the whole inherited paths table,
+    /// including an empty table; baseUrl is inherited independently. The caller
+    /// must use find_base() in its closed catalog; resolution rechecks that
+    /// relationship so a .json fallback cannot hide an existing exact file.
+    pub fn with_base(mut self, base: Self, mut canceled: impl FnMut() -> bool) -> Result<Self, ImportError> {
+        check(&mut canceled)?;
+        if self.base.is_some() || !base.inheritance_complete()
+            || self.request.file().owner() != base.request.file().owner() {
+            return Err(ImportError::InvalidEvidence);
+        }
+        let mut path = self.base_path().ok_or(ImportError::InvalidEvidence)?;
+        if path.bytes() != base.path() && (path.bytes().ends_with(b".json")
+            || !append_json(&mut path) || path.bytes() != base.path()) {
+            return Err(ImportError::InvalidEvidence);
+        }
+        if base.chain_files() >= MAX_TYPESCRIPT_CONFIG_CHAIN_FILES
+            || self.source_len() > MAX_TYPESCRIPT_CONFIG_CHAIN_BYTES.saturating_sub(base.chain_source_bytes()) {
+            return Err(ImportError::SourceLimit);
+        }
+        let mut ancestor = Some(&base);
+        while let Some(config) = ancestor {
+            check(&mut canceled)?;
+            if config.path() == self.path() { return Err(ImportError::InvalidEvidence); }
+            ancestor = config.base();
+        }
+        self.base = Some(Box::new(base));
+        self.validate_targets(&mut canceled)?;
+        Ok(self)
+    }
+
+    fn base_path(&self) -> Option<CatalogPath> {
+        let root = CatalogPath::parent(self.path())?;
+        directory(&root, self.extends()?.as_bytes()).filter(|path| path.len != 0)
+    }
+    fn inheritance_complete(&self) -> bool {
+        match (self.extends, self.base()) {
+            (None, None) => true,
+            (Some(_), Some(base)) => base.inheritance_complete(),
+            _ => false,
+        }
+    }
+    fn mappings_config(&self) -> &Self {
+        if self.paths_present { self } else { self.base().map_or(self, Self::mappings_config) }
+    }
+    fn base_url_path(&self) -> Option<CatalogPath> {
+        let mut current = self;
+        loop {
+            if let Some(value) = current.base_url {
+                return directory(&CatalogPath::parent(current.path())?, value.text(&current.text).as_bytes());
+            }
+            current = current.base()?;
+        }
+    }
+    fn mappings_base(&self) -> Option<CatalogPath> {
+        self.base_url_path().or_else(|| CatalogPath::parent(self.mappings_config().path()))
+    }
+    fn validate_targets(&self, canceled: &mut impl FnMut() -> bool) -> Result<(), ImportError> {
+        let base = self.mappings_base().ok_or(ImportError::InvalidEvidence)?;
+        let config = self.mappings_config();
+        for mapping in &config.mappings {
+            check(canceled)?;
+            for target in &mapping.targets {
+                if template_path(&base, target.text(&config.text), "fcb-wildcard").is_none() {
+                    return Err(ImportError::InvalidEvidence);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn config_path(path: &[u8]) -> Option<CatalogPath> {
+    let mut result = CatalogPath::parent(path)?;
+    if result.push(path.rsplit(|&byte| byte == b'/').next()?) { Some(result) } else { None }
+}
+
+fn append_json(path: &mut CatalogPath) -> bool {
+    let Some(end) = path.len.checked_add(5).filter(|&end| end <= MAX_IMPORT_RESOLUTION_PATH_BYTES) else { return false; };
+    path.data[path.len..end].copy_from_slice(b".json");
+    path.len = end;
+    true
 }
 
 /// Only literal bare imports in TypeScript-family captures request metadata.
@@ -168,7 +265,8 @@ fn bare_specifier(value: &str, wildcard: bool) -> bool {
 
 fn relative_value(value: &str, wildcard: bool, allow_empty: bool) -> bool {
     (allow_empty || !value.is_empty()) && value.len() <= MAX_IMPORT_SPECIFIER_BYTES
-        && !value.starts_with('/') && !value.chars().any(|c| c.is_control() || matches!(c, '\\' | ':' | '?' | '#' | '%'))
+        && !value.starts_with('/') && !value.contains("${")
+        && !value.chars().any(|c| c.is_control() || matches!(c, '\\' | ':' | '?' | '#' | '%'))
         && value.bytes().filter(|&b| b == b'*').count() <= usize::from(wildcard)
         && value.split('/').count() <= MAX_COMPONENTS
 }
@@ -248,22 +346,25 @@ pub fn resolve_typescript_import<T: Copy + Eq>(source: &[u8], fact: &ImportFact,
         return super::resolve_import(source, fact, lookup);
     }
     let Some(config) = config else { return ImportResolution::without(Unresolved, CONTEXT); };
-    if find_typescript_config(source, &mut lookup).is_none_or(|found| found.path() != config.path()) {
+    if !config.inheritance_complete()
+        || find_typescript_config(source, &mut lookup).is_none_or(|found| found.path() != config.path()) {
         return ImportResolution::without(Unresolved, CONTEXT);
     }
-    let root = match CatalogPath::parent(config.path()) {
+    let mut current = config;
+    while let Some(parent) = current.base() {
+        if current.find_base(&mut lookup).is_none_or(|found| found.path() != parent.path()) {
+            return ImportResolution::without(Unresolved, CONTEXT);
+        }
+        current = parent;
+    }
+    let base = match config.mappings_base() {
         Some(path) => path, None => return ImportResolution::without(Unresolved, CONTEXT),
     };
-    let base = match config.base_url {
-        Some(value) => match directory(&root, value.text(&config.text).as_bytes()) {
-            Some(path) => path, None => return ImportResolution::without(Unresolved, CONTEXT),
-        },
-        None => root,
-    };
+    let mappings_config = config.mappings_config();
     let mut selected: Option<(&Mapping, (bool, usize), &str)> = None;
     let mut tied = false;
-    for mapping in &config.mappings {
-        if let Some((exact, prefix, substitution)) = matched(mapping.pattern.text(&config.text), fact.destination()) {
+    for mapping in &mappings_config.mappings {
+        if let Some((exact, prefix, substitution)) = matched(mapping.pattern.text(&mappings_config.text), fact.destination()) {
             let rank = (exact, prefix);
             match selected {
                 Some((_, best, _)) if rank < best => {},
@@ -276,7 +377,7 @@ pub fn resolve_typescript_import<T: Copy + Eq>(source: &[u8], fact: &ImportFact,
     if let Some((mapping, _, substitution)) = selected {
         let mut found = None;
         for target in &mapping.targets {
-            let Some(path) = template_path(&base, target.text(&config.text), substitution) else {
+            let Some(path) = template_path(&base, target.text(&mappings_config.text), substitution) else {
                 return ImportResolution::without(Unresolved, "unsupported-specifier");
             };
             let result = source_candidate(path, &mut lookup);
@@ -294,7 +395,7 @@ pub fn resolve_typescript_import<T: Copy + Eq>(source: &[u8], fact: &ImportFact,
             None => ImportResolution::without(Missing, "no-catalog-target"),
         };
     }
-    if config.base_url.is_some() {
+    if config.base_url_path().is_some() {
         let Some(path) = directory(&base, fact.destination().as_bytes()) else {
             return ImportResolution::without(Unresolved, "unsupported-specifier");
         };
