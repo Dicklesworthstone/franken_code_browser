@@ -195,7 +195,7 @@ enum AtlasSearchMode: String, CaseIterable, Identifiable, Sendable {
     case text, expression, symbols, headings, occurrences
     var id: String { rawValue }
     var isTextual: Bool { self == .text || self == .expression }
-    var supportsCaseMatching: Bool { isTextual || self == .occurrences }
+    var supportsCaseMatching: Bool { true }
     var supportsNameMatching: Bool { self == .symbols || self == .headings }
     func effectiveNameMode(_ supplied: AtlasSearchNameMode) -> AtlasSearchNameMode {
         self == .occurrences ? .exact : (isTextual ? .contains : supplied)
@@ -256,8 +256,8 @@ enum AtlasSearchMode: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .text: return "Exact, case-sensitive decoded text in the admitted files."
         case .expression: return "Quoted phrases, required terms, -excluded terms, path: and lang: filters. All terms apply to the same captured file; results select the first positive term."
-        case .symbols: return "Case-sensitive heuristic declaration candidates in Rust, Python, JavaScript, TypeScript, Go, C/C++ and Swift. Compiler resolution and references are not claimed."
-        case .headings: return "Case-sensitive Markdown heading names from the shared parser, with canonical slugs and original source ranges."
+        case .symbols: return "Heuristic declaration candidates with optional Unicode lowercase matching. Use lexical named ancestors, such as Service.run or api::module::run, to narrow a name; compiler resolution and references are not claimed."
+        case .headings: return "Markdown heading names with optional Unicode lowercase matching, canonical slugs and original source ranges."
         case .occurrences: return "Whole-token names with optional Unicode lowercase matching, including comments and literals. Shared token rules preserve original spelling and byte ranges without normalization; results do not establish compiler-resolved references. Atlas captures admit up to 1 MiB per file; Reader and saved-repository captures admit up to 32 MiB. Unsupported text encoding remains outside coverage."
         }
     }
@@ -265,7 +265,7 @@ enum AtlasSearchMode: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .text: return "Text in project…"
         case .expression: return "\"pub fn\" Result -unsafe lang:rust"
-        case .symbols: return "Declaration name…"
+        case .symbols: return "Declaration or qualified name…"
         case .headings: return "Markdown heading…"
         case .occurrences: return "Identifier token…"
         }
@@ -314,6 +314,60 @@ enum AtlasSearchNameMode: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+/// Optional names describe lexical named ancestors from the same extraction.
+/// They are presentation and matching witnesses; leaf/source ranges stay exact.
+enum AtlasSearchQualification {
+    static let basis = "lexical-named-ancestors-v1"
+    static let maximumBytes = 4096
+
+    static func separator(language: String) -> String? {
+        switch language {
+        case "rust", "cpp": return "::"
+        case "python", "javascript", "typescript", "jsx", "tsx", "go", "swift", "java", "csharp": return "."
+        default: return nil
+        }
+    }
+
+    static func admits(name: String, qualifiedName: String?, qualificationBasis: String?,
+        language: String, evidence: String, headingSlug: String?) -> Bool {
+        guard qualifiedName != nil || qualificationBasis != nil else { return true }
+        guard let qualifiedName, qualificationBasis == basis,
+              evidence == AtlasSearchMode.symbols.evidence, headingSlug == nil,
+              let separator = separator(language: language),
+              !name.isEmpty, !name.utf8.contains(0), !qualifiedName.utf8.contains(0),
+              qualifiedName.utf8.count <= maximumBytes else { return false }
+        let suffix = Array((separator + name).utf8)
+        guard qualifiedName.utf8.count > suffix.count,
+              qualifiedName.utf8.suffix(suffix.count).elementsEqual(suffix) else { return false }
+        let ancestors = String(decoding: qualifiedName.utf8.dropLast(suffix.count), as: UTF8.self)
+        // C++ namespace names can contain multiple components and punctuation.
+        // Do not impose an identifier grammar on the extractor's exact spelling.
+        return ancestors.components(separatedBy: separator).allSatisfy { !$0.isEmpty }
+    }
+
+    static func matchesExactCase(name: String, qualifiedName: String?, language: String?,
+        needle: String, mode: AtlasSearchNameMode) -> Bool {
+        func matches(_ source: String, _ query: String) -> Bool {
+            switch mode {
+            case .exact: return source.utf8.elementsEqual(query.utf8)
+            case .prefix: return source.utf8.starts(with: query.utf8)
+            case .contains: return Data(source.utf8).range(of: Data(query.utf8)) != nil
+            }
+        }
+        // Preserve existing leaf queries, including literal punctuation.
+        if matches(name, needle) { return true }
+        guard let language, let separator = separator(language: language),
+              let qualifiedName else { return false }
+        let query = needle.components(separatedBy: separator)
+        let candidate = qualifiedName.components(separatedBy: separator)
+        guard query.count > 1, query.count <= candidate.count,
+              query.allSatisfy({ !$0.isEmpty }), let leaf = query.last,
+              matches(name, leaf) else { return false }
+        let ancestors = candidate.dropLast().suffix(query.count - 1)
+        return zip(ancestors, query.dropLast()).allSatisfy { pair in pair.0.utf8.elementsEqual(pair.1.utf8) }
+    }
+}
+
 struct AtlasSearchStructure: Hashable, Sendable {
     let name, kind, language, evidence: String
     let candidate: UInt64
@@ -322,6 +376,9 @@ struct AtlasSearchStructure: Hashable, Sendable {
     /// One-based match ordinal across the frozen captured-index query. Legacy
     /// and live extraction do not provide a cross-window occurrence identity.
     var occurrence: UInt64? = nil
+    var qualifiedName: String? = nil
+    var displayName: String { qualifiedName ?? name }
+    var metadataBytes: Int { name.utf8.count + (headingSlug?.utf8.count ?? 0) + (qualifiedName?.utf8.count ?? 0) }
     var mode: AtlasSearchMode {
         evidence == AtlasSearchMode.occurrences.evidence ? .occurrences : (headingSlug == nil ? .symbols : .headings)
     }
@@ -334,6 +391,7 @@ struct AtlasSearchStructure: Hashable, Sendable {
         a.name.utf8.elementsEqual(b.name.utf8) && a.kind == b.kind
             && a.language == b.language && a.evidence == b.evidence && a.candidate == b.candidate
             && AtlasSearchText.sameActualText(a.headingSlug, b.headingSlug)
+            && AtlasSearchText.sameActualText(a.qualifiedName, b.qualifiedName)
             && a.evidenceStart == b.evidenceStart && a.evidenceEnd == b.evidenceEnd
             && a.occurrence == b.occurrence
     }
@@ -343,6 +401,11 @@ struct AtlasSearchStructure: Hashable, Sendable {
         hasher.combine(kind); hasher.combine(language); hasher.combine(evidence); hasher.combine(candidate)
         hasher.combine(headingSlug != nil)
         if let headingSlug { for byte in headingSlug.utf8 { hasher.combine(byte) } }
+        hasher.combine(qualifiedName != nil)
+        if let qualifiedName {
+            hasher.combine(qualifiedName.utf8.count)
+            for byte in qualifiedName.utf8 { hasher.combine(byte) }
+        }
         hasher.combine(evidenceStart); hasher.combine(evidenceEnd)
         hasher.combine(occurrence)
     }
@@ -470,10 +533,11 @@ struct AtlasSearchReport: Sendable {
         }
         let qualification = mode == .symbols
             ? " Heuristic declaration candidates; compiler resolution and reference completeness are not claimed."
+                + (caseSensitive ? "" : " Names compared using Unicode lowercase; source spelling is preserved.")
             : (mode == .occurrences ? (caseSensitive
                 ? " Exact token spelling, including comments and literals; compiler resolution is not claimed."
                 : " Whole tokens compared using Unicode lowercase; original spelling is preserved, and compiler resolution is not claimed.")
-                : (mode.isTextual && !caseSensitive ? " Compared using Unicode lowercase; source spelling is preserved." : ""))
+                : (!caseSensitive ? " Compared using Unicode lowercase; source spelling is preserved." : ""))
         if let window = resultWindow {
             let shown = window.rangeLabel
             if let progress, progress.isRunning {

@@ -6,6 +6,56 @@ import Foundation
         precondition(condition(), message)
         checks += 1
     }
+    static func qualifiedStructureWitnesses() throws {
+        func accepts(_ qualified: String?, basis: String? = AtlasSearchQualification.basis,
+            name: String = "run", language: String = "typescript",
+            evidence: String = AtlasSearchMode.symbols.evidence, slug: String? = nil) -> Bool {
+            AtlasSearchQualification.admits(name: name, qualifiedName: qualified, qualificationBasis: basis,
+                language: language, evidence: evidence, headingSlug: slug)
+        }
+        check(accepts(nil, basis: nil), "Legacy leaf witnesses remain valid")
+        check(accepts("Service.run") && accepts("outer::inner::run", language: "cpp"),
+            "Lexical ancestor labels retain language-specific separators")
+        check(accepts("Box<T>::run", language: "cpp") && accepts("outer :: inner::run", language: "cpp"),
+            "Exact lexical namespace punctuation is not replaced with an identifier grammar")
+        for invalid in ["run", ".run", "Service.", "Service.other", "Service::run", "Service..run", "S\0.run",
+            String(repeating: "x", count: 4093) + ".run"] {
+            check(!accepts(invalid), "Invalid qualified evidence is refused")
+        }
+        check(accepts(String(repeating: "x", count: 4092) + ".run"), "The 4096-byte qualification bound is inclusive")
+        check(!accepts(nil) && !accepts("Service.run", basis: nil) && !accepts("Service.run", basis: "compiler-resolved"),
+            "The qualified label and its exact lexical basis are inseparable")
+        check(!accepts("Service.run", language: "text")
+            && !accepts("Service.run", evidence: AtlasSearchMode.headings.evidence, slug: "run")
+            && !accepts("Service.run", evidence: AtlasSearchMode.occurrences.evidence),
+            "Headings and occurrences cannot acquire symbol qualification")
+        check(!accepts("Service.e\u{301}", name: "é"), "Qualification must end in the exact leaf UTF-8 bytes")
+        let leaf = AtlasSearchStructure(name: "run", kind: "method", language: "typescript",
+            evidence: AtlasSearchMode.symbols.evidence, candidate: 3, headingSlug: nil,
+            evidenceStart: 4, evidenceEnd: 40)
+        var first = leaf; first.qualifiedName = "Café.run"
+        var second = leaf; second.qualifiedName = "Cafe\u{301}.run"
+        check(first.displayName == "Café.run" && leaf.displayName == "run"
+            && first.name == leaf.name && first.evidenceStart == leaf.evidenceStart && first.evidenceEnd == leaf.evidenceEnd,
+            "Presentation uses ancestry while source and selection witnesses keep the leaf")
+        check(first != second && first != leaf && Set([leaf, first, second]).count == 3,
+            "Qualification equality and hashing preserve canonical UTF-8 differences")
+        check(first.metadataBytes == leaf.metadataBytes + first.qualifiedName!.utf8.count,
+            "Qualified label bytes are charged to retained metadata")
+        for (query, mode, accepted) in [
+            ("Service.run", AtlasSearchNameMode.exact, true), ("Service.ru", .prefix, true),
+            ("Service.un", .contains, true), ("package.Service.run", .exact, true),
+            ("Serv.run", .exact, false), ("service.run", .exact, false), ("Other.run", .exact, false),
+            ("Service::run", .exact, false), ("Service.", .contains, false)
+        ] {
+            check(AtlasSearchQualification.matchesExactCase(name: "run", qualifiedName: "package.Service.run",
+                language: "typescript", needle: query, mode: mode) == accepted,
+                "Only the final leaf uses the supplied name predicate")
+        }
+        check(AtlasSearchQualification.matchesExactCase(name: "outer::inner", qualifiedName: nil,
+            language: "cpp", needle: "outer::inner", mode: .exact), "Leaf spelling with punctuation remains searchable")
+    }
+
     static func rawSearchLocations() throws {
         let raw: [UInt8] = [0xff, 47, 0xfe, 46, 114, 115]
         let file = try AtlasSearchPathScope(kind: .file, rawPath: raw)
@@ -223,6 +273,7 @@ import Foundation
     }
 
     static func main() throws {
+        try qualifiedStructureWitnesses()
         try rawSearchLocations()
         try catalogScopes()
         try exactFileCatalogScopes()
@@ -518,7 +569,7 @@ import Foundation
         catch AtlasSearchError.unsupportedMatching { checks += 1 }
         for mode in [AtlasSearchMode.symbols, .headings] {
             let input = try AtlasSearchInput(root: "/project", query: "x", mode: mode, caseSensitive: false)
-            check(input.caseSensitive, "Inactive text case preference cannot change structural name semantics")
+            check(!input.caseSensitive && mode.supportsCaseMatching, "Structural modes preserve the submitted lowercase policy")
         }
         check(AtlasSearchText.accepts(actualText: nil, needle: "x", caseSensitive: true),
             "Legacy exact hits do not need an additive source-spelling field")

@@ -429,7 +429,9 @@ final class IndexedFixture: @unchecked Sendable {
                 value["completeness_basis"] = "admitted-extraction-processing"
                 value["structure_file_byte_limit"] = String(mode.atlasStructureFileByteLimit)
                 value["unsupported_structure_files"] = "0"; value["extraction_limited_files"] = "0"
-                value["structure_metadata_omitted"] = String(metadataOmitted); value["structure_metadata_bytes"] = String(count * 128)
+                let nameBytes = (s.structureMode == .occurrences && !s.caseSensitive ? c.insensitiveText : s.needle).utf8.count
+                value["structure_metadata_omitted"] = String(metadataOmitted)
+                value["structure_metadata_bytes"] = String(count * max(128, nameBytes + 16))
                 value["fallback_files"] = "0"; value["verification_source_bytes"] = String(scanned == 0 ? 0 : c.captureBytes + (scanned - 1) * 100)
                 value["count_all_matches"] = s.countAllMatches; value["match_count_complete"] = complete
                 if mode == .occurrences {

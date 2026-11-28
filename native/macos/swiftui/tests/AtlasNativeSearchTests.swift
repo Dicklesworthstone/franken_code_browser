@@ -166,14 +166,15 @@ private final class Reports: @unchecked Sendable {
     private static func structurePage(_ command: String, mode: AtlasSearchMode = .symbols,
                                       nameMode: AtlasSearchNameMode = .contains, step: Int,
                                       total: Int = 0, running: Bool = true, complete: Bool = false,
-                                      catalogued: Int = 1) -> [String: Any] {
+                                      catalogued: Int = 1, caseSensitive: Bool = true, query: String = "x") -> [String: Any] {
         var value = page(command, step: step, total: total, running: running,
             complete: complete, catalogued: catalogued)
         value["mode"] = mode.wireMode; value["search_strategy"] = "live-structure-scan"
         value["count_all_matches"] = false; value["match_count_complete"] = complete
         value["requested_mode"] = mode.rawValue; value["realized_mode"] = mode.evidence
         value["evidence_level"] = mode.evidence; value["semantic_complete"] = false
-        value["name_mode"] = nameMode.rawValue; value["name_case"] = "sensitive"
+        value["name_mode"] = nameMode.rawValue; value["name_case"] = caseSensitive ? "sensitive" : "unicode-lowercase"
+        value["case_sensitive"] = caseSensitive; value["needle"] = query
         value["completeness_basis"] = "admitted-extraction-processing"
         value["structure_file_byte_limit"] = String(mode.atlasStructureFileByteLimit)
         value["unsupported_structure_files"] = "0"; value["extraction_limited_files"] = "0"
@@ -194,18 +195,21 @@ private final class Reports: @unchecked Sendable {
         return value
     }
     private static func setupStructure(_ mode: AtlasSearchMode = .symbols,
-                                       nameMode: AtlasSearchNameMode = .contains) throws {
+                                       nameMode: AtlasSearchNameMode = .contains,
+                                       caseSensitive: Bool = true, query: String = "x") throws {
         resetFixture(); expectStructure(mode.code, nameMode.code)
         try install(0, openReceipt())
-        try install(1, structurePage("begin-structure", mode: mode, nameMode: nameMode, step: 0))
+        try install(1, structurePage("begin-structure", mode: mode, nameMode: nameMode, step: 0,
+            caseSensitive: caseSensitive, query: query))
         try install(2, structurePage("step", mode: mode, nameMode: nameMode, step: 1,
-            total: 1, running: false, complete: true))
+            total: 1, running: false, complete: true, caseSensitive: caseSensitive, query: query))
     }
     private static func runStructure(_ mode: AtlasSearchMode = .symbols,
                                      nameMode: AtlasSearchNameMode = .contains,
-                                     cancellation: AtlasSearchCancellation = AtlasSearchCancellation()) throws -> AtlasSearchReport {
-        try AtlasNativeSearch.runScoped(input: AtlasSearchInput(root: "/project", query: "x",
-            mode: mode, nameMode: nameMode), cancellation: cancellation,
+                                     cancellation: AtlasSearchCancellation = AtlasSearchCancellation(),
+                                     caseSensitive: Bool = true, query: String = "x") throws -> AtlasSearchReport {
+        try AtlasNativeSearch.runScoped(input: AtlasSearchInput(root: "/project", query: query,
+            mode: mode, nameMode: nameMode, caseSensitive: caseSensitive), cancellation: cancellation,
             access: AtlasSearchAccessLease(nil), progress: { _ in })
     }
     @MainActor private static func rejectedStructure(_ label: String, mode: AtlasSearchMode = .headings,
@@ -609,7 +613,62 @@ private final class Reports: @unchecked Sendable {
         }
     }
 
+    @MainActor private static func qualifiedLiveSymbolsAndLowercaseModes() throws {
+        for mode in [AtlasSearchMode.symbols, .headings] {
+            let query = mode == .symbols ? "crate::x" : "x"
+            try setupStructure(mode, caseSensitive: false, query: query)
+            var value = structurePage("step", mode: mode, step: 1,
+                total: 1, running: false, complete: true, caseSensitive: false, query: query)
+            var rows = value["hits"] as! [[String: Any]], witness = rows[0]["structure"] as! [String: Any]
+            witness["name"] = "X"
+            if mode == .symbols {
+                witness["qualified_name"] = "crate::X"
+                witness["qualification_basis"] = AtlasSearchQualification.basis
+            }
+            rows[0]["structure"] = witness; value["hits"] = rows; try install(2, value)
+            var report: AtlasSearchReport? = try runStructure(mode, caseSensitive: false, query: query)
+            let hit = report!.hits[0]
+            check(!report!.caseSensitive && report!.summary.contains("Unicode lowercase")
+                && hit.structure?.name == "X" && fixtureCount(18) == 1,
+                "Symbols and headings submit lowercase policy through the matching C entry")
+            if mode == .symbols {
+                check(hit.structure?.displayName == "crate::X" && hit.start == 0 && hit.end == 1
+                    && report!.capture?.target(hit) != nil,
+                    "Live qualified names keep exact leaf selection and retained-source authority")
+                var forged = hit, changed = hit.structure!
+                changed.qualifiedName = "other::X"; forged.structure = changed
+                check(report!.capture?.target(forged) == nil, "Changing only ancestry cannot forge a captured target")
+            }
+            report = nil; retired()
+        }
+        for defect in ["orphan-name", "orphan-basis", "null-pair", "basis", "leaf", "separator", "oversized", "budget"] {
+            try rejectedStructure("qualified-" + defect, mode: .symbols) {
+                var value = structurePage("step", step: 1, total: 1, running: false, complete: true)
+                var rows = value["hits"] as! [[String: Any]], witness = rows[0]["structure"] as! [String: Any]
+                witness["qualified_name"] = "crate::x"; witness["qualification_basis"] = AtlasSearchQualification.basis
+                switch defect {
+                case "orphan-name": witness.removeValue(forKey: "qualification_basis")
+                case "orphan-basis": witness.removeValue(forKey: "qualified_name")
+                case "null-pair": witness["qualified_name"] = NSNull(); witness["qualification_basis"] = NSNull()
+                case "basis": witness["qualification_basis"] = "compiler"
+                case "leaf": witness["qualified_name"] = "crate::other"
+                case "separator": witness["qualified_name"] = "crate.x"
+                case "oversized": witness["qualified_name"] = String(repeating: "a", count: 4096) + "::x"
+                default: value["structure_metadata_bytes"] = "1"
+                }
+                rows[0]["structure"] = witness; value["hits"] = rows; try install(2, value)
+            }
+        }
+        try rejectedStructure("heading cannot carry lexical qualification") {
+            var value = structurePage("step", mode: .headings, step: 1, total: 1, running: false, complete: true)
+            var rows = value["hits"] as! [[String: Any]], witness = rows[0]["structure"] as! [String: Any]
+            witness["qualified_name"] = "Guide.x"; witness["qualification_basis"] = AtlasSearchQualification.basis
+            rows[0]["structure"] = witness; value["hits"] = rows; try install(2, value)
+        }
+    }
+
     @MainActor static func main() throws {
+        try qualifiedLiveSymbolsAndLowercaseModes()
         try slicedLiveMemberReceipts()
         resetFixture()
         let windowInput = try AtlasSearchInput(root: "/project", query: "x")

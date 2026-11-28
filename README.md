@@ -104,6 +104,14 @@ keep exact original-byte selections, and accepted results continue to use their
 retained capture after the live file changes. This source addition awaits
 independent executable and physical-Mac verification.
 
+**Symbols can distinguish declarations by captured parent names.** Search for
+`api::run` or `Service.run`, or apply Prefix/Contains to the final name while
+matching the written parents exactly. Live, progressive and saved searches show
+the qualified label and navigate to the original leaf bytes. **Match case** now
+also controls live Symbols and Headings. Unknown or synthetic parents remain
+explicit boundaries. See [qualified declaration search](native/macos/README.md#qualified-declaration-search).
+Executable/native qualification remains pending.
+
 The retained reader's **Occurrences** tool now reports the complete match count
 and offers **Previous results** / **Next results** beyond its 4,096-row window.
 Later workspace occurrence hits also open their exact range in the same captured

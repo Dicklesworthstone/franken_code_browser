@@ -914,7 +914,7 @@ private final class AtlasSavedTrailArchiveAccess {
                             ForEach(page.hits) { item in
                                 HStack(alignment: .top, spacing: 10) {
                                     VStack(alignment: .leading, spacing: 4) {
-                                        Text(item.structure.name).font(.callout.monospaced().weight(.semibold))
+                                        Text(item.structure.displayName).font(.callout.monospaced().weight(.semibold))
                                             .lineLimit(2).textSelection(.enabled)
                                         Text(item.hit.path.display).font(.caption).lineLimit(2).textSelection(.enabled)
                                         Text(item.structure.label).font(.caption).foregroundStyle(.secondary)
@@ -1788,7 +1788,7 @@ private final class AtlasSavedTrailArchiveAccess {
                         .font(.caption2).foregroundStyle(.secondary)
                 }
             } else if case .structureHit(_, _, _, _, let item, _) = capture.origin {
-                Text(item.structure.name).font(.callout.monospaced()).lineLimit(2).textSelection(.enabled)
+                Text(item.structure.displayName).font(.callout.monospaced()).lineLimit(2).textSelection(.enabled)
                 Text(item.structure.label).font(.caption).foregroundStyle(.secondary)
             }
             HStack {

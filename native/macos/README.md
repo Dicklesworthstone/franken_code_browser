@@ -847,6 +847,48 @@ occurrences, large target ranges, partial coverage, independent generations,
 lost replies, cancellation and stale or forged activation receipts. Executable
 Rust/Swift verification and physical-Mac qualification remain pending.
 
+## Qualified declaration search
+
+In **Symbols**, use captured parent names to distinguish declarations that share
+a leaf name. For example, `api::run` selects a Rust function in the named
+`api` module, while `Service.run` selects a Python method in the named
+`Service` class. Rust and C++ use `::`; the other supported declaration
+languages use `.` where the extractor has named lexical parents.
+
+| Query and rule | Matching behavior |
+| --- | --- |
+| `run`, Exact | Keep the existing bare-name search. |
+| `Service.run`, Exact | Match that complete parent and leaf, including a suffix of `Outer.Service.run`. |
+| `Service.ru`, Prefix | Match the complete parent and a leaf beginning with `ru`. |
+| `Service.unn`, Contains | Match the complete parent and a leaf containing `unn`. |
+
+Every written ancestor must match a complete component. An unknown or synthetic
+parent stops qualification; the browser does not infer Go package ownership or
+the target type from a Rust `impl` display label. These remain lexical
+declaration candidates.
+
+Live atlas search, **Search project structure…**, and Saved Repository share
+this behavior. **Match case** now controls live Symbols and Headings as well as
+the catalog and saved routes. Turning it off compares Unicode scalar lowercase
+while preserving source spelling and exact byte ranges.
+
+Results show the qualified label when available. **Read source** still opens
+the exact captured leaf name, with its original UTF-8/UTF-16 selection; ancestry
+is not inserted into source text. Retained result identities include the
+qualification, so a changed or forged ancestry receipt cannot activate a
+different accepted result.
+
+Qualified labels have a 4,096-byte UTF-8 limit within the existing metadata
+budget. A bare-name result can remain available without an oversized optional
+label. A result found only through qualification is counted but omitted when its
+ancestry receipt cannot fit; the coverage summary reports the metadata omission.
+Legacy results without qualification remain readable.
+
+Regression sources exercise shared validation, live/captured/catalog/saved
+responses, exact source receipts, case-policy echoes, metadata accounting,
+malformed qualification, and retained-reader activation. Executable and
+physical-Mac qualification remain pending.
+
 ## Recovering Reading Desk work
 
 Open **Reading Desk → Recovery… → Enable automatic recovery** to keep local

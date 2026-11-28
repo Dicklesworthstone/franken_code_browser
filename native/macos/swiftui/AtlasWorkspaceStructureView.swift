@@ -150,7 +150,7 @@ import SwiftUI
                                 if let target { model.open(target) }
                             } label: {
                                 VStack(alignment: .leading, spacing: 4) {
-                                    Text(verbatim: hit.name).font(.body.weight(.semibold)).lineLimit(2)
+                                    Text(verbatim: hit.displayName).font(.body.weight(.semibold)).lineLimit(2)
                                     Text(verbatim: hit.displayPath).font(.system(.caption, design: .monospaced))
                                         .lineLimit(2).truncationMode(.middle)
                                     Text(hit.headingSlug == nil ? "\(hit.language) · \(hit.kind) · heuristic candidate" : "Markdown heading")
@@ -159,7 +159,7 @@ import SwiftUI
                                         .font(.caption2).foregroundStyle(.secondary)
                                 }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
                             }.buttonStyle(.plain).disabled(!model.canSelect || target == nil)
-                                .accessibilityLabel("Read \(hit.name) in \(hit.displayPath)")
+                                .accessibilityLabel("Read \(hit.displayName) in \(hit.displayPath)")
                         }
                     }.id(page.id).listStyle(.inset)
                 }

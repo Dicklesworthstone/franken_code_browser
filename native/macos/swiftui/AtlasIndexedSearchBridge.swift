@@ -188,7 +188,7 @@ extension AtlasIndexedSearchTransport {
             }
         }
     }, matchingStructureQueryBegin: { h, g, index, mode, nameMode, query, scope, pathScope, caseSensitive in
-        guard !mode.isTextual, caseSensitive || mode == .occurrences else { throw AtlasSearchError.invalidRequest }
+        guard !mode.isTextual else { throw AtlasSearchError.invalidRequest }
         return try query.withCString { text in
             try scope.withCStrings { extensions, filenames in
                 try pathScope.withCString { kind, path in
@@ -198,7 +198,7 @@ extension AtlasIndexedSearchTransport {
             }
         }
     }, matchingStructureWindowQueryBegin: { h, g, index, mode, nameMode, query, scope, pathScope, caseSensitive, countAll, skip in
-        guard !mode.isTextual, caseSensitive || mode == .occurrences,
+        guard !mode.isTextual,
               skip <= 32 * 1024 * 1024 else { throw AtlasSearchError.invalidRequest }
         return try query.withCString { text in
             try scope.withCStrings { extensions, filenames in

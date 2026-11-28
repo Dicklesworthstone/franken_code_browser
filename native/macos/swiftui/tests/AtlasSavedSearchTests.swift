@@ -69,6 +69,8 @@ import Dispatch
         await expressionRecoveryCancellationAndArchiveReplacement()
         await forgedExpressionReceiptsAndLateReadersRetire()
         try structureCoverageAndEvidenceContracts()
+        try qualifiedSavedMetadataContracts()
+        try await qualifiedSavedReadersKeepLeafBytes()
         try await jsxAndTsxSavedDeclarationsKeepRetainedReaderWitnesses()
         try await structuralModesKeepExactReadersAndIndependentState()
         try await lowercaseOccurrencesKeepOriginalReadersAndFrozenPolicy()
@@ -1538,6 +1540,130 @@ import Dispatch
             f.calls.contains("saved-close:40") && f.calls.contains("reader-close:100")
         }
         precondition(model.expressionGeneration == nil && model.expressionPage == nil && !f.calls.contains("LIVE-OPEN"))
+    }
+
+    private static func qualifiedSavedWitness(_ original: [String: Any]) -> [String: Any] {
+        var witness = original
+        // The source fixture contains the six bytes "banana". Qualification
+        // belongs to metadata and never replaces that selected source spelling.
+        witness["name"] = "banana"
+        witness["qualified_name"] = "crate::banana"
+        witness["qualification_basis"] = AtlasSearchQualification.basis
+        return witness
+    }
+
+    private static func qualifiedSavedMetadataContracts() throws {
+        let fixture = SavedRepositoryFixture(searchVectors: true)
+        let info = try AtlasSavedInfo.decode(fixture.encode(fixture.info(40)), handle: 40,
+            expectedPath: Array("/saved/repository.fcbs".utf8), fresh: true)
+        func decode(_ value: [String: Any]) throws -> AtlasSavedStructurePage {
+            try AtlasSavedStructurePage.decode(fixture.encode(value), identity: info.identity, generation: 1,
+                mode: .symbols, nameMode: .contains, needle: "banana", start: 0, limit: 64)
+        }
+        let original = fixture.structurePage(40, generation: 1)
+        var value = original, rows = original["hits"] as! [[String: Any]]
+        rows[0]["structure"] = qualifiedSavedWitness(rows[0]["structure"] as! [String: Any])
+        value["hits"] = rows; value["metadata_bytes"] = "19"
+        let page = try decode(value), item = page.hits[0]
+        precondition(item.structure.name == "banana" && item.structure.displayName == "crate::banana"
+            && item.hit.start == 202 && item.hit.end == 208 && item.structure.evidenceEnd == 209,
+            "Saved qualification changed the original source witness")
+        let legacy = try decode(original)
+        precondition(legacy.hits[0].structure.qualifiedName == nil
+            && legacy.hits[0].structure.displayName == legacy.hits[0].structure.name)
+
+        for defect in ["orphan-name", "orphan-basis", "null-pair", "basis", "leaf", "separator", "oversized", "budget"] {
+            var bad = value, changed = rows, witness = rows[0]["structure"] as! [String: Any]
+            switch defect {
+            case "orphan-name": witness.removeValue(forKey: "qualification_basis")
+            case "orphan-basis": witness.removeValue(forKey: "qualified_name")
+            case "null-pair": witness["qualified_name"] = NSNull(); witness["qualification_basis"] = NSNull()
+            case "basis": witness["qualification_basis"] = "compiler"
+            case "leaf": witness["qualified_name"] = "crate::other"
+            case "separator": witness["qualified_name"] = "crate.banana"
+            case "oversized": witness["qualified_name"] = String(repeating: "a", count: 4096) + "::banana"
+            default: bad["metadata_bytes"] = "18"
+            }
+            changed[0]["structure"] = witness; bad["hits"] = changed
+            rejected("Invalid saved qualification was accepted: " + defect) { _ = try decode(bad) }
+        }
+        var different = value, changed = rows, witness = rows[0]["structure"] as! [String: Any]
+        witness["qualified_name"] = "other::banana"; changed[0]["structure"] = witness
+        different["hits"] = changed
+        let other = try decode(different)
+        precondition(!item.matches(other.hits[0]), "Saved hit equality ignored lexical ancestry")
+        for mode in [AtlasSavedSearchMode.headings, .occurrences] {
+            let otherFixture = SavedRepositoryFixture(searchVectors: true, headingVectors: true)
+            let query = mode == .headings ? "Café" : otherFixture.occurrenceNeedle
+            let nameMode: AtlasSearchNameMode = mode == .occurrences ? .exact : .contains
+            let otherInfo = try AtlasSavedInfo.decode(otherFixture.encode(otherFixture.info(40)), handle: 40,
+                expectedPath: Array("/saved/repository.fcbs".utf8), fresh: true)
+            var wrongMode = otherFixture.structurePage(40, generation: 1, mode: mode, nameMode: nameMode, needle: query)
+            _ = try AtlasSavedStructurePage.decode(otherFixture.encode(wrongMode), identity: otherInfo.identity, generation: 1,
+                mode: mode, nameMode: nameMode, needle: query, start: 0, limit: 64)
+            var modeRows = wrongMode["hits"] as! [[String: Any]]
+            var modeWitness = modeRows[0]["structure"] as! [String: Any]
+            modeWitness["qualified_name"] = "Guide." + (modeWitness["name"] as! String)
+            modeWitness["qualification_basis"] = AtlasSearchQualification.basis
+            modeRows[0]["structure"] = modeWitness; wrongMode["hits"] = modeRows
+            wrongMode["metadata_bytes"] = "8192"
+            rejected("Non-symbol saved witness acquired lexical qualification") {
+                _ = try AtlasSavedStructurePage.decode(otherFixture.encode(wrongMode), identity: otherInfo.identity, generation: 1,
+                    mode: mode, nameMode: nameMode, needle: query, start: 0, limit: 64)
+            }
+        }
+    }
+
+    @MainActor private static func qualifiedSavedReadersKeepLeafBytes() async throws {
+        let fixture = SavedRepositoryFixture(searchVectors: true), base = fixture.savedTransport
+        let transport = AtlasSavedTransport(create: base.create, run: { owner, request in
+            guard let json = base.run(owner, request) else { return nil }
+            switch request {
+            case .structureSearch, .structureResults, .openStructureHit:
+                guard var object = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any] else { return nil }
+                if var rows = object["hits"] as? [[String: Any]] {
+                    for index in rows.indices {
+                        rows[index]["structure"] = qualifiedSavedWitness(rows[index]["structure"] as! [String: Any])
+                    }
+                    object["hits"] = rows
+                    object["metadata_bytes"] = String(rows.count * 19)
+                }
+                if let original = object["structure"] as? [String: Any] {
+                    var witness = qualifiedSavedWitness(original)
+                    if original["evidence_level"] as? String == "compiler-resolved" {
+                        // Reuse the fixture's one-shot fault signal to change
+                        // only the accepted ancestry in the reader receipt.
+                        witness["evidence_level"] = AtlasSearchMode.symbols.evidence
+                        witness["qualified_name"] = "other::banana"
+                    }
+                    object["structure"] = witness
+                }
+                return fixture.encode(object)
+            default: return json
+            }
+        }, cancel: base.cancel, close: base.close, retirementFailed: base.retirementFailed, readerDomain: base.readerDomain)
+        let model = AtlasSavedRepositoryModel(transport: transport)
+        model.open(path: "/saved/repository.fcbs", accessLease: nil)
+        await wait("Qualified saved archive did not open") { !model.busy }
+        model.searchMode = .symbols; model.searchNameMode = .exact
+        model.searchInput = "crate::banana"; model.search()
+        await wait("Qualified saved query did not finish") { !model.busy }
+        guard let page = model.structurePage else { preconditionFailure(model.notice) }
+        precondition(page.hits[0].structure.name == "banana" && page.hits[0].structure.displayName == "crate::banana")
+        let reader = try await model.openStructureHit(page.hits[0], from: page, readerTransport: fixture.readerTransport())
+        precondition(reader.canUseMatch && reader.match?.originalHex == "62616e616e61"
+            && reader.match?.start == 202 && reader.match?.end == 208,
+            "Saved qualified lookup selected ancestry text instead of the source leaf")
+        fixture.corruptNext("structure-witness")
+        await refused("Changed qualification in a saved reader receipt was accepted") {
+            _ = try await model.openStructureHit(page.hits[0], from: page, readerTransport: fixture.readerTransport())
+        }
+        await wait("Rejected qualified reader did not retire") { fixture.calls.contains("reader-close:101") }
+        precondition(model.structureIsCurrent && model.structureGeneration == page.generation && reader.canUseMatch)
+        model.closeArchive()
+        precondition(reader.canUseMatch && !fixture.calls.contains("LIVE-OPEN"),
+            "Qualified saved navigation reopened a live path or borrowed archive lifetime")
+        reader.reader.close(); model.close()
     }
 
     private static func structureCoverageAndEvidenceContracts() throws {

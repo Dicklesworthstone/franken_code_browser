@@ -328,6 +328,12 @@ struct AtlasSavedStructureWitness: Decodable, Sendable {
         let evidence = try c.decode(String.self, forKey: .evidence_level)
         let candidate = try c.decode(AtlasSavedNumber.self, forKey: .candidate_id).value
         let slug = try c.decode(AtlasSavedSearchOptional<String>.self, forKey: .heading_slug).value
+        let hasQualifiedName = c.contains(.qualified_name)
+        guard hasQualifiedName == c.contains(.qualification_basis) else { throw AtlasSavedError.invalidResponse }
+        let qualifiedName = try hasQualifiedName ? c.decode(String.self, forKey: .qualified_name) : nil
+        let basis = try hasQualifiedName ? c.decode(String.self, forKey: .qualification_basis) : nil
+        guard AtlasSearchQualification.admits(name: name, qualifiedName: qualifiedName, qualificationBasis: basis,
+            language: language, evidence: evidence, headingSlug: slug) else { throw AtlasSavedError.invalidResponse }
         let range = try c.decode(AtlasReaderWire.Range.self, forKey: .evidence_range).values()
         guard !name.isEmpty, name.utf8.count <= 4096, !name.utf8.contains(0),
               !kind.isEmpty, kind.utf8.count <= 64, !kind.utf8.contains(0),
@@ -337,9 +343,10 @@ struct AtlasSavedStructureWitness: Decodable, Sendable {
             throw AtlasSavedError.invalidResponse
         }
         value = AtlasSearchStructure(name: name, kind: kind, language: language, evidence: evidence,
-            candidate: candidate, headingSlug: slug, evidenceStart: range.start, evidenceEnd: range.end)
+            candidate: candidate, headingSlug: slug, evidenceStart: range.start, evidenceEnd: range.end,
+            qualifiedName: qualifiedName)
     }
-    enum CodingKeys: CodingKey { case name, kind, language, evidence_level, candidate_id, heading_slug, evidence_range }
+    enum CodingKeys: CodingKey { case name, kind, language, evidence_level, candidate_id, heading_slug, evidence_range, qualified_name, qualification_basis }
 }
 
 struct AtlasSavedStructureHit: Decodable, Sendable, Identifiable {
@@ -519,7 +526,7 @@ struct AtlasSavedStructurePage: Sendable {
                         }
                     }
                 }
-                pageMetadata += UInt64(item.structure.name.utf8.count + (item.structure.headingSlug?.utf8.count ?? 0))
+                pageMetadata += UInt64(item.structure.metadataBytes)
                 previous = item
             }
             let end = start + UInt64(w.hits.values.count), next = w.next_offset.value?.value

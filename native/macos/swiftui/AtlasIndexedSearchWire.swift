@@ -236,16 +236,28 @@ enum AtlasIndexedStructure {
     static func decode(_ row: AtlasIndexWire) throws -> AtlasSearchStructure? {
         guard try !row.absent(["structure"]) else { return nil }
         let value = try row.object("structure"), range = try value.object("evidence_range")
-        return try AtlasSearchStructure(name: value.text("name"), kind: value.text("kind"),
+        let hasQualifiedName = value.fields.contains(.init("qualified_name"))
+        guard hasQualifiedName == value.fields.contains(.init("qualification_basis")) else { throw AtlasIndexWire.invalid() }
+        let qualifiedName = try hasQualifiedName ? value.text("qualified_name") : nil
+        let basis = try hasQualifiedName ? value.text("qualification_basis") : nil
+        let structure = try AtlasSearchStructure(name: value.text("name"), kind: value.text("kind"),
             language: value.text("language"), evidence: value.text("evidence_level"),
             candidate: value.number("candidate_id"), headingSlug: value.optionalText("heading_slug"),
             evidenceStart: range.number("start"), evidenceEnd: range.number("end"),
-            occurrence: value.optionalNumber("occurrence_id"))
+            occurrence: value.optionalNumber("occurrence_id"), qualifiedName: qualifiedName)
+        guard AtlasSearchQualification.admits(name: structure.name, qualifiedName: qualifiedName, qualificationBasis: basis,
+            language: structure.language, evidence: structure.evidence, headingSlug: structure.headingSlug) else {
+            throw AtlasIndexWire.invalid()
+        }
+        return structure
     }
 
     static func accepts(_ hit: SearchHit, mode: AtlasSearchMode, needle: String, caseSensitive: Bool = true) -> Bool {
         guard !mode.isTextual, hit.actualText == nil, let value = hit.structure,
               value.mode == mode, value.evidence == mode.evidence,
+              AtlasSearchQualification.admits(name: value.name, qualifiedName: value.qualifiedName,
+                qualificationBasis: value.qualifiedName.map { _ in AtlasSearchQualification.basis },
+                language: value.language, evidence: value.evidence, headingSlug: value.headingSlug),
               !value.name.isEmpty, value.name.utf8.count <= 4096,
               !value.kind.isEmpty, value.kind.utf8.count <= 64, !value.kind.utf8.contains(0),
               !value.language.isEmpty, value.language.utf8.count <= 64,
@@ -375,7 +387,7 @@ struct AtlasIndexedQueryPage {
          command: String) throws {
         let w = try AtlasIndexWire.decode(json)
         try basis.validate(w, command: command)
-        guard mode.isTextual || ((caseSensitive || mode == .occurrences) && (!countAllMatches || resultOffset != nil)) else {
+        guard mode.isTextual || !countAllMatches || resultOffset != nil else {
             throw AtlasIndexWire.invalid()
         }
         let kind = try w.optionalText("search_scope")
@@ -528,6 +540,11 @@ struct AtlasIndexedQueryPage {
                 : AtlasIndexedStructure.accepts($0.hit, mode: mode, needle: primaryNeedle, caseSensitive: caseSensitive)) }) else {
             throw AtlasIndexWire.invalid()
         }
+        if let structureCoverage {
+            guard hits.reduce(0, { $0 + ($1.hit.structure?.metadataBytes ?? 0) }) <= structureCoverage.metadataBytes else {
+                throw AtlasIndexWire.invalid()
+            }
+        }
         next = try w.optionalNumber("next_offset")
         state = AtlasIndexedQueryState(eligible: eligible, captured: captured, captureUnavailable: captureUnavailable,
             visibleMissing: visibleMissing,
@@ -546,6 +563,7 @@ struct AtlasIndexedAccumulator {
     private(set) var hits: [AtlasIndexedHit] = []
     private var byFile: [UInt64: AtlasIndexedHit] = [:]
     private var textBytes = 0
+    private var structureBytes = 0
     private var excerptBytes = 0
     let id = UUID()
     mutating func head(_ page: AtlasIndexedQueryPage, basis: AtlasIndexedBasis) throws {
@@ -604,10 +622,14 @@ struct AtlasIndexedAccumulator {
                 charge += 2 * row.hit.path.utf8.count
                 charge += row.hit.sourcePath?.utf8.count ?? 0
                 charge += 2 * (row.hit.actualText?.utf8.count ?? 0)
-                charge += 2 * (row.hit.structure?.name.utf8.count ?? 0)
-                charge += 2 * (row.hit.structure?.headingSlug?.utf8.count ?? 0)
+                charge += 2 * (row.hit.structure?.metadataBytes ?? 0)
                 charge += 512
                 guard charge <= AtlasSearchRetention.witnessBytes - textBytes else { throw AtlasIndexWire.invalid() }
+                if let structure = row.hit.structure {
+                    guard let coverage = state.structureCoverage,
+                          structure.metadataBytes <= coverage.metadataBytes - structureBytes else { throw AtlasIndexWire.invalid() }
+                    structureBytes += structure.metadataBytes
+                }
                 var admitted = row
                 if let excerpt = row.hit.excerpt {
                     let charge = excerpt.retainedByteCount + 256

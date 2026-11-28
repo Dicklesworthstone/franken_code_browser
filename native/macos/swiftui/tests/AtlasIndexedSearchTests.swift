@@ -122,6 +122,89 @@ import Dispatch
         }
     }
 
+    @MainActor private static func qualifiedCapturedNamesAndLowercaseModes() throws {
+        for mode in [AtlasSearchMode.symbols, .headings] {
+            for windowed in [false, true] {
+                let fixture = IndexedFixture()
+                fixture.configure { $0.files = 1 }
+                fixture.patch { phase, original in
+                    guard phase == "query-step" || phase == "page" else { return original }
+                    var value = original
+                    if var rows = value["hits"] as? [[String: Any]] {
+                        for index in rows.indices {
+                            var witness = rows[index]["structure"] as! [String: Any]
+                            witness["name"] = "X"
+                            if mode == .symbols {
+                                witness["qualified_name"] = "module::X"
+                                witness["qualification_basis"] = AtlasSearchQualification.basis
+                            }
+                            let start = (rows[index]["original_range"] as! [String: String])["start"]!
+                            let range = ["start": start, "end": String(UInt64(start)! + 1)]
+                            rows[index]["original_range"] = range; witness["evidence_range"] = range
+                            rows[index]["structure"] = witness
+                        }
+                        value["hits"] = rows
+                    }
+                    return value
+                }
+                let transport = windowed ? fixture.matchingStructuralWindowTransport : fixture.matchingStructuralTransport
+                let worker = AtlasIndexedSearch(transport: transport)
+                let input = try AtlasSearchInput(root: "/repo", query: mode == .symbols ? "module::x" : "x",
+                    mode: mode, caseSensitive: false, countAllMatches: false)
+                let report = try worker.runScoped(input: input, cancellation: AtlasSearchCancellation(),
+                    access: AtlasSearchAccessLease(nil), progress: { _ in })
+                let hit = report.hits[0]
+                check(!report.caseSensitive && report.complete && hit.structure?.name == "X"
+                    && hit.end - hit.start == 1 && fixture.count("query-case:false") == 1,
+                    "Captured structural queries preserve lowercase policy and exact leaf ranges")
+                if mode == .symbols {
+                    check(hit.structure?.displayName == "module::X", "Captured rows display named ancestors")
+                    var changed = hit, structure = hit.structure!
+                    structure.qualifiedName = "Other::X"; changed.structure = structure
+                    check(report.capture?.target(changed) == nil, "Forged ancestry cannot activate a retained source")
+                }
+                let target = report.capture!.target(hit)!
+                _ = try run(worker, query: "replacement")
+                _ = try target.openReader(100)
+                check(fixture.count("build-begin:") == 1 && fixture.count("source:") == 1,
+                    "Qualified targets survive later queries without rereading source")
+            }
+        }
+
+        for defect in ["orphan-name", "orphan-basis", "null-pair", "basis", "leaf", "oversized", "budget", "repeated-qualification"] {
+            let fixture = IndexedFixture()
+            fixture.patch { phase, original in
+                guard phase == "query-step" else { return original }
+                var value = original, rows = value["hits"] as! [[String: Any]]
+                for index in rows.indices {
+                    var witness = rows[index]["structure"] as! [String: Any]
+                    witness["qualified_name"] = "Café::x"; witness["qualification_basis"] = AtlasSearchQualification.basis
+                    if index == 0 {
+                        switch defect {
+                        case "orphan-name": witness.removeValue(forKey: "qualification_basis")
+                        case "orphan-basis": witness.removeValue(forKey: "qualified_name")
+                        case "null-pair": witness["qualified_name"] = NSNull(); witness["qualification_basis"] = NSNull()
+                        case "basis": witness["qualification_basis"] = "semantic"
+                        case "leaf": witness["qualified_name"] = "crate::other"
+                        case "oversized": witness["qualified_name"] = String(repeating: "a", count: 4096) + "::x"
+                        case "budget": value["structure_metadata_bytes"] = "2"
+                        default:
+                            if value["step_count"] as? String == "2" { witness["qualified_name"] = "Cafe\u{301}::x" }
+                        }
+                    }
+                    rows[index]["structure"] = witness
+                }
+                value["hits"] = rows; return value
+            }
+            let input = try AtlasSearchInput(root: "/repo", query: "x", mode: .symbols)
+            do {
+                _ = try AtlasIndexedSearch(transport: fixture.structuralTransport).runScoped(input: input,
+                    cancellation: AtlasSearchCancellation(), access: AtlasSearchAccessLease(nil), progress: { _ in })
+                preconditionFailure("Invalid captured qualified-name witness was accepted: " + defect)
+            } catch AtlasSearchError.invalidResponse { checks += 1 }
+        }
+    }
+
     @MainActor private static func structuralSearch() throws {
         func search(_ worker: AtlasIndexedSearch, _ mode: AtlasSearchMode,
                     nameMode: AtlasSearchNameMode = .contains,
@@ -1013,6 +1096,7 @@ import Dispatch
         try discoveryPolicyOwnership()
         try lowercaseOccurrencesKeepOriginalSpelling()
         try structuralSearch()
+        try qualifiedCapturedNamesAndLowercaseModes()
         try countedSearch()
         for caseSensitive in [true, false] {
             let f = IndexedFixture(), w = AtlasIndexedSearch(transport: f.countedTransport)

@@ -119,7 +119,7 @@ final class WorkspaceStructureFixture: @unchecked Sendable {
             "analysis_limited_files": "0", "matching_files": seen > 0 ? "1" : "0",
             "matches_seen": String(seen), "retained_hits": String(retained), "retained_matching_files": retained > 0 ? "1" : "0",
             "retained_source_bytes": retained > 0 ? String(sourceBytes) : "0",
-            "structure_metadata_bytes": String(retained * 128),
+            "structure_metadata_bytes": String(retained * UInt64(max(128, request.needle.utf8.count + 15))),
             "structure_metadata_omitted": String(seen - min(request.startAfter, seen) - retained),
             "source_retention_omitted_files": "0", "page_start_after": String(request.startAfter),
             "skipped_matches": String(min(request.startAfter, seen)),

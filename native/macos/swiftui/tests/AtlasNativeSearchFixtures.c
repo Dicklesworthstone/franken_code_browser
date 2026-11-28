@@ -149,7 +149,8 @@ char *fcb_atlas_structure_begin_matching(uint64_t handle, uint64_t generation, u
                                         const char *query, const char *extensions, const char *filenames,
                                         uint64_t path_kind, const char *path, uint64_t case_sensitive,
                                         uint64_t matches, uint64_t files, uint64_t file_bytes, uint64_t source_bytes) {
-    assert(mode == 4 && name_mode == 0 && case_sensitive == 0);
+    assert((mode == 1 || mode == 2 || mode == 4) && case_sensitive == 0);
+    assert(mode != 4 || name_mode == 0);
     ++counts[18];
     return fcb_atlas_structure_begin(handle, generation, mode, name_mode, query, extensions, filenames,
         path_kind, path, matches, files, file_bytes, source_bytes);

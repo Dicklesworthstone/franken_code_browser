@@ -34,7 +34,82 @@ import Foundation
         .init(root: "/tmp/project", project: UUID(), browserOwner: 77, access: access)
     }
 
+    private static func qualifiedNamesBindCatalogRowsAndReaders() throws {
+        let leafRequest = try request(nameMode: .exact)
+        let qualifiedRequest = try request("Service::needle", nameMode: .exact)
+        let original = WorkspaceStructureFixture.page(owner: owner, request: leafRequest)
+        var value = original
+        value["needle"] = qualifiedRequest.needle
+        var rows = original["hits"] as! [[String: Any]]
+        for index in rows.indices {
+            rows[index]["qualified_name"] = "crate::Service::needle"
+            rows[index]["qualification_basis"] = AtlasSearchQualification.basis
+        }
+        value["hits"] = rows
+        let page = try decode(value, request: qualifiedRequest)
+        let row = page.rows[0], target = page.target(row)!
+        let originalPage = try decode(original, request: leafRequest)
+        precondition(row.name == "needle" && row.displayName == "crate::Service::needle"
+            && row.range == originalPage.rows[0].range,
+            "Qualified lookup changed the exact leaf selection")
+        var receipt = WorkspaceStructureFixture.receipt(owner: owner, reader: owner + 100, request: leafRequest)
+        receipt["needle"] = qualifiedRequest.needle; receipt["hit"] = rows[0]
+        _ = try AtlasWorkspaceStructureReaderReceipt.decode(WorkspaceStructureFixture.json(receipt),
+            target: target, summary: page.summary, root: root, destination: owner + 100)
+
+        for defect in ["orphan-name", "orphan-basis", "null-pair", "basis", "leaf", "separator",
+            "empty-ancestor", "oversized", "missing-label"] {
+            var bad = value, changed = rows
+            switch defect {
+            case "orphan-name": changed[0].removeValue(forKey: "qualification_basis")
+            case "orphan-basis": changed[0].removeValue(forKey: "qualified_name")
+            case "null-pair": changed[0]["qualified_name"] = NSNull(); changed[0]["qualification_basis"] = NSNull()
+            case "basis": changed[0]["qualification_basis"] = "compiler-resolution"
+            case "leaf": changed[0]["qualified_name"] = "crate::Service::other"
+            case "separator": changed[0]["qualified_name"] = "Service.needle"
+            case "empty-ancestor": changed[0]["qualified_name"] = "::needle"
+            case "oversized": changed[0]["qualified_name"] = String(repeating: "a", count: 4096) + "::needle"
+            default:
+                changed[0].removeValue(forKey: "qualified_name"); changed[0].removeValue(forKey: "qualification_basis")
+            }
+            bad["hits"] = changed; refuse(bad, request: qualifiedRequest)
+        }
+        var uncharged = value
+        uncharged["structure_metadata_bytes"] = String(rows.count * "needle".utf8.count)
+        refuse(uncharged, request: qualifiedRequest)
+        var wrongAncestry = value, changed = rows
+        changed[0]["qualified_name"] = "crate::Other::needle"; wrongAncestry["hits"] = changed
+        refuse(wrongAncestry, request: qualifiedRequest)
+        let headings = try request(mode: .headings)
+        var headingPage = WorkspaceStructureFixture.page(owner: owner, request: headings)
+        var headingRows = headingPage["hits"] as! [[String: Any]]
+        headingRows[0]["qualified_name"] = "Guide.needle"
+        headingRows[0]["qualification_basis"] = AtlasSearchQualification.basis
+        headingPage["hits"] = headingRows; refuse(headingPage, request: headings)
+
+        var forged = receipt, witness = rows[0]
+        witness["qualified_name"] = "other::Service::needle"; forged["hit"] = witness
+        do {
+            _ = try AtlasWorkspaceStructureReaderReceipt.decode(WorkspaceStructureFixture.json(forged),
+                target: target, summary: page.summary, root: root, destination: owner + 100)
+            preconditionFailure("Reader transfer changed the accepted lexical ancestry")
+        } catch AtlasWorkspaceStructureError.invalidResponse {}
+
+        // Canonically equivalent ancestor spellings are different retained
+        // evidence even though Foundation String equality would collapse them.
+        var firstValue = original, secondValue = original
+        var firstRows = original["hits"] as! [[String: Any]], secondRows = firstRows
+        firstRows[0]["qualified_name"] = "Café::needle"
+        firstRows[0]["qualification_basis"] = AtlasSearchQualification.basis
+        secondRows[0]["qualified_name"] = "Cafe\u{301}::needle"
+        secondRows[0]["qualification_basis"] = AtlasSearchQualification.basis
+        firstValue["hits"] = firstRows; secondValue["hits"] = secondRows
+        let first = try decode(firstValue, request: leafRequest), second = try decode(secondValue, request: leafRequest)
+        precondition(first.rows[0] != second.rows[0])
+    }
+
     @MainActor static func main() async throws {
+        try qualifiedNamesBindCatalogRowsAndReaders()
         let request = try Self.request()
         let valid = WorkspaceStructureFixture.page(owner: owner, request: request)
         let page = try decode(valid, request: request)

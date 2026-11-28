@@ -319,11 +319,35 @@ private struct SearchWireHit: Decodable, Equatable {
 private struct SearchWireStructure: Decodable, Equatable {
     let name, kind, language, candidate_id, evidence_level: String
     let heading_slug: String?
+    let qualified_name, qualification_basis: String?
     let evidence_range: SearchWireRange
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        name = try c.decode(String.self, forKey: .name)
+        kind = try c.decode(String.self, forKey: .kind)
+        language = try c.decode(String.self, forKey: .language)
+        candidate_id = try c.decode(String.self, forKey: .candidate_id)
+        evidence_level = try c.decode(String.self, forKey: .evidence_level)
+        heading_slug = try c.decodeIfPresent(String.self, forKey: .heading_slug)
+        evidence_range = try c.decode(SearchWireRange.self, forKey: .evidence_range)
+        let hasQualifiedName = c.contains(.qualified_name)
+        guard hasQualifiedName == c.contains(.qualification_basis) else { throw AtlasSearchError.invalidResponse }
+        qualified_name = try hasQualifiedName ? c.decode(String.self, forKey: .qualified_name) : nil
+        qualification_basis = try hasQualifiedName ? c.decode(String.self, forKey: .qualification_basis) : nil
+    }
+
+    private enum CodingKeys: CodingKey {
+        case name, kind, language, candidate_id, evidence_level, heading_slug, evidence_range
+        case qualified_name, qualification_basis
+    }
+
     static func == (a: Self, b: Self) -> Bool {
         a.name.utf8.elementsEqual(b.name.utf8) && a.kind == b.kind && a.language == b.language
             && a.candidate_id == b.candidate_id && a.evidence_level == b.evidence_level
             && AtlasSearchText.sameActualText(a.heading_slug, b.heading_slug)
+            && AtlasSearchText.sameActualText(a.qualified_name, b.qualified_name)
+            && AtlasSearchText.sameActualText(a.qualification_basis, b.qualification_basis)
             && a.evidence_range == b.evidence_range
     }
 }
@@ -359,6 +383,7 @@ private struct SearchStream {
     private var hits: [SearchHit] = []
     private var files: [String: SearchWireHit] = [:]
     private var retainedTextBytes = 0
+    private var retainedStructureBytes = 0
     private var retainedExcerptBytes = 0
     init(query: String, scope: AtlasSearchFileScope, pathScope: AtlasSearchPathScope,
          mode: AtlasSearchMode, nameMode: AtlasSearchNameMode, caseSensitive: Bool = true,
@@ -439,9 +464,15 @@ private struct SearchStream {
             }
             let charge = wire.path.hex.utf8.count + 2 * wire.path.display.utf8.count
                 + (hit.sourcePath?.utf8.count ?? 0) + (hit.rawPath?.count ?? 0)
-                + 2 * (hit.actualText?.utf8.count ?? 0) + 512
+                + 2 * (hit.actualText?.utf8.count ?? 0) + 2 * (hit.structure?.metadataBytes ?? 0) + 512
             guard charge <= AtlasSearchRetention.witnessBytes - retainedTextBytes else { throw invalid() }
             retainedTextBytes += charge
+            if let structure = hit.structure {
+                let metadataBytes = structure.metadataBytes
+                guard let coverage = state.structureCoverage,
+                      metadataBytes <= coverage.metadataBytes - retainedStructureBytes else { throw invalid() }
+                retainedStructureBytes += metadataBytes
+            }
             if let excerpt = hit.excerpt {
                 let previewCharge = excerpt.retainedByteCount + (wire.excerpt?.text.utf8.count ?? 0) + 256
                 if previewCharge <= AtlasSearchRetention.excerptBytes - retainedExcerptBytes {
@@ -638,6 +669,9 @@ private struct SearchStream {
                   !value.kind.isEmpty, value.kind.utf8.count <= 64, !value.kind.utf8.contains(0),
                   !value.language.isEmpty, value.language.utf8.count <= 64,
                   value.evidence_level == mode.evidence,
+                  AtlasSearchQualification.admits(name: value.name, qualifiedName: value.qualified_name,
+                    qualificationBasis: value.qualification_basis, language: value.language,
+                    evidence: value.evidence_level, headingSlug: value.heading_slug),
                   value.heading_slug == nil || (value.heading_slug!.utf8.count <= 4096 && !value.heading_slug!.utf8.contains(0)),
                   length <= mode.atlasStructureFileByteLimit else { throw invalid() }
             let candidate = try number(value.candidate_id)
@@ -661,7 +695,7 @@ private struct SearchStream {
             }
             structure = AtlasSearchStructure(name: value.name, kind: value.kind, language: value.language,
                 evidence: value.evidence_level, candidate: candidate, headingSlug: value.heading_slug,
-                evidenceStart: evidenceStart, evidenceEnd: evidenceEnd)
+                evidenceStart: evidenceStart, evidenceEnd: evidenceEnd, qualifiedName: value.qualified_name)
         }
         return SearchHit(id: position, path: wire.path.display, sourcePath: String(bytes: raw, encoding: .utf8),
             start: start, end: end, captureSHA256: wire.capture_sha256, captureByteLength: length,

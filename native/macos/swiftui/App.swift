@@ -4630,7 +4630,7 @@ struct HitRow: View {
             Image(systemName: hit.structure.map { $0.mode == .headings ? "number" : "curlybraces" } ?? "doc.text")
                 .foregroundStyle(isSameFile ? Color.accentColor : .secondary)
             VStack(alignment: .leading, spacing: 2) {
-                Text(hit.structure?.name ?? hit.fileName)
+                Text(hit.structure?.displayName ?? hit.fileName)
                     .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(isSameFile ? Color.accentColor : .primary)
                 if let structure = hit.structure {

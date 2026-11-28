@@ -75,13 +75,11 @@ struct AtlasWorkspaceStructureRequest: Equatable, Sendable {
     /// Rust owns Unicode scalar-lowercase comparison: Foundation's casing is
     /// not a second matching implementation. Both policy echoes, source proof
     /// and every original range are still validated for insensitive results.
-    func admitsName(_ name: String) -> Bool {
+    func admitsName(_ name: String, qualifiedName: String? = nil, language: String? = nil) -> Bool {
         guard caseSensitive else { return true }
-        switch nameMode {
-        case .exact: return name.utf8.elementsEqual(needle.utf8)
-        case .prefix: return name.utf8.starts(with: needle.utf8)
-        case .contains: return Data(name.utf8).range(of: Data(needle.utf8)) != nil
-        }
+        return AtlasSearchQualification.matchesExactCase(name: name,
+            qualifiedName: mode == .symbols ? qualifiedName : nil, language: language,
+            needle: needle, mode: nameMode)
     }
 }
 
@@ -97,7 +95,9 @@ struct AtlasWorkspaceStructureHit: Equatable, Sendable, Identifiable {
     let index, occurrence, candidate, file, sourceRevision, sourceBytes: UInt64
     let path: [UInt8]
     let displayPath, name, kind, language, digest, encoding: String
-    let headingSlug: String?
+    let headingSlug, qualifiedName: String?
+    var displayName: String { qualifiedName ?? name }
+    var metadataBytes: Int { name.utf8.count + (headingSlug?.utf8.count ?? 0) + (qualifiedName?.utf8.count ?? 0) }
     let range, evidenceRange: AtlasWorkspaceStructureRange
     var id: UInt64 { index }
 
@@ -110,6 +110,16 @@ struct AtlasWorkspaceStructureHit: Equatable, Sendable, Identifiable {
         displayPath = try nativePath.text("display")
         name = try wire.text("name"); kind = try wire.text("kind"); language = try wire.text("language")
         headingSlug = try wire.optionalText("heading_slug", required: true)
+        let hasQualifiedName = wire.fields.contains(.init("qualified_name"))
+        guard hasQualifiedName == wire.fields.contains(.init("qualification_basis")) else {
+            throw AtlasWorkspaceStructureError.invalidResponse
+        }
+        qualifiedName = try hasQualifiedName ? wire.text("qualified_name") : nil
+        let basis = try hasQualifiedName ? wire.text("qualification_basis") : nil
+        guard AtlasSearchQualification.admits(name: name, qualifiedName: qualifiedName, qualificationBasis: basis,
+            language: language, evidence: summary.request.mode.evidence, headingSlug: headingSlug) else {
+            throw AtlasWorkspaceStructureError.invalidResponse
+        }
         digest = try wire.text("capture_sha256"); encoding = try wire.text("encoding")
         range = try .init(wire.object("original_range"), sourceBytes: sourceBytes)
         evidenceRange = try .init(wire.object("evidence_range"), sourceBytes: sourceBytes)
@@ -118,7 +128,8 @@ struct AtlasWorkspaceStructureHit: Equatable, Sendable, Identifiable {
               sourceBytes <= summary.request.mode.maximumFileBytes,
               AtlasDirectoryFocus.project.containsFile(path),
               summary.request.fileScope.admitsRawPath(path), summary.request.pathScope.admitsRawPath(path),
-              !name.isEmpty, name.utf8.count <= 4096, summary.request.admitsName(name),
+              !name.isEmpty, name.utf8.count <= 4096,
+              summary.request.admitsName(name, qualifiedName: qualifiedName, language: language),
               !kind.isEmpty, kind.utf8.count <= 128, !language.isEmpty, language.utf8.count <= 128,
               headingSlug.map({ $0.utf8.count <= 4096 }) ?? true,
               AtlasWorkspaceStructureWire.hex(digest, bytes: 32),
@@ -141,6 +152,7 @@ struct AtlasWorkspaceStructureHit: Equatable, Sendable, Identifiable {
             && a.name.utf8.elementsEqual(b.name.utf8) && a.kind.utf8.elementsEqual(b.kind.utf8)
             && a.language.utf8.elementsEqual(b.language.utf8) && a.digest == b.digest && a.encoding == b.encoding
             && a.headingSlug.map { Array($0.utf8) } == b.headingSlug.map { Array($0.utf8) }
+            && AtlasSearchText.sameActualText(a.qualifiedName, b.qualifiedName)
     }
 }
 
@@ -326,6 +338,9 @@ struct AtlasWorkspaceStructurePage: Sendable {
             let rows = try rawRows.map { try AtlasWorkspaceStructureHit($0, summary: summary) }
             guard try wire.number("page_count") == UInt64(rows.count),
                   UInt64(rows.count) == min(count, summary.retainedHits - offset) else {
+                throw AtlasWorkspaceStructureError.invalidResponse
+            }
+            guard UInt64(rows.reduce(0) { $0 + $1.metadataBytes }) <= summary.counts["structure_metadata_bytes"]! else {
                 throw AtlasWorkspaceStructureError.invalidResponse
             }
             var lastOccurrence = request.startAfter
