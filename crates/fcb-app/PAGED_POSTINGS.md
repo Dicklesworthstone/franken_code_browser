@@ -28,11 +28,24 @@ check. Existing FCBI/FCBO formats continue using their full-artifact digests.
 The explicit `--paged` flag selects this distinct pin/open contract; filenames
 and extensions convey no trust or format authority.
 
-`--paged` is available on build, inspect, and search. It cannot be combined with
-`--inverted`. The existing incremental refresh route still consumes/publishes
-FCBI and FCBO, not FCBD. A paged index can be rebuilt from its snapshot; this
-change does not imply paged incremental merge or an active-generation database.
-Commands without `--paged` retain their existing behavior.
+`--paged` is available on build, inspect, search, and refresh. It cannot be
+combined with `--inverted`. For refresh, it selects the output layout;
+`--base-paged` separately selects a prior FCBD input and its manifest pin:
+
+```sh
+fcb snapshot index refresh after.fcbs --base before.fcbs \
+  --index before.fcbd --index-digest "$BEFORE_INDEX_PIN" \
+  --base-paged --paged --output after.fcbd --json
+```
+
+Refresh verifies every prior posting page, materializes complete bounded per-file
+segments, and reuses unchanged content without loading its source payload. It
+supports conversions among resident FCBI/FCBO and demand-paged FCBD outputs.
+`--max-index-page-bytes` bounds the complete verified prior posting payload
+(default and maximum 24 MiB), including cached evidence. Actual index I/O and
+new-source work remain separate receipts. This is resident reconstruction, not
+an external merge or active-generation database. See `SNAPSHOT_INDEX_REFRESH.md`
+for layout flags, pin scopes, admission and native-produced index interoperability.
 
 Build options remain `--max-grams`, `--max-file-bytes`, and `--max-source-bytes`.
 Search accepts `--limit`; text is an exact case-sensitive literal, not advanced
@@ -153,7 +166,9 @@ source-derived data; page organization is neither encryption nor export permissi
 The additive public surface is `fcb::search::snapshot_index::paged`:
 `PagedPostings`, `PagedIndexArtifact`, `PagedPostingCandidates`, `PagedPostingError`
 and `PostingPageIo`, together with `SnapshotPostings::encode_paged` and
-`PagedQuery::new_paged`. It accepts host-supplied seekable readers and explicit
+`PagedQuery::new_paged`. `PagedPostings::materialize_segments` additionally
+provides complete verified segments for the shared incremental refresh engine.
+These APIs accept host-supplied seekable readers and explicit
 budgets/pins. There is no implicit path lookup, runtime, thread, or new dependency.
 Existing hit identities and `PagedCapture::open_hit`/reader activation are unchanged.
 
@@ -172,4 +187,7 @@ every position, checks malformed metadata even with recomputed checksums, and
 exercises interrupted/short/dishonest readers and owner boundaries.
 `demand_paged_index_cli` covers filesystem publication, both independent pins,
 selective search, corruption, read-only behavior, lost receipts and the actual
-binary. These are committed tests, not Rust execution receipts.
+binary. `paged_snapshot_index_refresh` and `snapshot_index_refresh_cli` cover
+complete page verification, content reuse, all output layouts, guarded unchanged
+payloads, cancellation, malformed cardinality and native build/reattach parity.
+These are committed tests, not Rust execution receipts.

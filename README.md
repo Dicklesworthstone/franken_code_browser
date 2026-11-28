@@ -234,6 +234,15 @@ Old indexes remain readable; malformed, unqualified, short and case-insensitive
 UTF-16 queries keep conservative fallback scans. Rebuilding enables the new
 coverage. Independent executable verification remains pending.
 
+**Native-built saved indexes can be refreshed incrementally.** The CLI now accepts
+demand-paged FCBD indexes from Saved Repository, verifies every prior posting
+page, and reuses complete unchanged source segments. It can publish any of the
+three existing index layouts, including a new FCBD artifact that attaches to the
+updated saved archive. The prior index stays unchanged; pins, source-read work,
+page-verification work and memory remain separately bounded. See
+[incremental saved-index refresh](crates/fcb-app/SNAPSHOT_INDEX_REFRESH.md).
+Executable verification remains pending.
+
 **Saved text and expression searches now keep their selected folder or file.**
 The Saved Repository search scope applies to Literal, Expression, Symbols,
 Headings and Occurrences. Direct and indexed text searches select raw archive

@@ -111,7 +111,7 @@ pub(super) fn execute(options: &Options, expression_plan: Option<&ExpressionPlan
     if options.json { out.literal("}\n")?; }
     Ok(matching::exit(&report))
 }
-fn fields(out: &mut Output) -> Result<(), Failure> { search_fields(out, false) }
+pub(super) fn fields(out: &mut Output) -> Result<(), Failure> { search_fields(out, false) }
 fn search_fields(out: &mut Output, ignore_case: bool) -> Result<(), Failure> {
     out.literal(",\"index_layout\":\"demand-paged-postings-v1\",\"candidate_strategy\":")?;
     out.quoted(if ignore_case { "ascii-case-variant-posting-intersection" } else { "rarest-posting-intersection" })?;

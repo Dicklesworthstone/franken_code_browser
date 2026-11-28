@@ -27,8 +27,12 @@ impl Fixture {
         fs::write(self.path(name), encoded.bytes()).unwrap();
     }
     fn build(&self) -> String {
-        let args = vec!["snapshot".into(), "index".into(), "build".into(), self.path("old.fcbs").into_os_string(),
+        self.build_layout(None)
+    }
+    fn build_layout(&self, layout: Option<&str>) -> String {
+        let mut args = vec!["snapshot".into(), "index".into(), "build".into(), self.path("old.fcbs").into_os_string(),
             "--output".into(), self.path("old.fcbi").into_os_string(), "--json".into()];
+        if let Some(flag) = layout { args.push(flag.into()); }
         let (exit, result, err) = invoke(&args, || false);
         assert_eq!(exit, EXIT_OK); assert!(err.is_empty()); result.get("index_digest").text().to_owned()
     }
@@ -204,4 +208,168 @@ fn actual_binary_refreshes_and_searches_the_new_generation() {
     assert_eq!(result.status.code(), Some(EXIT_OK as i32));
     let result = parse(&result.stdout).unwrap();
     assert!(result.get("workspace_complete").flag()); assert_eq!(result.get("hits").array().len(), 1);
+}
+
+#[test]
+fn paged_prior_refreshes_into_each_layout_with_fresh_build_equality() {
+    for layout in [None, Some("--inverted"), Some("--paged")] {
+        let f = Fixture::new(); f.populate(); let pin = f.build_layout(Some("--paged"));
+        let original = fs::read(f.path("old.fcbi")).unwrap();
+        let mut args = f.refresh(&pin); args.push("--base-paged".into());
+        if let Some(flag) = layout { args.push(flag.into()); }
+        let (exit, result, err) = invoke(&args, || false);
+        assert_eq!(exit, EXIT_OK); assert!(err.is_empty());
+        assert_eq!(result.get("reused_files").number(), 2);
+        assert_eq!(result.get("rebuilt_files").number(), 1);
+        assert_eq!(result.get("member_payload_bytes_loaded").number(), 6);
+        assert_eq!(result.get("base_index_layout").text(), "demand-paged-postings-v1");
+        assert_eq!(result.get("base_index_pin_scope").text(), "page-manifest-envelope-sha256");
+        assert!(result.get("base_index_all_pages_verified").flag());
+        assert!(result.get("base_index_page_loads").number() > 0);
+        assert_eq!(result.get("base_index_page_bytes_read"), result.get("base_index_verified_page_bytes"));
+        let pin = result.get("index_digest").text();
+        let mut query = f.search(pin, "ana");
+        if layout == Some("--paged") { query.push("--paged".into()); }
+        let (exit, found, _) = invoke(&query, || false);
+        assert_eq!(exit, EXIT_OK); assert_eq!(found.get("hits").array().len(), 4);
+        let mut fresh = vec!["snapshot".into(), "index".into(), "build".into(), f.path("new.fcbs").into_os_string(),
+            "--output".into(), f.path("fresh.index").into_os_string(), "--json".into()];
+        if let Some(flag) = layout { fresh.push(flag.into()); }
+        let (exit, built, _) = invoke(&fresh, || false); assert_eq!(exit, EXIT_OK);
+        assert_eq!(built.get("index_digest").text(), pin);
+        assert_eq!(fs::read(f.path("new.fcbi")).unwrap(), fs::read(f.path("fresh.index")).unwrap());
+        assert_eq!(fs::read(f.path("old.fcbi")).unwrap(), original);
+    }
+}
+
+#[test]
+fn resident_prior_can_publish_paged_output_without_conflating_pin_modes() {
+    for old_layout in [None, Some("--inverted")] {
+        let f = Fixture::new();
+        f.snapshot("old.fcbs", &[entry(b"old", b"banana")], true);
+        f.snapshot("new.fcbs", &[entry(b"moved", b"banana"), entry(b"second", b"banana")], true);
+        let pin = f.build_layout(old_layout);
+        let mut args = f.refresh(&pin); args.extend(["--paged".into(), "--max-source-bytes".into(), "0".into()]);
+        let (exit, result, _) = invoke(&args, || false); assert_eq!(exit, EXIT_OK);
+        assert_eq!(result.get("base_index_pin_scope").text(), "full-artifact-sha256");
+        assert_eq!(result.get("index_pin_scope").text(), "page-manifest-envelope-sha256");
+        assert_eq!(result.get("reused_files").number(), 2);
+        assert_eq!(result.get("member_payload_bytes_loaded").number(), 0);
+        let mut query = f.search(result.get("index_digest").text(), "ana"); query.push("--paged".into());
+        assert_eq!(invoke(&query, || false).1.get("hits").array().len(), 4);
+    }
+}
+
+#[test]
+fn paged_refresh_reuses_utf16_coverage_and_independent_pinned_catalogs() {
+    let encode = |text: &str, little: bool| {
+        let mut bytes = if little { vec![0xff, 0xfe] } else { vec![0xfe, 0xff] };
+        for unit in text.encode_utf16() {
+            bytes.extend_from_slice(&if little { unit.to_le_bytes() } else { unit.to_be_bytes() });
+        }
+        bytes
+    };
+    let little = encode("needle", true); let big = encode("needle", false);
+    let f = Fixture::new();
+    f.snapshot("old.fcbs", &[entry(b"a", &little), entry(b"b", &big)], true);
+    f.snapshot("new.fcbs", &[entry(b"moved-a", &little), entry(b"moved-b", &big)], true);
+    let pin = f.build_layout(Some("--paged"));
+    let old_catalog = f.catalog("old.fcbs", "old.fcbc");
+    let new_catalog = f.catalog("new.fcbs", "new.fcbc");
+    let mut args = f.refresh(&pin);
+    args.extend(["--base-paged".into(), "--paged".into(), "--max-source-bytes".into(), "0".into(),
+        "--base-catalog".into(), f.path("old.fcbc").into_os_string(), "--base-catalog-digest".into(), old_catalog.into(),
+        "--catalog".into(), f.path("new.fcbc").into_os_string(), "--catalog-digest".into(), new_catalog.into()]);
+    let (exit, result, _) = invoke(&args, || false); assert_eq!(exit, EXIT_OK);
+    assert_eq!(result.get("reused_files").number(), 2);
+    assert_eq!(result.get("member_payload_bytes_loaded").number(), 0);
+    assert_eq!(result.get("base_archive_validation_bytes").number(), 56);
+    assert_eq!(result.get("archive_validation_bytes").number(), 56);
+    assert!(!result.get("base_archive_body_verified_on_open").flag());
+    let mut query = f.search(result.get("index_digest").text(), "needle"); query.push("--paged".into());
+    let (exit, found, _) = invoke(&query, || false); assert_eq!(exit, EXIT_OK);
+    assert_eq!(found.get("hits").array().len(), 2);
+    assert_eq!(found.get("index_fallback_files").number(), 0);
+    assert!(found.get("hits").array().iter().all(|hit| hit.get("original_range").get("start").number() == 2));
+    query[9] = "unrelated".into();
+    let (exit, absent, _) = invoke(&query, || false); assert_eq!(exit, EXIT_NO_MATCH);
+    assert_eq!(absent.get("index_eliminated_files").number(), 2);
+    assert_eq!(absent.get("member_payload_bytes_loaded").number(), 0);
+}
+
+#[test]
+fn paged_refresh_refuses_wrong_pin_wrong_base_and_missing_explicit_mode() {
+    let f = Fixture::new(); f.populate(); let pin = f.build_layout(Some("--paged"));
+    let original = fs::read(f.path("old.fcbi")).unwrap();
+    let mut wrong_pin = f.refresh(&"00".repeat(32)); wrong_pin.push("--base-paged".into());
+    let mut wrong_base = f.refresh(&pin); wrong_base.push("--base-paged".into());
+    wrong_base[5] = f.path("new.fcbs").into_os_string();
+    for args in [wrong_pin, wrong_base, f.refresh(&pin)] {
+        let (exit, failure, _) = invoke(&args, || false);
+        assert_eq!(exit, EXIT_ERROR); assert_eq!(failure.get("effect").text(), "none");
+        assert!(!f.path("new.fcbi").exists());
+    }
+    assert_eq!(fs::read(f.path("old.fcbi")).unwrap(), original);
+}
+
+#[test]
+fn every_prior_page_is_verified_before_any_refreshed_artifact_is_published() {
+    let f = Fixture::new(); f.populate(); let pin = f.build_layout(Some("--paged"));
+    let mut corrupt = fs::read(f.path("old.fcbi")).unwrap();
+    let page_start = 32 + u64::from_le_bytes(corrupt[8..16].try_into().unwrap()) as usize;
+    corrupt[page_start] ^= 1; fs::write(f.path("old.fcbi"), &corrupt).unwrap();
+    let inspect = vec!["snapshot".into(), "index".into(), "inspect".into(), f.path("old.fcbs").into_os_string(),
+        "--index".into(), f.path("old.fcbi").into_os_string(), "--index-digest".into(), pin.clone().into(),
+        "--paged".into(), "--json".into()];
+    assert_eq!(invoke(&inspect, || false).0, EXIT_OK); // A valid manifest alone is insufficient.
+    let mut args = f.refresh(&pin); args.extend(["--base-paged".into(), "--paged".into()]);
+    let (exit, failure, _) = invoke(&args, || false); assert_eq!(exit, EXIT_ERROR);
+    assert_eq!(failure.get("error").get("code").text(), "PAGED_INDEX_CHANGED_PAGE");
+    assert_eq!(failure.get("effect").text(), "none"); assert!(!f.path("new.fcbi").exists());
+    assert_eq!(fs::read(f.path("old.fcbi")).unwrap(), corrupt);
+}
+
+#[test]
+fn paged_materialization_work_limit_refuses_nonempty_pages_but_accepts_empty_indexes() {
+    for empty in [false, true] {
+        let f = Fixture::new(); let bytes: &[u8] = if empty { b"" } else { b"needle" };
+        f.snapshot("old.fcbs", &[entry(b"old", bytes)], true);
+        f.snapshot("new.fcbs", &[entry(b"new", bytes)], true);
+        let pin = f.build_layout(Some("--paged")); let mut args = f.refresh(&pin);
+        args.extend(["--base-paged".into(), "--paged".into(), "--max-index-page-bytes".into(), "0".into()]);
+        let (exit, result, _) = invoke(&args, || false);
+        if empty {
+            assert_eq!(exit, EXIT_OK); assert_eq!(result.get("reused_files").number(), 1);
+            assert_eq!(result.get("base_index_verified_page_bytes").number(), 0);
+            assert_eq!(result.get("base_index_page_loads").number(), 0);
+        } else {
+            assert_eq!(exit, EXIT_ERROR); assert_eq!(result.get("error").get("code").text(), "SAVED_INDEX_LIMIT");
+            assert_eq!(result.get("effect").text(), "none"); assert!(!f.path("new.fcbi").exists());
+        }
+    }
+}
+
+#[test]
+fn native_host_index_refreshes_through_the_actual_cli_and_reattaches() {
+    use fcb_app::host::saved_repository::{SavedRepositorySession, Sha256Digest};
+    let f = Fixture::new(); f.populate();
+    let mut original = SavedRepositorySession::open(ArenaOwnerId::new(88401).unwrap(),
+        &f.path("old.fcbs"), Default::default(), || false).unwrap();
+    let built = original.build_index(1, &f.path("old.fcbi"), Default::default(), || false).unwrap();
+    assert_eq!(built.exit_code(), EXIT_OK);
+    let receipt = parse(built.as_str().as_bytes()).unwrap();
+    let mut args = f.refresh(receipt.get("index_pin").text());
+    args.extend(["--base-paged".into(), "--paged".into()]);
+    let output = Command::new(env!("CARGO_BIN_EXE_fcb")).args(&args).output().unwrap();
+    assert_eq!(output.status.code(), Some(EXIT_OK as i32)); assert!(output.stderr.is_empty());
+    let refreshed = parse(&output.stdout).unwrap();
+    assert_eq!(refreshed.get("reused_files").number(), 2);
+    let mut target = SavedRepositorySession::open(ArenaOwnerId::new(88402).unwrap(),
+        &f.path("new.fcbs"), Default::default(), || false).unwrap();
+    let pin = Sha256Digest::from_hex(refreshed.get("index_digest").text()).unwrap();
+    target.attach_index(1, &f.path("new.fcbi"), pin, || false).unwrap();
+    let found = target.search(1, "needle", 8, || false).unwrap();
+    let found = parse(found.as_str().as_bytes()).unwrap();
+    assert_eq!(found.get("retained_hits").number(), 1);
+    assert_eq!(found.get("index_eliminated_files").number(), 2);
 }

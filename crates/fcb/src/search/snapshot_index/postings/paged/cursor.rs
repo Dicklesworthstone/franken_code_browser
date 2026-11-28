@@ -36,11 +36,12 @@ impl<'index> PagedPostingCandidates<'index> {
     pub(super) fn new(source: &'index mut dyn PairSource, needle: &[u8], policy: MatchPolicy) -> Self {
         let probes = GramProbes::new(needle, policy);
         let stats = PostingProbeStats { list_lookups: probes.count, ..Default::default() };
+        let failure = source.failure();
         Self { source, probes, lists: std::array::from_fn(|_| 0..0),
             drivers: std::array::from_fn(|_| 0..0), heads: [None; 8], driver_count: 0,
             prepared: 0, fallback_next: 0, policy, last_examined: None,
             bound: None, checking: None, check_group: 0, check_key: 0, check_position: None,
-            stats, failure: None }
+            stats, failure }
     }
     pub const fn stats(&self) -> PostingProbeStats { self.stats }
     pub fn is_finished(&self) -> bool {

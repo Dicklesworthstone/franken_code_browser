@@ -26,14 +26,14 @@ use super::{Failure, Effect, begin, failure_output, write_new, hex, decimal, cat
 
 const HELP: &str = "fcb snapshot index build SNAPSHOT --output NEW_INDEX [--inverted | --paged] [--json]\n\
 fcb snapshot index refresh NEW_SNAPSHOT --base OLD_SNAPSHOT --index OLD_INDEX\n\
-    --index-digest TRUSTED_OLD_SHA256 --output NEW_INDEX [--inverted] [--json]\n\
+    --index-digest TRUSTED_OLD_SHA256 [--base-paged] --output NEW_INDEX [--inverted | --paged] [--json]\n\
 fcb snapshot index inspect SNAPSHOT --index INDEX --index-digest TRUSTED_SHA256 [--paged] [--json]\n\
 fcb snapshot index search SNAPSHOT --index INDEX --index-digest TRUSTED_SHA256\n\
     (--text LITERAL | --raw-hex HEX | --query EXPRESSION) [--paged] [--limit N] [--json]\n\
 Search options: --ignore-case (text or expression), --count-all, --skip-matches N.\n\
 Expression work: --max-scan-bytes N, default 256 MiB of original source bytes in the shared predicate/primary pass.\n\
 Expressions support the ordinary snapshot search grammar and all three index layouts.\n\
-Only the mandatory primary literal prefilters candidates; every predicate uses the same verified member.\n\
+Mandatory positive literals prefilter candidates; every predicate uses the same verified member.\n\
 Search scope: whole archive by default, or --directory PATH | --directory-hex HEX | --member NAME | --member-hex HEX.\n\
 Match offsets consume verified matches, not index candidates; all index layouts share result order.\n\
 Repeat the same archive digest, query and options with next_match_offset for later rows.\n\
@@ -48,7 +48,10 @@ Build/refresh options: --max-grams N --max-file-bytes N --max-source-bytes N\n\
 --inverted persists resident global postings for rarest-list intersection.\n\
 --paged builds/opens FCBD verified pages with a four-page 64 KiB cache.\n\
 Its index_digest pins the metadata envelope and page hashes, not the full file.\n\
-Use --paged explicitly on build, inspect and search; refresh remains FCBI/FCBO.\n\
+Use --paged explicitly on build, inspect and search, or to publish a paged refresh.\n\
+Refresh --base-paged reads a prior FCBD index under its separately retained manifest pin.\n\
+Refresh input and output formats are independent; --base-paged does not imply --paged.\n\
+--max-index-page-bytes N bounds prior posting-page verification (default 24 MiB; requires --base-paged).\n\
 Without --paged, search and inspect accept FCBI/FCBO under the full-artifact pin.\n\
 Optional target cold-open: --catalog FILE --catalog-digest TRUSTED_CATALOG_SHA256\n\
 Refresh base cold-open: --base-catalog FILE --base-catalog-digest TRUSTED_SHA256\n\
@@ -66,7 +69,8 @@ struct Options {
     pin: Option<Sha256Digest>, text: Option<String>, raw: Option<Vec<u8>>, expression: Option<String>, json: bool,
     limit: usize, build: IndexLimits, catalog: Option<PathBuf>, catalog_pin: Option<Sha256Digest>,
     base: Option<PathBuf>, base_catalog: Option<PathBuf>, base_catalog_pin: Option<Sha256Digest>,
-    inverted: bool, paged: bool, ignore_case: bool, count_all_matches: bool, skip_matches: u64,
+    inverted: bool, paged: bool, base_paged: bool, max_index_page_bytes: u64,
+    ignore_case: bool, count_all_matches: bool, skip_matches: u64,
     member: Option<Vec<u8>>, directory: Option<Vec<u8>>, max_scan_bytes: u64,
 }
 impl Options {
@@ -87,7 +91,8 @@ fn takes_value(arg: &str) -> bool {
     matches!(arg, "--output" | "--index" | "--index-digest" | "--text" | "--raw-hex" | "--limit"
         | "--max-grams" | "--max-file-bytes" | "--max-source-bytes" | "--catalog" | "--catalog-digest"
         | "--base" | "--base-catalog" | "--base-catalog-digest" | "--skip-matches"
-        | "--directory" | "--directory-hex" | "--member" | "--member-hex" | "--query" | "--max-scan-bytes")
+        | "--directory" | "--directory-hex" | "--member" | "--member-hex" | "--query" | "--max-scan-bytes"
+        | "--max-index-page-bytes")
 }
 fn wants_json(args: &[OsString]) -> bool {
     let mut i = 0;
@@ -115,6 +120,7 @@ fn parse(args: &[OsString]) -> Result<Options, Failure> {
     let mut out = Options { action, archive: None, output: None, index: None, pin: None, text: None,
         raw: None, expression: None, json: false, limit: 100, build: IndexLimits::default(), catalog: None, catalog_pin: None,
         base: None, base_catalog: None, base_catalog_pin: None, inverted: false, paged: false,
+        base_paged: false, max_index_page_bytes: MAX_POSTINGS_BYTES as u64,
         ignore_case: false, count_all_matches: false, skip_matches: 0, member: None, directory: None, max_scan_bytes: 256 * 1024 * 1024 };
     let mut seen = 0u32;
     let mut cursor = usize::from(!args.is_empty());
@@ -135,6 +141,7 @@ fn parse(args: &[OsString]) -> Result<Options, Failure> {
             "--inverted" => 32768, "--paged" => 65536, "--ignore-case" => 131072, "--count-all" => 262144, "--skip-matches" => 524288,
             "--directory" | "--directory-hex" => 1048576, "--member" | "--member-hex" => 2097152,
             "--query" => 4194304, "--max-scan-bytes" => 8388608,
+            "--base-paged" => 16777216, "--max-index-page-bytes" => 33554432,
             _ => return Err(Failure::new("CLI_UNKNOWN_OPTION")),
         };
         if seen & bit != 0 { return Err(Failure::new("CLI_DUPLICATE_OPTION")); }
@@ -142,6 +149,7 @@ fn parse(args: &[OsString]) -> Result<Options, Failure> {
         if option == "--json" { out.json = true; continue; }
         if option == "--inverted" { out.inverted = true; continue; }
         if option == "--paged" { out.paged = true; continue; }
+        if option == "--base-paged" { out.base_paged = true; continue; }
         if option == "--ignore-case" { out.ignore_case = true; continue; }
         if option == "--count-all" { out.count_all_matches = true; continue; }
         let value = args.get(cursor).ok_or_else(|| Failure::new("CLI_MISSING_VALUE"))?; cursor += 1;
@@ -181,6 +189,7 @@ fn parse(args: &[OsString]) -> Result<Options, Failure> {
             "--max-grams" if number <= MAX_INDEX_GRAMS as u64 => out.build.max_total_grams = number as usize,
             "--max-file-bytes" if number <= 256 * 1024 => out.build.max_source_bytes_per_file = number as usize,
             "--max-source-bytes" if number <= 64 * 1024 * 1024 => out.build.max_source_bytes_total = number,
+            "--max-index-page-bytes" if number <= MAX_POSTINGS_BYTES as u64 => out.max_index_page_bytes = number,
             _ => return Err(Failure::new("CLI_ARGUMENT_LIMIT")),
         }
     }
@@ -192,7 +201,8 @@ fn parse(args: &[OsString]) -> Result<Options, Failure> {
         Action::Help => out.archive.is_none() && seen & !1 == 0,
         Action::Build => out.archive.is_some() && out.output.is_some() && seen & !(1 | 2 | 128 | 256 | 512 | catalog_options | 32768 | 65536) == 0,
         Action::Refresh => out.archive.is_some() && out.base.is_some() && out.output.is_some() && out.index.is_some() && out.pin.is_some()
-            && seen & !(1 | 2 | 4 | 8 | 128 | 256 | 512 | catalog_options | 4096 | 8192 | 16384 | 32768) == 0,
+            && (seen & 33554432 == 0 || out.base_paged)
+            && seen & !(1 | 2 | 4 | 8 | 128 | 256 | 512 | catalog_options | 4096 | 8192 | 16384 | 32768 | 65536 | 16777216 | 33554432) == 0,
         Action::Inspect => out.archive.is_some() && out.index.is_some() && out.pin.is_some() && seen & !(1 | 4 | 8 | catalog_options | 65536) == 0,
         Action::Search => out.archive.is_some() && out.index.is_some() && out.pin.is_some()
             && usize::from(out.text.is_some()) + usize::from(out.raw.is_some()) + usize::from(out.expression.is_some()) == 1
@@ -502,7 +512,31 @@ mod tests {
         assert!(parse(&args(&["build", "saved", "--output", "new", "--paged", "--paged"])).is_err());
         let parsed = parse(&args(&["search", "saved", "--index", "i", "--index-digest", &pin, "--text", "--paged"])).unwrap();
         assert_eq!(parsed.text.as_deref(), Some("--paged")); assert!(!parsed.paged);
-        assert!(parse(&args(&["refresh", "new", "--base", "old", "--index", "i", "--index-digest", &pin, "--output", "next", "--paged"])).is_err());
+        let parsed = parse(&args(&["refresh", "new", "--base", "old", "--index", "i", "--index-digest", &pin, "--output", "next", "--paged"])).unwrap();
+        assert!(parsed.paged); assert!(!parsed.base_paged);
+    }
+    #[test]
+    fn paged_refresh_separates_input_pin_policy_output_layout_and_page_work() {
+        let pin = "ab".repeat(32);
+        let base = args(&["refresh", "new", "--base", "old", "--index", "prior", "--index-digest", &pin, "--output", "fresh"]);
+        for output in [None, Some("--inverted"), Some("--paged")] {
+            let mut values = base.clone(); values.extend(args(&["--base-paged", "--max-index-page-bytes", "0"]));
+            if let Some(flag) = output { values.push(flag.into()); }
+            let parsed = parse(&values).unwrap();
+            assert!(parsed.base_paged); assert_eq!(parsed.max_index_page_bytes, 0);
+            assert_eq!(parsed.paged, output == Some("--paged"));
+            assert_eq!(parsed.inverted, output == Some("--inverted"));
+        }
+        for suffix in [vec!["--max-index-page-bytes", "1"],
+            vec!["--base-paged", "--base-paged"],
+            vec!["--base-paged", "--max-index-page-bytes", "25165825"],
+            vec!["--base-paged", "--paged", "--inverted"]] {
+            let mut values = base.clone(); values.extend(args(&suffix));
+            assert!(parse(&values).is_err());
+        }
+        assert!(parse(&args(&["build", "saved", "--output", "new", "--base-paged"])).is_err());
+        assert!(parse(&args(&["inspect", "saved", "--index", "i", "--index-digest", &pin, "--base-paged"])).is_err());
+        assert!(!wants_json(&args(&["refresh", "new", "--max-index-page-bytes", "--json"])));
     }
     #[test]
     fn indexed_match_windows_are_search_only_and_do_not_change_json_detection() {

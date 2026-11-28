@@ -60,7 +60,7 @@ fn publication_inspection_and_exact_search_preserve_encodings_and_read_only_effe
     assert!(!inspected.get("index_body_verified_on_open").flag());
     assert!(inspected.get("index_open_bytes_read").number() < inspected.get("index_bytes").number());
     let (code, found) = invoke(&f.search(&pin, "needle"), || false); assert_eq!(code, EXIT_OK);
-    assert_eq!(found.get("hits").array().len(), 2); assert_eq!(found.get("index_fallback_files").number(), 1);
+    assert_eq!(found.get("hits").array().len(), 2); assert_eq!(found.get("index_fallback_files").number(), 0);
     assert!(found.get("workspace_complete").flag()); assert!(!found.get("live_roots_accessed").flag());
     assert_eq!(found.get("index_cache_capacity_bytes").number(), 65536);
     assert_eq!(found.get("hits").array()[1].get("original_range").get("start").number(), 2);

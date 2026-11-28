@@ -29,6 +29,40 @@ live source roots, run Git, infer changes from timestamps, execute source conten
 or update a background service. Existing ordinary build/inspect/search commands
 continue to use the same public indexing and matching engines.
 
+## Refresh native and demand-paged indexes
+
+Native saved-workspace builds produce FCBD demand-paged indexes. Refresh can now
+consume those same artifacts and publish a new attachable FCBD index:
+
+```sh
+fcb snapshot index refresh after.fcbs \
+  --base before.fcbs \
+  --index before.fcbd --index-digest "$BEFORE_INDEX_PIN" \
+  --base-paged --paged --output after.fcbd --json
+```
+
+Input and output layout are independent. `--base-paged` selects the prior FCBD
+manifest-pin contract; `--paged` selects the new FCBD output. The other prior
+formats, FCBI and FCBO, are recognized by their existing resident decoder.
+
+| Prior index | New FCBI | New FCBO | New FCBD |
+| --- | --- | --- | --- |
+| FCBI or FCBO | No layout flags | `--inverted` | `--paged` |
+| FCBD | `--base-paged` | `--base-paged --inverted` | `--base-paged --paged` |
+
+An FCBD pin is the SHA-256 of its complete page-manifest envelope, including the
+page digests, rather than the hash of the entire artifact. Keep the original
+trusted build pin. The command reports `base_index_pin_scope` and
+`index_pin_scope` separately so a format conversion cannot silently change how a
+stored pin is interpreted.
+
+Before reusing FCBD keys, refresh verifies every old posting page and checks each
+member's complete gram count. It materializes bounded per-file segments in memory,
+then uses the same content-reuse engine as resident indexes. It does not reread
+unchanged source payloads. This is bounded resident reconstruction, not an
+out-of-core merge or a new native refresh button. The resulting index can be
+attached to the target saved archive through the existing native index workflow.
+
 ## What is reused
 
 A complete prior segment is eligible only when the target member has the same
@@ -43,8 +77,9 @@ complete gram set into the new generation, not the old source identity.
 
 New or changed content uses the existing digest-verifying member loader and
 `EphemeralIndex` builder. A previously uncovered member can become indexed.
-UTF-16 and malformed sources retain the correct raw/text coverage distinction;
-text queries still fall back to their decoder where raw grams are incompatible.
+Validated UTF-16 LE/BE rows retain their encoding certificates and original-byte
+keys. Malformed sources and legacy rows retain the correct raw/text coverage
+distinction; incompatible queries still fall back to the exact decoder.
 The existing exact verifier, overlapping hits, short-query fallback, result-limit
 lookahead and original-byte hit activation remain in charge of query results.
 
@@ -64,7 +99,8 @@ fcb snapshot index refresh after.fcbs \
 ```
 
 Each pinned archive open reads 56 boundary bytes plus an EOF probe, as described
-in `SNAPSHOT_CATALOGS.md`. Catalog and old-index files are still read in full.
+in `SNAPSHOT_CATALOGS.md`. Catalog and old-index metadata are still read in full;
+FCBD refresh also verifies every old posting page.
 Selected new members are hashed before publication. Unread backing-file damage
 remains unchecked: the result describes trusted saved observations, not a fresh
 health check of all archive bytes. A bad pin fails rather than silently rebuilding
@@ -80,6 +116,20 @@ construction activity separately. `reused_files`, `reused_grams`, `attempted_fil
 `rebuilt_files`, and `reuse_quota_refusals` explain the resulting coverage.
 
 ## Limits and partial results
+
+For FCBD input, `--max-index-page-bytes N` separately bounds the complete posting
+payload that must be verified. It requires `--base-paged`, defaults to 24 MiB,
+and accepts 0 through 24 MiB. Cached page evidence still counts against this
+allowance; it is a work-admission limit, not an actual disk-read counter. Admission
+happens before page I/O and materialization. A zero allowance accepts an empty
+posting payload and refuses a nonempty one. The four-page cache remains 64 KiB;
+retained reconstruction memory is charged separately.
+
+On success, `base_index_all_pages_verified` is true.
+`base_index_verified_page_bytes` reports the complete verified payload, while
+`base_index_open_bytes_read`, `base_index_page_bytes_read`,
+`base_index_page_loads`, and `base_index_read_calls` report actual index I/O.
+These do not include archive validation or newly loaded source members.
 
 Refresh accepts the existing build options `--max-grams`, `--max-file-bytes`, and
 `--max-source-bytes`. The first two bound the new retained generation. The source
@@ -106,15 +156,22 @@ No shared mutable gram storage or uncharged source payload escapes are introduce
 The old index is immutable during construction and remains usable after refusal,
 cancellation, or a failed target load. The new candidate owns its keys; dropping
 the prior index does not invalidate it. Fresh builds and refreshes share one
-construction path. Encoding remains the existing FCBI/1 format, with no external
-references to old files. With sufficient quotas, an incremental and fresh index
-for the same target encode identically.
+construction path. Outputs use the existing FCBI/1, FCBO/1, or FCBD/1 formats,
+with no external references to old files. With sufficient quotas, an incremental
+and fresh index for the same target and layout encode identically.
 
 `fcb::search::snapshot_index::SnapshotIndex::refresh` returns `SnapshotRefresh`,
 which exposes the new `SnapshotIndex` and `RefreshStats`. Hosts supply five
 distinct allocation identities: new index, member load, capture copy, indexing
 engine and temporary reuse lookup. Library calls perform no pathname lookup,
 filesystem publication, runtime construction or background scheduling.
+
+`PagedPostings::materialize_segments` admits a complete posting-payload work limit
+and an independent resource allocation before reconstructing a `SnapshotIndex`.
+It preserves source digests, byte lengths and encoding coverage, including legacy
+rows without newer certificates. Failure or cancellation releases the candidate
+without publishing partial segments. Integrity failures latch the old page owner
+as failed, including queries that could otherwise finish from metadata fences.
 
 CLI publication uses the existing exclusive, no-overwrite, effect-aware writer.
 The base snapshot, target snapshot and prior index are never modified. Interrupted
@@ -128,4 +185,8 @@ same-length edits, changed encodings, moved/duplicate content, unavailable membe
 reduced quotas, canceled/failed replacement, independent old/new leases, pinned
 catalogs, non-reading guards, read-only inputs, publication effects and the actual
 binary. The guarded reader rejects every reused-payload read, independently of
-reported counters. Committed tests are not execution receipts.
+reported counters. FCBD regressions additionally cover all input/output layouts,
+fresh-build equality, native build/refresh/reattach interoperability, UTF-16 reuse
+with independent catalogs, page-work admission, cache hits, cancellation/retry,
+late page corruption and forged per-member cardinality. Committed tests are not
+execution receipts.

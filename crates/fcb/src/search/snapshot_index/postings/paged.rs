@@ -8,6 +8,7 @@
 //! This changes storage access, not substring semantics or exact verification.
 
 mod cursor;
+mod materialize;
 pub use cursor::PagedPostingCandidates;
 
 use std::io::{self, SeekFrom};
@@ -298,6 +299,7 @@ impl<R: Read + Seek> PagedPostings<R> {
 // Private, sealed-by-module storage interface: public callers cannot inject an
 // unchecked candidate universe. A cursor borrows the typed validated index.
 trait PairSource {
+    fn failure(&self) -> Option<PagedPostingError>;
     fn bracket(&self, value: u64) -> Range<usize>;
     fn pair(&mut self, index: usize, loads: &mut usize, canceled: &mut dyn FnMut() -> bool)
         -> Result<Option<u64>, PagedPostingError>;
@@ -306,6 +308,7 @@ trait PairSource {
     fn captured_count(&self) -> usize;
 }
 impl<R: Read + Seek> PairSource for PagedPostings<R> {
+    fn failure(&self) -> Option<PagedPostingError> { self.failed }
     fn bracket(&self, value: u64) -> Range<usize> {
         let page = self.pages.partition_point(|meta| meta.last < value);
         if page == self.pages.len() { return self.total..self.total; }
