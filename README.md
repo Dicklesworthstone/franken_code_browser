@@ -46,6 +46,13 @@ selection and explicitly heuristic declaration evidence. See
 [Java/C# navigation](native/macos/README.md#navigating-java-and-c-declarations)
 for supported syntax and limits. Executable/native qualification is pending.
 
+**Compare with current file** keeps the source you are reading beside one new
+capture of its authorized live file. The comparison preserves the original
+selection, Find results and reader history, with independent retained sides and
+a 4 MiB limit per complete source. Failed or canceled capture leaves the original
+reader available. See [retained source comparisons](native/macos/README.md#comparing-retained-source-ranges).
+Executable/native qualification remains pending.
+
 **Project relationships** also offers a bounded
 [Direct neighborhood map](native/macos/README.md#direct-relationship-neighborhoods)
 for the selected file's documentation links or import candidates. Follow a

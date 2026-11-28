@@ -1,6 +1,72 @@
 import Foundation
 import Observation
 
+/// One explicit current-file observation beside an independently retained old
+/// capture. Cancellation keeps the preparation slot until native work drains;
+/// repeated cancel/retry cannot accumulate hidden readers or access grants.
+@Observable @MainActor final class AtlasReaderCurrentComparisonModel {
+    @MainActor struct Pair: Identifiable {
+        let id = UUID()
+        let before: AtlasPagedReaderModel
+        let after: AtlasPagedReaderModel
+        func close() { before.close(); after.close() }
+    }
+    private(set) var pair: Pair?
+    private(set) var busy = false
+    private(set) var canceling = false
+    private(set) var notice = ""
+    @ObservationIgnored private var task: Task<Void, Never>?
+    @ObservationIgnored private var operation: UUID?
+
+    deinit { task?.cancel() }
+
+    func prepare(from source: AtlasPagedReaderModel) {
+        guard !busy, pair == nil else { return }
+        guard source.canCompareCurrentFile else {
+            notice = "This source has no current-file comparison available. Both captures must fit within 4 MiB."
+            return
+        }
+        let ticket = UUID()
+        operation = ticket
+        busy = true; canceling = false
+        notice = "Keeping the retained source and capturing the current file…"
+        task = Task { [weak self] in
+            defer {
+                if let self, self.operation == ticket {
+                    self.busy = false; self.canceling = false
+                    self.task = nil; self.operation = nil
+                }
+            }
+            do {
+                let captured = try await source.captureCurrentComparison()
+                guard let self, self.operation == ticket, !Task.isCancelled else {
+                    captured.before.close(); captured.after.close()
+                    return
+                }
+                self.pair = Pair(before: captured.before, after: captured.after)
+                self.notice = "The two captured sources are ready. The original reader is unchanged."
+            } catch {
+                guard let self, self.operation == ticket, !self.canceling else { return }
+                self.notice = "Current-file comparison could not be opened. The original reader is unchanged. "
+                    + ((error as? AtlasReaderError)?.message ?? AtlasReaderError.unavailable.message)
+            }
+        }
+    }
+
+    func cancel() {
+        guard busy, !canceling else { return }
+        canceling = true
+        task?.cancel()
+        notice = "Current-file comparison canceled. The original reader is unchanged; pending work is draining."
+    }
+
+    func close() {
+        cancel()
+        pair?.close(); pair = nil
+        if !busy { notice = "" }
+    }
+}
+
 /// One explicit comparison request and one accepted bounded report. The two
 /// readers remain independently owned by their pin host; no source or search
 /// state is swapped when a comparison fails, is canceled, or exceeds its budget.

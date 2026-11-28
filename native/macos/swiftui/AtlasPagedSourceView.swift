@@ -42,6 +42,8 @@ import AppKit
         failureMessage: { ($0 as? AtlasProjectBrowserError)?.message
             ?? ($0 as? AtlasReaderError)?.message ?? "The linked file could not be opened." })
     @State private var showsLinked = false
+    @State private var currentComparison = AtlasReaderCurrentComparisonModel()
+    @State private var showsCurrentComparison = false
 
     init(root: String, path: String, accessLease: AnyObject?, captured: AtlasSearchCapturedHit? = nil,
          supplied: AtlasSuppliedReaderSource? = nil, initialLine: UInt64? = nil,
@@ -121,6 +123,9 @@ import AppKit
                 openLocalLink: modalLocalNavigation, returnToSource: returnFromPreview)
         }
         .sheet(isPresented: $showsLinked, onDismiss: closeLinked) { linkedReader }
+        .sheet(isPresented: $showsCurrentComparison, onDismiss: { currentComparison.close() }) {
+            currentComparisonView
+        }
         .sheet(isPresented: $showsExport) {
             if let exportTarget {
                 AtlasReaderExportView(reader: model, exporter: exporter, target: exportTarget)
@@ -134,6 +139,7 @@ import AppKit
             model.setPreviewSourceFollowing(false)
             withdrawPreferredPreview()
             exporter.cancel()
+            currentComparison.close()
             closeLinked(); if ownsModel { model.close() }; copyNotice = ""
         }
         .onChange(of: preferredPreviewRequest, initial: true) { _, _ in updatePreferredPreview() }
@@ -459,6 +465,36 @@ import AppKit
         showsExport = true
     }
 
+    @ViewBuilder private var currentComparisonView: some View {
+        if let pair = currentComparison.pair {
+            AtlasReaderComparisonView(beforeLabel: "Retained · " + (pair.before.page?.identity.displayPath ?? ""),
+                afterLabel: "Current file · " + (pair.after.page?.identity.displayPath ?? ""),
+                before: pair.before, after: pair.after,
+                title: "Compare with current file",
+                roleExplanation: "Before is the source you were reading. After is one explicit observation of its current file. Both sides keep their captured bytes; your original reader and history are unchanged.",
+                canKeep: { canKeep && $0.canKeep }, keep: keep)
+        } else {
+            VStack(alignment: .leading, spacing: 14) {
+                Text("Compare with current file").font(.headline)
+                Text(currentComparison.notice).textSelection(.enabled)
+                Text("The current file is read only for this action. Both complete captures must fit within 4 MiB.")
+                    .font(.caption).foregroundStyle(.secondary)
+                HStack {
+                    if currentComparison.busy {
+                        ProgressView().controlSize(.small)
+                        Button("Cancel", action: currentComparison.cancel).disabled(currentComparison.canceling)
+                    } else {
+                        Button("Try again") { currentComparison.prepare(from: model) }
+                            .disabled(!model.canCompareCurrentFile)
+                    }
+                    Spacer()
+                    Button("Done") { currentComparison.close(); showsCurrentComparison = false }
+                        .keyboardShortcut(.cancelAction)
+                }
+            }.padding(20).frame(minWidth: 480, idealWidth: 600)
+        }
+    }
+
     private func physicalLineBase(_ page: AtlasReaderPage?) -> UInt64? {
         guard let page, !page.text.isEmpty else { return nil }
         if let line = page.firstPhysicalLine, line > 0 { return line }
@@ -539,6 +575,12 @@ import AppKit
                     .disabled(!model.canRefresh)
                     .help("Explicitly recapture this project file. Success starts a new capture at the first page and clears old exact targets/history; failure keeps the retained source.")
                     .accessibilityLabel("Refresh retained source from the current disk file")
+                Button("Compare with current file") {
+                    currentComparison.prepare(from: model)
+                    showsCurrentComparison = true
+                }
+                .disabled(!model.canCompareCurrentFile || currentComparison.busy)
+                .help("Compare this retained source with a new capture of its authorized current file. The original selection, Find results and reader history stay available. Each source is limited to 4 MiB.")
                 if model.busy {
                     ProgressView().controlSize(.small)
                         .accessibilityLabel(model.isRefreshing ? "Refreshing source capture" : "Reading source page")

@@ -1407,6 +1407,25 @@ qualification remain pending.
 
 ## Comparing retained source ranges
 
+Choose **Compare with current file** in a retained project reader to compare the
+source you were reading with one explicit new observation of that file. Before
+keeps the exact old capture; After captures the current file through the reader's
+existing project access. Both sides open in the same comparison view used by
+pinned sources. Your original source, selected range, Find results, and reader
+Back/Forward history remain available.
+
+Each complete capture must fit within 4 MiB. The current-file limit is admitted
+before its first page is read. Failed reads, cancellation, oversized files, and
+source replacement preserve the original reader. Preparation has one bounded
+slot: canceling waits for pending native work to drain before another attempt.
+The accepted comparison owns two independent retained readers, so later file
+edits or closing the original reader cannot change either side. Those comparison
+readers do not gain another current-file capture action.
+
+This action requires the original reader's current-file capability. A saved,
+imported, or supplied-only source path is a label, not permission to reopen a
+live file. Readers without that capability can still use retained comparisons.
+
 Use **Pin source** in two retained readers, then choose **Compare** in **Pinned
 sources**. The first pin is Before and the second is After. Each source can
 contain up to 4 MiB for this comparison; the comparison uses their retained
@@ -1437,6 +1456,12 @@ full location remain available. Pages with decoding replacements likewise keep
 their byte evidence without claiming an exact native text selection. These
 comparisons describe the chosen captures and do not establish Git history or
 automatic note relocation.
+
+The current-file preparation regression sources cover changed and unchanged
+files, exact old-source preservation, failed opens and pages, both capture-size
+checks, missing capabilities, cancellation while fork/open work drains, source
+replacement, and independently retained comparison lifetimes. Executable and
+physical-Mac qualification remain pending.
 
 ## Comparing saved project captures
 

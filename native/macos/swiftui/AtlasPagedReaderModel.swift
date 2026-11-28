@@ -151,6 +151,10 @@ import Observation
         documentPreview.followSourceIfNeeded()
     }
     var canRefresh: Bool { page != nil && refreshInput != nil && !busy && !documentPreview.busy }
+    var canCompareCurrentFile: Bool {
+        canPin && canCompare && refreshInput != nil
+            && liveTransport.comparison?.domain == retainedRegistryDomain
+    }
     /// An explicitly admitted current-file capability, never the page's label.
     /// Forks carry this lease independently; retained-only imports have none.
     func currentFileForExternalEditor() -> (input: AtlasReaderInput, lease: AnyObject?, identity: AtlasReaderIdentity)? {
@@ -617,6 +621,52 @@ import Observation
             return child
         } catch {
             child.close()
+            if error is CancellationError { throw AtlasReaderError.canceled }
+            throw error
+        }
+    }
+
+    /// Preserve the original reader while explicitly observing its authorized
+    /// current file. Both returned readers own immutable captures and have no
+    /// refresh capability. Paths displayed by saved or supplied-only sources
+    /// cannot grant this operation; only the existing refresh input and lease do.
+    func captureCurrentComparison() async throws -> (before: AtlasPagedReaderModel, after: AtlasPagedReaderModel) {
+        try Task.checkCancellation()
+        guard canCompareCurrentFile, let input = refreshInput, let original = page else {
+            throw AtlasReaderError.unavailable
+        }
+        let sourceOperation = operation, sourceNavigation = navigation
+        let accessLease = refreshAccessLease
+        let before = try await fork()
+        let after = AtlasPagedReaderModel(transport: liveTransport, search: searchTransport,
+            outline: outlineTransport, document: documentTransport)
+        do {
+            try Task.checkCancellation()
+            guard operation == sourceOperation, navigation == sourceNavigation,
+                  page?.identity.matches(original.identity) == true else { throw AtlasReaderError.canceled }
+            let replacement = try await after.coordinator.stageOpen(input: input,
+                accessLease: accessLease, maximumCaptureBytes: AtlasReaderLimits.comparisonBytes)
+            try Task.checkCancellation()
+            guard operation == sourceOperation, navigation == sourceNavigation,
+                  page?.identity.matches(original.identity) == true else { throw AtlasReaderError.canceled }
+            let current = try after.coordinator.commitOpen(replacement)
+            after.retainedOnly = true
+            after.install(current, request: .firstPage)
+            guard before.canCompare, after.canCompare,
+                  before.retainedRegistryDomain == after.retainedRegistryDomain else {
+                throw AtlasReaderError.unavailable
+            }
+            // The comparison owns two observations, not permission to reopen
+            // either side or silently turn their labels into current paths.
+            before.refreshInput = nil
+            before.refreshImageSource = nil
+            before.refreshAccessLease = nil
+            before.retainedOnly = true
+            before.notice = "Retained source before the explicit current-file capture."
+            after.notice = "Current file captured for this comparison. Later edits do not change these bytes."
+            return (before, after)
+        } catch {
+            before.close(); after.close()
             if error is CancellationError { throw AtlasReaderError.canceled }
             throw error
         }

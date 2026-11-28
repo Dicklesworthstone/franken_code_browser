@@ -572,8 +572,12 @@ private final class AtlasReaderSession: @unchecked Sendable {
     /// of a search-capture-only adapter; this never happens as a fallback.
     func stageOpen(input: AtlasReaderInput, accessLease: AnyObject? = nil,
                    imageSource: AtlasDocumentImageSource? = nil,
-                   using replacementTransport: AtlasReaderTransport? = nil) async throws -> AtlasReaderReplacement {
+                   using replacementTransport: AtlasReaderTransport? = nil,
+                   maximumCaptureBytes: UInt64 = AtlasReaderLimits.captureBytes) async throws -> AtlasReaderReplacement {
         try Task.checkCancellation()
+        guard maximumCaptureBytes > 0, maximumCaptureBytes <= AtlasReaderLimits.captureBytes else {
+            throw AtlasReaderError.invalidInput
+        }
         // Empty-handle admission performs no filesystem work. A refused new
         // handle must not interrupt an already admitted operation or capture.
         let next = try AtlasReaderSession(transport: replacementTransport ?? transport, accessLease: accessLease)
@@ -586,9 +590,10 @@ private final class AtlasReaderSession: @unchecked Sendable {
         do {
             let result = try await io.perform(cancellation: flag, keepingAlive: [next]) {
                 let info = try AtlasReaderInfo.decode(
-                    next.transport.open(next.handle, input.fullPath, AtlasReaderLimits.captureBytes),
+                    next.transport.open(next.handle, input.fullPath, maximumCaptureBytes),
                     handle: next.handle, pathBytes: input.capturedPathBytes ?? Array(input.fullPath.utf8))
                 guard !flag.isCanceled else { throw AtlasReaderError.canceled }
+                guard info.identity.capturedBytes <= maximumCaptureBytes else { throw AtlasReaderError.invalidResponse }
                 let request = AtlasReaderRequest.firstPage
                 let page = try AtlasReaderPage.decode(
                     next.transport.window(next.handle, 0, request.byteLimit), info: info, request: request)

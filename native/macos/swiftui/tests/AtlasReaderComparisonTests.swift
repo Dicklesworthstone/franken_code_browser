@@ -15,12 +15,13 @@ private struct Capture: Sendable {
     let path: String
     let bytes: [UInt8]
     let digest: String
+    var origin = "regular-file-observation-not-atomic"
     func header(_ owner: UInt64, _ command: String) -> [String: Any] {
         ["schema": "fcb.reader-session/1", "status": "ok", "command": command,
          "owner": String(owner), "file_id": "1", "source_revision": "1",
          "path": ["encoding": "unix-bytes", "hex": hex(path.utf8), "display": path],
          "captured_bytes": String(bytes.count), "encoding": "utf8",
-         "capture_origin": "regular-file-observation-not-atomic", "capture_sha256": digest,
+         "capture_origin": origin, "capture_sha256": digest,
          "additional_source_bytes_read": "0", "native_presented": false]
     }
     func window(_ owner: UInt64, offset: UInt64, limit: UInt64) -> [String: Any] {
@@ -50,6 +51,11 @@ private final class Driver: @unchecked Sendable {
     private var corruption: String?
     private var blockedWindow: UInt64?
     private var failedWindow: UInt64?
+    private var liveBytes: [UInt8]?
+    private var blockedOpen = false
+    private var blockedFork = false
+    private var failedOpen = false
+    private var forgedOpenLength: UInt64?
     private let sourceBytes: [UInt8]?
     let domain = UUID()
     let entered = DispatchSemaphore(value: 0)
@@ -62,19 +68,51 @@ private final class Driver: @unchecked Sendable {
     func corrupt(_ kind: String) { lock.lock(); corruption = kind; lock.unlock() }
     func blockWindow(_ owner: UInt64) { lock.lock(); blockedWindow = owner; lock.unlock() }
     func failWindow(_ owner: UInt64) { lock.lock(); failedWindow = owner; lock.unlock() }
+    func setLive(_ bytes: [UInt8]) { lock.lock(); liveBytes = bytes; lock.unlock() }
+    func blockOpen() { lock.lock(); blockedOpen = true; lock.unlock() }
+    func blockFork() { lock.lock(); blockedFork = true; lock.unlock() }
+    func failOpen() { lock.lock(); failedOpen = true; lock.unlock() }
+    func forgeOpenLength(_ length: UInt64) { lock.lock(); forgedOpenLength = length; lock.unlock() }
 
     private func create() -> UInt64 {
         lock.lock(); defer { lock.unlock() }
         let id = next; next += 1; calls.append("create:\(id)"); return id
     }
-    private func open(_ owner: UInt64, path: String) -> String {
+    private func open(_ owner: UInt64, path: String, limit: UInt64) -> String? {
         precondition(!Thread.isMainThread)
-        lock.lock(); defer { lock.unlock() }
-        let capture = Capture(path: path,
-            bytes: sourceBytes ?? Array((path.hasSuffix("/after") ? "new after" : "old before").utf8),
-            digest: String(repeating: owner % 2 == 1 ? "a" : "b", count: 64))
-        captures[owner] = capture; calls.append("open:\(owner):\(path)")
-        return json(capture.header(owner, "info"))
+        lock.lock()
+        let bytes = liveBytes ?? sourceBytes ?? Array((path.hasSuffix("/after") ? "new after" : "old before").utf8)
+        let pause = blockedOpen, fail = failedOpen, forgedLength = forgedOpenLength
+        blockedOpen = false; failedOpen = false; forgedOpenLength = nil
+        calls.append("open:\(owner):\(path)"); calls.append("capture-limit:\(owner):\(limit)")
+        lock.unlock()
+        if pause {
+            entered.signal()
+            precondition(gate.wait(timeout: .now() + .seconds(5)) == .success)
+        }
+        guard !fail, UInt64(bytes.count) <= limit else { return nil }
+        let capture = Capture(path: path, bytes: bytes,
+            digest: String(repeating: bytes == Array("new after".utf8) ? "b" : "a", count: 64))
+        lock.lock(); captures[owner] = capture; lock.unlock()
+        var info = capture.header(owner, "info")
+        if let forgedLength { info["captured_bytes"] = String(forgedLength) }
+        return json(info)
+    }
+    private func fork(_ source: UInt64, _ destination: UInt64) -> String? {
+        precondition(!Thread.isMainThread)
+        lock.lock()
+        let capture = captures[source]
+        let pause = blockedFork; blockedFork = false
+        calls.append("fork:\(source):\(destination)")
+        lock.unlock()
+        if pause {
+            entered.signal()
+            precondition(gate.wait(timeout: .now() + .seconds(5)) == .success)
+        }
+        guard var retained = capture else { return nil }
+        retained.origin = "host-supplied"
+        lock.lock(); captures[destination] = retained; lock.unlock()
+        return json(retained.header(destination, "info"))
     }
     private func window(_ owner: UInt64, offset: UInt64, bytes: UInt64) -> String? {
         precondition(!Thread.isMainThread)
@@ -118,8 +156,10 @@ private final class Driver: @unchecked Sendable {
              "before_range": ["start": String(a), "end": String(b)],
              "after_range": ["start": String(c), "end": String(d)]]
         }
+        let identical = !incomplete && old.bytes == new.bytes
         var spans = incomplete
             ? [span(0, "unresolved", 0, old.bytes.count, 0, new.bytes.count)]
+            : identical ? [span(0, "equal", 0, old.bytes.count, 0, new.bytes.count)]
             : [span(0, "changed", 0, 3, 0, 3), span(1, "equal", 3, 4, 3, 4),
                span(2, "changed", 4, 6, 4, 5), span(3, "equal", 6, 7, 5, 6),
                span(4, "changed", 7, 8, 6, 8), span(5, "equal", 8, 9, 8, 9),
@@ -128,14 +168,14 @@ private final class Driver: @unchecked Sendable {
         out["comparison_owner"] = "1000"; out["comparison_generation"] = String(generation)
         out["comparison_quality"] = incomplete ? (edits < 13 && work != 0 ? "edit-limit" : "work-limit") : "exact"
         out["comparison_complete"] = !incomplete
-        out["relation"] = incomplete ? "undetermined" : "different"
+        out["relation"] = incomplete ? "undetermined" : identical ? "identical" : "different"
         out["source_reopened"] = false
         out["coordinate_domain"] = "original-bytes-may-split-text"
         out["alignment_semantics"] = "deterministic-not-identity-proof"
         out["max_source_bytes"] = String(AtlasReaderLimits.comparisonBytes)
         out["max_edit_distance"] = String(edits); out["max_work"] = String(work)
         out["work_units"] = String(incomplete ? work : min(32, work))
-        out["edit_distance"] = incomplete ? NSNull() as Any : "13"
+        out["edit_distance"] = incomplete ? NSNull() as Any : identical ? "0" : "13"
         out["before_source"] = old.header(before, "info")
         out["after_source"] = new.header(after, "info")
         switch corrupt {
@@ -165,20 +205,24 @@ private final class Driver: @unchecked Sendable {
         out["spans"] = spans
         return json(out)
     }
-    func transport(comparisonDomain: UUID? = nil, supportsComparison: Bool = true) -> AtlasReaderTransport {
+    func transport(comparisonDomain: UUID? = nil, supportsComparison: Bool = true,
+                   supportsFork: Bool = true) -> AtlasReaderTransport {
         let comparison: AtlasReaderComparisonTransport?
         if supportsComparison {
             comparison = AtlasReaderComparisonTransport(domain: comparisonDomain ?? domain,
                 compare: { [self] in compare($0, $1, $2, $3, $4) })
         } else { comparison = nil }
+        let copy: (@Sendable (UInt64, UInt64) -> String?)?
+        if supportsFork { copy = { [self] in fork($0, $1) } }
+        else { copy = nil }
         return AtlasReaderTransport(create: { [self] in create() },
             open: { [self] owner, path, limit in
-                precondition(limit == AtlasReaderLimits.captureBytes)
-                return open(owner, path: path)
+                precondition(limit == AtlasReaderLimits.captureBytes || limit == AtlasReaderLimits.comparisonBytes)
+                return open(owner, path: path, limit: limit)
             }, window: { [self] in window($0, offset: $1, bytes: $2) },
             lines: { _, _, _, _ in nil }, cancel: { [self] in cancel($0) },
             close: { [self] in close($0) }, retirementFailed: { fatalError("failed retirement") },
-            comparison: comparison)
+            fork: copy, comparison: comparison)
     }
 }
 
@@ -229,6 +273,8 @@ private final class Driver: @unchecked Sendable {
         for count in [AtlasReaderLimits.comparisonBytes, AtlasReaderLimits.comparisonBytes + 1] {
             let driver = Driver(bytes: Array(repeating: 120, count: Int(count)))
             let before = opened(driver, path: "before"), after = opened(driver, path: "after")
+            check(before.canCompareCurrentFile == (count <= AtlasReaderLimits.comparisonBytes),
+                  "current-file comparison admitted an oversized retained source")
             check(before.canCompare == (count <= AtlasReaderLimits.comparisonBytes),
                   "comparison eligibility followed the larger live capture limit")
             if count > AtlasReaderLimits.comparisonBytes {
@@ -384,6 +430,9 @@ private final class Driver: @unchecked Sendable {
         testLargeRange()
         testAtomicNavigation()
         testRangePresentation()
+        testCurrentFileComparison()
+        testCurrentFileRefusals()
+        testCurrentFileCancellation()
         print("AtlasReaderComparisonTests: \(checks) assertions passed")
     }
 
@@ -394,6 +443,224 @@ private final class Driver: @unchecked Sendable {
         wait("comparison presentation did not finish") { !model.busy }
         check(model.report != nil, "comparison presentation lost its report")
         return model
+    }
+
+    private static func currentPrepared(_ source: AtlasPagedReaderModel) -> AtlasReaderCurrentComparisonModel {
+        let model = AtlasReaderCurrentComparisonModel()
+        model.prepare(from: source)
+        wait("current-file comparison did not finish") { !model.busy }
+        check(model.pair != nil, "current-file comparison lost its retained pair: " + model.notice)
+        return model
+    }
+
+    private static func retired(_ driver: Driver) {
+        wait("current-file comparison leaked a reader handle") {
+            driver.log.filter { $0.hasPrefix("create:") }.count == driver.log.filter { $0.hasPrefix("close:") }.count
+        }
+    }
+
+    private static func testCurrentFileComparison() {
+        for changed in [false, true] {
+            let driver = Driver()
+            var lease: Lease? = Lease()
+            weak var retainedLease = lease
+            let source = opened(driver, path: "before", lease: lease)
+            lease = nil
+            source.fileQuery = "retained query"
+            source.offsetInput = "2"; source.goToByte()
+            wait("original reader did not navigate") { !source.busy }
+            source.offsetInput = "4"; source.goToByte()
+            wait("original reader second location did not open") { !source.busy }
+            source.back()
+            wait("original reader Back did not finish") { !source.busy }
+            check(source.canGoBack && source.canGoForward, "test did not retain both history directions")
+            if changed {
+                check(source.goToComparedRange(.init(start: 1, end: 3), identity: source.page!.identity),
+                      "original source selection was refused")
+                wait("original source selection did not finish") { !source.busy }
+            }
+            let original = source.page!, navigation = source.navigation, selected = source.currentComparisonSelection?.id
+            let nativeSelection = source.nativeSelectionRange, query = source.fileQuery, notice = source.notice
+            let back = source.canGoBack, forward = source.canGoForward
+            if changed { driver.setLive(Array("new after".utf8)) }
+            let preparation = currentPrepared(source), pair = preparation.pair!
+            check(pair.before.page!.identity.owner != original.identity.owner
+                && pair.after.page!.identity.owner != original.identity.owner
+                && pair.before.page!.identity.owner != pair.after.page!.identity.owner,
+                  "comparison reused the original reader or one side's ownership")
+            check(pair.before.page!.originalHex == original.originalHex && pair.before.page!.start == original.start
+                && pair.after.page!.text == (changed ? "new after" : "old before"),
+                  "current observation overwrote retained bytes or failed to read the authorized file")
+            check(driver.log.filter { $0.hasPrefix("open:") }.count == 2
+                && driver.log.contains("open:\(pair.after.page!.identity.owner):/project/before")
+                && driver.log.contains("capture-limit:\(pair.after.page!.identity.owner):\(AtlasReaderLimits.comparisonBytes)"),
+                  "comparison reopened the old capture, invented a path, or exceeded its capture budget")
+            check(!pair.before.canRefresh && !pair.after.canRefresh
+                && !pair.before.canCompareCurrentFile && !pair.after.canCompareCurrentFile,
+                  "retained comparison sides acquired another live-file action")
+            let comparison = readyComparison(pair.before, pair.after)
+            check(comparison.report?.relation == (changed ? "different" : "identical"),
+                  "unchanged and changed current files were not distinguished")
+            if changed {
+                comparison.moveChange(backwards: false, before: pair.before, after: pair.after)
+                wait("current comparison's first change did not open") { !comparison.busy }
+                check(pair.before.currentComparisonSelection != nil && pair.after.currentComparisonSelection != nil,
+                      "current comparison did not reuse paired exact-range navigation")
+            }
+            check(source.page!.identity.matches(original.identity) && source.page!.originalHex == original.originalHex
+                && source.navigation == navigation && source.currentComparisonSelection?.id == selected
+                && source.nativeSelectionRange == nativeSelection && source.fileQuery == query && source.notice == notice
+                && source.canGoBack == back && source.canGoForward == forward,
+                  "comparison changed the original capture, selection, query, notice or reader history")
+            let opens = driver.log.filter { $0.hasPrefix("open:") }.count
+            source.close()
+            check(retainedLease != nil, "closing the original source withdrew the comparison's grant lifetime")
+            driver.setLive(Array("later disk edit".utf8))
+            pair.before.offsetInput = "0"; pair.before.goToByte()
+            pair.after.offsetInput = "0"; pair.after.goToByte()
+            wait("independent comparison readers stopped after original close") { !pair.before.busy && !pair.after.busy }
+            check(pair.before.page?.text == "old before" && pair.after.page?.text == (changed ? "new after" : "old before")
+                && driver.log.filter { $0.hasPrefix("open:") }.count == opens,
+                  "comparison sides reread disk or lost their capture when the parent closed")
+            comparison.close(); preparation.close()
+            retired(driver)
+            wait("comparison retained the closed native grant") { retainedLease == nil }
+        }
+    }
+
+    private static func testCurrentFileRefusals() {
+        for fault in ["open", "page", "limit", "forged-limit"] {
+            let driver = Driver(), source = opened(driver, path: "before")
+            let original = source.page!, navigation = source.navigation
+            switch fault {
+            case "open": driver.failOpen()
+            case "page": driver.failWindow(3)
+            case "limit": driver.setLive(Array(repeating: 120, count: Int(AtlasReaderLimits.comparisonBytes + 1)))
+            default: driver.forgeOpenLength(AtlasReaderLimits.comparisonBytes + 1)
+            }
+            let model = AtlasReaderCurrentComparisonModel()
+            model.prepare(from: source)
+            wait("failed current-file capture did not drain") { !model.busy }
+            check(model.pair == nil && model.notice.contains("original reader is unchanged")
+                && source.page!.identity.matches(original.identity) && source.page!.originalHex == original.originalHex
+                && source.navigation == navigation && source.canCompareCurrentFile,
+                  "failed current-file capture replaced or disabled the original source")
+            check(!driver.log.contains("cancel:1") && !driver.log.contains("close:1"),
+                  "current-file failure canceled the original native owner")
+            if fault == "limit" || fault == "forged-limit" {
+                check(!driver.log.contains(where: { $0.hasPrefix("window:3:") }),
+                      "over-limit current capture reached page presentation")
+            }
+            driver.setLive(Array("new after".utf8))
+            model.prepare(from: source)
+            wait("explicit retry did not finish") { !model.busy }
+            check(model.pair?.after.page?.text == "new after", "failed preparation poisoned a later permitted retry")
+            model.close(); source.close(); retired(driver)
+        }
+        do {
+            let driver = Driver()
+            let source = AtlasPagedReaderModel(transport: driver.transport(supportsFork: false))
+            source.open(root: "/project", path: "before", accessLease: nil)
+            wait("legacy current source did not open") { !source.busy }
+            check(source.canCompare && !source.canCompareCurrentFile, "missing fork authority admitted current comparison")
+            let calls = driver.log, model = AtlasReaderCurrentComparisonModel()
+            model.prepare(from: source)
+            check(!model.busy && model.pair == nil && driver.log == calls, "refused current comparison allocated a child")
+            source.close(); retired(driver)
+        }
+        do {
+            let driver = Driver(), source = opened(driver, path: "before")
+            let retained = AtlasPagedReaderModel(transport: driver.transport())
+            let transport = driver.transport(), owner = source.page!.identity.owner, path = source.page!.identity.pathBytes
+            var ready = false
+            Task {
+                do {
+                    try await retained.openRetained(offset: 0, registryDomain: driver.domain) { destination in
+                        try AtlasReaderInfo.decode(transport.fork!(owner, destination), handle: destination, pathBytes: path)
+                    }
+                    ready = true
+                } catch { fatalError("retained-only test capture failed: \(error)") }
+            }
+            wait("retained-only reader did not open") { ready }
+            check(retained.canCompare && !retained.canCompareCurrentFile, "retained path label became a live grant")
+            let calls = driver.log, model = AtlasReaderCurrentComparisonModel()
+            model.prepare(from: retained)
+            check(!model.busy && model.pair == nil && driver.log == calls, "retained-only current comparison reopened a path")
+            retained.close(); source.close(); retired(driver)
+        }
+    }
+
+    private static func testCurrentFileCancellation() {
+        for stage in ["fork", "open"] {
+            let driver = Driver(), source = opened(driver, path: "before")
+            let original = source.page!, navigation = source.navigation
+            if stage == "fork" { driver.blockFork() } else { driver.blockOpen() }
+            let model = AtlasReaderCurrentComparisonModel()
+            model.prepare(from: source)
+            wait("current comparison did not enter \(stage)") { driver.entered.wait(timeout: .now()) == .success }
+            model.cancel(); model.close()
+            let creates = driver.log.filter { $0.hasPrefix("create:") }.count
+            for _ in 0..<8 { model.prepare(from: source); model.cancel() }
+            check(model.busy && model.canceling && model.pair == nil
+                && driver.log.filter { $0.hasPrefix("create:") }.count == creates,
+                  "cancel/retry released an occupied preparation slot before native drain")
+            check(source.page!.identity.matches(original.identity) && source.navigation == navigation,
+                  "canceling current comparison altered the source while its worker drained")
+            driver.gate.signal()
+            wait("canceled current comparison did not drain") { !model.busy }
+            check(model.pair == nil && !model.canceling && source.page!.originalHex == original.originalHex
+                && source.navigation == navigation && source.canCompareCurrentFile,
+                  "late canceled preparation published a pair or lost source authority")
+            if stage == "fork" {
+                check(driver.log.filter { $0.hasPrefix("open:") }.count == 1,
+                      "canceled fork proceeded to current-file I/O")
+            }
+            source.close(); retired(driver)
+        }
+        for action in ["close", "replace-root"] {
+            let driver = Driver()
+            var lease: Lease? = Lease()
+            weak var originalLease = lease
+            let source = opened(driver, path: "before", lease: lease)
+            lease = nil
+            let model = AtlasReaderCurrentComparisonModel()
+            driver.blockOpen(); model.prepare(from: source)
+            wait("current-file read did not enter before root change") { driver.entered.wait(timeout: .now()) == .success }
+            if action == "close" { source.close() }
+            else {
+                source.open(root: "/replacement", path: "other", accessLease: nil)
+                wait("replacement root source did not open") { !source.busy }
+            }
+            check(originalLease != nil, "root change released a grant during current-file read")
+            let replacement = source.page?.identity
+            driver.gate.signal()
+            wait("obsolete current-file capture did not drain") { !model.busy }
+            check(model.pair == nil && source.page?.identity.owner == replacement?.owner,
+                  "old root's current-file operation published into a replacement reader")
+            if action == "close" { check(source.page == nil, "obsolete comparison revived a closed reader") }
+            else { check(source.page?.identity.pathBytes == Array("/replacement/other".utf8), "comparison changed the new root") }
+            model.close(); source.close(); retired(driver)
+            wait("obsolete current comparison leaked the prior root grant") { originalLease == nil }
+        }
+        do {
+            let driver = Driver(), source = opened(driver, path: "before")
+            driver.setLive(Array("new after".utf8))
+            let preparation = currentPrepared(source), pair = preparation.pair!
+            let original = source.page!, navigation = source.navigation
+            let comparison = AtlasReaderComparisonModel()
+            driver.blockCompare()
+            comparison.compare(before: pair.before, after: pair.after)
+            wait("current pair comparison did not enter") { driver.entered.wait(timeout: .now()) == .success }
+            comparison.cancel(); preparation.close()
+            driver.gate.signal()
+            wait("canceled current pair comparison did not drain") {
+                driver.log.filter { $0.hasPrefix("close:") }.count == 2
+            }
+            check(comparison.report == nil && source.page!.identity.matches(original.identity)
+                && source.navigation == navigation && source.page!.originalHex == original.originalHex,
+                  "canceled comparison replaced the original reader or published a late report")
+            source.close(); retired(driver)
+        }
     }
 
     private static func testPairedNavigation() {
