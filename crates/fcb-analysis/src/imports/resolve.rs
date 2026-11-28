@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 
 //! A finite, explicit path policy over a caller's closed file catalog.
-//! No filesystem, compiler configuration or URL is consulted. Separate Rust and
-//! Go metadata routes accept only bounded captures explicitly supplied by callers.
+//! No filesystem or URL is consulted. Separate Rust, Go and TypeScript metadata
+//! routes accept only bounded captures explicitly supplied by callers.
 //! A local target is a navigable lexical candidate, not compiler resolution.
 use super::{ImportFact, ImportKind, ImportLanguage};
 
@@ -11,6 +11,10 @@ mod cargo;
 mod go;
 mod java;
 mod python;
+mod typescript;
+pub use typescript::{CapturedTypeScriptConfig, TypeScriptConfigLocation,
+    find_typescript_config, is_typescript_config_import, resolve_typescript_import,
+    MAX_TYPESCRIPT_CONFIG_SOURCE_BYTES};
 pub use go::{CapturedGoModule, GoModuleLocation, find_go_module, go_package_source,
     resolve_go_import, MAX_GO_MODULE_SOURCE_BYTES};
 

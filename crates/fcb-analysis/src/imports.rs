@@ -23,6 +23,9 @@ mod rust_include;
 mod go;
 mod java;
 pub use resolve::{resolve_import, ImportResolution, ImportResolutionKind};
+pub use resolve::{CapturedTypeScriptConfig, TypeScriptConfigLocation,
+    find_typescript_config, is_typescript_config_import, resolve_typescript_import,
+    MAX_TYPESCRIPT_CONFIG_SOURCE_BYTES};
 pub use resolve::{CapturedCargoManifest, CargoManifestLocation, CargoDependencyLocation,
     find_cargo_manifest, find_cargo_workspace_manifest, is_rust_dependency_import,
     resolve_rust_dependency_import, resolve_rust_dependency_import_with_workspace,
