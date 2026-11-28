@@ -23,9 +23,9 @@ private final class DeskReaderFixture: @unchecked Sendable {
     let resume = DispatchSemaphore(value: 0)
 
     init(bytes: [UInt8] = Array("# Saved\nneedle\r\nexact\0bytes\n".utf8), offset: UInt64 = 8,
-         label: String = "../offline/README.md") {
+         label: String = "../offline/README.md", selectionEnd: UInt64? = nil) {
         self.bytes = bytes; self.offset = offset; self.label = label
-        selection = (offset, min(offset + 6, UInt64(bytes.count)))
+        selection = (offset, selectionEnd ?? min(offset + 6, UInt64(bytes.count)))
     }
     private func locked<T>(_ body: () -> T) -> T { lock.lock(); defer { lock.unlock() }; return body() }
     var calls: [String] { locked { log } }
@@ -324,6 +324,9 @@ private final class RetainedPassageDeskFixture: @unchecked Sendable {
         let original = desk.state!.active!.location
         let opened = try await desk.openReader(pane: 1, transport: fixture.readerTransport())
         precondition(opened.reader.page?.start == original.offset && opened.pane.location == original)
+        precondition(opened.reader.currentByteSelection?.start == original.selection?.start
+            && opened.reader.currentByteSelection?.end == original.selection?.end,
+            "opening a Desk capture discarded its saved selection")
         precondition(opened.reader.page?.text == "needle\r\nexact\0bytes\n")
         precondition(desk.state!.active!.location == original && desk.state?.revision == 1)
         precondition(!opened.reader.canRefresh && opened.reader.canPin && opened.reader.canCompare)
@@ -333,6 +336,10 @@ private final class RetainedPassageDeskFixture: @unchecked Sendable {
         precondition(!fixture.calls.contains("LIVE-OPEN"), "a retained label granted a disk-open route")
         opened.reader.offsetInput = "0"; opened.reader.goToByte()
         await wait("reader did not navigate") { !opened.reader.busy }
+        precondition(opened.reader.rangeForReadingDesk?.start == original.selection?.start
+            && opened.reader.rangeForReadingDesk?.end == original.selection?.end,
+            "paging silently replaced the restored Desk range with visible source")
+        opened.reader.clearOriginalByteSelection()
         precondition(opened.keepCurrentPage(in: desk))
         await wait("desk location did not update") { !desk.busy }
         precondition(desk.state?.active?.location.selection?.end == UInt64(fixture.bytes.count))
@@ -407,7 +414,58 @@ private final class RetainedPassageDeskFixture: @unchecked Sendable {
         try await comparedRangeKeepsFullTargetAndPoint()
         try await firstKeepUsesSelectedRangeAndRejectsChangedIntent()
         try await largeRetainedCapturePassages()
+        try await originalByteRangesRestoreAndPin()
         print("Desk reader transfer, exact native selections, source authority, navigation, stale update and cancellation regressions passed.")
+    }
+
+    @MainActor private static func originalByteRangesRestoreAndPin() async throws {
+        let count = AtlasReaderLimits.pageBytes * 2 + 31
+        let fixture = DeskReaderFixture(bytes: Array(repeating: 120, count: Int(count)),
+            offset: 17, selectionEnd: count - 9)
+        let desk = await started(fixture)
+        let capture = try await desk.openReader(pane: 1, transport: fixture.readerTransport())
+        defer { capture.reader.close(); desk.close() }
+        let reader = capture.reader, selected = reader.currentByteSelection!
+        precondition(selected.start == 17 && selected.end == count - 9
+            && selected.end > reader.page!.end, "restored range was clipped to the first page")
+        reader.next()
+        await wait("restored reader did not page") { !reader.busy }
+        precondition(reader.currentByteSelection?.id == selected.id
+            && reader.rangeForReadingDesk?.start == 17 && reader.rangeForReadingDesk?.end == count - 9,
+            "later page discarded original range identity")
+        let child = try await reader.fork()
+        defer { child.close() }
+        precondition(child.currentByteSelection?.start == 17 && child.currentByteSelection?.end == count - 9
+            && child.currentByteSelection?.identity.matches(child.page!.identity) == true
+            && child.currentByteSelection?.identity.owner != selected.identity.owner,
+            "pin inherited the parent owner or clipped its retained selection")
+        precondition(reader.selectOriginalBytes(start: 0, end: 3))
+        precondition(child.currentByteSelection?.start == 17 && child.currentByteSelection?.end == count - 9,
+            "changing parent selection changed its independent pin")
+        let before = reader.currentByteSelection!.id
+        precondition(!reader.restoreOriginalLocation(identity: reader.page!.identity, offset: UInt64.max,
+            selection: nil) && reader.currentByteSelection?.id == before,
+            "invalid saved return cleared accepted source range")
+        precondition(capture.returnToSavedLocation())
+        await wait("saved location did not return") { !reader.busy }
+        precondition(reader.page?.start == 17 && reader.currentByteSelection?.start == 17
+            && reader.currentByteSelection?.end == count - 9, "saved return restored only an offset")
+        precondition(capture.keepCurrentPage(in: desk))
+        await wait("restored full range was not kept") { !desk.busy }
+        let reopened = try await desk.openReader(pane: 1, transport: fixture.readerTransport())
+        precondition(reopened.reader.currentByteSelection?.start == 17
+            && reopened.reader.currentByteSelection?.end == count - 9,
+            "a saved cross-page range did not survive a second reader")
+        reopened.reader.close()
+        precondition(reader.selectOriginalBytes(start: count, end: count))
+        precondition(capture.keepCurrentPage(in: desk))
+        await wait("EOF bookmark was not kept") { !desk.busy }
+        let point = try await desk.openReader(pane: 1, transport: fixture.readerTransport())
+        precondition(point.reader.currentByteSelection?.start == count
+            && point.reader.currentByteSelection?.end == count,
+            "saved EOF bookmark widened into visible source")
+        point.reader.close()
+        precondition(!fixture.calls.contains("LIVE-OPEN"), "range restoration reopened a saved pathname")
     }
 
     @MainActor private static func comparedRangeKeepsFullTargetAndPoint() async throws {
@@ -418,9 +476,10 @@ private final class RetainedPassageDeskFixture: @unchecked Sendable {
         defer { capture.reader.close(); desk.close() }
         let reader = capture.reader, identity = reader.page!.identity
         let full = AtlasReaderComparisonReport.Range(start: 17, end: count - 12)
+        precondition(reader.selectOriginalBytes(start: 1, end: 3))
         precondition(reader.goToComparedRange(full, identity: identity))
         await wait("compared desk range did not open") { !reader.busy }
-        precondition(reader.currentComparisonSelection?.showsWholeRange == false
+        precondition(reader.currentByteSelection == nil && reader.currentComparisonSelection?.showsWholeRange == false
             && reader.rangeForReadingDesk?.start == full.start && reader.rangeForReadingDesk?.end == full.end,
             "clipped comparison fell back to the current page's range")
         precondition(capture.keepCurrentPage(in: desk))

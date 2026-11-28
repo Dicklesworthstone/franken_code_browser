@@ -37,7 +37,8 @@ import Foundation
         replacementAndSameTextPagesHaveDistinctSelectionAuthority()
         noncontiguousSelectionCannotBecomeAnEnclosingRange()
         separateReaderCallbacksRemainIndependent()
-        print("AtlasSourceReader: 29 native selection, layout, appearance, reading-guide and source-identity scenarios passed")
+        originalByteRangeClearsLocalSelectionWithoutScrolling()
+        print("AtlasSourceReader: 30 native selection, layout, appearance, reading-guide and source-identity scenarios passed")
     }
     static func present(_ reader: AtlasSourceReaderController, _ source: AtlasSource,
                         _ range: NSRange?, navigation: UUID = UUID()) -> Bool {
@@ -649,6 +650,48 @@ import Foundation
         reader.textViewDidChangeSelection(Notification(name: NSTextView.didChangeSelectionNotification,
             object: NSTextView()))
         precondition(deliveries.count == 1, "another text view cannot supply this reader's selection")
+    }
+
+    static func originalByteRangeClearsLocalSelectionWithoutScrolling() {
+        let source = AtlasSource(path: "range.rs", text: (0..<80).map { "row \($0): unchanged captured text\n" }.joined())
+        let reader = AtlasSourceReaderController(), window = host(reader), navigation = UUID()
+        defer { window.close() }
+        var deliveries: [NSRange?] = [], installations = 0
+        func update(_ reset: UUID?) {
+            precondition(reader.update(source: source, navigation: navigation, selection: nil,
+                selectionReset: reset, onSelectionChange: { _, _, range in deliveries.append(range) }) {
+                installations += 1
+                return NSAttributedString(string: source.text, attributes: [
+                    .font: NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
+                ])
+            })
+        }
+        update(nil)
+        let manual = (source.text as NSString).range(of: "row 40:")
+        reader.textView.setSelectedRange(manual)
+        reader.textView.scrollRangeToVisible(manual)
+        _ = layout(reader)
+        let oldY = reader.textView.visibleRect.minY, responder = window.firstResponder
+        let priorDeliveries = deliveries.count, reset = UUID()
+        precondition(oldY > 0 && deliveries.last! == manual)
+        update(reset)
+        precondition(reader.textView.selectedRange() == NSRange(location: manual.location, length: 0)
+            && installations == 1, "original-byte selection kept old text-copy authority or reinstalled source")
+        precondition(abs(reader.textView.visibleRect.minY - oldY) < 2
+            && window.firstResponder === responder, "range admission moved the viewport or stole keyboard focus")
+        reader.textViewDidChangeSelection(Notification(name: NSTextView.didChangeSelectionNotification,
+            object: reader.textView))
+        precondition(deliveries.count == priorDeliveries, "delayed programmatic-clear notification revoked byte range")
+        let next = (source.text as NSString).range(of: "row 41:")
+        reader.textView.setSelectedRange(NSRange(location: next.location, length: 0))
+        precondition(deliveries.count == priorDeliveries + 1 && deliveries.last! == nil,
+            "a fresh caret move could not withdraw the retained byte range")
+        reader.textView.setSelectedRange(next)
+        precondition(deliveries.count == priorDeliveries + 2 && deliveries.last! == next,
+            "fresh manual selection could not replace original-byte range")
+        update(reset)
+        precondition(reader.textView.selectedRange() == next, "repeated range presentation discarded a new manual selection")
+        precondition(reader.textView.string.utf8.elementsEqual(source.text.utf8), "range controls changed source bytes")
     }
 
     static func clearingSelectionRevokesExactIntent() {

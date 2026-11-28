@@ -1,6 +1,14 @@
 import Foundation
 import Observation
 
+@MainActor extension AtlasPagedReaderModel {
+    /// A trail stores a reference into a verified capture. Reuse the reader's
+    /// readiness and exact-selection checks without the Desk payload budget.
+    var canAuthorSavedTrailReference: Bool {
+        canPin && (!hasTextSelectionIntent || textSelection != nil)
+    }
+}
+
 /// Frozen disclosure authority for one exact archived selection. Reader IDs
 /// qualify the originating capture; archived member IDs are a separate domain.
 struct AtlasSavedTrailSelection: Sendable {
@@ -198,7 +206,7 @@ struct AtlasSavedTrailPreset: Identifiable {
 
     init(source: AtlasSavedReaderCapture, parent: AtlasSavedTrailParent?) throws {
         guard let identity = source.archiveIdentity, let page = source.reader.page,
-              source.reader.canKeep, source.reader.retainedCaptureSHA256 == source.member.digest,
+              source.reader.canAuthorSavedTrailReference, source.reader.retainedCaptureSHA256 == source.member.digest,
               page.identity.pathBytes == source.member.path.bytes,
               page.identity.capturedBytes == source.member.observedBytes else { throw AtlasSavedError.unavailable }
         self.source = source; self.identity = identity; readerIdentity = page.identity; self.parent = parent
@@ -208,6 +216,12 @@ struct AtlasSavedTrailPreset: Identifiable {
         func add(_ id: String, _ label: String, _ start: UInt64, _ end: UInt64) throws {
             guard start <= end, end <= source.member.observedBytes else { throw AtlasSavedError.invalidResponse }
             presets.append(.init(id: id, label: label, range: try .init(start: start, end: end)))
+        }
+        if let selected = source.reader.currentByteSelection {
+            // A range may extend beyond this materialized page or split a
+            // source scalar. Keep its original-byte endpoints; creating a
+            // trail reference does not decode or copy the selected payload.
+            try add("bytes", "Selected original byte range", selected.start, selected.end)
         }
         if source.reader.hasTextSelectionIntent {
             guard !source.reader.resolvingTextSelection, let selected = source.reader.textSelection,

@@ -1,6 +1,75 @@
 import SwiftUI
 import AppKit
 
+/// Editing range metadata never materializes the selected bytes. Freeze the
+/// capture identity when the sheet opens; a refreshed reader cannot inherit
+/// offsets entered for its predecessor.
+@MainActor private struct AtlasReaderByteSelectionView: View {
+    @Bindable var reader: AtlasPagedReaderModel
+    let target: AtlasReaderByteSelection
+    @Environment(\.dismiss) private var dismiss
+    @State private var startInput: String
+    @State private var endInput: String
+
+    init(reader: AtlasPagedReaderModel, target: AtlasReaderByteSelection) {
+        self.reader = reader; self.target = target
+        _startInput = State(initialValue: String(target.start))
+        _endInput = State(initialValue: String(target.end))
+    }
+
+    private var currentCapture: Bool { reader.page?.identity.matches(target.identity) == true }
+    private var selected: AtlasReaderByteSelection? {
+        guard currentCapture, let start = number(startInput), let end = number(endInput) else { return nil }
+        return try? AtlasReaderByteSelection(identity: target.identity, start: start, end: end)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Select original source bytes").font(.title2)
+            Text(verbatim: target.identity.displayPath).font(.headline).textSelection(.enabled).lineLimit(3)
+            Text("Retained capture · \(target.identity.capturedBytes) bytes")
+                .font(.caption).foregroundStyle(.secondary)
+            HStack(alignment: .firstTextBaseline, spacing: 12) {
+                VStack(alignment: .leading) {
+                    Text("Start byte, inclusive").font(.caption)
+                    TextField("0", text: $startInput).textFieldStyle(.roundedBorder)
+                        .accessibilityLabel("Selection original start byte, inclusive, zero based")
+                }
+                VStack(alignment: .leading) {
+                    Text("End byte, exclusive").font(.caption)
+                    TextField(String(target.identity.capturedBytes), text: $endInput).textFieldStyle(.roundedBorder)
+                        .accessibilityLabel("Selection original end byte, exclusive")
+                }
+                Button("Whole capture") { startInput = "0"; endInput = String(target.identity.capturedBytes) }
+            }
+            if let selected {
+                Text(selected.summary).font(.callout)
+            } else {
+                Text(currentCapture ? "Enter whole byte offsets with 0 ≤ start ≤ end ≤ \(target.identity.capturedBytes)."
+                    : "The retained capture changed. Close this panel and choose the range again.")
+                    .font(.callout).foregroundStyle(.orange)
+            }
+            Text("The selection can cross reader pages. Keep and Export use its full original-byte range, including encoding bytes and line endings. Selecting does not copy text or load the range; equal endpoints retain a point bookmark.")
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Spacer()
+                Button("Select range") {
+                    guard let selected, reader.selectOriginalBytes(start: selected.start, end: selected.end) else { return }
+                    dismiss()
+                }.keyboardShortcut(.defaultAction).buttonStyle(.borderedProminent)
+                    .disabled(selected == nil || !reader.canSelectOriginalBytes)
+            }
+        }.padding(20).frame(minWidth: 560, idealWidth: 640)
+    }
+
+    private func number(_ input: String) -> UInt64? {
+        let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard text.utf8.count <= 20, let value = UInt64(text), String(value) == text else { return nil }
+        return value
+    }
+}
+
 /// Nonspatial reading of the shared engine's retained byte/line windows. The
 /// enclosing app gives each file activation a fresh view identity and revokes
 /// it when project/search origin changes. Native selections are resolved through
@@ -28,6 +97,8 @@ import AppKit
     @State private var exporter = AtlasReaderExportModel(transport: .native)
     @State private var showsExport = false
     @State private var exportTarget: AtlasReaderExportTarget?
+    @State private var showsByteSelection = false
+    @State private var byteSelectionTarget: AtlasReaderByteSelection?
     @State private var showsOutline = false
     @State private var showsReferences = false
     @State private var showsDocument = false
@@ -131,6 +202,11 @@ import AppKit
                 AtlasReaderExportView(reader: model, exporter: exporter, target: exportTarget)
             }
         }
+        .sheet(isPresented: $showsByteSelection) {
+            if let byteSelectionTarget {
+                AtlasReaderByteSelectionView(reader: model, target: byteSelectionTarget)
+            }
+        }
         .onAppear {
             if ownsModel { open() }
             updateSourceFollowing()
@@ -154,6 +230,7 @@ import AppKit
         }
         .onChange(of: model.navigation) { _, _ in copyNotice = "" }
         .onChange(of: model.textSelection?.id) { _, _ in copyNotice = "" }
+        .onChange(of: model.currentByteSelection?.id) { _, _ in copyNotice = "" }
         .onChange(of: Array(model.fileQuery.utf8)) { _, _ in copyNotice = "" }
         .onChange(of: model.findOptions) { _, _ in copyNotice = "" }
         .onChange(of: Array(model.referenceName.utf8)) { _, _ in copyNotice = "" }
@@ -372,6 +449,22 @@ import AppKit
                         .accessibilityLabel("Exact logical source position: " + position.summary)
                 }
             }
+            if let selected = model.currentByteSelection {
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(selected.summary).font(.caption).textSelection(.enabled)
+                        Text("Keep and Export use this range across pages. Select text or clear the range to replace it.")
+                            .font(.caption2).foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 4)
+                    Button("Go to range start") {
+                        model.offsetInput = String(selected.start)
+                        model.goToByte()
+                    }.disabled(model.busy)
+                    Button("Clear range", action: model.clearOriginalByteSelection)
+                        .disabled(model.busy)
+                }.padding(.horizontal, 10).controlSize(.small)
+            }
             if model.hasTextSelectionIntent {
                 HStack(spacing: 10) {
                     if model.resolvingTextSelection { ProgressView().controlSize(.small) }
@@ -426,6 +519,7 @@ import AppKit
                 let page = model.page
                 AtlasSourceReader(source: source, navigation: model.navigation,
                     selection: model.nativeSelectionRange.map { AtlasReaderSelection(source: source, range: $0) },
+                    selectionReset: model.currentByteSelection?.id,
                     wrapsLines: wrapsLines, showsLineNumbers: showsLineNumbers,
                     showsWhitespace: showsWhitespace, firstPhysicalLine: physicalLineBase(page),
                     usesSyntaxPalette: true, readerCommands: readerCommands,
@@ -512,18 +606,39 @@ import AppKit
                 }
                 if let keep {
                     Button { keep(model) } label: {
-                        Label(model.hasTextSelectionIntent ? "Keep selected text"
+                        Label(model.currentByteSelection != nil ? "Keep selected byte range" : model.hasTextSelectionIntent ? "Keep selected text"
                             : (model.currentComparisonSelection != nil ? "Keep compared range" : "Keep in reading desk"), systemImage: "books.vertical")
                     }
                         .disabled(!canKeep || !model.canKeep)
                         .help("Keep this exact selection or page. Sources up to 4 MiB become complete Desk panes; larger captures keep passages up to 256 KiB with original offsets and personal notes. A compared range preserves its full byte target within that limit, even when only part is displayed.")
                 }
+                Menu("Select source range") {
+                    Button("Select entire captured file") { model.selectAllOriginalBytes() }
+                    Button("Select original byte range…") {
+                        guard let page = model.page,
+                              let target = model.currentByteSelection
+                                ?? (try? AtlasReaderByteSelection(identity: page.identity, start: page.start, end: page.end)) else { return }
+                        byteSelectionTarget = target
+                        showsByteSelection = true
+                    }
+                    if let selected = model.textSelection {
+                        Button("Keep this text selection across pages") {
+                            guard model.textSelection?.id == selected.id else { return }
+                            model.selectOriginalBytes(start: selected.originalStart, end: selected.originalEnd)
+                        }
+                    }
+                }
+                .disabled(!model.canSelectOriginalBytes)
+                .help("Retain a checked original-byte range without loading or copying it. It survives page navigation and pinning; Keep and Export use its full extent.")
                 Menu("Export bytes…") {
                     Button("Entire retained file…") { beginExport(.wholeCapture) }
                     Button("Shown original page…") { beginExport(.page) }
                     Button("Original byte range…") { beginExport(.page) }
                     if let selected = model.textSelection {
                         Button("Selected original bytes…") { beginExport(.textSelection(selected.id)) }
+                    }
+                    if let selected = model.currentByteSelection {
+                        Button("Selected original byte range…") { beginExport(.byteSelection(selected.id)) }
                     }
                     if let selected = model.currentComparisonSelection {
                         Button("Full compared range…") { beginExport(.comparison(selected.id)) }
@@ -672,7 +787,7 @@ import AppKit
 
     private var preferredPreviewReady: Bool {
         model.page != nil && !model.busy && !showsDocument && !showsSplitPreview
-            && !showsLinked && !showsOutline && !showsReferences && !showsExport
+            && !showsLinked && !showsOutline && !showsReferences && !showsExport && !showsByteSelection
     }
     private func updateSourceFollowing() {
         model.setPreviewSourceFollowing(showsSplitPreview && followsSource)

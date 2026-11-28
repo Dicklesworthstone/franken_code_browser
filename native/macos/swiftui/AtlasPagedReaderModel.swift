@@ -44,6 +44,7 @@ import Observation
     private(set) var comparisonSelection: AtlasReaderComparisonSelection?
     private var bracketSelection: AtlasReaderComparisonSelection?
     private(set) var textSelection: AtlasReaderTextSelection?
+    private(set) var byteSelection: AtlasReaderByteSelection?
     private(set) var resolvingTextSelection = false
     private(set) var hasTextSelectionIntent = false
     private(set) var textSelectionNotice = ""
@@ -88,6 +89,10 @@ import Observation
     private(set) var referenceRowsAuthorized = false
     private var referenceHistory: [AtlasReferencePageRequest] = []
     private typealias SourceHistory = AtlasNavigationHistory<AtlasReaderRequest>
+    private struct RestoredByteSelection {
+        let identity: AtlasReaderIdentity
+        let selection: AtlasReaderByteSelection?
+    }
     private var history = SourceHistory()
     @ObservationIgnored private let capturedTarget: AtlasSearchCapturedHit?
     @ObservationIgnored private let suppliedSource: AtlasSuppliedReaderSource?
@@ -161,7 +166,17 @@ import Observation
         guard canRefresh, let refreshInput, let page else { return nil }
         return (refreshInput, refreshAccessLease, page.identity)
     }
-    var canPin: Bool { page != nil && !busy && !pinning && !documentPreview.busy && !resolvingTextSelection && coordinator.canFork }
+    var canPin: Bool {
+        guard let page, !busy, !pinning, !documentPreview.busy,
+              !resolvingTextSelection, coordinator.canFork else { return false }
+        if let selected = currentByteSelection,
+           selected.start < page.start || selected.end > page.end {
+            // A legacy fork receipt without a digest proves only the shown
+            // page. Off-page selection transfer needs whole-capture evidence.
+            return retainedCaptureSHA256 != nil
+        }
+        return true
+    }
     var canKeep: Bool {
         guard canPin, let page, !hasTextSelectionIntent || textSelection != nil else { return false }
         if page.identity.capturedBytes <= AtlasReaderLimits.transferBytes { return true }
@@ -173,6 +188,7 @@ import Observation
     /// native intent never falls back to a page or an older search highlight.
     var rangeForReadingDesk: (start: UInt64, end: UInt64)? {
         guard let page else { return nil }
+        if let selected = currentByteSelection { return (selected.start, selected.end) }
         if hasTextSelectionIntent {
             guard !resolvingTextSelection, let selected = textSelection,
                   selected.identity.matches(page.identity),
@@ -194,6 +210,54 @@ import Observation
             return (selected.start, selected.end)
         }
         return (page.start, page.end)
+    }
+    var canSelectOriginalBytes: Bool {
+        page != nil && !busy && !pinning && !documentPreview.busy
+    }
+    var currentByteSelection: AtlasReaderByteSelection? {
+        guard let selected = byteSelection, page?.identity.matches(selected.identity) == true else { return nil }
+        return selected
+    }
+
+    /// Admission is metadata-only, including Select All. Invalid input keeps
+    /// the prior selection. A byte selection never fabricates native text
+    /// coordinates or reads a live path to resolve an off-page endpoint.
+    @discardableResult func selectOriginalBytes(start: UInt64, end: UInt64) -> Bool {
+        guard canSelectOriginalBytes, let page,
+              let selected = try? AtlasReaderByteSelection(identity: page.identity, start: start, end: end) else { return false }
+        clearTextSelection()
+        comparisonSelection = nil
+        bracketSelection = nil
+        byteSelection = selected
+        return true
+    }
+
+    @discardableResult func selectAllOriginalBytes() -> Bool {
+        guard let page else { return false }
+        return selectOriginalBytes(start: 0, end: page.identity.capturedBytes)
+    }
+
+    func clearOriginalByteSelection() {
+        guard !busy else { return }
+        byteSelection = nil
+    }
+
+    /// Returning to a saved location is one transaction: no range changes
+    /// until the requested page is accepted. Failed/canceled reads keep the
+    /// current page, native selection intent and original-byte range.
+    @discardableResult func restoreOriginalLocation(identity: AtlasReaderIdentity, offset: UInt64,
+        selection: (start: UInt64, end: UInt64)?) -> Bool {
+        guard canSelectOriginalBytes, page?.identity.matches(identity) == true else { return false }
+        let request = AtlasReaderRequest.window(offset: offset, bytes: AtlasReaderLimits.pageBytes)
+        do {
+            try request.validate(capturedBytes: identity.capturedBytes)
+            let selected: AtlasReaderByteSelection?
+            if let selection {
+                selected = try AtlasReaderByteSelection(identity: identity, start: selection.start, end: selection.end)
+            } else { selected = nil }
+            navigate(request, restoring: RestoredByteSelection(identity: identity, selection: selected))
+            return true
+        } catch { return false }
     }
     var canCompare: Bool { page != nil && !busy && !pinning && !documentPreview.busy && !resolvingTextSelection && coordinator.supportsComparison }
     var retainedRegistryDomain: UUID? { coordinator.retainedRegistryDomain }
@@ -226,6 +290,9 @@ import Observation
         return "Match \(ordinal) of at least \(report.matchesSeen)"
     }
     var nativeSelectionRange: NSRange? {
+        // Arbitrary original bytes have no implied UTF-16 selection. The view
+        // clears a previous local text highlight without moving the viewport.
+        if currentByteSelection != nil { return nil }
         if let bracketSelection, let page, bracketSelection.matches(page) { return bracketSelection.nativeRange }
         if let selection = currentComparisonSelection { return selection.nativeRange }
         if let position = page?.position { return position.nativeCaretRange }
@@ -433,6 +500,7 @@ import Observation
     /// draining task and one newest descriptor bound work during a drag.
     func updateTextSelection(source: AtlasSource, navigation: UUID, range: NSRange?) {
         guard self.source === source, self.navigation == navigation, let page else { return }
+        byteSelection = nil
         comparisonSelection = nil
         if range != bracketSelection?.nativeRange { bracketSelection = nil }
         guard let range, range.length != 0 else {
@@ -587,6 +655,7 @@ import Observation
         guard canPin, let original = page else { throw AtlasReaderError.unavailable }
         let ticket = UUID()
         let sourceNavigation = navigation
+        let sourceByteSelection = currentByteSelection
         let allowedRefresh = refreshInput
         let allowedImages = refreshImageSource
         let accessLease = refreshAccessLease
@@ -607,7 +676,8 @@ import Observation
             let copied = try await child.coordinator.fork(from: coordinator, page: original)
             try Task.checkCancellation()
             guard pinOperation == ticket, navigation == sourceNavigation,
-                  page?.identity.matches(original.identity) == true else { throw AtlasReaderError.canceled }
+                  page?.identity.matches(original.identity) == true,
+                  currentByteSelection?.id == sourceByteSelection?.id else { throw AtlasReaderError.canceled }
             child.refreshInput = allowedRefresh
             child.refreshImageSource = allowedImages
             child.refreshAccessLease = accessLease
@@ -615,6 +685,11 @@ import Observation
             child.retainedOnly = retainedOnly
             child.install(copied, request: copied.position?.request ?? .window(offset: copied.start,
                 bytes: max(4, min(AtlasReaderLimits.maximumPageBytes, copied.end - copied.start))))
+            if let sourceByteSelection {
+                guard child.selectOriginalBytes(start: sourceByteSelection.start, end: sourceByteSelection.end) else {
+                    throw AtlasReaderError.invalidResponse
+                }
+            }
             child.notice = copied.position == nil
                 ? "Pinned the exact captured source at this byte window. Find, Outline and Markdown use independent selections."
                 : "Pinned the exact captured source at this logical position. Find, Outline and Markdown use independent selections."
@@ -1093,6 +1168,7 @@ import Observation
         guard canCommitComparedRange(candidate) else { return false }
         let request = candidate.navigation.request
         guard install(candidate.page, request: request, moving: history.visit(request)) else { return false }
+        byteSelection = nil
         comparisonSelection = candidate.selection
         finish(candidate.navigation.operation)
         return true
@@ -1426,7 +1502,7 @@ import Observation
         refreshInput = nil; refreshImageSource = nil; refreshAccessLease = nil
         isRefreshing = false; refreshedFromDisk = false; forkedCapture = false
         retainedOnly = false
-        page = nil; source = nil; history.reset(); comparisonSelection = nil; bracketSelection = nil
+        page = nil; source = nil; history.reset(); comparisonSelection = nil; bracketSelection = nil; byteSelection = nil
         findReport = nil; selectedHitIndex = nil; selectedRange = nil; knownFindMatchCount = nil
         queryWork = false; outlineWork = false; referenceWork = false; positionWork = false; delimiterWork = false
         fileQuery = ""
@@ -1447,7 +1523,8 @@ import Observation
         child?.close()
     }
 
-    private func navigate(_ request: AtlasReaderRequest, historyMove: SourceHistory.Move? = nil, hitIndex: Int? = nil) {
+    private func navigate(_ request: AtlasReaderRequest, historyMove: SourceHistory.Move? = nil,
+                          hitIndex: Int? = nil, restoring: RestoredByteSelection? = nil) {
         guard let previous = page else { return }
         do { try request.validate(capturedBytes: previous.identity.capturedBytes) }
         catch { notice = AtlasReaderError.invalidInput.message; return }
@@ -1464,7 +1541,9 @@ import Observation
             do {
                 let next = try await coordinator.read(request)
                 guard operation == ticket, !Task.isCancelled else { return }
+                if let restoring, !next.identity.matches(restoring.identity) { throw AtlasReaderError.invalidResponse }
                 guard install(next, request: request, moving: move) else { throw AtlasReaderError.invalidResponse }
+                if let restoring { byteSelection = restoring.selection }
                 if let hitIndex { selectedHitIndex = hitIndex }
                 finish(ticket)
             } catch { fail(error, ticket: ticket) }
@@ -1506,6 +1585,14 @@ import Observation
         // revoke it as though the user edited a still-pending location request.
         positionWork = false
         clearTextSelection()
+        // Plain page/line/history navigation preserves an explicit range in
+        // this capture. Activating another exact hit replaces that intent;
+        // refreshing a capture never reattaches it to newly read bytes.
+        if byteSelection?.identity.matches(page.identity) != true { byteSelection = nil }
+        switch request {
+        case .hit, .symbol, .reference: byteSelection = nil
+        default: break
+        }
         comparisonSelection = nil
         bracketSelection = nil
         self.page = page

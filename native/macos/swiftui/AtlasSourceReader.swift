@@ -190,6 +190,9 @@ struct AtlasReaderSelection {
     let source: AtlasSource
     let navigation: UUID
     let selection: AtlasReaderSelection?
+    /// An original-byte range has no implied native text range. Revoke an old
+    /// local highlight without changing the user's scroll position.
+    var selectionReset: UUID? = nil
     var wrapsLines = false
     var showsLineNumbers = false
     var showsWhitespace = false
@@ -208,7 +211,7 @@ struct AtlasReaderSelection {
     func updateNSView(_ view: NSStackView, context: Context) {
         context.coordinator.setReaderCommands(readerCommands)
         context.coordinator.update(source: source, navigation: navigation,
-            selection: selection, wrapsLines: wrapsLines, showsLineNumbers: showsLineNumbers,
+            selection: selection, selectionReset: selectionReset, wrapsLines: wrapsLines, showsLineNumbers: showsLineNumbers,
             showsWhitespace: showsWhitespace, firstPhysicalLine: firstPhysicalLine,
             backgroundColor: usesSyntaxPalette ? appearance.background.nsColor : backgroundColor,
             foregroundColor: usesSyntaxPalette ? appearance.color("plain").nsColor : foregroundColor,
@@ -235,12 +238,14 @@ struct AtlasReaderSelection {
     private var lastNavigation: UUID?
     private var lastTargetSource: AtlasSource?
     private var lastRange: NSRange?
+    private var lastSelectionReset: UUID?
     private var lastAccepted = true
     private var updatingPresentation = false
     private var selectionCallback: ((AtlasSource, UUID, NSRange?) -> Void)?
     private var reportedSource: AtlasSource?
     private var reportedNavigation: UUID?
     private var reportedRange: NSRange?
+    private var reportedCaret: Int?
     private var wrapsLines = false
     private var showsLineNumbers = false
     private var showsWhitespace = false
@@ -318,6 +323,7 @@ struct AtlasReaderSelection {
 
     @discardableResult
     func update(source: AtlasSource, navigation: UUID, selection: AtlasReaderSelection?,
+                selectionReset: UUID? = nil,
                 wrapsLines: Bool = false, showsLineNumbers: Bool = false,
                 showsWhitespace: Bool = false, firstPhysicalLine: UInt64? = nil,
                 backgroundColor: NSColor = .textBackgroundColor, foregroundColor: NSColor = .textColor,
@@ -326,14 +332,23 @@ struct AtlasReaderSelection {
                 styledSource: () -> NSAttributedString) -> Bool {
         precondition(Thread.isMainThread)
         updatingPresentation = true
-        defer { updatingPresentation = false }
+        defer {
+            // A delayed notification for this programmatic clear must not
+            // withdraw the model's byte selection as though the user did it.
+            if selectionReset != nil, selection == nil, installedSource === source,
+               lastNavigation == navigation, textView.selectedRange().length == 0 {
+                reportedSource = source; reportedNavigation = navigation; reportedRange = nil
+                reportedCaret = textView.selectedRange().location
+            }
+            updatingPresentation = false
+        }
         selectionCallback = onSelectionChange
         if textView.backgroundColor != backgroundColor { textView.backgroundColor = backgroundColor }
         if scrollView.backgroundColor != backgroundColor { scrollView.backgroundColor = backgroundColor }
         textView.insertionPointColor = foregroundColor
         let changed = installedSource !== source
         if changed || lastNavigation != navigation {
-            reportedSource = nil; reportedNavigation = nil; reportedRange = nil
+            reportedSource = nil; reportedNavigation = nil; reportedRange = nil; reportedCaret = nil
         }
         var replacementLines: AtlasReaderLineIndex?
         if changed {
@@ -372,6 +387,12 @@ struct AtlasReaderSelection {
         setReadingGuides(showsLineNumbers: showsLineNumbers, showsWhitespace: showsWhitespace,
             firstPhysicalLine: firstPhysicalLine, foregroundColor: foregroundColor,
             backgroundColor: backgroundColor, preservingPosition: !changed)
+        if let selectionReset, selectionReset != lastSelectionReset, selection == nil {
+            let current = textView.selectedRange()
+            let caret = current.location == NSNotFound ? 0 : min(current.location, (textView.string as NSString).length)
+            textView.setSelectedRange(NSRange(location: caret, length: 0))
+        }
+        lastSelectionReset = selectionReset
         let moved = changed || lastNavigation != navigation
         let retargeted = lastTargetSource !== selection?.source || lastRange != selection?.range
         if !moved && !retargeted { return lastAccepted }
@@ -411,20 +432,25 @@ struct AtlasReaderSelection {
               let navigation = lastNavigation, let callback = selectionCallback else { return }
         let ranges = textView.selectedRanges
         let range: NSRange?
+        let caret: Int?
         if ranges.count == 1 {
             let native = ranges[0].rangeValue
             range = native.length == 0 ? nil : native
+            caret = native.length == 0 ? native.location : nil
         } else {
             // A noncontiguous selection is not an enclosing source range.
             // Preserve an invalid intent so exact actions cannot fall back to
             // saving the whole page while the user sees selected passages.
             range = ranges.contains(where: { $0.rangeValue.length > 0 })
                 ? NSRange(location: NSNotFound, length: 1) : nil
+            caret = nil
         }
-        guard reportedSource !== source || reportedNavigation != navigation || reportedRange != range else { return }
+        guard reportedSource !== source || reportedNavigation != navigation
+            || reportedRange != range || reportedCaret != caret else { return }
         reportedSource = source
         reportedNavigation = navigation
         reportedRange = range
+        reportedCaret = caret
         callback(source, navigation, range)
     }
 

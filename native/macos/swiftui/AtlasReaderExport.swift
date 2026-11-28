@@ -11,7 +11,7 @@ enum AtlasReaderExportError: Error, Sendable {
 struct AtlasReaderExportTarget: Sendable {
     enum Origin: Equatable, Sendable {
         case wholeCapture, page, byteRange
-        case textSelection(UUID), comparison(UUID)
+        case textSelection(UUID), byteSelection(UUID), comparison(UUID)
     }
     let identity: AtlasReaderIdentity
     let captureSHA256: String
@@ -304,6 +304,9 @@ private final class AtlasReaderExportLease: @unchecked Sendable {
         case .textSelection(let id):
             guard let selection = textSelection, selection.id == id, selection.identity.matches(page.identity) else { return nil }
             first = selection.originalStart; last = selection.originalEnd
+        case .byteSelection(let id):
+            guard let selection = currentByteSelection, selection.id == id else { return nil }
+            first = selection.start; last = selection.end
         case .comparison(let id):
             guard let selection = currentComparisonSelection, selection.id == id else { return nil }
             first = selection.range.start; last = selection.range.end

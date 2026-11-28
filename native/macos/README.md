@@ -3280,6 +3280,28 @@ reader resolves that page's native text selection through the Rust source map
 and shows its exact original-byte range. Ordinary atlas file opening now uses
 these reader tools for an already captured file without rereading its path.
 
+For a range spanning several pages, use **Select source range** → **Select
+entire captured file** or **Select original byte range…**. The range editor uses
+zero-based original-byte offsets with an inclusive start and exclusive end.
+Equal endpoints retain a point bookmark, including the end of the capture.
+**Keep this text selection across pages** promotes a resolved native text
+selection to the same retained byte-range state.
+
+These selections store only range metadata. Selecting an entire capture does
+not load or decode it, and ordinary page navigation preserves the range. Its
+summary remains visible when its start is off-page; **Go to range start** returns
+there without clipping its end. Pinning carries the range into the independent
+reader, with complete-capture digest evidence required for off-page transfer.
+A new text selection or accepted Find, Outline, Occurrences or comparison target
+replaces the prior byte range. Replacing the capture never attaches an old range
+to newly read bytes.
+
+**Export bytes…** → **Selected original byte range…** exports the complete
+selected range from the retained capture through the existing bounded writer.
+Byte endpoints may split an encoded character; the selection does not invent a
+native text highlight or authorize decoded text copying. Existing text-copy
+actions continue to use their separately resolved native selection.
+
 Use **Copy selection** to choose **Copy selected text**, **Copy text with
 location**, or **Copy original selection as hex**. Logical text preserves its
 Unicode spelling, source order and CR/LF/CRLF. Location copy adds the captured
@@ -3312,12 +3334,17 @@ normalization or truncation. NUL-containing text and selections containing
 decoding replacements cannot seed a text query. Changing selection, page,
 capture, or reader operation revokes an older menu's receipt before dispatch.
 
-**Keep selected text** retains that exact passage in the Reading Desk, where
+**Keep selected text** or **Keep selected byte range** retains that exact passage in the Reading Desk, where
 existing bookmark and personal-note actions use the saved range. Save a desk
 checkpoint to preserve those notes and locations after closing the app. A
 reader opened from the desk can also update its saved range from selected text.
-Without a manual text selection, Keep uses the current exact Find, Outline or
-Occurrences result when available, otherwise the current page.
+Reopening a Desk pane restores both its saved position and selected range.
+**Return to saved location** changes them together only after navigation
+succeeds; failed or canceled reads preserve the current selection. Saved-trail
+authoring also prefers the explicit byte range, keeping a frozen reference into
+the verified archived member without applying the Desk's payload-copy limit.
+Without an explicit byte range or native text selection, Keep uses the current
+exact Find, Outline or Occurrences result when available, otherwise the current page.
 
 Selection work is coalesced on the existing bounded worker. A pending or refused
 selection disables exact Keep and Copy actions; it never silently becomes a
@@ -3327,11 +3354,13 @@ selection intent and resolves it again; **Retry selection** is available when
 needed. A delayed desk transfer also checks that the original selection is still
 current before importing it.
 
-Selections are confined to one displayed page and whole composed characters;
+Native text selections are confined to one displayed page and whole composed characters;
 disjoint native ranges cannot be saved as one enclosing passage. The resolver
 admits at most 256 KiB of selected original bytes, with the existing 16-byte
-allowance for adjusted page boundaries. Reading Desk transfer retains the
-complete source and remains limited to 4 MiB per capture. Each clipboard action
+allowance for adjusted page boundaries. Explicit byte ranges can span the entire
+capture; materialization keeps its existing budgets. Reading Desk transfer
+retains the complete source up to 4 MiB per capture; larger captures retain
+selected passages up to 256 KiB with their original offsets. Each clipboard action
 admits at most 1 MiB of UTF-8 payload under a 2 MiB aggregate staging charge.
 Oversized payloads are refused intact. Payloads are staged before clipboard
 publication, with an intervening ownership-change check; a native publication

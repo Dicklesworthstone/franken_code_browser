@@ -66,6 +66,13 @@ enum AtlasDeskReaderTransfer {
         return desk.updateRetainedLocation(owner: owner, pane: pane.id, file: pane.location.file,
             sourceRevision: pane.location.revision, start: selected.start, end: selected.end)
     }
+
+    /// Restore both parts of the saved location. The original range is
+    /// metadata, so even a selection spanning several pages stays intact.
+    @discardableResult func returnToSavedLocation() -> Bool {
+        reader.restoreOriginalLocation(identity: identity, offset: pane.location.offset,
+            selection: pane.location.selection.map { (start: $0.start, end: $0.end) })
+    }
 }
 
 extension AtlasReadingDeskModel {
@@ -85,6 +92,11 @@ extension AtlasReadingDeskModel {
                     try AtlasDeskReaderTransfer.readerJSON(initialize(destination), state: state, pane: pane, destination: destination)
                 }
                 guard let page = reader.page else { throw AtlasReadingDeskError.invalidResponse }
+                if let selection = pane.location.selection {
+                    guard reader.selectOriginalBytes(start: selection.start, end: selection.end) else {
+                        throw AtlasReadingDeskError.invalidResponse
+                    }
+                }
                 return AtlasDeskReaderCapture(reader: reader, owner: state.owner, pane: pane, identity: page.identity)
             }
         } catch { reader.close(); throw error }
@@ -99,12 +111,14 @@ extension AtlasReadingDeskModel {
               let expectedDomain = readerDomain, reader.retainedRegistryDomain == expectedDomain else { return }
         let navigation = reader.navigation
         let selectionID = reader.textSelection?.id
+        let byteSelectionID = reader.currentByteSelection?.id
         let hadNativeIntent = reader.hasTextSelectionIntent
         let retain: @MainActor (@escaping @Sendable (UInt64) throws -> String?) async throws -> String? = { work in
             guard let current = reader.page, current.identity.matches(original.identity), reader.canKeep,
                   current.start == original.start, current.end == original.end,
                   reader.source === source, reader.navigation == navigation,
                   reader.textSelection?.id == selectionID,
+                  reader.currentByteSelection?.id == byteSelectionID,
                   reader.hasTextSelectionIntent == hadNativeIntent,
                   let currentSelection = reader.rangeForReadingDesk,
                   currentSelection.start == selected.start, currentSelection.end == selected.end,

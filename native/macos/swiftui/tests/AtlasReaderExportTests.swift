@@ -218,6 +218,15 @@ private final class ExportReaderFixture: @unchecked Sendable {
         check(!model.acceptsOriginalExport(whole), "old native page navigation survived a replacement")
         let current = model.originalExportTarget(.byteRange, start: 0, end: UInt64(fixture.raw.count))!
         check(current.byteCount == UInt64(fixture.raw.count), "explicit range was limited to visible page")
+        check(model.selectAllOriginalBytes(), "full retained byte selection was refused")
+        let retained = model.originalExportTarget(.byteSelection(model.currentByteSelection!.id))!
+        check(retained.start == 0 && retained.end == UInt64(fixture.raw.count)
+            && model.acceptsOriginalExport(retained), "selected off-page original bytes were clipped at export")
+        check(model.selectAllOriginalBytes() && !model.acceptsOriginalExport(retained),
+            "replacing a range with equal endpoints failed to revoke the old export intent")
+        let replacement = model.originalExportTarget(.byteSelection(model.currentByteSelection!.id))!
+        model.clearOriginalByteSelection()
+        check(!model.acceptsOriginalExport(replacement), "cleared selection still authorized an export")
         model.close()
         check(!model.acceptsOriginalExport(current), "closed reader still authorized export")
     }

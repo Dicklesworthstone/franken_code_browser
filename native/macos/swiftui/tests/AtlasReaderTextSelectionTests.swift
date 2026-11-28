@@ -52,18 +52,31 @@ private final class TextSelectionFixture: @unchecked Sendable {
     private var block = false
     private var selected = 0
     private var opened = 0
+    private var windows = 0
+    private var blockWindow = false
+    private var refuseWindow = false
+    private var enteredWindows = 0
+    private var completedWindows = 0
     private var blocked = 0
     private var corrupt = false
     private var completed = 0
     private var searched: [String] = []
     let gate = DispatchSemaphore(value: 0)
-    let raw = Array("alpha beta gamma\r\n".utf8)
+    let raw: [UInt8]
+    let includesDigest: Bool
+    init(raw: [UInt8] = Array("alpha beta gamma\r\n".utf8), includesDigest: Bool = true) {
+        self.raw = raw; self.includesDigest = includesDigest
+    }
 
     private func locked<Value>(_ body: () -> Value) -> Value { lock.lock(); defer { lock.unlock() }; return body() }
     func blockNext() { locked { block = true } }
     func corruptNext() { locked { corrupt = true } }
+    func blockNextWindow() { locked { blockWindow = true } }
+    func refuseNextWindow() { locked { refuseWindow = true } }
     var calls: (selected: Int, opened: Int, blocked: Int, completed: Int) { locked { (selected, opened, blocked, completed) } }
     var searchCalls: [String] { locked { searched } }
+    var windowCalls: Int { locked { windows } }
+    var windowProgress: (entered: Int, completed: Int) { locked { (enteredWindows, completedWindows) } }
 
     /// The foreign search is deliberately refused. The test observes the real
     /// coordinator's worker handoff and failure/rebinding lifecycle, without
@@ -83,10 +96,20 @@ private final class TextSelectionFixture: @unchecked Sendable {
                 locked { opened += 1 }
                 var value = selectionHeader(owner: owner, length: UInt64(raw.count), command: "info")
                 value["capture_origin"] = "regular-file-observation-not-atomic"
-                value["capture_sha256"] = String(repeating: "a", count: 64)
+                if includesDigest { value["capture_sha256"] = String(repeating: "a", count: 64) }
                 return selectionJSON(value)
             }, window: { [self] owner, offset, limit in
                 precondition(!Thread.isMainThread)
+                let action = locked {
+                    windows += 1
+                    let action = (blockWindow, refuseWindow)
+                    if blockWindow { enteredWindows += 1 }
+                    blockWindow = false; refuseWindow = false
+                    return action
+                }
+                defer { locked { completedWindows += 1 } }
+                if action.0 { precondition(gate.wait(timeout: .now() + .seconds(5)) == .success) }
+                if action.1 { return nil }
                 let end = min(UInt64(raw.count), offset + limit)
                 let bytes = raw[Int(offset)..<Int(end)]
                 var value = selectionHeader(owner: owner, length: UInt64(raw.count), command: "window")
@@ -162,7 +185,144 @@ private final class TextSelectionFixture: @unchecked Sendable {
         await failedNavigationRebindsVisibleSelection()
         await selectionSearchRejectsRetiredMenus()
         try suppliedTransportPreservesSelection()
+        try originalByteRangesAreBoundedMetadata()
+        await originalByteRangesSurvivePages()
+        await originalByteRangeRevokesPendingText()
+        await savedRangeReturnCommitsOnlyAfterAcceptedNavigation()
+        await legacyCrossPagePinNeedsCompleteCaptureProof()
         print("AtlasReaderTextSelection: \(checks) production coordinate, receipt, coalescing and lifetime checks passed")
+    }
+
+    private static func originalByteRangesAreBoundedMetadata() throws {
+        let identity = AtlasReaderIdentity(owner: UInt64.max, file: UInt64.max, revision: UInt64.max,
+            capturedBytes: AtlasReaderLimits.captureBytes, pathBytes: Array("source".utf8),
+            encoding: "utf16le", displayPath: "source")
+        let whole = try AtlasReaderByteSelection(identity: identity, start: 0, end: identity.capturedBytes)
+        check(whole.byteCount == AtlasReaderLimits.captureBytes, "Select All clipped to the page or clipboard limit")
+        let unaligned = try AtlasReaderByteSelection(identity: identity, start: 1, end: 3)
+        check(unaligned.start == 1 && unaligned.end == 3, "original-byte boundaries were rounded to text")
+        let point = try AtlasReaderByteSelection(identity: identity,
+            start: identity.capturedBytes, end: identity.capturedBytes)
+        check(point.byteCount == 0 && point.summary.contains("bookmark"), "EOF point became a nonempty passage")
+        rejects("descending source range admitted") { _ = try AtlasReaderByteSelection(identity: identity, start: 8, end: 7) }
+        rejects("range past capture admitted") { _ = try AtlasReaderByteSelection(identity: identity, start: 0, end: identity.capturedBytes + 1) }
+        rejects("full-width invalid endpoint admitted") { _ = try AtlasReaderByteSelection(identity: identity, start: 0, end: UInt64.max) }
+        let empty = AtlasReaderIdentity(owner: 2, file: 1, revision: 1, capturedBytes: 0,
+            pathBytes: Array("empty".utf8), encoding: "utf8", displayPath: "empty")
+        let emptySelection = try AtlasReaderByteSelection(identity: empty, start: 0, end: 0)
+        check(emptySelection.byteCount == 0,
+            "empty capture could not retain its exact point")
+    }
+
+    private static func originalByteRangesSurvivePages() async {
+        let count = Int(AtlasReaderLimits.pageBytes * 2 + 31)
+        let fixture = TextSelectionFixture(raw: Array(repeating: 120, count: count))
+        let model = await opened(fixture)
+        defer { model.close() }
+        let page = model.page!, source = model.source, reads = fixture.windowCalls
+        check(page.end < UInt64(count), "range regression did not span a materialized page")
+        check(model.selectAllOriginalBytes(), "Select All was refused for an admitted capture")
+        let wholeID = model.currentByteSelection!.id
+        check(model.currentByteSelection?.byteCount == UInt64(count)
+            && model.rangeForReadingDesk?.end == UInt64(count), "Select All kept only visible source")
+        check(model.source === source && model.page?.start == page.start && fixture.windowCalls == reads
+            && fixture.calls.opened == 1 && fixture.calls.selected == 0,
+            "range admission read or materialized the source")
+        model.next()
+        await wait("range reader did not reach later page") { !model.busy && model.page?.start == page.end }
+        check(model.currentByteSelection?.id == wholeID && model.rangeForReadingDesk?.start == 0
+            && model.rangeForReadingDesk?.end == UInt64(count), "next page clipped or replaced the full range")
+        model.back()
+        await wait("range reader did not return") { !model.busy && model.page?.start == 0 }
+        check(model.currentByteSelection?.id == wholeID, "Back discarded an exact retained range")
+        check(model.selectOriginalBytes(start: 13, end: UInt64(count - 7)), "cross-page byte range was refused")
+        let rangeID = model.currentByteSelection!.id
+        check(!model.selectOriginalBytes(start: 5, end: UInt64.max)
+            && model.currentByteSelection?.id == rangeID, "invalid input replaced accepted selection")
+        let oldSource = model.source!, oldNavigation = model.navigation
+        model.next()
+        await wait("second page navigation did not settle") { !model.busy && model.page?.start == page.end }
+        model.updateTextSelection(source: oldSource, navigation: oldNavigation, range: NSRange(location: 0, length: 2))
+        check(model.currentByteSelection?.id == rangeID, "stale page notification revoked current range")
+        select(model, NSRange(location: 0, length: 2))
+        check(model.currentByteSelection == nil, "a fresh native text selection did not replace the range")
+        await wait("native replacement did not resolve") { model.textSelection != nil && !model.resolvingTextSelection }
+        check(model.selectOriginalBytes(start: 4, end: 10) && model.textSelection == nil
+            && !model.hasTextSelectionIntent, "explicit range retained old text-copy authority")
+        let oldOwner = model.page!.identity.owner
+        model.refreshFromDisk()
+        await wait("range reader refresh did not settle") { !model.busy && model.page?.identity.owner != oldOwner }
+        check(model.currentByteSelection == nil, "range silently rebound to a replacement capture")
+        check(fixture.calls.opened == 2, "paging unexpectedly reopened live source")
+        check(model.selectAllOriginalBytes(), "refreshed capture could not admit its own range")
+        model.close()
+        check(model.byteSelection == nil && model.currentByteSelection == nil, "closed reader retained selection authority")
+    }
+
+    private static func originalByteRangeRevokesPendingText() async {
+        let fixture = TextSelectionFixture(), model = await opened(fixture)
+        defer { model.close() }
+        fixture.blockNext()
+        select(model, NSRange(location: 0, length: 5))
+        await wait("native selection did not enter") { fixture.calls.blocked == 1 }
+        check(model.selectOriginalBytes(start: 0, end: 10), "range could not replace a pending text intent")
+        let id = model.currentByteSelection!.id
+        fixture.gate.signal()
+        await wait("canceled selection did not drain") { fixture.calls.completed == 1 }
+        // Give the already canceled MainActor delivery its opportunity to run.
+        await Task.yield()
+        check(model.currentByteSelection?.id == id && model.textSelection == nil
+            && !model.hasTextSelectionIntent && !model.resolvingTextSelection,
+            "late text receipt replaced explicit original-byte selection")
+    }
+
+    private static func savedRangeReturnCommitsOnlyAfterAcceptedNavigation() async {
+        let fixture = TextSelectionFixture(), model = await opened(fixture)
+        defer { model.close() }
+        check(model.selectOriginalBytes(start: 1, end: 5), "initial range was not admitted")
+        let identity = model.page!.identity, selection = model.currentByteSelection!.id, source = model.source
+        fixture.refuseNextWindow()
+        check(model.restoreOriginalLocation(identity: identity, offset: 6, selection: nil), "return request was not admitted")
+        await wait("refused return did not settle") { !model.busy }
+        check(model.source === source && model.currentByteSelection?.id == selection,
+            "failed saved return discarded the previously accepted selection")
+        fixture.blockNextWindow()
+        let completed = fixture.windowProgress.completed
+        check(model.restoreOriginalLocation(identity: identity, offset: 6, selection: (start: 6, end: 10)),
+            "cancelable return was not admitted")
+        await wait("saved return did not enter") { fixture.windowProgress.entered == 1 }
+        model.cancel()
+        check(model.source === source && model.currentByteSelection?.id == selection,
+            "canceling saved return replaced the accepted page or range")
+        fixture.gate.signal()
+        await wait("canceled saved return did not drain") { fixture.windowProgress.completed > completed }
+        await Task.yield()
+        check(model.source === source && model.currentByteSelection?.id == selection,
+            "late saved-return page published its staged range")
+        check(model.restoreOriginalLocation(identity: identity, offset: 6, selection: (start: 6, end: 10)),
+            "successful return was not admitted")
+        await wait("saved return did not commit") { !model.busy && model.page?.start == 6 }
+        check(model.currentByteSelection?.start == 6 && model.currentByteSelection?.end == 10,
+            "accepted saved return lost its staged range")
+        check(model.restoreOriginalLocation(identity: identity, offset: 0, selection: nil), "unselected return was refused")
+        await wait("unselected return did not commit") { !model.busy && model.page?.start == 0 }
+        check(model.currentByteSelection == nil, "a saved location without a range inherited a different selection")
+    }
+
+    private static func legacyCrossPagePinNeedsCompleteCaptureProof() async {
+        let fixture = TextSelectionFixture(raw: Array(repeating: 120,
+            count: Int(AtlasReaderLimits.pageBytes + 17)), includesDigest: false)
+        let model = await opened(fixture)
+        defer { model.close() }
+        check(model.canPin && model.retainedCaptureSHA256 == nil, "legacy fixture was not admitted without a digest")
+        check(model.selectAllOriginalBytes() && !model.canPin, "off-page range trusted only a visible-page witness")
+        let id = model.currentByteSelection!.id
+        do { _ = try await model.fork(); preconditionFailure("unproven off-page range fork was admitted") }
+        catch { checks += 1 }
+        check(model.currentByteSelection?.id == id && fixture.calls.opened == 1,
+            "refused range fork replaced parent selection or reopened source")
+        check(model.selectOriginalBytes(start: 1, end: 3) && model.canPin,
+            "same-page legacy selection was unnecessarily disabled")
     }
 
     private static func unicodeCoordinatesAndProvenance() throws {

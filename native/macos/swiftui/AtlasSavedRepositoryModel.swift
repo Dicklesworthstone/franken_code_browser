@@ -240,7 +240,7 @@ private final class AtlasSavedSession: @unchecked Sendable {
     }
     var canExportTrailWithArchives: Bool { canExportTrail && trails?.exportWithArchives != nil }
     func canAuthorTrail(from source: AtlasSavedReaderCapture) -> Bool {
-        canWriteTrail && ownsDocumentSource(source) && source.reader.canKeep
+        canWriteTrail && ownsDocumentSource(source) && source.reader.canAuthorSavedTrailReference
     }
     func trailDraft(from source: AtlasSavedReaderCapture) throws -> AtlasSavedTrailDraft {
         guard canAuthorTrail(from: source) else { throw AtlasSavedError.unavailable }

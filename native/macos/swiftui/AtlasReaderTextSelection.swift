@@ -1,5 +1,30 @@
 import Foundation
 
+/// A source selection is a range in one complete retained capture. It carries
+/// no source payload and does not depend on the currently materialized page.
+/// Original-byte boundaries may split encoded text; only an explicit byte
+/// export may materialize them without a separate decoder qualification.
+struct AtlasReaderByteSelection: Sendable, Identifiable {
+    let id = UUID()
+    let identity: AtlasReaderIdentity
+    let start, end: UInt64
+    var byteCount: UInt64 { end - start }
+
+    init(identity: AtlasReaderIdentity, start: UInt64, end: UInt64) throws {
+        guard identity.owner > 0, identity.file > 0, identity.revision > 0,
+              identity.capturedBytes <= AtlasReaderLimits.captureBytes,
+              start <= end, end <= identity.capturedBytes else {
+            throw AtlasReaderError.invalidInput
+        }
+        self.identity = identity; self.start = start; self.end = end
+    }
+
+    var summary: String {
+        start == end ? "Original-byte bookmark at \(start) in the retained capture."
+            : "Selected original bytes \(start)..<\(end) (\(byteCount) bytes) in the retained capture."
+    }
+}
+
 /// Coordinates supplied by the native text control belong only to this decoded
 /// page. Converting them to UTF-8 is display-coordinate work, not a source-byte
 /// mapping. The retained Rust decoder alone resolves original source offsets.

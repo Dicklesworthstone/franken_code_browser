@@ -183,6 +183,29 @@ enum AtlasSavedTrailAuthoringTests {
         let draft = try model.trailDraft(from: capture)
         precondition(draft.parent == nil && !draft.append && draft.range?.end == member.observedBytes)
         precondition(draft.presets.contains { $0.id == "file" && $0.range.start == 0 && $0.range.end == member.observedBytes })
+        // An original-byte selection remains the draft's first choice after
+        // paging away from its start. Byte 1 splits the initial UTF-8 scalar:
+        // this is exact byte evidence, not a native text-range conversion.
+        precondition(capture.reader.selectOriginalBytes(start: 1, end: 208))
+        let byteSelection = capture.reader.currentByteSelection!.id
+        capture.reader.offsetInput = "200"; capture.reader.goToByte()
+        await wait("off-page trail selection") { !capture.reader.busy }
+        precondition(capture.reader.page!.start > 1 && capture.reader.currentByteSelection?.id == byteSelection)
+        let byteDraft = try model.trailDraft(from: capture)
+        precondition(byteDraft.presets[0].id == "bytes" && byteDraft.range?.start == 1 && byteDraft.range?.end == 208,
+            "trail authoring substituted the visible page for the original byte range")
+        let byteReference = try byteDraft.selection()
+        precondition(byteReference.range.start == 1 && byteReference.range.end == 208)
+        precondition(capture.reader.selectOriginalBytes(start: 202, end: 208))
+        precondition(byteDraft.range?.start == 1 && byteDraft.range?.end == 208,
+            "changing reader selection retargeted an already reviewed trail draft")
+        precondition(capture.reader.selectOriginalBytes(start: member.observedBytes, end: member.observedBytes))
+        let eofDraft = try model.trailDraft(from: capture)
+        precondition(eofDraft.presets[0].id == "bytes" && eofDraft.range?.start == member.observedBytes
+            && eofDraft.range?.end == member.observedBytes, "an EOF bookmark became the current page")
+        capture.reader.clearOriginalByteSelection()
+        capture.reader.offsetInput = "0"; capture.reader.goToByte()
+        await wait("restore authoring page") { !capture.reader.busy }
         draft.choose(draft.presets.first { $0.id == "point" }!)
         precondition(draft.range?.start == draft.range?.end && draft.closeProtectionRevision != nil)
         draft.startInput = "01"; precondition(draft.validation(in: model) != nil)
@@ -296,13 +319,64 @@ enum AtlasSavedTrailAuthoringTests {
         let matchDraft = try model.trailDraft(from: hit)
         precondition(matchDraft.presets[0].id == "saved-match" && matchDraft.range?.start == hit.match?.start &&
             matchDraft.range?.end == hit.match?.end)
+        precondition(hit.reader.selectOriginalBytes(start: 0, end: 2))
+        let selectedHitDraft = try model.trailDraft(from: hit)
+        precondition(selectedHitDraft.presets[0].id == "bytes" && selectedHitDraft.range?.start == 0
+            && selectedHitDraft.range?.end == 2, "an older saved search match overrode the explicit byte selection")
         model.closeArchive()
         precondition(!model.canAuthorTrail(from: capture) && selected.validation(in: model) != nil)
         precondition(selected.rationale.isEmpty && !base.calls.contains("LIVE-OPEN"))
         capture.reader.close(); hit.reader.close(); model.close()
+        try await originalByteReferencesExceedDeskPayloadBudget()
         try await runEdits()
         print("Saved trail authoring and edits: exact ranges, immutable parents, metadata-only curation, recovery and grant-drain fixtures passed")
     }
+    @MainActor private static func originalByteReferencesExceedDeskPayloadBudget() async throws {
+        let count = AtlasReaderLimits.transferBytes + 17
+        let base = SavedRepositoryFixture(sourceMemberOverride: .init(path: Array("large.rs".utf8),
+            display: "large.rs", bytes: Array(repeating: 120, count: Int(count)),
+            digest: "f478a7155a5c267e19f4e03c6b218b0919fb3dc2b770d0693b3aa23899fbaa98"))
+        let inner = base.savedTransport
+        let saved = AtlasSavedTransport(create: inner.create, run: { owner, request in
+            let response = inner.run(owner, request)
+            switch request {
+            case .open, .info:
+                guard let response,
+                      var value = try? JSONSerialization.jsonObject(with: Data(response.utf8)) as? [String: Any] else { return nil }
+                value["last_trail_write_attempt"] = "0"
+                value["last_trail_write_operation"] = NSNull()
+                return base.encode(value)
+            default: return response
+            }
+        }, cancel: inner.cancel, close: inner.close, retirementFailed: inner.retirementFailed, readerDomain: inner.readerDomain)
+        let trails = AtlasSavedTrailTransport(run: { _, _ in preconditionFailure("draft preparation ran a trail request") },
+            write: { _, _ in preconditionFailure("draft preparation published a file") },
+            writeReceipt: { _, _ in preconditionFailure("draft preparation requested a write receipt") })
+        let model = AtlasSavedRepositoryModel(transport: saved, trails: trails)
+        model.open(path: "/saved/large.fcbs", accessLease: nil)
+        await wait("large trail archive") { !model.busy }
+        let capture = try await model.openMember(model.members!.items[1], from: model.info!.identity,
+            readerTransport: base.readerTransport())
+        defer { capture.reader.close(); model.close() }
+        let reader = capture.reader, calls = base.calls
+        precondition(reader.selectAllOriginalBytes() && reader.canPin && !reader.canKeep,
+            "large-range fixture did not exceed the Desk passage budget")
+        precondition(model.canAuthorTrail(from: capture), "a reference-only trail inherited the Desk payload limit")
+        let draft = try model.trailDraft(from: capture), reference = try draft.selection()
+        precondition(draft.presets[0].id == "bytes" && reference.range.start == 0 && reference.range.end == count
+            && draft.validation(in: model) == nil, "large trail reference was clipped or rejected")
+        precondition(base.calls == calls, "preparing a byte-range reference reread the archive or source")
+        reader.updateTextSelection(source: reader.source!, navigation: reader.navigation, range: NSRange(location: 0, length: 1))
+        precondition(reader.hasTextSelectionIntent && !model.canAuthorTrail(from: capture)
+            && draft.validation(in: model) != nil, "unresolved native intent fell back to a trail byte range")
+        precondition(reader.selectAllOriginalBytes() && model.canAuthorTrail(from: capture))
+        reader.next()
+        precondition(!model.canAuthorTrail(from: capture), "a pending source replacement authorized trail preparation")
+        await wait("large selected trail page") { !reader.busy }
+        precondition(reader.currentByteSelection?.end == count && draft.validation(in: model) == nil,
+            "paging clipped the large retained reference or invalidated its frozen draft")
+    }
+
     @MainActor private static func runEdits() async throws {
         let fixture = SavedTrailWriteFixture(), base = fixture.trail.base
         let model = AtlasSavedRepositoryModel(transport: fixture.saved, trails: fixture.transport)
@@ -378,7 +452,8 @@ enum AtlasSavedTrailAuthoringTests {
         move.submitted(moved)
         await wait("unknown edit") { !model.busy }
         precondition(!model.trailWriteOutcomeKnown && moved.edit.item == 1 && moved.edit.position == 33)
-        precondition(model.editTrail(parent: parent, entry: foreign, edit: try move.edit(),
+        let repeatedMove = try move.edit()
+        precondition(model.editTrail(parent: parent, entry: foreign, edit: repeatedMove,
             destination: moved.destination, accessLease: nil) == nil)
         precondition(fixture.editRequests.count == 2 && move.closeProtectionRevision != nil)
         fixture.restoreReceipts(); model.reloadTrailWriteReceipt()
@@ -401,7 +476,8 @@ enum AtlasSavedTrailAuthoringTests {
         precondition(note.text == "Keep this unavailable source in the route." && model.trailPage!.matchesAttachment(page))
         model.attachTrail(path: "/saved/replacement.fcbt", accessLease: nil); await wait("changed edit parent") { !model.busy }
         precondition(note.validation(in: model) != nil)
-        precondition(model.editTrail(parent: note.parent, entry: note.entry, edit: try note.edit(),
+        let staleNote = try note.edit()
+        precondition(model.editTrail(parent: note.parent, entry: note.entry, edit: staleNote,
             destination: "/saved/stale-edit.fcbt", accessLease: nil) == nil && fixture.editRequests.count == 3)
 
         final class Grant { }

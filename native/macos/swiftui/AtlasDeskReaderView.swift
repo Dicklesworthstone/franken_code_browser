@@ -13,6 +13,7 @@ import SwiftUI
 
     private var pinGroup: String { "reading-desk:\(capture.owner)" }
     private var keepLabel: String {
+        if capture.reader.currentByteSelection != nil { return "Keep selected byte range in desk" }
         if capture.reader.hasTextSelectionIntent { return "Keep selected text in desk" }
         return capture.reader.matchHex != nil || capture.reader.symbolHex != nil
             || capture.reader.referenceHex != nil ? "Keep selected result in desk" : "Keep current page in desk"
@@ -33,16 +34,15 @@ import SwiftUI
                 }
                 Spacer()
                 Button("Return to saved location") {
-                    capture.reader.offsetInput = String(capture.pane.location.offset)
-                    capture.reader.goToByte()
-                }.disabled(capture.reader.busy)
+                    capture.returnToSavedLocation()
+                }.disabled(!capture.reader.canSelectOriginalBytes)
                 Button(keepLabel) {
                     if capture.keepCurrentPage(in: desk) {
                         updateNotice = "Updating the original desk location. Save a new checkpoint when you want to preserve it after closing the app."
                     }
                 }
                 .disabled(!capture.canUpdate(desk))
-                .help("Store the selected text's verified original-byte range, an exact Find/Outline/Occurrences result, or this page in the original retained pane. Pending selections must resolve before saving.")
+                .help("Store the selected original-byte range, verified text selection, exact result, or this page in the original retained pane. A saved byte range survives paging; clear it to keep the shown page. Pending text selections must resolve before saving.")
                 Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
             }
             .controlSize(.small).padding(.horizontal, 12).padding(.top, 12)
