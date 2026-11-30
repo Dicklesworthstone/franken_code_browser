@@ -2015,10 +2015,10 @@ change these retained positions or evidence; **Refresh sources** creates a new
 inventory. Old-page clicks cannot activate a replacement page. Older hosts
 without geometry continue to provide the evidence list.
 
-This view presents direct documentation evidence and lexical import candidates.
-It does not compute transitive reachability, strongly connected components or
-compiler dependencies. Those graph analyses remain with the designated shared
-graph engine. Authored host/native cases cover scope changes, live edits,
+This map presents direct documentation evidence and lexical import candidates.
+The Imports direction menu provides separate transitive dependency, dependent
+and cycle evidence lists through the shared FrankenNetworkX graph engine; those
+pages do not reuse the direct-neighbor map. Authored host/native cases cover scope changes, live edits,
 missing targets, zero-edge files, duplicate evidence, map limits, stale layouts
 and malformed geometry; executable and physical-Mac verification are pending.
 
@@ -2031,6 +2031,31 @@ documentation view. **Outgoing** shows import statements in one file;
 **Read import evidence** opens the original statement's exact capture and byte
 range. **Read target candidate** opens an independent reader over the retained
 target, even if the live files have since changed.
+
+Select a file and choose **Dependencies** to follow captured target candidates
+outward through all reachable levels, **Dependents** to follow them backward to
+files that can reach the selected file, or **Import cycle** to inspect the
+selected file's cyclic component. Self-imports count as one-file cycles. A
+cycle reachable farther down a dependency chain appears in Dependencies, but
+belongs in the selected file's Import cycle only if it can return to that file.
+
+Each row keeps its original occurrence ID, statement evidence, captured readers
+and shortest source-file distance from the selected file, or to it for
+Dependents. Duplicate statements remain separate rows. The summary identifies
+the retained candidate projection and counts reachable files, distinct edges
+and omitted import occurrences. Only captured endpoints enter the graph;
+unresolved and uncaptured targets stay in the omission count, while unsupported
+or unparsed sources remain in extraction coverage. An empty result describes
+that captured projection only and does not establish compiler dependency or
+cycle absence.
+
+Traversal uses an accepted immutable import inventory, reserves a bounded
+4 MiB allowance and performs no source reads. Cancellation or a refused page
+keeps the accepted inventory available. Documentation relationships retain
+their direct filters. The graph kernel is dependency-free first-party
+FrankenNetworkX code pinned to an exact revision. Core, host, ABI and native
+regressions are authored; executable, upstream DSR and physical-Mac
+qualification remain pending.
 
 In the relationship reader, select a module name or path and choose **Follow
 selected import** to open its captured target. This works on an import

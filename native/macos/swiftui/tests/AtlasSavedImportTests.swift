@@ -1092,6 +1092,9 @@ private final class SavedImportFixture: @unchecked Sendable {
         reject { _ = try decode(unavailable) }
         var noReachable = value; noReachable["graph_reachable_files"] = "0"
         reject { _ = try decode(noReachable) }
+        var emptyCycle = value; emptyCycle["graph_has_cycle"] = true; emptyCycle["graph_reachable_files"] = "0"
+        emptyCycle["matching_links"] = "0"; emptyCycle["links"] = [[String: Any]](); emptyCycle["next_offset"] = NSNull()
+        reject { _ = try decode(emptyCycle) }
         var changed = value; changed["graph_omitted_links"] = "0"
         let changedPage = try decode(changed)
         precondition(!accepted.matchesInventory(changedPage), "graph coverage belongs to page identity")

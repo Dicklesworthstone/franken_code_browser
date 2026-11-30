@@ -5,6 +5,8 @@
 //! readers. Scenarios are authored for the code-first verification batch; no
 //! compiler or package-resolution completeness is implied by the inventory.
 mod support;
+#[path = "support/atlas_import_graph_cases.rs"]
+mod graph_cases;
 
 use std::{ffi::OsStr, fs, os::unix::ffi::OsStrExt, path::PathBuf,
     sync::atomic::{AtomicU64, Ordering}};

@@ -384,7 +384,8 @@ extension ProjectLinksFixture {
         let retained: UInt64 = examined == 0 ? 0 : 70
         let selected: [UInt64] = retained == 0 ? [] : ((path == nil
             || (direction == .all && ["src/lib.rs", "src/child.rs"].contains(path!))
-            || (direction == .outgoing && path == "src/lib.rs") || (direction == .incoming && path == "src/child.rs"))
+            || ([AtlasProjectLinkDirection.outgoing, .dependencies].contains(direction) && path == "src/lib.rs")
+            || ([AtlasProjectLinkDirection.incoming, .dependents].contains(direction) && path == "src/child.rs"))
             ? Array(1...70) : [])
         let total = UInt64(selected.count), end = min(total, start + limit)
         value.merge([
@@ -408,6 +409,18 @@ extension ProjectLinksFixture {
             "links": start < end ? selected[Int(start)..<Int(end)].map { Self.importRow($0, encoding: encoding) } : [],
             "next_offset": end < total ? String(end) as Any : NSNull()
         ], uniquingKeysWith: { _, value in value })
+        if direction.isGraph {
+            // Fixed graph vector: 70 exact occurrences share one captured edge
+            // src/lib.rs -> src/child.rs. No native parsing or traversal oracle.
+            let rootInGraph = path == "src/lib.rs" || path == "src/child.rs"
+            value.merge(["graph_projection": "captured-import-candidates-v1",
+                "graph_nodes": rootInGraph ? "2" : "3", "graph_edges": "1",
+                "graph_omitted_links": "0", "graph_reachable_files": total > 0 ? "1" : "0",
+                "graph_has_cycle": false], uniquingKeysWith: { _, next in next })
+            value["links"] = (value["links"] as! [[String: Any]]).map { row in
+                var row = row; row["graph_depth"] = direction == .dependents ? "1" : "0"; return row
+            }
+        }
         return value
     }
     static func importReceipt(owner: UInt64, reader: UInt64, generation: UInt64, link: UInt64,

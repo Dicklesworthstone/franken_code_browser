@@ -46,6 +46,12 @@ enum AtlasProjectRelationshipProjection: String, CaseIterable, Identifiable, Sen
     func directionLabel(_ direction: AtlasProjectLinkDirection) -> String {
         direction == .incoming && self == .imports ? "Imported by" : direction.label
     }
+    var directions: [AtlasProjectLinkDirection] {
+        self == .imports ? AtlasProjectLinkDirection.allCases : [.all, .outgoing, .incoming]
+    }
+    func normalizedDirection(_ direction: AtlasProjectLinkDirection) -> AtlasProjectLinkDirection {
+        self == .documentation && direction.isGraph ? .all : direction
+    }
     var explanation: String {
         switch self {
         case .documentation:
@@ -64,10 +70,21 @@ struct AtlasProjectLinkOperations: Sendable {
 }
 
 enum AtlasProjectLinkDirection: String, CaseIterable, Identifiable, Sendable {
-    case all, outgoing, incoming
+    case all, outgoing, incoming, dependencies, dependents, cycle
     var id: String { rawValue }
-    var label: String { switch self { case .all: "All"; case .outgoing: "Outgoing"; case .incoming: "Backlinks" } }
-    var code: UInt64 { switch self { case .all: 0; case .outgoing: 1; case .incoming: 2 } }
+    var isGraph: Bool { self == .dependencies || self == .dependents || self == .cycle }
+    var label: String {
+        switch self {
+        case .all: "All"; case .outgoing: "Outgoing"; case .incoming: "Backlinks"
+        case .dependencies: "Dependencies"; case .dependents: "Dependents"; case .cycle: "Import cycle"
+        }
+    }
+    var code: UInt64 {
+        switch self {
+        case .all: 0; case .outgoing: 1; case .incoming: 2
+        case .dependencies: 3; case .dependents: 4; case .cycle: 5
+        }
+    }
 }
 enum AtlasProjectLinkSide: String, Sendable {
     case evidence, target
@@ -356,6 +373,7 @@ struct AtlasProjectLink: Identifiable, Sendable, Equatable, Decodable {
     let specifierRange: AtlasProjectLinkRange?
     let importEvidence: AtlasProjectImportEvidence?
     let geometry: AtlasProjectLinkGeometry?
+    let graphDepth: UInt64?
     let destination, resolution, destinationSuffix, fragmentResolution: String
     var label: String {
         let status: String
@@ -432,6 +450,8 @@ struct AtlasProjectLink: Identifiable, Sendable, Equatable, Decodable {
         evidenceRange = try AtlasProjectLinkRange(w.object("evidence_range"))
         sourceLink = try w.number("source_link_id")
         destination = try w.text("destination"); resolution = try w.text("resolution")
+        if w.fields.contains(.init("graph_depth")) { graphDepth = try w.optionalNumber("graph_depth") }
+        else { graphDepth = nil }
         if projection == .documentation {
             block = try w.number("block_index")
             destinationSuffix = try w.text("destination_suffix"); fragmentResolution = try w.text("fragment_resolution")
@@ -440,6 +460,7 @@ struct AtlasProjectLink: Identifiable, Sendable, Equatable, Decodable {
                   destinationSuffix.utf8.count <= 4096,
                   fragmentResolution == (destinationSuffix.isEmpty ? "none" : "unqualified"),
                   try w.absent(["language", "lexical_import_kind", "resolution_basis"]),
+                  graphDepth == nil,
                   resolution != "ambiguous" else { throw AtlasProjectLinksError.invalidResponse }
         } else {
             block = nil; destinationSuffix = ""; fragmentResolution = "none"
@@ -534,6 +555,8 @@ struct AtlasProjectLink: Identifiable, Sendable, Equatable, Decodable {
         geometry = try AtlasProjectLinkGeometry(w, hasTarget: targetFile != nil)
     }
     static func == (a: Self, b: Self) -> Bool {
+        // Traversal depth describes a page, not its source occurrence. Reader
+        // receipts repeat the exact evidence proof without a graph filter.
         a.id == b.id && a.projection == b.projection && a.source == b.source && a.target == b.target
             && a.targetPath == b.targetPath && a.targetFile == b.targetFile && a.sourceLink == b.sourceLink
             && a.block == b.block && a.evidenceRange == b.evidenceRange && a.importEvidence == b.importEvidence
@@ -653,6 +676,37 @@ struct AtlasProjectLinksCoverage: Equatable, Sendable {
     }
 }
 
+/// Counts describe the accepted captured-candidate projection. They never
+/// establish complete compiler dependencies or erase extraction omissions.
+struct AtlasProjectImportGraph: Equatable, Sendable {
+    let nodes, edges, omitted, reachable: UInt64
+    let hasCycle: Bool
+    init?(_ w: AtlasIndexWire, basis: AtlasIndexedBasis, coverage: AtlasProjectLinksCoverage,
+        direction: AtlasProjectLinkDirection, total: UInt64) throws {
+        let keys = ["graph_projection", "graph_nodes", "graph_edges", "graph_omitted_links",
+            "graph_reachable_files", "graph_has_cycle"]
+        guard direction.isGraph else {
+            guard !keys.contains(where: { w.fields.contains(.init($0)) }) else { throw AtlasProjectLinksError.invalidResponse }
+            return nil
+        }
+        guard coverage.projection == .imports, !coverage.building,
+              try w.text("graph_projection") == "captured-import-candidates-v1" else {
+            throw AtlasProjectLinksError.invalidResponse
+        }
+        nodes = try w.number("graph_nodes"); edges = try w.number("graph_edges")
+        omitted = try w.number("graph_omitted_links"); reachable = try w.number("graph_reachable_files")
+        hasCycle = try w.flag("graph_has_cycle")
+        guard nodes > 0, nodes <= min(UInt64(basis.files), 8193), edges <= 4096,
+              omitted <= coverage.retained, edges <= coverage.retained - omitted,
+              (edges == 0) == (coverage.retained == omitted), nodes <= edges * 2 + 1,
+              reachable < nodes, reachable <= edges, total <= coverage.retained - omitted,
+              !hasCycle || edges > 0,
+              (total == 0) == (reachable == 0 && !hasCycle),
+              direction != .cycle || hasCycle == (total > 0),
+              direction != .cycle || hasCycle || reachable == 0 else { throw AtlasProjectLinksError.invalidResponse }
+    }
+}
+
 struct AtlasProjectLinksPage: Identifiable, Sendable {
     let id = UUID()
     let basis: AtlasIndexedBasis
@@ -666,7 +720,18 @@ struct AtlasProjectLinksPage: Identifiable, Sendable {
     let next: UInt64?
     let geometry: AtlasProjectLinksGeometry?
     let neighborhood: AtlasProjectLinksNeighborhood?
-    var summary: String { coverage.summary }
+    let graph: AtlasProjectImportGraph?
+    var summary: String {
+        guard let graph else { return coverage.summary }
+        var summary = coverage.summary + " \(graph.reachable) reachable captured files; \(graph.edges) distinct candidate edges in inventory. "
+            + "\(graph.omitted) import occurrences excluded because they have no captured target. "
+            + "Traversal describes retained lexical candidates; omitted or unparsed imports can change dependency and cycle results."
+        if direction == .cycle {
+            summary += graph.hasCycle ? " The selected file belongs to this captured candidate cycle."
+                : " No cycle containing the selected file was found in this captured candidate projection."
+        }
+        return summary
+    }
     var complete: Bool { coverage.complete }
     var building: Bool { coverage.building }
     var projection: AtlasProjectRelationshipProjection { coverage.projection }
@@ -676,6 +741,7 @@ struct AtlasProjectLinksPage: Identifiable, Sendable {
         start: UInt64 = 0, limit: UInt64 = 64,
         projection: AtlasProjectRelationshipProjection = .documentation) throws -> Self {
         guard generation > 0, limit > 0, limit <= 128, direction == .all || path != nil,
+              !direction.isGraph || (projection == .imports && command == projection.command("page")),
               path == nil || AtlasProjectLinkPath.valid(path!) else { throw AtlasProjectLinksError.invalidInput }
         let w = try AtlasProjectLinksWire.decode(json, projection: projection)
         try AtlasProjectLinksWire.identity(w, basis: index.basis, generation: generation, command: command, projection: projection)
@@ -696,6 +762,7 @@ struct AtlasProjectLinksPage: Identifiable, Sendable {
         let total = try w.number("matching_links"), next = try w.optionalNumber("next_offset")
         guard total <= coverage.retained, start <= total,
               path != nil || total == coverage.retained else { throw AtlasProjectLinksError.invalidResponse }
+        let graph = try AtlasProjectImportGraph(w, basis: index.basis, coverage: coverage, direction: direction, total: total)
         let links: [AtlasProjectLink]
         if projection == .documentation {
             links = try w.rows("links", limit: Int(limit))
@@ -711,6 +778,7 @@ struct AtlasProjectLinksPage: Identifiable, Sendable {
         var files: [UInt64: AtlasProjectLinkFile] = [:]
         var paths: [UInt64: [UInt8]] = [:]
         var resolutions: [UInt64: String] = [:]
+        var observedReachable = Set<UInt64>()
         for (offset, link) in links.enumerated() {
             guard link.projection == projection, link.id > previous, link.id <= coverage.retained,
                   path != nil || link.id == start + UInt64(offset) + 1,
@@ -726,23 +794,36 @@ struct AtlasProjectLinksPage: Identifiable, Sendable {
             }
             if let path {
                 let source = link.source.path.bytes == path, target = link.targetPath?.bytes == path
-                guard direction == .outgoing ? source : (direction == .incoming ? target : source || target) else {
+                guard direction.isGraph || (direction == .outgoing ? source : (direction == .incoming ? target : source || target)) else {
                     throw AtlasProjectLinksError.invalidResponse
                 }
                 if source, link.source.id != filterFile { throw AtlasProjectLinksError.invalidResponse }
                 if target, link.targetFile != filterFile { throw AtlasProjectLinksError.invalidResponse }
+                if direction.isGraph {
+                    guard source == (link.source.id == filterFile), target == (link.targetFile == filterFile) else {
+                        throw AtlasProjectLinksError.invalidResponse
+                    }
+                }
             }
+            if let graph {
+                guard link.canOpenTarget, let target = link.target, let depth = link.graphDepth,
+                      depth < graph.nodes, depth <= graph.reachable,
+                      (depth == 0) == (link.source.id == filterFile) else { throw AtlasProjectLinksError.invalidResponse }
+                if link.source.id != filterFile { observedReachable.insert(link.source.id) }
+                if target.id != filterFile { observedReachable.insert(target.id) }
+            } else if link.graphDepth != nil { throw AtlasProjectLinksError.invalidResponse }
             for file in [link.source, link.target].compactMap({ $0 }) {
                 if let old = files[file.id], old != file { throw AtlasProjectLinksError.invalidResponse }
                 files[file.id] = file
             }
         }
+        if let graph, UInt64(observedReachable.count) > graph.reachable { throw AtlasProjectLinksError.invalidResponse }
         let geometry = try AtlasProjectLinksGeometry(w, filterFile: filterFile, links: links)
-        let neighborhood = AtlasProjectLinksNeighborhood.make(geometry: geometry, filterFile: filterFile,
+        let neighborhood = direction.isGraph ? nil : AtlasProjectLinksNeighborhood.make(geometry: geometry, filterFile: filterFile,
             path: selected, links: links, total: total)
         return Self(basis: index.basis, generation: generation, coverage: coverage, direction: direction,
             path: selected, filterFile: filterFile, start: start, limit: limit, total: total, links: links, next: next,
-            geometry: geometry, neighborhood: neighborhood)
+            geometry: geometry, neighborhood: neighborhood, graph: graph)
     }
 }
 

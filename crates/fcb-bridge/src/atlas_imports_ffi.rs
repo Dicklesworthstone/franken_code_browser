@@ -87,7 +87,9 @@ pub extern "C" fn fcb_atlas_imports_open_reader(handle: u64, reader: u64, genera
 
 fn parse_direction(value: u64) -> Result<AtlasImportDirection, AccessError> {
     match value { 0 => Ok(AtlasImportDirection::All), 1 => Ok(AtlasImportDirection::Outgoing),
-        2 => Ok(AtlasImportDirection::Incoming), _ => Err(AccessError::InvalidArgument) }
+        2 => Ok(AtlasImportDirection::Incoming), 3 => Ok(AtlasImportDirection::Dependencies),
+        4 => Ok(AtlasImportDirection::Dependents), 5 => Ok(AtlasImportDirection::Cycle),
+        _ => Err(AccessError::InvalidArgument) }
 }
 fn parse_side(value: u64) -> Result<AtlasImportSide, AccessError> {
     match value { 0 => Ok(AtlasImportSide::Evidence), 1 => Ok(AtlasImportSide::Target),

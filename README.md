@@ -59,6 +59,16 @@ for the selected file's documentation links or import candidates. Follow a
 neighbor while keeping the exact evidence list and captured readers available;
 the map reports omitted and unresolved records explicitly.
 
+**Import navigation now follows transitive dependencies and dependents**, and
+can show the import cycle containing a selected file. These modes work in
+Project relationships, saved repositories and the saved-import Desk commands.
+They use the first-party FrankenNetworkX kernel over accepted captured target
+candidates, preserve every statement's original evidence and reader action,
+and report omitted targets alongside extraction coverage. A shortest import
+distance accompanies each row. See [project import navigation](native/macos/README.md#project-import-navigation)
+and [saved import commands](crates/fcb-app/README.md#follow-saved-imports-in-a-persistent-reading-desk).
+Executable and physical-Mac qualification remain pending.
+
 **Project Files** can start progressive discovery directly in a folder under the
 open project. Enter its project-relative path or choose **Browse containing
 folder**, then use **Back**, **Forward**, **Up**, or **Whole project**. Each change

@@ -150,11 +150,11 @@ import SwiftUI
                 Picker("Relationship direction", selection: Binding(get: { model.direction }, set: { value in
                     readerNotice = ""; model.filter(direction: value)
                 })) {
-                    ForEach([AtlasProjectLinkDirection.all, .outgoing, .incoming], id: \.rawValue) { direction in
+                    ForEach(model.availableDirections) { direction in
                         Text(model.projection.directionLabel(direction)).tag(direction)
                             .disabled(direction != .all && model.selectedPath == nil)
                     }
-                }.pickerStyle(.segmented).frame(maxWidth: 400).disabled(!canOperate)
+                }.pickerStyle(.menu).frame(maxWidth: 400).disabled(!canOperate)
                 Spacer()
                 Text(model.selectedPath == nil ? "All project \(model.projection.noun)" : "Exact selected file")
                     .font(.caption).foregroundStyle(.secondary)
@@ -189,7 +189,9 @@ import SwiftUI
                         description: Text("The captured project inventory is being built. This file and direction filter will be applied when it is ready."))
                 } else if page.links.isEmpty {
                     ContentUnavailableView("No retained \(page.projection.noun) in this scope",
-                        systemImage: "doc.text.magnifyingglass", description: Text(page.complete
+                        systemImage: "doc.text.magnifyingglass", description: Text(page.graph != nil
+                            ? "No matching captured candidate edges in this retained projection. Omitted or unparsed imports can change dependency and cycle results."
+                            : page.complete
                             ? (page.projection == .documentation ? "No parsed Markdown links match this file and direction." : "No import statements in the supported lexical inventory match this file and direction.")
                             : "Coverage is partial. Uncaptured, unsupported, or unparsed sources may contain additional relationships."))
                 } else {
@@ -218,7 +220,7 @@ import SwiftUI
                         .font(.headline)
                     Text(model.projection == .documentation
                         ? "Build documentation links, then choose Backlinks for a source path or Outgoing for a Markdown document."
-                        : "Build import candidates, then choose Outgoing for declarations in a file or Imported by for catalog candidates targeting it. Read each exact statement before following its target.")
+                        : "Build import candidates, then inspect direct imports, transitive dependencies and dependents, or the selected file's import cycle. Read each exact statement before following its target.")
                     Text(model.projection == .documentation
                         ? "Capture admits up to 4,096 files, 1 MiB per file and 32 MiB total. Link extraction reads retained Markdown up to 256 KiB per document and keeps at most 4,096 links. Omitted documents remain visible in coverage."
                         : "Follow captured Rust, JavaScript/TypeScript, Python, C/C++, Go and Java import evidence. Go uses captured go.mod metadata; Java uses conventional source paths. Build constraints, classpaths and compiler bindings are not established. Up to 1 MiB of original bytes per source and 4,096 occurrences are admitted. Targets remain catalog candidates, without package loading or compiler resolution.")
@@ -238,6 +240,10 @@ import SwiftUI
             Text(link.label).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
             if link.projection == .imports {
                 Text(link.evidenceLabel).font(.caption2).foregroundStyle(.secondary).textSelection(.enabled)
+                if let depth = link.graphDepth {
+                    Text("\(depth) import steps \(page.direction == .dependents ? "to" : "from") the selected file")
+                        .font(.caption2).foregroundStyle(.secondary)
+                }
             }
             if let path = link.targetPath {
                 Text(verbatim: path.display).font(.caption.monospaced()).lineLimit(2).textSelection(.enabled)

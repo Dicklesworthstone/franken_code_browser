@@ -49,10 +49,22 @@ char *fcb_atlas_imports_step(uint64_t handle, uint64_t generation);
 char *fcb_atlas_imports_step_cancelable(uint64_t handle, uint64_t generation,
     int32_t (*poll)(void *), void *context);
 
-/* direction: 0=all, 1=outgoing imports, 2=incoming imports.
+/* direction: 0=all, 1=outgoing imports, 2=incoming imports,
+ * 3=transitive dependencies, 4=transitive dependents, 5=selected cycle.
  * path_hex is null for all source files, or canonical lowercase hex of this
  * atlas's exact relative native path (1..4096 raw bytes), NUL-terminated.
- * Outgoing/incoming require a path; all plus path selects either endpoint.
+ * Every nonzero direction requires a path; all plus path selects either endpoint.
+ * Directions 3..5 require an accepted inventory and traverse only links with
+ * captured source and target proofs. Unresolved/unavailable target links are
+ * counted in graph_omitted_links. They do not become compiler dependencies.
+ * Graph topology collapses parallel edges; returned import occurrences keep
+ * their original IDs and exact evidence. Cycle returns internal edges of the
+ * selected strongly connected component, including a self import; an isolated
+ * file has no cycle. graph_depth is the source file's shortest hop distance
+ * from the selected file (to it for dependents). The selected file has depth 0.
+ * Counts cover this captured candidate projection, not unexamined source.
+ * The worker reserves at most 4 MiB for the bounded graph query before work;
+ * session cancellation is polled throughout construction and traversal.
  * No Unicode normalization, case substitution or lossy path conversion occurs.
  * start is the zero-based offset in the filtered inventory; limit is 1..128.
  * next_offset=null ends currently retained rows, not unexamined source.

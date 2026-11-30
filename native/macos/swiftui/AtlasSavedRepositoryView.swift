@@ -1121,7 +1121,7 @@ private final class AtlasSavedTrailArchiveAccess {
                     Text("\(page.scanned) / \(page.sources) eligible members parsed · \(page.retained) imports retained · \(page.sourceBytes) source bytes read")
                         .font(.caption)
                     if let graph = page.graph {
-                        Text("\(graph.reachable) reachable captured files · \(graph.edges) distinct candidate edges · \(graph.omitted) omitted import occurrences")
+                        Text("\(graph.reachable) reachable captured files · \(graph.edges) distinct candidate edges in inventory · \(graph.omitted) omitted import occurrences")
                             .font(.caption)
                         Text("Traversal follows retained captured target candidates. Omitted or unparsed imports can change dependency and cycle results.")
                             .font(.caption).foregroundStyle(.secondary)

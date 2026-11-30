@@ -55,10 +55,23 @@ fn summary(out: &mut Output, atlas: &AtlasSession, index: &RetainedIndex, snapsh
 }
 pub(super) fn page(out: &mut Output, atlas: &AtlasSession, index: &RetainedIndex, snapshot: &ImportsSnapshot,
     filter: Option<FileId>, direction: AtlasImportDirection, start: usize, limit: usize,
+    graph: Option<&ImportGraphPage>,
     canceled: &mut impl FnMut() -> bool) -> Result<(), AtlasSearchError> {
-    let matching = snapshot.links.iter().filter(|link| link.matches(filter, direction)).count();
+    let matches = |link: &Link| match graph {
+        Some(graph) => link.target.is_some_and(|target| graph.filter.includes(link.source.file.get(), target.file.get())),
+        None => link.matches(filter, direction),
+    };
+    let matching = snapshot.links.iter().filter(|link| matches(link)).count();
     if start > matching { return Err(AtlasSearchError::InvalidLimits); }
     summary(out, atlas, index, snapshot)?;
+    if let Some(graph) = graph {
+        out.literal(",\"graph_projection\":\"captured-import-candidates-v1\"")?;
+        for (key, value) in [("graph_nodes", graph.filter.node_count()), ("graph_edges", graph.filter.edge_count()),
+            ("graph_omitted_links", graph.omitted_links), ("graph_reachable_files", graph.filter.reachable_files())] {
+            out.literal(",")?; out.quoted(key)?; out.literal(":")?; out.integer(value as u64)?;
+        }
+        out.literal(",\"graph_has_cycle\":")?; out.boolean(graph.filter.has_cycle())?;
+    }
     geometry::header(out, atlas, filter)?;
     out.literal(",\"direction\":")?; out.quoted(direction.name())?;
     out.literal(",\"filter_file_id\":")?;
@@ -70,13 +83,13 @@ pub(super) fn page(out: &mut Output, atlas: &AtlasSession, index: &RetainedIndex
     }
     out.literal(",\"links\":[")?;
     let mut emitted = 0;
-    for (ordinal, link) in snapshot.links.iter().enumerate().filter(|(_, link)| link.matches(filter, direction))
+    for (ordinal, link) in snapshot.links.iter().enumerate().filter(|(_, link)| matches(link))
         .skip(start).take(limit) {
         check(canceled)?;
         let checkpoint = out.checkpoint();
         let encoded = (|| {
             if emitted != 0 { out.literal(",")?; }
-            row(out, atlas, link, ordinal as u64 + 1)?;
+            row(out, atlas, link, ordinal as u64 + 1, graph.map(|g| &g.filter))?;
             if out.remaining_bytes() < 128 { return Err(AtlasSearchError::from(OutputError::Limit)); }
             Ok(())
         })();
@@ -92,8 +105,12 @@ pub(super) fn page(out: &mut Output, atlas: &AtlasSession, index: &RetainedIndex
     out.literal("}\n")?;
     Ok(())
 }
-fn row(out: &mut Output, atlas: &AtlasSession, link: &Link, id: u64) -> Result<(), AtlasSearchError> {
+fn row(out: &mut Output, atlas: &AtlasSession, link: &Link, id: u64, graph: Option<&ImportGraphFilter>) -> Result<(), AtlasSearchError> {
     out.literal("{\"link_id\":")?; out.integer(id)?;
+    if let Some(graph) = graph {
+        let depth = graph.source_depth(link.source.file.get()).ok_or(AtlasSearchError::InvalidScope)?;
+        out.literal(",\"graph_depth\":")?; out.integer(depth as u64)?;
+    }
     out.literal(",\"source_file_id\":")?; out.integer(link.source.file.get())?;
     out.literal(",\"source_revision\":")?; out.integer(link.source.revision.get())?;
     out.literal(",\"source_path\":")?; path(out, atlas, link.source.file)?;
@@ -128,7 +145,7 @@ pub(super) fn reader(out: &mut Output, atlas: &AtlasSession, snapshot: &ImportsS
     identity(out, snapshot)?; contract(out)?;
     out.literal(",\"link_id\":")?; out.integer(id)?;
     out.literal(",\"side\":")?; out.quoted(side.name())?;
-    out.literal(",\"relationship\":")?; row(out, atlas, link, id)?;
+    out.literal(",\"relationship\":")?; row(out, atlas, link, id, None)?;
     out.literal(",\"evidence_range\":")?; out.range(link.evidence)?;
     out.literal(",\"file_id\":")?; out.integer(selected.file.get())?;
     out.literal(",\"source_revision\":")?; out.integer(selected.revision.get())?;

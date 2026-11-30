@@ -17,6 +17,7 @@ import Observation
     private(set) var closed = false
     private(set) var notice = "Capture project sources and build relationships when ready."
     var availableProjections: [AtlasProjectRelationshipProjection] { transport.imports == nil ? [.documentation] : [.documentation, .imports] }
+    var availableDirections: [AtlasProjectLinkDirection] { projection.directions }
     var canOperate: Bool { !busy && !closed }
     var hasPreparedSources: Bool { prepared != nil }
     var hasAcceptedProjection: Bool {
@@ -34,11 +35,12 @@ import Observation
         let path: [UInt8]?
         let filterFile: UInt64?
         let total: UInt64
+        let graph: AtlasProjectImportGraph?
 
         init(_ page: AtlasProjectLinksPage) {
             basis = page.basis; generation = page.generation; projection = page.projection
             direction = page.direction; path = page.path?.bytes; filterFile = page.filterFile
-            total = page.total
+            total = page.total; graph = page.graph
         }
     }
 
@@ -73,7 +75,7 @@ import Observation
         indexWorker = AtlasIndexedSearch(transport: transport.index)
         let selectedPath = initialPath.flatMap { AtlasProjectLinkPath.valid($0) ? $0 : nil }
         self.selectedPath = selectedPath
-        self.direction = selectedPath == nil ? .all : direction
+        self.direction = selectedPath == nil ? .all : projection.normalizedDirection(direction)
     }
 
     func prepare(refresh: Bool = false) {
@@ -100,7 +102,7 @@ import Observation
         // A fresh capture has a fresh owner. Failed attempts against the
         // current owner still consume their own generation before admission.
         if !refresh { lastGenerations[projection] = generation }
-        let direction = direction, path = selectedPath
+        let direction = projection.normalizedDirection(direction), path = selectedPath
         captureProgress = nil; relationshipProgress = nil
         notice = refresh || prepared == nil ? "Capturing project sources within the existing file and byte limits…"
             : "Building \(projection.noun) from the retained source index without rereading files…"
@@ -177,13 +179,16 @@ import Observation
 
     private func reload(projection: AtlasProjectRelationshipProjection,
                         retained: AtlasProjectLinksPage, index: AtlasPreparedIndex) {
-        let direction = direction, path = selectedPath
+        let direction = projection.normalizedDirection(direction), path = selectedPath
         let start = page?.projection == projection && page?.direction == direction
             && page?.path?.bytes == path ? (page?.start ?? 0) : 0
         notice = "Reloading the retained \(projection.noun) view without recapturing or reparsing sources…"
         perform { model, flag in
             let next = try await model.fetch(index, generation: retained.generation, coverage: retained.coverage,
                 direction: direction, path: path, start: start, flag: flag)
+            if retained.direction == direction, retained.path?.bytes == path, retained.graph != next.graph {
+                throw AtlasProjectLinksError.invalidResponse
+            }
             try model.accept(flag)
             model.record(next)
             model.notice = "Retained view reloaded. Use Refresh sources to include file edits. " + next.summary
@@ -194,11 +199,12 @@ import Observation
         guard canOperate else { return }
         guard path == nil || AtlasProjectLinkPath.valid(path!) else { notice = AtlasProjectLinksError.invalidInput.message; return }
         let requested = path == nil ? .all : (requestedDirection ?? (direction == .all ? .outgoing : direction))
-        changeFilter(direction: requested, path: path)
+        changeFilter(direction: projection.normalizedDirection(requested), path: path)
     }
     func filter(direction: AtlasProjectLinkDirection) {
         guard canOperate else { return }
-        guard direction == .all || selectedPath != nil else { notice = "Choose an exact file path for outgoing or incoming relationships."; return }
+        guard availableDirections.contains(direction) else { notice = AtlasProjectLinksError.invalidInput.message; return }
+        guard direction == .all || selectedPath != nil else { notice = "Choose an exact file path for this relationship filter."; return }
         changeFilter(direction: direction, path: selectedPath)
     }
     private func changeFilter(direction: AtlasProjectLinkDirection, path: [UInt8]?) {
@@ -208,6 +214,9 @@ import Observation
         perform { model, flag in
             let next = try await model.fetch(prepared, generation: page.generation, coverage: page.coverage,
                 direction: direction, path: path, start: 0, flag: flag)
+            if page.direction == direction, page.path?.bytes == path, page.graph != next.graph {
+                throw AtlasProjectLinksError.invalidResponse
+            }
             try model.accept(flag)
             model.record(next)
             model.notice = "Showing \(next.total) retained \(next.projection.noun) in this exact file and direction filter. " + next.summary
@@ -218,6 +227,7 @@ import Observation
         perform { model, flag in
             let next = try await model.fetch(prepared, generation: page.generation, coverage: page.coverage,
                 direction: page.direction, path: page.path?.bytes, start: start, flag: flag)
+            guard next.graph == page.graph else { throw AtlasProjectLinksError.invalidResponse }
             try model.accept(flag)
             model.record(next)
             model.notice = "Showing retained relationships \(start)..<\(start + UInt64(next.links.count)) of \(next.total). No source files were reread."
@@ -278,6 +288,9 @@ import Observation
         direction: AtlasProjectLinkDirection, path: [UInt8]?, start: UInt64,
         flag: AtlasSearchCancellation) async throws -> AtlasProjectLinksPage {
         let projection = coverage.projection
+        guard !direction.isGraph || (projection == .imports && !coverage.building && path != nil) else {
+            throw AtlasProjectLinksError.invalidInput
+        }
         let operations = try transport.operations(for: projection)
         let hex = try path.map { try AtlasProjectLinkPath(bytes: $0).hex }
         return try await io.perform(cancellation: flag, keepingAlive: [index.owner]) {

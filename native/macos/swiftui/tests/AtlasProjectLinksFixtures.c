@@ -59,7 +59,7 @@ char *fcb_atlas_imports_step_cancelable(uint64_t handle, uint64_t generation,
 char *fcb_atlas_imports_page(uint64_t handle, uint64_t generation, uint64_t direction,
     const char *path, uint64_t start, uint64_t limit) {
     assert(handle == UINT64_MAX - 10 && generation == UINT64_MAX - 9 && start == UINT64_MAX - 7 && limit == 64);
-    assert((direction == 0 && path == NULL) || (direction == 2 && path && strcmp(path, "ff2e7273") == 0));
+    assert((direction == 0 && path == NULL) || (direction >= 2 && direction <= 5 && path && strcmp(path, "ff2e7273") == 0));
     calls[7]++; return reply();
 }
 char *fcb_atlas_imports_open_reader(uint64_t handle, uint64_t reader, uint64_t generation, uint64_t link, uint64_t side) {

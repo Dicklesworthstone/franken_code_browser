@@ -1187,7 +1187,170 @@ import Foundation
         reader.close(); model.close()
     }
 
+    private static func graphWire(_ index: AtlasPreparedIndex) throws {
+        let root = Array("src/lib.rs".utf8)
+        let valid = ProjectLinksFixture.importPage(owner: index.basis.owner, generation: 1,
+            command: "imports-page", direction: .dependencies, path: "src/lib.rs")
+        func admit(_ value: [String: Any]) throws -> AtlasProjectLinksPage {
+            try decode(value, index: index, direction: .dependencies, path: root)
+        }
+        func reject(_ value: [String: Any]) {
+            do { _ = try admit(value); preconditionFailure("Malformed captured import graph admitted") } catch {}
+        }
+        let page = try admit(valid)
+        precondition(page.graph?.nodes == 2 && page.graph?.edges == 1 && page.graph?.omitted == 0
+            && page.graph?.reachable == 1 && page.links.first?.graphDepth == 0 && page.neighborhood == nil)
+        precondition(page.summary.contains("0 import occurrences excluded") && page.summary.contains("retained lexical candidates"))
+        let direct = try decode(ProjectLinksFixture.importPage(owner: index.basis.owner, generation: 1,
+            command: "imports-page", direction: .outgoing, path: "src/lib.rs"), index: index, direction: .outgoing, path: root)
+        precondition(page.links[0] == direct.links[0], "Graph depth must not change exact occurrence identity")
+        for side in [AtlasProjectLinkSide.evidence, .target] {
+            _ = try AtlasProjectLinkReaderReceipt.decode(ProjectLinksFixture.json(ProjectLinksFixture.importReceipt(
+                owner: index.basis.owner, reader: 77, generation: 1, link: 1, side: side)),
+                index: index, generation: 1, link: page.links[0], side: side, destination: 77)
+        }
+        for key in ["graph_projection", "graph_nodes", "graph_edges", "graph_omitted_links", "graph_reachable_files", "graph_has_cycle"] {
+            var bad = valid; bad.removeValue(forKey: key); reject(bad)
+        }
+        for (key, value) in [("graph_projection", "compiler-dependencies"), ("graph_nodes", "0"),
+            ("graph_nodes", "8194"), ("graph_edges", "0"), ("graph_edges", "4097"),
+            ("graph_omitted_links", "71"), ("graph_reachable_files", "0"), ("graph_reachable_files", "2"),
+            ("filter_file_id", "2")] {
+            var bad = valid; bad[key] = value; reject(bad)
+        }
+        for value in [NSNull() as Any, "1", "2"] {
+            var bad = valid, rows = bad["links"] as! [[String: Any]]
+            rows[0]["graph_depth"] = value; bad["links"] = rows; reject(bad)
+        }
+        var unavailable = valid, unavailableRows = valid["links"] as! [[String: Any]]
+        for i in unavailableRows.indices {
+            unavailableRows[i]["resolution"] = "unavailable"
+            for key in ["target_revision", "target_sha256", "target_bytes"] { unavailableRows[i][key] = NSNull() }
+        }
+        unavailable["links"] = unavailableRows; reject(unavailable)
+        var emptyCycle = valid; emptyCycle["graph_has_cycle"] = true; emptyCycle["graph_reachable_files"] = "0"
+        emptyCycle["matching_links"] = "0"; emptyCycle["links"] = [[String: Any]](); emptyCycle["next_offset"] = NSNull()
+        reject(emptyCycle)
+        var building = valid
+        building["relationships_in_progress"] = true; building["relationships_complete"] = false; building["stop_reason"] = NSNull()
+        reject(building)
+        do { _ = try decode(valid, index: index, direction: .dependencies); preconditionFailure("Graph without selected path admitted") }
+        catch {}
+        do {
+            _ = try AtlasProjectLinksPage.decode(ProjectLinksFixture.json(valid), index: index, generation: 1,
+                command: "links-page", direction: .dependencies, path: root)
+            preconditionFailure("Documentation acquired an import traversal")
+        } catch {}
+
+        // A fixed two-hop receipt includes an occurrence which is not adjacent
+        // to the selected file. Native validation checks proofs, not traversal.
+        var chain = valid, first = ProjectLinksFixture.importRow(1), second = ProjectLinksFixture.importRow(2)
+        first["graph_depth"] = "0"
+        second["source_file_id"] = "4"; second["source_path"] = ProjectLinksFixture.path("src/child.rs")
+        second["source_sha256"] = ProjectLinksFixture.digest(2); second["source_bytes"] = "100"; second["source_link_id"] = "1"
+        second["target_file_id"] = "1"; second["target_path"] = ProjectLinksFixture.path("docs.md")
+        second["target_sha256"] = ProjectLinksFixture.digest(1); second["target_bytes"] = "4096"
+        second["evidence_range"] = ["start": "0", "end": "26"]; second["specifier_range"] = ["start": "13", "end": "23"]
+        second["destination"] = "../docs.md"; second["lexical_import_kind"] = "rust-include-str"
+        second["resolution_basis"] = "rust-include-file-candidate"; second["graph_depth"] = "1"
+        chain["links"] = [first, second]; chain["matching_links"] = "2"; chain["retained_links"] = "2"; chain["links_seen"] = "2"
+        chain["next_offset"] = NSNull(); chain["graph_nodes"] = "3"; chain["graph_edges"] = "2"; chain["graph_reachable_files"] = "2"
+        let multiHop = try admit(chain)
+        precondition(multiHop.links[1].source.id == 4 && multiHop.links[1].target?.id == 1 && multiHop.links[1].graphDepth == 1)
+        var reverse = chain; reverse["direction"] = "dependents"; reverse["filter_file_id"] = "1"
+        reverse["filter_path"] = ProjectLinksFixture.path("docs.md")
+        var reverseRows = [first, second]; reverseRows[0]["graph_depth"] = "2"; reverseRows[1]["graph_depth"] = "1"
+        reverse["links"] = reverseRows
+        let dependents = try decode(reverse, index: index, direction: .dependents, path: Array("docs.md".utf8))
+        precondition(dependents.graph?.reachable == 2 && dependents.links.first?.graphDepth == 2)
+
+        // Retained atlas positions can still be verified, but a transitive
+        // page is never presented as the existing direct-neighborhood map.
+        func parcel(_ file: UInt64) -> [String: String] { ["x": String(file * 10), "y": "0", "w": "8", "h": "8"] }
+        var positioned = valid
+        positioned["geometry_projection"] = "retained-atlas-parcels-v1"
+        positioned["world"] = ["x": "0", "y": "0", "w": "4096", "h": "4096"]
+        positioned["filter_parcel"] = parcel(3)
+        positioned["links"] = (positioned["links"] as! [[String: Any]]).map { row in
+            var row = row; row["source_parcel"] = parcel(3); row["target_parcel"] = parcel(4); return row
+        }
+        let located = try admit(positioned)
+        precondition(located.geometry != nil && located.neighborhood == nil)
+
+        let cycle = ProjectLinksFixture.importPage(owner: index.basis.owner, generation: 1,
+            command: "imports-page", direction: .cycle, path: "src/lib.rs")
+        let empty = try decode(cycle, index: index, direction: .cycle, path: root)
+        precondition(empty.total == 0 && empty.graph?.hasCycle == false
+            && empty.summary.contains("captured candidate projection"))
+        for (key, value) in [("graph_has_cycle", true as Any), ("graph_reachable_files", "1" as Any)] {
+            var bad = cycle; bad[key] = value
+            do { _ = try decode(bad, index: index, direction: .cycle, path: root); preconditionFailure("Unsupported cycle claim admitted") }
+            catch {}
+        }
+        var selfCycle = cycle, selfEdge = ProjectLinksFixture.importRow(1)
+        selfCycle["graph_nodes"] = "1"; selfCycle["graph_has_cycle"] = true
+        selfCycle["retained_links"] = "1"; selfCycle["links_seen"] = "1"; selfCycle["matching_links"] = "1"
+        selfEdge["target_file_id"] = "3"; selfEdge["target_path"] = ProjectLinksFixture.path("src/lib.rs")
+        selfEdge["target_sha256"] = ProjectLinksFixture.digest(1); selfEdge["target_bytes"] = "4096"; selfEdge["graph_depth"] = "0"
+        selfCycle["links"] = [selfEdge]
+        let oneFileCycle = try decode(selfCycle, index: index, direction: .cycle, path: root)
+        precondition(oneFileCycle.graph?.hasCycle == true && oneFileCycle.graph?.reachable == 0
+            && oneFileCycle.links[0].target == oneFileCycle.links[0].source)
+    }
+
+    @MainActor private static func graphNavigation() async throws {
+        let fixture = ProjectLinksFixture(includesImports: true)
+        let lib = Array("src/lib.rs".utf8), child = Array("src/child.rs".utf8)
+        let model = AtlasProjectLinksModel(root: "/project", initialPath: lib, direction: .dependencies,
+            projection: .imports, transport: fixture.transport)
+        precondition(model.availableDirections == AtlasProjectLinkDirection.allCases)
+        model.prepare(); await settled(model)
+        let first = model.page!
+        precondition(model.direction == .dependencies && first.graph?.reachable == 1 && first.total == 70)
+        let reader = try await model.open(first.links[0], from: first, side: .evidence, readerTransport: fixture.readerTransport)
+        precondition(reader.reader.page?.start == 11 && reader.reader.page?.text.hasPrefix("mod child;") == true)
+        fixture.patch { phase, value in
+            var changed = value
+            if phase == "imports-page" { changed["graph_edges"] = "2" }
+            return changed
+        }
+        model.loadPage(start: 64); await settled(model)
+        precondition(model.page?.id == first.id, "A changed graph summary cannot replace the next page of one immutable scope")
+        model.filter(direction: .dependencies); await settled(model)
+        precondition(model.page?.id == first.id, "Repeating the same filter must retain its accepted graph summary")
+        fixture.patch { _, value in value }
+        model.loadPage(start: 64); await settled(model)
+        precondition(model.page?.start == 64 && model.page?.links.first?.id == 65 && model.previousPageStart == 0)
+        model.filter(direction: .cycle); await settled(model)
+        precondition(model.page?.total == 0 && model.page?.graph?.hasCycle == false)
+        model.goBack(); await settled(model)
+        precondition(model.direction == .dependencies && model.page?.start == 64 && model.page?.graph?.reachable == 1)
+        model.selectPath(child, direction: .dependents); await settled(model)
+        precondition(model.direction == .dependents && model.page?.links.first?.graphDepth == 1)
+        model.selectProjection(.documentation); await settled(model)
+        precondition(model.projection == .documentation && model.direction == .all && model.selectedPath == child
+            && model.availableDirections == [.all, .outgoing, .incoming] && model.page?.graph == nil)
+        let accepted = model.page!.id, calls = fixture.log.count
+        model.filter(direction: .dependencies)
+        precondition(model.page?.id == accepted && fixture.log.count == calls && model.direction == .all,
+            "Documentation controls cannot send an import traversal")
+        model.goBack(); await settled(model)
+        precondition(model.projection == .imports && model.direction == .dependents && model.page?.graph?.reachable == 1)
+        fixture.pause("imports-page"); model.filter(direction: .cycle)
+        let deadline = ProcessInfo.processInfo.systemUptime + 10
+        while !fixture.isBlocked && ProcessInfo.processInfo.systemUptime < deadline { await Task.yield() }
+        precondition(fixture.isBlocked)
+        model.cancel(); fixture.gate.signal(); await settled(model)
+        precondition(model.direction == .dependents && model.page?.graph?.reachable == 1)
+        precondition(fixture.index.count("create:") == 1 && fixture.log.filter { $0 == "imports-begin" }.count == 1
+            && fixture.log.filter { $0 == "begin" }.count == 1, "Graph browsing reuses both accepted inventories")
+        model.close(); precondition(reader.reader.page?.start == 11); reader.reader.close()
+        let normalized = AtlasProjectLinksModel(root: "/project", initialPath: lib, direction: .cycle, transport: fixture.transport)
+        precondition(normalized.direction == .all); normalized.close()
+    }
+
     @MainActor static func main() async throws {
+        try await graphNavigation()
         for encoding in [nil, "utf16le", "utf16be"] as [String?] {
             try await selectedImport(encoding: encoding)
         }
@@ -1195,6 +1358,7 @@ import Foundation
         let fixture = ProjectLinksFixture(includesImports: true), index = try await prepared(fixture)
         try ProjectLinksGeometryTests.run(index, projection: .imports)
         try wire(index)
+        try graphWire(index)
         try pythonWire(index)
         try cppWire(index)
         try cppProjectIncludeWire(index)

@@ -508,6 +508,7 @@ struct AtlasSavedImports: Sendable {
                       nodes <= edges * 2 + 1, reachable < nodes, reachable <= edges,
                       w.matching_links.value <= w.retained_links.value - omitted,
                       !hasCycle || edges > 0,
+                      (w.matching_links.value == 0) == (reachable == 0 && !hasCycle),
                       direction != .cycle || hasCycle == (w.matching_links.value > 0),
                       direction != .cycle || hasCycle || reachable == 0 else {
                     throw AtlasSavedError.invalidResponse

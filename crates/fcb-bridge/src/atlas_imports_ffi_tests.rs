@@ -7,6 +7,9 @@ use crate::reader_ffi::{fcb_reader_create, fcb_reader_info, fcb_reader_copy_rang
     fcb_reader_close, FFI_TEST_LOCK};
 use std::{ffi::{CStr, CString}, fs, path::PathBuf};
 
+#[path = "atlas_import_graph_ffi_tests.rs"]
+mod graph_cases;
+
 const SOURCE: &[u8] = b"// module evidence\nmod child;\nuse crate::child::Child;\n";
 const CHILD: &[u8] = b"pub struct Child;\n";
 fn take(pointer: *mut c_char) -> String {
@@ -107,7 +110,8 @@ fn c_import_path_limits_and_unresolved_targets_do_not_install_live_readers() {
     let oversized = vec![b'a'; 2 * MAX_SEARCH_SCOPE_PATH_BYTES + 1];
     assert!(take(unsafe { fcb_atlas_imports_page(handle, 1, 1, oversized.as_ptr().cast(), 0, 128) })
         .contains("ATLAS_HANDLE_INVALID_ARGUMENT"));
-    for (direction, start, limit) in [(1, 0, 128), (3, 0, 128), (0, 0, 0), (0, 0, 129), (0, u64::MAX, 1)] {
+    for (direction, start, limit) in [(1, 0, 128), (3, 0, 128), (4, 0, 128), (5, 0, 128),
+        (6, 0, 128), (0, 0, 0), (0, 0, 129), (0, u64::MAX, 1)] {
         assert!(take(unsafe { fcb_atlas_imports_page(handle, 1, direction, std::ptr::null(), start, limit) })
             .contains("\"status\":\"error\""));
     }

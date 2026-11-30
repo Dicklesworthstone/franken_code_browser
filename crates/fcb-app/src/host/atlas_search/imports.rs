@@ -13,6 +13,7 @@ use fcb::search::imports::{CapturedCargoManifest, CapturedGoModule, CapturedType
     MAX_TYPESCRIPT_CONFIG_CHAIN_FILES, MAX_TYPESCRIPT_CONFIG_CHAIN_BYTES,
     MAX_IMPORT_SOURCE_BYTES, MAX_IMPORT_ITEMS, IMPORT_EXTRACTOR, IMPORT_POLICY};
 use fcb::store::Sha256Digest;
+use fcb::search::imports::graph::{ImportGraphFilter, ImportGraphMode, ImportGraphError, IMPORT_GRAPH_MAX_BYTES};
 use super::*;
 
 #[path = "imports_wire.rs"]
@@ -24,11 +25,23 @@ pub const MAX_ATLAS_IMPORT_METADATA_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_ATLAS_IMPORT_SOURCE_BYTES: usize = MAX_IMPORT_SOURCE_BYTES;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum AtlasImportDirection { All, Outgoing, Incoming }
+pub enum AtlasImportDirection { All, Outgoing, Incoming, Dependencies, Dependents, Cycle }
 impl AtlasImportDirection {
     pub const fn name(self) -> &'static str {
-        match self { Self::All => "all", Self::Outgoing => "outgoing", Self::Incoming => "incoming" }
+        match self { Self::All => "all", Self::Outgoing => "outgoing", Self::Incoming => "incoming",
+            Self::Dependencies => "dependencies", Self::Dependents => "dependents", Self::Cycle => "cycle" }
     }
+    fn graph_mode(self) -> Option<ImportGraphMode> {
+        match self { Self::Dependencies => Some(ImportGraphMode::Dependencies),
+            Self::Dependents => Some(ImportGraphMode::Dependents), Self::Cycle => Some(ImportGraphMode::Cycle),
+            _ => None }
+    }
+}
+
+struct ImportGraphPage {
+    filter: ImportGraphFilter,
+    omitted_links: usize,
+    _lease: ResourceLease,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AtlasImportSide { Evidence, Target }
@@ -87,6 +100,16 @@ pub(crate) struct ImportsWork {
 impl From<ImportError> for AtlasSearchError {
     fn from(error: ImportError) -> Self {
         match error { ImportError::Canceled => Self::Canceled, error => Self::Import(error) }
+    }
+}
+impl From<ImportGraphError> for AtlasSearchError {
+    fn from(error: ImportGraphError) -> Self {
+        match error {
+            ImportGraphError::Canceled => Self::Canceled,
+            ImportGraphError::AllocationFailed => Self::App(AppError::Admission),
+            ImportGraphError::EdgeLimit => Self::InvalidLimits,
+            ImportGraphError::InvalidNode => Self::Import(ImportError::InvalidEvidence),
+        }
     }
 }
 impl RetainedAtlasSearch {
@@ -159,7 +182,7 @@ impl RetainedAtlasSearch {
                 let mut out = self.import_output(atlas, "imports-step")?;
                 let snapshot = self.import_snapshot(generation)?;
                 let index = self.import_index(snapshot)?;
-                wire::page(&mut out, atlas, index, snapshot, None, AtlasImportDirection::All, 0, 64, &mut canceled)?;
+                wire::page(&mut out, atlas, index, snapshot, None, AtlasImportDirection::All, 0, 64, None, &mut canceled)?;
                 return self.finish(atlas, out, !snapshot.complete, &mut canceled);
             }
             return Err(AtlasSearchError::StaleImports);
@@ -190,8 +213,25 @@ impl RetainedAtlasSearch {
             None => None,
         };
         let mut out = self.import_output(atlas, "imports-page")?;
+        let graph_id = if direction.graph_mode().is_some() { Some(self.next_id()?) } else { None };
         let snapshot = self.import_snapshot(generation)?; let index = self.import_index(snapshot)?;
-        wire::page(&mut out, atlas, index, snapshot, filter, direction, start, limit, &mut canceled)?;
+        let graph = if let (Some(mode), Some(id)) = (direction.graph_mode(), graph_id) {
+            // Traversal describes only an accepted immutable inventory. It must
+            // never turn an unfinished replacement into the current graph.
+            if snapshot.stop.is_none() { return Err(AtlasSearchError::InvalidLimits); }
+            let root = filter.ok_or(AtlasSearchError::InvalidScope)?;
+            let lease = self.budget.try_reserve_managed(self.manifest.owner(), id,
+                ByteLength::new(IMPORT_GRAPH_MAX_BYTES as u64)).map_err(|_| AppError::Admission)?;
+            let mut edges = reserve(snapshot.links.len())?;
+            for link in &snapshot.links {
+                check(&mut canceled)?;
+                if let Some(target) = link.target { edges.push((link.source.file.get(), target.file.get())); }
+            }
+            let omitted_links = snapshot.links.len() - edges.len();
+            let filter = ImportGraphFilter::build(root.get(), &edges, mode, &mut canceled)?;
+            Some(ImportGraphPage { filter, omitted_links, _lease: lease })
+        } else { None };
+        wire::page(&mut out, atlas, index, snapshot, filter, direction, start, limit, graph.as_ref(), &mut canceled)?;
         self.finish(atlas, out, !snapshot.complete, &mut canceled)
     }
 
@@ -254,7 +294,7 @@ impl RetainedAtlasSearch {
         command: &str, canceled: &mut impl FnMut() -> bool) -> Result<HostResponse, AtlasSearchError> {
         let mut out = self.import_output(atlas, command)?;
         let index = self.import_index(snapshot)?;
-        wire::page(&mut out, atlas, index, snapshot, None, AtlasImportDirection::All, 0, 64, canceled)?;
+        wire::page(&mut out, atlas, index, snapshot, None, AtlasImportDirection::All, 0, 64, None, canceled)?;
         self.finish(atlas, out, !snapshot.complete, canceled)
     }
     fn advance_imports(&self, atlas: &AtlasSession, work: &mut ImportsWork,
