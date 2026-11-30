@@ -13,11 +13,15 @@ use fcb::search::imports::{CapturedCargoManifest, CapturedGoModule, CapturedType
     MAX_TYPESCRIPT_CONFIG_CHAIN_FILES, MAX_TYPESCRIPT_CONFIG_CHAIN_BYTES,
     MAX_IMPORT_SOURCE_BYTES, MAX_IMPORT_ITEMS, IMPORT_EXTRACTOR, IMPORT_POLICY};
 use fcb::store::Sha256Digest;
-use fcb::search::imports::graph::{ImportGraphFilter, ImportGraphMode, ImportGraphError, IMPORT_GRAPH_MAX_BYTES};
+use fcb::search::imports::graph::{ImportGraphFilter, ImportGraphMode, ImportGraphError,
+    ImportPathWitness, IMPORT_GRAPH_MAX_BYTES, IMPORT_PATH_POLICY};
 use super::*;
 
 #[path = "imports_wire.rs"]
 mod wire;
+
+#[path = "imports_path.rs"]
+mod shortest_path;
 
 pub const MAX_ATLAS_IMPORTS: usize = MAX_IMPORT_ITEMS;
 pub const MAX_ATLAS_IMPORT_PARSE_BYTES: u64 = 32 * 1024 * 1024;
@@ -40,6 +44,13 @@ impl AtlasImportDirection {
 
 struct ImportGraphPage {
     filter: ImportGraphFilter,
+    omitted_links: usize,
+    _lease: ResourceLease,
+}
+struct ImportPathPage {
+    witness: ImportPathWitness,
+    // Input-edge ordinals map the upstream witness back to exact occurrences.
+    ordinals: Vec<usize>,
     omitted_links: usize,
     _lease: ResourceLease,
 }

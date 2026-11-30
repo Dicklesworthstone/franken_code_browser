@@ -73,6 +73,23 @@ char *fcb_atlas_imports_step_cancelable(uint64_t handle, uint64_t generation,
 char *fcb_atlas_imports_page(uint64_t handle, uint64_t generation,
     uint64_t direction, const char *path_hex, uint64_t start, uint64_t limit);
 
+/* Ordered shortest path explanations use unit import-hop cost, BFS with
+ * ascending file-ID adjacency and the first retained occurrence for parallel
+ * edges. Both canonical-hex endpoint paths are required. Source == target is
+ * a found zero-hop path, not a cycle; no route has path_found=false and null
+ * path_hops. Absence is qualified by retained candidates and extraction coverage.
+ * The imports-path receipt retains the ordinary import contract and evidence
+ * rows; links are in PATH order and their original link_id values may decrease.
+ * start/limit page hop positions (limit 1..128), not occurrence IDs. The worker
+ * reads accepted metadata only and reserves the bounded graph allowance.
+ * Callback/context have the same borrowed lifetime as imports_begin_cancelable.
+ */
+char *fcb_atlas_imports_path(uint64_t handle, uint64_t generation,
+    const char *source_hex, const char *target_hex, uint64_t start, uint64_t limit);
+char *fcb_atlas_imports_path_cancelable(uint64_t handle, uint64_t generation,
+    const char *source_hex, const char *target_hex, uint64_t start, uint64_t limit,
+    int32_t (*poll)(void *), void *context);
+
 /* side: 0=captured import evidence, 1=available captured target file.
  * reader must be an existing EMPTY fcb_reader_create handle. Accepted inventory,
  * retained index, source/target proof and destination ownership are checked.

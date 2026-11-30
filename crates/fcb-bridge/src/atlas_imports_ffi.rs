@@ -72,6 +72,35 @@ pub unsafe extern "C" fn fcb_atlas_imports_page(handle: u64, generation: u64, di
     }))
 }
 
+/// Explain a directed shortest import path between two exact catalog paths.
+/// # Safety
+/// Both path pointers obey imports_page's borrowed canonical-hex contract and
+/// must be non-null. Free the returned owned string with fcb_free_string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fcb_atlas_imports_path(handle: u64, generation: u64,
+    source_hex: *const c_char, target_hex: *const c_char, start: u64, limit: u64) -> *mut c_char {
+    unsafe { fcb_atlas_imports_path_cancelable(handle, generation, source_hex, target_hex,
+        start, limit, None, std::ptr::null_mut()) }
+}
+
+/// Cooperative polling during construction, witness mapping and page encoding.
+/// # Safety
+/// Both paths remain readable until return. poll/context obey the borrowed
+/// imports_begin_cancelable contract; no callback or pointer is retained.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fcb_atlas_imports_path_cancelable(handle: u64, generation: u64,
+    source_hex: *const c_char, target_hex: *const c_char, start: u64, limit: u64,
+    poll: Option<SearchCancellationCallback>, context: *mut c_void) -> *mut c_char {
+    reply(|| answer(handle, |atlases| {
+        let mut canceled = || poll.is_some_and(|poll| unsafe { poll(context) != 0 });
+        if canceled() { return Err(AccessError::Canceled); }
+        let source = unsafe { decode_path(source_hex) }?.ok_or(AccessError::InvalidArgument)?;
+        let target = unsafe { decode_path(target_hex) }?.ok_or(AccessError::InvalidArgument)?;
+        atlases.execute_imports(handle, ImportsCommand::Path { generation,
+            source_path: &source, target_path: &target, start: number(start)?, limit: number(limit)? }, &mut canceled)
+    }))
+}
+
 /// Transfer exact captured evidence or an available captured target into an
 /// existing EMPTY reader. The receipt supplies the original evidence offset;
 /// this operation never turns an unresolved import into a live file open.

@@ -105,6 +105,59 @@ pub(super) fn page(out: &mut Output, atlas: &AtlasSession, index: &RetainedIndex
     out.literal("}\n")?;
     Ok(())
 }
+/// Path pagination uses hop offsets, never the original occurrence ordinal.
+/// The selected evidence still passes through the ordinary exact row encoder.
+pub(super) fn path_page(out: &mut Output, atlas: &AtlasSession, index: &RetainedIndex, snapshot: &ImportsSnapshot,
+    source: FileId, target: FileId, start: usize, limit: usize, route: &ImportPathPage,
+    canceled: &mut impl FnMut() -> bool) -> Result<(), AtlasSearchError> {
+    let matching = route.witness.hop_count().unwrap_or(0);
+    if start > matching { return Err(AtlasSearchError::InvalidLimits); }
+    summary(out, atlas, index, snapshot)?;
+    geometry::header(out, atlas, None)?;
+    out.literal(",\"direction\":\"path\",\"path_policy\":")?; out.quoted(IMPORT_PATH_POLICY)?;
+    out.literal(",\"graph_projection\":\"captured-import-candidates-v1\"")?;
+    for (key, value) in [("graph_nodes", route.witness.node_count()), ("graph_edges", route.witness.edge_count()),
+        ("graph_omitted_links", route.omitted_links), ("offset", start), ("limit", limit), ("matching_links", matching)] {
+        out.literal(",")?; out.quoted(key)?; out.literal(":")?; out.integer(value as u64)?;
+    }
+    out.literal(",\"path_source_file_id\":")?; out.integer(source.get())?;
+    out.literal(",\"path_source_path\":")?; path(out, atlas, source)?;
+    out.literal(",\"path_target_file_id\":")?; out.integer(target.get())?;
+    out.literal(",\"path_target_path\":")?; path(out, atlas, target)?;
+    out.literal(",\"path_found\":")?; out.boolean(route.witness.found())?;
+    out.literal(",\"path_hops\":")?;
+    if let Some(hops) = route.witness.hop_count() { out.integer(hops as u64)?; } else { out.literal("null")?; }
+    out.literal(",\"links\":[")?;
+    let mut emitted = 0;
+    for (step, &input) in route.witness.occurrences().iter().enumerate().skip(start).take(limit) {
+        check(canceled)?;
+        let ordinal = *route.ordinals.get(input).ok_or(AtlasSearchError::InvalidScope)?;
+        let link = snapshot.links.get(ordinal).ok_or(AtlasSearchError::InvalidScope)?;
+        if route.witness.nodes().get(step).copied() != Some(link.source.file.get())
+            || route.witness.nodes().get(step + 1).copied() != link.target.map(|proof| proof.file.get()) {
+            return Err(AtlasSearchError::InvalidScope);
+        }
+        let checkpoint = out.checkpoint();
+        let encoded = (|| {
+            if emitted != 0 { out.literal(",")?; }
+            row(out, atlas, link, ordinal as u64 + 1, None)?;
+            if out.remaining_bytes() < 128 { return Err(AtlasSearchError::from(OutputError::Limit)); }
+            Ok(())
+        })();
+        match encoded {
+            Ok(()) => emitted += 1,
+            Err(AtlasSearchError::App(AppError::Output(OutputError::Limit))) if emitted != 0 => {
+                out.rollback(checkpoint); break;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    out.literal("],\"next_offset\":")?;
+    if start + emitted < matching { out.integer((start + emitted) as u64)?; } else { out.literal("null")?; }
+    out.literal("}\n")?;
+    Ok(())
+}
+
 fn row(out: &mut Output, atlas: &AtlasSession, link: &Link, id: u64, graph: Option<&ImportGraphFilter>) -> Result<(), AtlasSearchError> {
     out.literal("{\"link_id\":")?; out.integer(id)?;
     if let Some(graph) = graph {

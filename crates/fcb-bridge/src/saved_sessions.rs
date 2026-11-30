@@ -116,6 +116,7 @@ pub(super) enum Command<'a> {
     ClearRelationships { generation: u64 },
     PrepareImports { generation: u64, max_links: usize, max_source_bytes: u64 },
     Imports { generation: u64, member: Option<usize>, direction: SavedImportDirection, start: usize, limit: usize },
+    ImportPath { generation: u64, source_member: usize, target_member: usize, start: usize, limit: usize },
     ClearImports { generation: u64 },
     PathSearch { generation: u64, needle: &'a [u8], options: SavedPathOptions },
     PathResults { generation: u64, start: usize, limit: usize },
@@ -259,6 +260,8 @@ impl SavedSessions {
                 session.prepare_imports(generation, max_links, max_source_bytes, &mut stop).map_err(AccessError::from),
             Command::Imports { generation, member, direction, start, limit } =>
                 session.import_page(generation, member, direction, start, limit, &mut stop).map_err(AccessError::from),
+            Command::ImportPath { generation, source_member, target_member, start, limit } =>
+                session.import_path(generation, source_member, target_member, start, limit, &mut stop).map_err(AccessError::from),
             Command::ClearImports { generation } =>
                 session.clear_imports(generation, &mut stop).map_err(AccessError::from),
             Command::PathSearch { generation, needle, options } =>

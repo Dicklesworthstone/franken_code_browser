@@ -676,6 +676,25 @@ char *fcb_saved_prepare_imports(uint64_t handle, uint64_t generation,
     uint64_t max_links, uint64_t max_source_bytes);
 char *fcb_saved_imports(uint64_t handle, uint64_t generation,
     uint64_t direction, uint64_t member, uint64_t start, uint64_t limit);
+/* Shortest directed path between two explicit zero-based archive members.
+ * This metadata-only query keeps the accepted import generation unchanged.
+ * direction is "path"; path_policy is
+ * unit-hop-bfs-ascending-file-id-first-occurrence-v1. Each edge costs one hop;
+ * tied shortest witnesses follow ascending file IDs, choosing the first retained
+ * occurrence per parallel edge. Rows are in path order, so link IDs can decrease.
+ * Existing source/target reader operations accept each unchanged occurrence ID.
+ *
+ * path_found=true and path_hops="0" identify equal endpoints. A missing route
+ * has path_found=false, path_hops=null and no rows. This means no route within
+ * the retained captured-candidate projection, qualified by imports_complete,
+ * truncation and graph_omitted_links; it is not proof about compiler behavior.
+ * Endpoint paths/IDs and archive identity bind the result to this saved owner.
+ * start is a zero-based hop offset; limit is 1..128. start==hop_count is valid.
+ * No archived source is reloaded, and no live file or package is opened.
+ * Synchronous worker operation; fcb_saved_cancel cooperatively interrupts it.
+ */
+char *fcb_saved_imports_path(uint64_t handle, uint64_t generation,
+    uint64_t source_member, uint64_t target_member, uint64_t start, uint64_t limit);
 char *fcb_saved_clear_imports(uint64_t handle, uint64_t generation);
 
 /* Existing EMPTY reader destination. side 0 opens the exact original import

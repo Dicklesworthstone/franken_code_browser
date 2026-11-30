@@ -1379,6 +1379,7 @@ Use these commands with the returned token and import generation:
 | `saved-import-dependencies TOKEN IMPORT_GEN MEMBER OFFSET COUNT` | Follow captured import candidates outward through every reachable level. |
 | `saved-import-dependents TOKEN IMPORT_GEN MEMBER OFFSET COUNT` | Follow captured candidates backward to files that can reach this member. |
 | `saved-import-cycle TOKEN IMPORT_GEN MEMBER OFFSET COUNT` | Page the selected member's cyclic component, including a self-import. |
+| `saved-import-path TOKEN IMPORT_GEN FROM_MEMBER TO_MEMBER OFFSET COUNT` | Explain a shortest directed chain with exact evidence for every import hop. |
 | `saved-import-source TOKEN IMPORT_GEN LINK_ID` | Import and select the exact original statement in the Desk. |
 | `saved-import-target TOKEN IMPORT_GEN LINK_ID` | Import a captured target at byte zero. |
 | `saved-imports-clear TOKEN NEW_IMPORT_GEN` | Discard the projection while retaining activated Desk sources. |
@@ -1414,6 +1415,29 @@ coverage and source-limit counters still apply. A graph page with zero matches
 describes this retained candidate projection only. Traversal reserves a bounded
 4 MiB allowance and uses the dependency-free FrankenNetworkX kernel pinned in
 `Cargo.lock`. Cancellation preserves the accepted inventory.
+
+The path command explains why one member can reach another through captured
+import candidates. Every edge costs one hop; deterministic breadth-first
+traversal visits ascending catalog file IDs, and parallel edges use their first
+retained occurrence as the representative statement. It returns original import
+rows in **path order**, so their stable occurrence IDs can decrease. The other
+parallel statements remain available in the ordinary import inventory.
+
+Both member ordinals and the path's hop offset are zero-based. Pages contain at
+most 128 hops; follow `next_offset` to account for the rows actually delivered.
+The receipt's command and direction are `imports-path` and `path`, with
+`path_policy: "unit-hop-bfs-ascending-file-id-first-occurrence-v1"`. Endpoint
+member IDs, file IDs and raw paths are explicit. `path_found: true` and
+`path_hops: "0"` identifies a same-file query; that zero-hop result does not
+establish an import cycle. An unreachable target has `path_found: false` and
+`path_hops: null`. This describes only the retained candidate projection;
+graph omissions, source limits and extraction coverage remain visible.
+
+Each returned `link_id` works with `saved-import-source` and
+`saved-import-target`, preserving the exact original statement or captured
+target. Path queries use accepted metadata without rereading archive members.
+Missing endpoints, stale generations, invalid pages and cancellation preserve
+the previous accepted import inventory.
 
 Rust path dependencies participate in these same commands when the archive
 contains the importing package's and target package's `Cargo.toml` captures.

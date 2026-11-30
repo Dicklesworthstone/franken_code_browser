@@ -36,6 +36,18 @@ pub extern "C" fn fcb_saved_imports(handle: u64, generation: u64, direction: u64
     }))
 }
 
+/// Explain a shortest directed import path between two zero-based members.
+/// Returns original occurrence rows in hop order, which need not be ID order.
+/// Only accepted captured candidates participate; this operation reads metadata
+/// and is canceled through the saved session's existing cancellation epoch.
+#[unsafe(no_mangle)]
+pub extern "C" fn fcb_saved_imports_path(handle: u64, generation: u64, source_member: u64,
+    target_member: u64, start: u64, limit: u64) -> *mut c_char {
+    reply(|| answer(handle, |sessions| sessions.execute(handle, Command::ImportPath {
+        generation, source_member: number(source_member)?, target_member: number(target_member)?,
+        start: number(start)?, limit: number(limit)? }, || false)))
+}
+
 /// Retire the accepted import inventory without closing independently retained
 /// readers, Markdown relationships, or any of the saved search inventories.
 #[unsafe(no_mangle)]

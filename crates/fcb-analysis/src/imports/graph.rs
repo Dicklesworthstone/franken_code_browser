@@ -12,11 +12,15 @@
 use fnx_kernel::{DirectedGraph, Direction, Limits, Reachability};
 
 /// Includes the caller's input edge vector, identifier maps, immutable directed
-/// topology, traversal scratch/results and cycle membership at the limits below.
+/// topology, traversal scratch/results, cycle membership and path occurrence
+/// witnesses at the limits below.
 /// Hosts reserve this managed allowance before constructing a page projection.
 pub const IMPORT_GRAPH_MAX_BYTES: usize = 4 * 1024 * 1024;
 pub const IMPORT_GRAPH_MAX_EDGES: usize = super::MAX_IMPORT_ITEMS;
 pub const IMPORT_GRAPH_MAX_NODES: usize = IMPORT_GRAPH_MAX_EDGES * 2 + 1;
+/// Each captured candidate edge costs one hop. BFS visits neighbors in ascending
+/// file-ID order; each selected pair uses its first original input occurrence.
+pub const IMPORT_PATH_POLICY: &str = "unit-hop-bfs-ascending-file-id-first-occurrence-v1";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ImportGraphMode { Dependencies, Dependents, Cycle }
@@ -115,6 +119,91 @@ impl ImportGraphFilter {
     pub const fn has_cycle(&self) -> bool { self.cycle }
 }
 
+/// One shortest directed path through captured filename candidates, with the
+/// original input occurrence for every hop. The caller maps these zero-based
+/// indices back to its retained evidence IDs; path order need not be ID order.
+/// A witness does not resolve imports or establish compiler/runtime behavior.
+pub struct ImportPathWitness {
+    nodes: Vec<u64>,
+    occurrences: Vec<usize>,
+    node_count: usize,
+    edge_count: usize,
+}
+
+impl ImportPathWitness {
+    pub fn build(source: u64, target: u64, edges: &[(u64, u64)],
+        mut canceled: impl FnMut() -> bool) -> Result<Self, ImportGraphError> {
+        if target == 0 { return Err(ImportGraphError::InvalidNode); }
+        // Reuse the upstream traversal and its deterministic parent witnesses.
+        // The same input limits and source-ID validation apply even to a
+        // zero-hop path, so that it cannot hide a malformed inventory.
+        let graph = ImportGraphFilter::build(source, edges, ImportGraphMode::Dependencies, &mut canceled)?;
+        check(&mut canceled)?;
+        let mut result = Self { nodes: Vec::new(), occurrences: Vec::new(),
+            node_count: graph.node_count(), edge_count: graph.edge_count() };
+        let target_index = graph.nodes.binary_search(&target).ok();
+        let Some((target_index, hops)) = target_index.and_then(|node|
+            graph.distances.depth(node).map(|depth| (node, depth))) else {
+            check(&mut canceled)?;
+            return Ok(result);
+        };
+        if hops >= graph.nodes.len() || hops > edges.len() { return Err(ImportGraphError::InvalidNode); }
+        result.nodes = reserve(hops + 1)?;
+        result.occurrences = reserve(hops)?;
+
+        // Sorting by pair and then original ordinal lets each hop find its
+        // first evidence occurrence in logarithmic time, without rescanning
+        // the entire inventory for every parent. All input occurrences remain
+        // intact in the caller. This scratch is bounded by 4096 triples.
+        let mut evidence = reserve(if hops == 0 { 0 } else { edges.len() })?;
+        if hops != 0 {
+            for (ordinal, &(from, to)) in edges.iter().enumerate() {
+                check(&mut canceled)?;
+                evidence.push((from, to, ordinal));
+            }
+            check(&mut canceled)?;
+            evidence.sort_unstable();
+        }
+        check(&mut canceled)?;
+        let mut current = target_index;
+        for depth in (0..=hops).rev() {
+            check(&mut canceled)?;
+            let file = *graph.nodes.get(current).ok_or(ImportGraphError::InvalidNode)?;
+            if graph.distances.depth(current) != Some(depth) { return Err(ImportGraphError::InvalidNode); }
+            result.nodes.push(file);
+            if depth == 0 {
+                if file != source { return Err(ImportGraphError::InvalidNode); }
+                break;
+            }
+            let parent = graph.distances.parent(current).ok_or(ImportGraphError::InvalidNode)?;
+            let from = *graph.nodes.get(parent).ok_or(ImportGraphError::InvalidNode)?;
+            let first = evidence.partition_point(|&(s, t, _)| (s, t) < (from, file));
+            let &(s, t, ordinal) = evidence.get(first).ok_or(ImportGraphError::InvalidNode)?;
+            if (s, t) != (from, file) { return Err(ImportGraphError::InvalidNode); }
+            result.occurrences.push(ordinal);
+            current = parent;
+        }
+        check(&mut canceled)?;
+        result.nodes.reverse();
+        result.occurrences.reverse();
+        check(&mut canceled)?;
+        Ok(result)
+    }
+
+    pub fn found(&self) -> bool { !self.nodes.is_empty() }
+    pub fn hop_count(&self) -> Option<usize> { self.found().then_some(self.occurrences.len()) }
+    /// File IDs in source-to-target order; one source for a zero-hop path and
+    /// no nodes for an unreachable destination.
+    pub fn nodes(&self) -> &[u64] { &self.nodes }
+    /// Zero-based input-edge indices in hop order, which may be non-monotonic.
+    pub fn occurrences(&self) -> &[usize] { &self.occurrences }
+    /// All captured-edge endpoints plus the source, including unrelated edges.
+    /// An isolated different target is not added to the graph's node table.
+    pub const fn node_count(&self) -> usize { self.node_count }
+    /// Distinct directed pairs in the whole supplied captured-edge inventory.
+    pub const fn edge_count(&self) -> usize { self.edge_count }
+}
+
 fn reserve<T>(capacity: usize) -> Result<Vec<T>, ImportGraphError> {
     let mut result = Vec::new();
     result.try_reserve_exact(capacity).map_err(|_| ImportGraphError::AllocationFailed)?;
@@ -187,5 +276,109 @@ mod tests {
             assert!(matches!(ImportGraphFilter::build(1, &[(1, 2), (2, 3), (3, 1)], ImportGraphMode::Cycle,
                 || { calls += 1; calls > after }), Err(ImportGraphError::Canceled)));
         }
+    }
+
+    #[test]
+    fn path_ties_use_file_ids_and_first_original_occurrence_in_hop_order() {
+        let edges = [(20, 9), (50, 40), (40, 9), (50, 20), (50, 20), (20, 9)];
+        let path = ImportPathWitness::build(50, 9, &edges, || false).unwrap();
+        assert!(path.found());
+        assert_eq!(path.hop_count(), Some(2));
+        assert_eq!(path.nodes(), [50, 20, 9]);
+        assert_eq!(path.occurrences(), [3, 0], "path order is not evidence ordinal order");
+        assert_eq!(path.node_count(), 4);
+        assert_eq!(path.edge_count(), 4);
+        let reversed: Vec<_> = edges.into_iter().rev().collect();
+        let reordered = ImportPathWitness::build(50, 9, &reversed, || false).unwrap();
+        assert_eq!(reordered.nodes(), path.nodes(), "edge order cannot change equal-cost path ties");
+        assert_eq!(reordered.occurrences(), [1, 0], "each pair retains its first input occurrence");
+        for (hop, &ordinal) in path.occurrences().iter().enumerate() {
+            assert_eq!(edges[ordinal], (path.nodes()[hop], path.nodes()[hop + 1]));
+        }
+    }
+
+    #[test]
+    fn path_uses_shortest_hops_before_ascending_id_ties() {
+        let edges = [(1, 2), (2, 3), (3, 9), (1, 8), (8, 9)];
+        let path = ImportPathWitness::build(1, 9, &edges, || false).unwrap();
+        assert_eq!(path.nodes(), [1, 8, 9]);
+        assert_eq!(path.occurrences(), [3, 4]);
+        assert_eq!(path.hop_count(), Some(2));
+    }
+
+    #[test]
+    fn paths_keep_direction_through_cycles_and_full_width_ids() {
+        let edges = [(10, 20), (20, 10), (20, 30), (30, 40), (40, 20), (40, 50), (10, 10)];
+        let forward = ImportPathWitness::build(10, 50, &edges, || false).unwrap();
+        assert_eq!(forward.nodes(), [10, 20, 30, 40, 50]);
+        assert_eq!(forward.occurrences(), [0, 2, 3, 5]);
+        let reverse = ImportPathWitness::build(50, 10, &edges, || false).unwrap();
+        assert!(!reverse.found());
+        assert_eq!(reverse.hop_count(), None);
+        let return_path = ImportPathWitness::build(40, 10, &edges, || false).unwrap();
+        assert_eq!(return_path.nodes(), [40, 20, 10]);
+        assert_eq!(return_path.occurrences(), [4, 1]);
+        let source = u64::MAX - 3;
+        let full = [(u64::MAX - 1, u64::MAX), (source, u64::MAX - 1), (source, 2), (2, u64::MAX)];
+        let path = ImportPathWitness::build(source, u64::MAX, &full, || false).unwrap();
+        assert_eq!(path.nodes(), [source, 2, u64::MAX]);
+        assert_eq!(path.occurrences(), [2, 3]);
+    }
+
+    #[test]
+    fn paths_distinguish_zero_hops_absent_targets_and_disconnected_components() {
+        for edges in [&[][..], &[(7, 7)][..], &[(1, 2)][..]] {
+            let same = ImportPathWitness::build(7, 7, edges, || false).unwrap();
+            assert!(same.found());
+            assert_eq!(same.hop_count(), Some(0));
+            assert_eq!(same.nodes(), [7]);
+            assert!(same.occurrences().is_empty());
+        }
+        let edges = [(1, 2), (3, 4)];
+        for (source, target, nodes) in [(1, 99, 4), (1, 4, 4), (2, 1, 4), (7, 2, 5)] {
+            let path = ImportPathWitness::build(source, target, &edges, || false).unwrap();
+            assert!(!path.found());
+            assert_eq!(path.hop_count(), None);
+            assert!(path.nodes().is_empty() && path.occurrences().is_empty());
+            assert_eq!(path.node_count(), nodes);
+            assert_eq!(path.edge_count(), 2);
+        }
+        let empty = ImportPathWitness::build(7, 9, &[], || false).unwrap();
+        assert!(!empty.found());
+        assert_eq!(empty.node_count(), 1);
+        assert_eq!(empty.edge_count(), 0);
+    }
+
+    #[test]
+    fn path_validation_and_every_cancellation_checkpoint_refuse_publication() {
+        for (source, target, edges) in [(0, 1, &[][..]), (1, 0, &[][..]),
+            (1, 1, &[(0, 1)][..]), (1, 1, &[(1, 0)][..])] {
+            assert!(matches!(ImportPathWitness::build(source, target, edges, || false), Err(ImportGraphError::InvalidNode)));
+        }
+        let oversized = vec![(1, 1); IMPORT_GRAPH_MAX_EDGES + 1];
+        assert!(matches!(ImportPathWitness::build(1, 1, &oversized, || false), Err(ImportGraphError::EdgeLimit)));
+        let edges = [(20, 9), (50, 40), (40, 9), (50, 20), (50, 20), (20, 9)];
+        for target in [9, 50, 99] {
+            let mut polls = 0;
+            ImportPathWitness::build(50, target, &edges, || { polls += 1; false }).unwrap();
+            for cancel_at in 1..=polls {
+                let mut calls = 0;
+                assert!(matches!(ImportPathWitness::build(50, target, &edges,
+                    || { calls += 1; calls == cancel_at }), Err(ImportGraphError::Canceled)));
+                assert_eq!(calls, cancel_at);
+            }
+        }
+    }
+
+    #[test]
+    fn maximum_chain_reconstructs_without_recursion_or_quadratic_edge_scans() {
+        let edges: Vec<_> = (1..=IMPORT_GRAPH_MAX_EDGES as u64).rev().map(|from| (from, from + 1)).collect();
+        let path = ImportPathWitness::build(1, IMPORT_GRAPH_MAX_EDGES as u64 + 1, &edges, || false).unwrap();
+        assert_eq!(path.hop_count(), Some(IMPORT_GRAPH_MAX_EDGES));
+        assert_eq!(path.node_count(), IMPORT_GRAPH_MAX_EDGES + 1);
+        assert_eq!(path.edge_count(), IMPORT_GRAPH_MAX_EDGES);
+        assert_eq!(path.nodes().len(), IMPORT_GRAPH_MAX_EDGES + 1);
+        for (at, &file) in path.nodes().iter().enumerate() { assert_eq!(file, at as u64 + 1); }
+        for (at, &ordinal) in path.occurrences().iter().enumerate() { assert_eq!(ordinal, IMPORT_GRAPH_MAX_EDGES - at - 1); }
     }
 }

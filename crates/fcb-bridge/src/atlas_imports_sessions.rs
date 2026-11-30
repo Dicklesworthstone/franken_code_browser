@@ -10,6 +10,7 @@ pub(crate) enum ImportsCommand<'a> {
     Step { generation: u64 },
     Page { generation: u64, direction: AtlasImportDirection,
         relative_path: Option<&'a [u8]>, start: usize, limit: usize },
+    Path { generation: u64, source_path: &'a [u8], target_path: &'a [u8], start: usize, limit: usize },
 }
 
 impl AtlasSessions {
@@ -31,6 +32,9 @@ impl AtlasSessions {
             ImportsCommand::Page { generation, direction, relative_path, start, limit } =>
                 session.search.imports_page(&session.atlas, generation, direction,
                     relative_path, start, limit, &mut stop),
+            ImportsCommand::Path { generation, source_path, target_path, start, limit } =>
+                session.search.imports_path(&session.atlas, generation, source_path, target_path,
+                    start, limit, &mut stop),
         };
         if let Err(error) = cell.validate(epoch) {
             session.cancel_work();

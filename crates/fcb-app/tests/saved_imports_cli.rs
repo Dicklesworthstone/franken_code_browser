@@ -325,3 +325,102 @@ fn inline_rust_imports_open_exact_utf16_evidence_and_offline_desk_targets_throug
         assert!(!f.root.join("src").exists(), "navigation must use saved captures, not live source files");
     }
 }
+
+
+#[test]
+fn saved_path_commands_page_in_hop_order_and_reuse_exact_offline_reader_actions() {
+    let source = b"// retained start\nimport './b';\nimport './a';\nimport './a';\n";
+    let target = b"import './z';\n";
+    let f = Fixture::new(&[
+        entry(b"a.js", b"import './c';\n"), entry(b"b.js", b"import './c';\n"),
+        entry(b"c.js", target), entry(b"z.js", source), entry(b"zz-isolated.js", b""),
+    ], true);
+    let script = format!(
+        "0\tsaved-open\t{}\n\
+         0\tsaved-imports-build\t1\t9\t64\t4096\n\
+         0\tsaved-info\t1\n\
+         0\tsaved-import-path\t1\t9\t3\t2\t0\t1\n\
+         0\tsaved-import-path\t1\t9\t3\t2\t1\t1\n\
+         0\tsaved-import-path\t1\t9\t3\t3\t0\t64\n\
+         0\tsaved-import-path\t1\t9\t4\t2\t0\t64\n\
+         0\tsaved-info\t1\n\
+         0\tsaved-import-source\t1\t9\t5\n\
+         9\tcopy\t1\n\
+         9\tsaved-import-target\t1\t9\t1\n\
+         11\tread\t2\t0\t64\t4\n\
+         11\tsaved-close\t1\n\
+         11\tcopy\t1\n\
+         11\tquit\n", f.path.display());
+    let (exit, rows) = invoke(&script);
+    assert_eq!(exit, EXIT_OK); assert_eq!(rows.len(), 15);
+    let first = result(&rows[3]); let second = result(&rows[4]);
+    assert_eq!(first.get("command").text(), "imports-path");
+    assert_eq!(first.get("direction").text(), "path");
+    assert_eq!(first.get("path_policy").text(), "unit-hop-bfs-ascending-file-id-first-occurrence-v1");
+    assert!(first.get("path_found").flag());
+    assert_eq!(first.get("path_hops").number(), 2);
+    assert_eq!(first.get("path_source_member").number(), 3);
+    assert_eq!(first.get("path_target_member").number(), 2);
+    assert_eq!(first.get("links").array().len(), 1);
+    assert_eq!(first.get("links").array()[0].get("link_id").number(), 5);
+    assert_eq!(first.get("next_offset").number(), 1);
+    assert_eq!(second.get("links").array().len(), 1);
+    assert_eq!(second.get("links").array()[0].get("link_id").number(), 1);
+    assert_eq!(second.get("next_offset"), &Json::Null);
+    assert_eq!(second.get("offset").number(), 1);
+    assert_eq!(second.get("matching_links").number(), 2);
+    let same = result(&rows[5]);
+    assert!(same.get("path_found").flag());
+    assert_eq!(same.get("path_hops").number(), 0);
+    assert!(same.get("links").array().is_empty());
+    let absent = result(&rows[6]);
+    assert!(!absent.get("path_found").flag());
+    assert_eq!(absent.get("path_hops"), &Json::Null);
+    assert!(absent.get("links").array().is_empty());
+    for row in &rows[2..8] {
+        assert_eq!(row.get("accepted_revision").number(), 0);
+        assert_eq!(row.get("saved_import_generation").number(), 9);
+        assert_eq!(row.get("last_saved_import_attempt").number(), 9);
+    }
+    for key in ["member_bytes_read", "member_read_calls"] {
+        assert_eq!(result(&rows[2]).get(key), result(&rows[7]).get(key));
+    }
+    assert_eq!(result(&rows[8]).get("import_side").text(), "evidence");
+    assert_eq!(result(&rows[9]).get("original_hex").text(), hex(b"import './a';"));
+    assert_eq!(result(&rows[10]).get("import_side").text(), "target");
+    assert_eq!(result(&rows[11]).get("text").text(), std::str::from_utf8(target).unwrap());
+    assert_eq!(rows[12].get("saved_import_generation"), &Json::Null);
+    assert_eq!(result(&rows[13]).get("original_hex").text(), hex(b"import './a';"));
+    assert_eq!(rows[14].get("accepted_revision").number(), 11);
+    assert!(!f.root.join("z.js").exists() && !f.root.join("c.js").exists());
+}
+
+#[test]
+fn invalid_saved_path_commands_preserve_the_accepted_inventory_and_desk_revision() {
+    let f = Fixture::new(&[entry(b"a.js", b"import './b';\n"), entry(b"b.js", b"")], true);
+    let script = format!(
+        "0\tsaved-open\t{}\n\
+         0\tsaved-imports-build\t1\t5\t64\t4096\n\
+         0\tsaved-import-path\t1\t5\t99\t1\t0\t64\n\
+         0\tsaved-import-path\t1\t5\t0\t0\t1\t64\n\
+         0\tsaved-import-path\t1\t6\t0\t1\t0\t64\n\
+         0\tsaved-import-path\t1\t5\t0\t1\t0\t0\n\
+         0\tsaved-import-path\t999\t5\t0\t1\t0\t64\n\
+         0\tsaved-import-path\t1\t5\t0\t1\t0\t64\n\
+         0\tquit\n", f.path.display());
+    let (exit, rows) = invoke(&script);
+    assert_eq!(exit, EXIT_ERROR); assert_eq!(rows.len(), 9);
+    assert_eq!(error(&rows[2]), "SAVED_IMPORT_INVALID_LIMITS");
+    assert_eq!(error(&rows[3]), "SAVED_IMPORT_INVALID_LIMITS");
+    assert_eq!(error(&rows[4]), "SAVED_IMPORT_STALE_GENERATION");
+    assert_eq!(error(&rows[5]), "SAVED_IMPORT_INVALID_LIMITS");
+    assert_eq!(error(&rows[6]), "DESK_STALE_SAVED_REPOSITORY");
+    for row in &rows[2..] {
+        assert_eq!(row.get("accepted_revision").number(), 0);
+        assert_eq!(row.get("saved_import_generation").number(), 5);
+        assert_eq!(row.get("last_saved_import_attempt").number(), 5);
+    }
+    assert!(result(&rows[7]).get("path_found").flag());
+    assert_eq!(result(&rows[7]).get("path_hops").number(), 1);
+    assert_eq!(result(&rows[7]).get("links").array()[0].get("link_id").number(), 1);
+}

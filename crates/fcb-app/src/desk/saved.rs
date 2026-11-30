@@ -54,6 +54,7 @@ pub(super) const SAVED_HELP: &str = "\nOffline FCBS repositories (not FCBK readi
   saved-import-dependencies TOKEN IMPORT_GEN MEMBER OFFSET COUNT\n\
   saved-import-dependents TOKEN IMPORT_GEN MEMBER OFFSET COUNT\n\
   saved-import-cycle TOKEN IMPORT_GEN MEMBER OFFSET COUNT\n\
+  saved-import-path TOKEN IMPORT_GEN FROM_MEMBER TO_MEMBER OFFSET COUNT\n\
   saved-importers TOKEN IMPORT_GEN MEMBER OFFSET COUNT\n\
   saved-import-source TOKEN IMPORT_GEN LINK_ID | saved-import-target TOKEN IMPORT_GEN LINK_ID\n\
   saved-imports-clear TOKEN NEW_IMPORT_GEN\n\
@@ -95,6 +96,10 @@ IMPORT_GEN is independent of Markdown/text/index/expression generations. Build\n
 and clear attempts increase; failures preserve the last accepted projection.\n\
 Import pages read metadata only; COUNT is 1..128. Member ordinals start at zero,\n\
 link IDs at one. Only source/target activation changes the Desk revision.\n\
+Shortest import paths list one exact occurrence per hop in directed path order;\n\
+original link IDs can decrease. Unit-cost ties follow ascending file IDs, then\n\
+the first retained occurrence for parallel imports. Same-member paths have zero\n\
+hops; a missing path is limited to retained captured candidates and coverage.\n\
 Activated bytes and exact selections can be annotated, revisited and saved\n\
 after archive detachment; no import projection or archive handle is persisted.\n\
 Documentation links use the pinned Markdown parser and exact archive-member\n\
@@ -294,6 +299,9 @@ impl SavedCommands {
                 Ok(self.get(number(token)?)?.prepare_imports(number(generation)?, count(limit)?, number(bytes)?, &mut *canceled)?),
             ("saved-imports-page", [token, generation, first, limit]) =>
                 Ok(self.get(number(token)?)?.import_page(number(generation)?, None, SavedImportDirection::All,
+                    count(first)?, count(limit)?, &mut *canceled)?),
+            ("saved-import-path", [token, generation, source, target, first, limit]) =>
+                Ok(self.get(number(token)?)?.import_path(number(generation)?, count(source)?, count(target)?,
                     count(first)?, count(limit)?, &mut *canceled)?),
             ("saved-imports-from" | "saved-importers" | "saved-import-dependencies" | "saved-import-dependents"
                 | "saved-import-cycle", [token, generation, member, first, limit]) => {

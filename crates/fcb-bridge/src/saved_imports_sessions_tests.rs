@@ -91,3 +91,39 @@ fn import_reader_admission_precedes_reads_and_corruption_cannot_install_or_repla
         .unwrap().as_str().contains("from .target import Value"));
     readers.close(empty).unwrap(); readers.close(occupied).unwrap();
 }
+
+
+#[test]
+fn canceling_a_saved_path_query_preserves_accepted_imports_and_does_not_consume_a_generation() {
+    let fixture = fixture(); let saved = SavedSessions::new(); let handle = open(&saved, &fixture);
+    prepare(&saved, handle, 1);
+    saved.execute(handle, Command::Search { generation: 1, needle: "Value", limit: 8 }, || false).unwrap();
+    let request = |generation| Command::ImportPath {
+        generation, source_member: 0, target_member: 1, start: 0, limit: 64,
+    };
+    let accepted = saved.execute(handle, request(1), || false).unwrap();
+    assert!(accepted.as_str().contains("\"path_found\":true"));
+    assert_eq!(number(accepted.as_str(), "path_hops"), 1);
+    let before = saved.execute(handle, Command::Info, || false).unwrap();
+    let mut polls = 0;
+    let canceled = saved.execute(handle, request(1), || {
+        polls += 1;
+        if polls == 4 { saved.cancel(handle).unwrap(); }
+        false
+    });
+    assert_eq!(canceled.err(), Some(AccessError::Canceled));
+    assert_eq!(polls, 4);
+    let fresh = saved.execute(handle, request(1), || false).unwrap();
+    assert_eq!(fresh.as_str(), accepted.as_str());
+    let after = saved.execute(handle, Command::Info, || false).unwrap();
+    for key in ["member_bytes_read", "member_read_calls", "accepted_import_generation", "last_import_attempt"] {
+        assert_eq!(number(before.as_str(), key), number(after.as_str(), key));
+    }
+    assert_eq!(number(after.as_str(), "accepted_import_generation"), 1);
+    assert_eq!(number(after.as_str(), "last_import_attempt"), 1);
+    assert!(saved.execute(handle, Command::Results { generation: 1, start: 0, limit: 8 }, || false).is_ok());
+    prepare(&saved, handle, 2);
+    assert!(saved.execute(handle, request(1), || false).is_err());
+    assert!(saved.execute(handle, request(2), || false).unwrap().as_str().contains("\"path_found\":true"));
+    saved.close(handle).unwrap();
+}

@@ -7,6 +7,8 @@
 mod support;
 #[path = "support/atlas_import_graph_cases.rs"]
 mod graph_cases;
+#[path = "support/atlas_import_path_cases.rs"]
+mod path_cases;
 
 use std::{ffi::OsStr, fs, os::unix::ffi::OsStrExt, path::PathBuf,
     sync::atomic::{AtomicU64, Ordering}};

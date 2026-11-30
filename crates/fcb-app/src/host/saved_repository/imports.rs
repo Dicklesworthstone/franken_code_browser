@@ -7,6 +7,9 @@
 //! Accepted projections survive failed/canceled replacements independently of
 //! Markdown relationships, text queries, structure searches and posting indexes.
 
+#[path = "imports_path.rs"]
+mod path;
+
 use std::mem::size_of;
 use fcb::ByteRange;
 use fcb::search::imports::graph::{ImportGraphError, ImportGraphFilter, ImportGraphMode, IMPORT_GRAPH_MAX_BYTES};
@@ -577,20 +580,8 @@ impl SavedRepositorySession {
         let filter = graph.map(|graph| &graph.filter);
         let count = index.links.iter().filter(|link| link.matches(member, direction, filter)).count();
         if start > count { return Err(SavedImportError::InvalidLimits); }
-        contract(out)?;
-        out.literal(",\"import_generation\":")?; out.integer(index.generation)?;
-        out.literal(",\"completeness_scope\":\"parsed-source-imports-in-saved-manifest\",\"imports_complete\":")?;
-        out.boolean(index.complete)?;
-        out.literal(",\"truncated\":")?; out.boolean(index.truncated)?;
-        out.literal(",\"source_observation\":\"verified-saved-members\"")?;
-        for (key, value) in [("source_members", index.sources), ("scanned_source_members", index.scanned),
-            ("unavailable_source_members", index.unavailable), ("unsupported_source_members", index.unsupported),
-            ("source_limited_members", index.source_limited), ("diagnostic_source_members", index.diagnostic_sources),
-            ("parser_diagnostics", index.diagnostics), ("retained_links", index.links.len() as u64),
-            ("links_seen", index.links_seen), ("member_bytes_read", index.source_bytes), ("member_read_calls", index.read_calls),
-            ("peak_source_bytes", index.peak_source_bytes), ("max_links", index.max_links as u64),
-            ("max_source_bytes", index.max_source_bytes), ("max_member_source_bytes", MAX_IMPORT_SOURCE_BYTES as u64),
-            ("offset", start as u64), ("limit", limit as u64), ("matching_links", count as u64)] {
+        import_summary(out, index)?;
+        for (key, value) in [("offset", start as u64), ("limit", limit as u64), ("matching_links", count as u64)] {
             out.literal(",")?; out.quoted(key)?; out.literal(":")?; out.integer(value)?;
         }
         out.literal(",\"retained_source_payload_bytes\":\"0\",\"direction\":")?; out.quoted(direction.name())?;
@@ -663,6 +654,25 @@ impl SavedRepositorySession {
         out.literal("}")?;
         Ok(())
     }
+}
+
+fn import_summary(out: &mut Output, index: &AcceptedImports) -> Result<(), SavedImportError> {
+    contract(out)?;
+    out.literal(",\"import_generation\":")?; out.integer(index.generation)?;
+    out.literal(",\"completeness_scope\":\"parsed-source-imports-in-saved-manifest\",\"imports_complete\":")?;
+    out.boolean(index.complete)?;
+    out.literal(",\"truncated\":")?; out.boolean(index.truncated)?;
+    out.literal(",\"source_observation\":\"verified-saved-members\"")?;
+    for (key, value) in [("source_members", index.sources), ("scanned_source_members", index.scanned),
+        ("unavailable_source_members", index.unavailable), ("unsupported_source_members", index.unsupported),
+        ("source_limited_members", index.source_limited), ("diagnostic_source_members", index.diagnostic_sources),
+        ("parser_diagnostics", index.diagnostics), ("retained_links", index.links.len() as u64),
+        ("links_seen", index.links_seen), ("member_bytes_read", index.source_bytes), ("member_read_calls", index.read_calls),
+        ("peak_source_bytes", index.peak_source_bytes), ("max_links", index.max_links as u64),
+        ("max_source_bytes", index.max_source_bytes), ("max_member_source_bytes", MAX_IMPORT_SOURCE_BYTES as u64)] {
+        out.literal(",")?; out.quoted(key)?; out.literal(":")?; out.integer(value)?;
+    }
+    Ok(())
 }
 
 fn contract(out: &mut Output) -> Result<(), SavedImportError> {

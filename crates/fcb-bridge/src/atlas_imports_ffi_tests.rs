@@ -9,6 +9,8 @@ use std::{ffi::{CStr, CString}, fs, path::PathBuf};
 
 #[path = "atlas_import_graph_ffi_tests.rs"]
 mod graph_cases;
+#[path = "atlas_import_path_ffi_tests.rs"]
+mod path_cases;
 
 const SOURCE: &[u8] = b"// module evidence\nmod child;\nuse crate::child::Child;\n";
 const CHILD: &[u8] = b"pub struct Child;\n";
