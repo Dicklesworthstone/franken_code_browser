@@ -1089,7 +1089,89 @@ import Dispatch
         } catch AtlasSearchError.invalidResponse { checks += 1 }
     }
 
+    /// A relationship browser explicitly prepares source membership. Query
+    /// filters remain independent and may reuse that frozen membership later.
+    @MainActor private static func exactPreparationScopes() throws {
+        let file = try AtlasSearchPathScope(kind: .file, path: "a.rs")
+        let rust = try AtlasFileScope.rust.searchScope()
+        func prepare(_ worker: AtlasIndexedSearch, scope: AtlasSearchFileScope = .all,
+            path: AtlasSearchPathScope = .workspace, flag: AtlasSearchCancellation = AtlasSearchCancellation()) throws -> AtlasPreparedIndex {
+            try worker.prepare(root: "/repo", scope: scope, pathScope: path,
+                cancellation: flag, access: AtlasSearchAccessLease(nil), progress: { _ in })
+        }
+        do {
+            let f = IndexedFixture(), worker = AtlasIndexedSearch(transport: f.transport)
+            f.configure { $0.files = 3; $0.scopedEligible = 1; $0.scopedCaptured = 1; $0.scopedUnavailable = 0 }
+            let initial = try run(worker), retained = initial.capture!.target(initial.hits[0])!
+            let narrowed = try prepare(worker, path: file)
+            check(narrowed.basis.captureScope.pathScope == file && narrowed.basis.capturedFiles == 1
+                && f.count("create:") == 2,
+                "Explicit local preparation cannot borrow a completed global capture")
+            let repeated = try prepare(worker, path: file)
+            check(repeated.basis == narrowed.basis && f.count("create:") == 2,
+                "An unchanged explicit preparation reuses its exact admitted capture")
+            let typed = try prepare(worker, scope: rust, path: file)
+            check(typed.basis.owner != narrowed.basis.owner && typed.basis.captureScope.fileScope == rust
+                && typed.basis.captureScope.pathScope == file && f.count("create:") == 3,
+                "File-type capture policy participates in explicit preparation identity")
+            let broaderQuery = try run(worker, query: "next query")
+            check(broaderQuery.indexStatus?.reused == true && !broaderQuery.complete
+                && broaderQuery.indexStatus?.captureFileScope == rust
+                && broaderQuery.indexStatus?.capturePathScope == file && f.count("create:") == 3,
+                "Query edits retain the accepted capture and report uncovered members without recapture")
+            let expanded = try prepare(worker)
+            check(expanded.basis.captureScope.fileScope.isAll && expanded.basis.captureScope.pathScope.isWorkspace
+                && expanded.basis.capturedFiles == 3 && f.count("create:") == 4,
+                "An explicit wider preparation captures the newly requested population")
+            _ = try retained.openReader(100)
+            check(f.count("source:") == 1, "Earlier accepted source remains readable after capture-scope replacements")
+        }
+        do {
+            let f = IndexedFixture(), worker = AtlasIndexedSearch(transport: f.transport), flag = AtlasSearchCancellation()
+            f.configure { $0.files = 3; $0.scopedEligible = 1; $0.scopedCaptured = 1; $0.scopedUnavailable = 0 }
+            f.patch { phase, value in
+                if phase == "build-step", value["build_steps"] as? String == "1" { flag.cancel() }
+                return value
+            }
+            do { _ = try prepare(worker, flag: flag); preconditionFailure("Paused preparation ignored cancellation") }
+            catch AtlasSearchError.canceled { checks += 1 }
+            f.patch { _, value in value }
+            let selected = try prepare(worker, path: file)
+            check(selected.basis.captureScope.pathScope == file && selected.basis.capturedFiles == 1
+                && f.count("create:") == 2 && f.count("build-begin:") == 2 && f.count("build-step:") == 2,
+                "Explicit local preparation cannot resume a paused global capture under a new label")
+        }
+        do {
+            let f = IndexedFixture(), worker = AtlasIndexedSearch(transport: f.transport), flag = AtlasSearchCancellation()
+            let folder = try AtlasSearchPathScope(kind: .directory, path: "src")
+            f.configure { $0.files = 3; $0.scopedEligible = 2; $0.scopedCaptured = 2; $0.scopedUnavailable = 0 }
+            f.patch { phase, value in
+                if phase == "build-step", value["build_steps"] as? String == "1" { flag.cancel() }
+                return value
+            }
+            do { _ = try prepare(worker, path: folder, flag: flag); preconditionFailure("Paused scoped preparation ignored cancellation") }
+            catch AtlasSearchError.canceled { checks += 1 }
+            f.patch { _, value in value }
+            let resumed = try prepare(worker, path: folder)
+            check(resumed.basis.captureScope.pathScope == folder && resumed.basis.capturedFiles == 2
+                && f.count("create:") == 1 && f.count("build-begin:") == 1 && f.count("build-step:") == 2,
+                "An unchanged explicit scope resumes its last validated preparation step")
+        }
+        do {
+            let f = IndexedFixture(); var transport = f.transport; transport.scopedIndexBegin = nil
+            let worker = AtlasIndexedSearch(transport: transport), broad = try prepare(worker)
+            do { _ = try prepare(worker, path: file); preconditionFailure("Legacy cached capture widened an explicit file request") }
+            catch AtlasSearchError.invalidPathScope { checks += 1 }
+            do { _ = try prepare(worker, scope: rust); preconditionFailure("Legacy cached capture ignored explicit file types") }
+            catch AtlasSearchError.invalidScope { checks += 1 }
+            let retained = try prepare(worker)
+            check(retained.basis == broad.basis && f.count("create:") == 1 && f.count("build-begin:") == 1,
+                "Unsupported capture requests refuse before source work and preserve the usable cache")
+        }
+    }
+
     @MainActor static func main() throws {
+        try exactPreparationScopes()
         try slicedVerificationReceipts()
         try directoryCatalogs()
         try exactFileCatalogs()

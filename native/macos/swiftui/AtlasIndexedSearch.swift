@@ -143,14 +143,21 @@ final class AtlasIndexedSearch: @unchecked Sendable {
         guard discoveryPolicy == .repositoryRules || transport.hasPolicyOpener(for: catalogScope) else {
             throw AtlasSearchError.unsupportedDiscoveryPolicy
         }
+        // Preparation promises this exact capture population. A cached broad
+        // index cannot satisfy an unsupported narrower capture request.
+        if transport.scopedIndexBegin == nil {
+            guard pathScope.isWorkspace else { throw AtlasSearchError.invalidPathScope }
+            guard scope.isAll else { throw AtlasSearchError.invalidScope }
+        }
         let grant = access.reference.map(ObjectIdentifier.init)
         if cached.map({ $0.root.utf8.elementsEqual(root.utf8) && $0.grant == grant
-            && $0.discoveryPolicy == discoveryPolicy && $0.basis.catalogReceipt.scope == catalogScope }) != true {
+            && $0.discoveryPolicy == discoveryPolicy && $0.basis.catalogReceipt.scope == catalogScope
+            && $0.basis.captureScope.fileScope == scope && $0.basis.captureScope.pathScope == pathScope }) != true {
             cached = nil
             cached = try build(root: root, scope: scope, pathScope: pathScope, discoveryPolicy: discoveryPolicy,
                 catalogScope: catalogScope,
-                mode: .text, nameMode: .contains,
-                caseSensitive: true, access: access, cancellation: cancellation, progress: progress)
+                mode: .text, nameMode: .contains, caseSensitive: true, requiresExactCaptureScope: true,
+                access: access, cancellation: cancellation, progress: progress)
         }
         try check(cancellation)
         guard let cached else { throw AtlasSearchError.unavailable }
@@ -397,11 +404,17 @@ final class AtlasIndexedSearch: @unchecked Sendable {
     private func build(root: String, scope: AtlasSearchFileScope, pathScope: AtlasSearchPathScope,
                        discoveryPolicy: AtlasDiscoveryPolicy, catalogScope: AtlasSearchCatalogScope,
                        mode: AtlasSearchMode, nameMode: AtlasSearchNameMode, caseSensitive: Bool,
+                       requiresExactCaptureScope: Bool = false,
                        access: AtlasSearchAccessLease, cancellation: AtlasSearchCancellation,
                        progress: @Sendable (AtlasSearchReport) -> Void) throws -> Session {
         let grant = access.reference.map(ObjectIdentifier.init)
+        // Query edits may resume their original capture and report uncovered
+        // members. Explicit preparation instead admits the requested population,
+        // including when a differently scoped capture paused after a valid step.
         if preparing.map({ $0.root.utf8.elementsEqual(root.utf8) && $0.grant == grant
-            && $0.discoveryPolicy == discoveryPolicy && $0.catalogReceipt.scope == catalogScope }) != true {
+            && $0.discoveryPolicy == discoveryPolicy && $0.catalogReceipt.scope == catalogScope
+            && (!requiresExactCaptureScope || ($0.page.captureScope.fileScope == scope
+                && $0.page.captureScope.pathScope == pathScope)) }) != true {
             preparing = nil
             preparing = try beginBuild(root: root, scope: scope, pathScope: pathScope,
                 discoveryPolicy: discoveryPolicy, catalogScope: catalogScope, access: access, cancellation: cancellation)
