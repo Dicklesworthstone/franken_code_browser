@@ -111,9 +111,17 @@ final class ProjectLinksFixture: @unchecked Sendable {
          "target_file_id": "2", "target_revision": "1", "target_path": path("guide.md"),
          "target_sha256": digest(2), "target_bytes": "100", "destination_suffix": "#part", "fragment_resolution": "unqualified"]
     }
+    static func captureHeader(files: Int) -> [String: Any] {
+        ["catalogued_files": String(files), "capture_search_scope": "all",
+         "capture_scope_extensions": "", "capture_scope_filenames": "",
+         "capture_scope_path_kind": "workspace", "capture_scope_path": "", "capture_scope_path_hex": "",
+         "capture_case_sensitive": true, "capture_eligible_files": String(files), "capture_excluded_files": "0"]
+    }
     static func page(owner: UInt64, generation: UInt64, command: String, running: Bool = false,
-        direction: AtlasProjectLinkDirection = .all, path: String? = nil, start: UInt64 = 0, limit: UInt64 = 64) -> [String: Any] {
+        direction: AtlasProjectLinkDirection = .all, path: String? = nil, start: UInt64 = 0, limit: UInt64 = 64,
+        catalogFiles: Int = 2) -> [String: Any] {
         var result = identity(owner: owner, generation: generation, command: command)
+        result.merge(captureHeader(files: catalogFiles), uniquingKeysWith: { _, value in value })
         let retained: UInt64 = running ? 0 : 70
         let selected: [UInt64] = running ? [] : ((path == nil
             || (direction == .all && ["docs.md", "guide.md"].contains(path!))
@@ -187,7 +195,8 @@ final class ProjectLinksFixture: @unchecked Sendable {
             precondition(index == 1)
             self.lock.lock(); let previous = self.generations[owner] ?? 0
             precondition(generation > previous); self.generations[owner] = generation; self.lock.unlock()
-            return self.call("begin", Self.page(owner: owner, generation: generation, command: "links-begin", running: true))
+            return self.call("begin", Self.page(owner: owner, generation: generation, command: "links-begin", running: true,
+                catalogFiles: self.includesImports ? 4 : 2))
         }, step: { owner, generation, _ in
             // The engine replaces its sole accepted generation before a host
             // can decode the terminal receipt. A damaged receipt cannot roll
@@ -195,7 +204,8 @@ final class ProjectLinksFixture: @unchecked Sendable {
             self.lock.lock()
             precondition(self.generations[owner] == generation)
             self.acceptedGenerations[owner] = generation; self.lock.unlock()
-            return self.call("step", Self.page(owner: owner, generation: generation, command: "links-step"))
+            return self.call("step", Self.page(owner: owner, generation: generation, command: "links-step",
+                catalogFiles: self.includesImports ? 4 : 2))
         }, page: { owner, generation, direction, hex, start, limit in
             guard self.accepts(generation, owner: owner) else {
                 return self.call("page", ["schema": "fcb.atlas-links/1", "status": "error",
@@ -207,7 +217,8 @@ final class ProjectLinksFixture: @unchecked Sendable {
                 return self.call("page", ["schema": "fcb.atlas-links/1", "status": "error", "error": ["code": "ATLAS_LINKS_PATH_NOT_FOUND"]])
             }
             var page = Self.page(owner: owner, generation: generation, command: "links-page",
-                direction: direction, path: selected, start: start, limit: limit)
+                direction: direction, path: selected, start: start, limit: limit,
+                catalogFiles: self.includesImports ? 4 : 2)
             if let selected, let at = names.firstIndex(of: selected) { page["filter_file_id"] = String(at + 1) }
             return self.call("page", page)
         }, openReader: { owner, reader, generation, link, side in
@@ -381,6 +392,7 @@ extension ProjectLinksFixture {
         var value = identity(owner: owner, generation: generation, command: command)
         value["schema"] = "fcb.atlas-imports/1"
         value.merge(importProof, uniquingKeysWith: { _, value in value })
+        value.merge(captureHeader(files: 4), uniquingKeysWith: { _, value in value })
         let retained: UInt64 = examined == 0 ? 0 : 70
         let selected: [UInt64] = retained == 0 ? [] : ((path == nil
             || (direction == .all && ["src/lib.rs", "src/child.rs"].contains(path!))
@@ -548,4 +560,207 @@ extension ProjectLinksFixture {
                 source: source, target: target, start: start, limit: limit, encoding: self.largeImportEncoding))
         })
     }
+}
+
+
+/// Scoped native receipts reuse the fixed source vectors above. This fixture
+/// does not discover, parse or resolve source: it makes the selected catalog
+/// explicit so a global capped inventory cannot accidentally satisfy a local
+/// request. Each prepared owner and retained reader keeps its original paths.
+final class ScopedProjectLinksFixture: @unchecked Sendable {
+    let index = IndexedFixture()
+    let engine = ProjectLinksFixture(includesImports: true)
+    private let lock = NSLock()
+    private var headers: [UInt64: [String: Any]] = [:]
+    private var readerHeaders: [UInt64: [String: Any]] = [:]
+    private var mutation: @Sendable (String, [String: Any]) -> [String: Any] = { _, value in value }
+    private static let names = ["docs.md", "guide.md", "src/lib.rs", "src/child.rs"]
+
+    init() {
+        configureNext(.workspace, complete: false)
+        index.patch { [weak self] phase, value in
+            guard let self else { return value }
+            var value = value
+            // The two source documents have 4096 bytes; each target has 100.
+            if let captured = value["captured_files"] as? String, let count = Int(captured), count >= 3 {
+                let bytes = String(4096 + 100 + 4096 + (count == 3 ? 0 : 100))
+                value["indexed_source_bytes"] = bytes; value["initial_source_bytes_read"] = bytes
+            }
+            if let raw = value["owner"] as? String, let owner = UInt64(raw) {
+                self.lock.lock(); self.headers[owner] = value; self.lock.unlock()
+            }
+            return value
+        }
+        engine.patch { [weak self] phase, value in self?.decorate(phase, value) ?? value }
+    }
+
+    /// IndexedFixture copies these vectors into each new owner at creation.
+    /// Existing accepted owners never observe subsequent fixture configuration.
+    func configureNext(_ scope: AtlasProjectLinksScope, complete: Bool = true) {
+        index.configure {
+            $0.files = scope.catalog.kind == .file ? 1 : 4
+            $0.discovery = complete
+            $0.ruleFingerprint = String(repeating: "c", count: 64)
+        }
+    }
+    func patch(_ mutate: @escaping @Sendable (String, [String: Any]) -> [String: Any]) {
+        lock.lock(); mutation = mutate; lock.unlock()
+    }
+    private func header(_ owner: UInt64) -> [String: Any] {
+        lock.lock(); defer { lock.unlock() }
+        return headers[owner]!
+    }
+    private static func raw(_ hex: String) -> [UInt8] {
+        let bytes = Array(hex.utf8)
+        return stride(from: 0, to: bytes.count, by: 2).map {
+            UInt8(String(decoding: bytes[$0..<$0 + 2], as: UTF8.self), radix: 16)!
+        }
+    }
+    private static func catalog(_ header: [String: Any]) -> AtlasSearchCatalogScope {
+        let kind = AtlasSearchCatalogScope.Kind(rawValue: header["discovery_scope"] as! String)!
+        let value = header[kind == .file ? "discovery_file" : "discovery_directory"] as? [String: String]
+        return try! .init(kind: kind, rawPath: value.map { raw($0["hex"]!) } ?? [])
+    }
+    static func path(_ raw: [UInt8]) -> [String: String] {
+        ["encoding": "unix-bytes", "hex": ProjectLinksFixture.hex(raw),
+         "display": try! AtlasProjectLinkPath(bytes: raw).display]
+    }
+    private static func path(_ name: String, catalog: AtlasSearchCatalogScope) -> [UInt8] {
+        switch catalog.kind {
+        case .workspace: Array(name.utf8)
+        case .directory: catalog.rawPath + [47] + Array(name.utf8)
+        case .file: catalog.rawPath
+        }
+    }
+    private func originalHex(_ hex: String?, owner: UInt64) -> String? {
+        guard let hex else { return nil }
+        let catalog = Self.catalog(header(owner))
+        let names = catalog.kind == .file ? ["src/lib.rs"] : Self.names
+        return names.first { ProjectLinksFixture.hex(Self.path($0, catalog: catalog)) == hex }
+            .map { ProjectLinksFixture.hex($0.utf8) } ?? hex
+    }
+    private static func remapPath(_ value: Any?, catalog: AtlasSearchCatalogScope) -> Any {
+        guard let value = value as? [String: String], let hex = value["hex"],
+              let name = Self.names.first(where: { ProjectLinksFixture.hex($0.utf8) == hex }) else {
+            return value ?? NSNull()
+        }
+        return path(path(name, catalog: catalog))
+    }
+    private static func row(_ row: [String: Any], catalog: AtlasSearchCatalogScope) -> [String: Any] {
+        var row = row
+        row["source_path"] = remapPath(row["source_path"], catalog: catalog)
+        row["target_path"] = remapPath(row["target_path"], catalog: catalog)
+        if catalog.kind == .file {
+            row["source_file_id"] = "1"; row["resolution"] = "missing"
+            row["resolution_basis"] = "no-catalog-target"
+            for key in ["target_file_id", "target_revision", "target_path", "target_sha256", "target_bytes"] {
+                row[key] = NSNull()
+            }
+        }
+        return row
+    }
+    private func decorate(_ phase: String, _ input: [String: Any]) -> [String: Any] {
+        guard input["status"] as? String == "ok", let rawOwner = input["owner"] as? String,
+              let owner = UInt64(rawOwner) else { return input }
+        lock.lock()
+        let isWindow = phase == "window"
+        let header = isWindow ? readerHeaders[owner] : headers[owner]
+        let mutate = mutation
+        lock.unlock()
+        guard let header else { return input }
+        let catalog = Self.catalog(header)
+        var value = input
+        if isWindow {
+            value["path"] = Self.remapPath(value["path"], catalog: catalog)
+            return mutate(phase, value)
+        }
+        let isReader = phase == "reader" || phase == "imports-reader"
+        for (key, field) in header where key == "catalogued_files" || key == "path_basis"
+            || key == "rule_files_enabled" || key == "rule_policy"
+            || key.hasPrefix("discovery_") || (!isReader && key.hasPrefix("capture_")) {
+            // capture_manifest already belongs to the common identity.
+            value[key] = field
+        }
+        for key in ["filter_path", "path_source_path", "path_target_path", "path"] where value[key] != nil {
+            value[key] = Self.remapPath(value[key], catalog: catalog)
+        }
+        if let reader = value["reader"] as? [String: Any] {
+            var reader = reader; reader["path"] = Self.remapPath(reader["path"], catalog: catalog)
+            value["reader"] = reader
+        }
+        if let row = value["relationship"] as? [String: Any] { value["relationship"] = Self.row(row, catalog: catalog) }
+        if let rows = value["links"] as? [[String: Any]] { value["links"] = rows.map { Self.row($0, catalog: catalog) } }
+        if catalog.kind == .file {
+            if value["filter_file_id"] is String { value["filter_file_id"] = "1" }
+            if value["file_id"] is String { value["file_id"] = "1" }
+            for key in ["path_source_file_id", "path_target_file_id"] where value[key] is String { value[key] = "1" }
+            if !isReader {
+                let imports = value["schema"] as? String == "fcb.atlas-imports/1"
+                let population = imports ? "source" : "markdown"
+                let oldExamined = Int(value["examined_\(population)_files"] as! String)!
+                let examined = imports ? min(oldExamined, 1) : 0
+                value["\(population)_files"] = imports ? "1" : "0"
+                value["captured_\(population)_files"] = imports ? "1" : "0"
+                value["examined_\(population)_files"] = String(examined)
+                value["scanned_\(population)_files"] = String(examined)
+                value["pending_\(population)_files"] = String((imports ? 1 : 0) - examined)
+                value["last_step_files"] = imports && oldExamined == 1 ? "1" : "0"
+                value["parsed_source_bytes"] = examined == 0 ? "0" : "4096"
+                value["hashed_source_bytes"] = examined == 0 ? "0" : "4096"
+                if !imports {
+                    value["links"] = [[String: Any]](); value["matching_links"] = "0"
+                    value["links_seen"] = "0"; value["retained_links"] = "0"; value["metadata_bytes"] = "0"
+                    value["next_offset"] = NSNull()
+                }
+                if (value["direction"] as? String).map({ ["dependencies", "dependents", "cycle"].contains($0) }) == true {
+                    value["graph_nodes"] = "1"; value["graph_edges"] = "0"
+                    value["graph_omitted_links"] = value["retained_links"]; value["graph_reachable_files"] = "0"
+                    value["links"] = [[String: Any]](); value["matching_links"] = "0"; value["next_offset"] = NSNull()
+                }
+            }
+        }
+        if !isReader {
+            // Rust cannot parse Markdown relationship origins whose native
+            // path is not UTF-8. Keep that limitation visible while Imports
+            // retains its exact reversible raw catalog paths.
+            if value["schema"] as? String == "fcb.atlas-links/1",
+               catalog.kind == .directory, String(bytes: catalog.rawPath, encoding: .utf8) == nil {
+                let examined = value["examined_markdown_files"] as! String
+                value["scanned_markdown_files"] = "0"; value["unsupported_markdown_files"] = examined
+                value["parsed_source_bytes"] = "0"; value["hashed_source_bytes"] = "0"
+                value["links"] = [[String: Any]](); value["matching_links"] = "0"
+                value["links_seen"] = "0"; value["retained_links"] = "0"; value["metadata_bytes"] = "0"
+                value["next_offset"] = NSNull(); value["relationships_complete"] = false
+            }
+            let complete = header["discovery_complete"] as? Bool ?? true
+            value["discovery_complete"] = complete
+            if !complete { value["relationships_complete"] = false }
+        }
+        return mutate(phase, value)
+    }
+    private func retainReader(_ reader: UInt64, owner: UInt64) {
+        lock.lock(); readerHeaders[reader] = headers[owner]; lock.unlock()
+    }
+    func transport(index indexTransport: AtlasIndexedSearchTransport) -> AtlasProjectLinksTransport {
+        let base = engine.transport, imports = base.imports!
+        let scopedImports = AtlasProjectLinkOperations(begin: imports.begin, step: imports.step,
+            page: { owner, generation, direction, path, start, limit in
+                try imports.page(owner, generation, direction, self.originalHex(path, owner: owner), start, limit)
+            }, openReader: { owner, reader, generation, link, side in
+                self.retainReader(reader, owner: owner)
+                return try imports.openReader(owner, reader, generation, link, side)
+            }, path: { owner, generation, source, target, start, limit, cancel in
+                try imports.path!(owner, generation, self.originalHex(source, owner: owner)!,
+                    self.originalHex(target, owner: owner)!, start, limit, cancel)
+            })
+        return .init(index: indexTransport, readerDomain: base.readerDomain, begin: base.begin, step: base.step,
+            page: { owner, generation, direction, path, start, limit in
+                try base.page(owner, generation, direction, self.originalHex(path, owner: owner), start, limit)
+            }, openReader: { owner, reader, generation, link, side in
+                self.retainReader(reader, owner: owner)
+                return try base.openReader(owner, reader, generation, link, side)
+            }, imports: scopedImports)
+    }
+    var transport: AtlasProjectLinksTransport { transport(index: index.catalogAwareTransport) }
+    var readerTransport: AtlasReaderTransport { engine.readerTransport }
 }

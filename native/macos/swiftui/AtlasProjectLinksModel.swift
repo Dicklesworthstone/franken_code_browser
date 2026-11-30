@@ -24,6 +24,8 @@ import Observation
     private(set) var selectedPath: [UInt8]?
     private(set) var direction: AtlasProjectLinkDirection
     private(set) var projection: AtlasProjectRelationshipProjection
+    private(set) var scope: AtlasProjectLinksScope
+    private(set) var pendingScope: AtlasProjectLinksScope?
     private(set) var busy = false
     private(set) var closed = false
     private(set) var notice = "Capture project sources and build relationships when ready."
@@ -36,7 +38,7 @@ import Observation
         return accepted.basis == prepared.basis
     }
     var selectedPathDisplay: String {
-        selectedPath.flatMap { try? AtlasProjectLinkPath(bytes: $0).display } ?? "Whole project"
+        selectedPath.flatMap { try? AtlasProjectLinkPath(bytes: $0).display } ?? "All relationships in capture"
     }
     private struct Scope: Equatable {
         let basis: AtlasIndexedBasis
@@ -80,22 +82,43 @@ import Observation
 
     init(root: String, initialPath: [UInt8]? = nil, direction: AtlasProjectLinkDirection = .all,
          projection: AtlasProjectRelationshipProjection = .documentation,
+         scope: AtlasProjectLinksScope = .workspace,
          access: AnyObject? = nil, transport: AtlasProjectLinksTransport) {
         self.root = root; self.transport = transport; self.access = AtlasSearchAccessLease(access)
-        self.projection = projection
+        self.projection = projection; self.scope = scope
         indexWorker = AtlasIndexedSearch(transport: transport.index)
         let selectedPath = initialPath.flatMap { AtlasProjectLinkPath.valid($0) ? $0 : nil }
         self.selectedPath = selectedPath
         self.direction = selectedPath == nil ? .all : projection.normalizedDirection(direction)
+        if let selectedPath, !scope.catalog.containsFile(selectedPath) {
+            notice = AtlasProjectLinksError.outsideDiscoveryScope.message
+        }
     }
 
     func prepare(refresh: Bool = false) {
-        prepare(projection: projection, refresh: refresh)
+        prepare(projection: projection, refresh: refresh, scope: scope,
+            path: selectedPath, direction: direction)
     }
 
-    private func prepare(projection: AtlasProjectRelationshipProjection, refresh: Bool) {
+    /// A location or policy change gets its own catalog and captured-index
+    /// owner. A refusal or cancellation never replaces accepted inventory,
+    /// route, filters, history or source-reader authority.
+    func changeCaptureScope(_ scope: AtlasProjectLinksScope, selectedPath: [UInt8]?) {
+        guard canOperate else { return }
+        let requestedDirection = selectedPath == nil ? .all : direction
+        prepare(projection: projection, refresh: true, scope: scope,
+            path: selectedPath, direction: requestedDirection)
+    }
+
+    private func prepare(projection: AtlasProjectRelationshipProjection, refresh: Bool,
+                         scope requestedScope: AtlasProjectLinksScope, path: [UInt8]?,
+                         direction requestedDirection: AtlasProjectLinkDirection) {
         guard canOperate else { return }
         guard availableProjections.contains(projection) else { notice = AtlasProjectLinksError.unavailable.message; return }
+        guard path == nil || AtlasProjectLinkPath.valid(path!) else { notice = AtlasProjectLinksError.invalidInput.message; return }
+        guard path == nil || requestedScope.catalog.containsFile(path!) else {
+            notice = AtlasProjectLinksError.outsideDiscoveryScope.message; return
+        }
         if !refresh, let retained = acceptedPages[projection], let prepared,
            retained.basis == prepared.basis {
             // Source bytes and extraction policy are immutable. Reload the
@@ -113,9 +136,10 @@ import Observation
         // A fresh capture has a fresh owner. Failed attempts against the
         // current owner still consume their own generation before admission.
         if !refresh { lastGenerations[projection] = generation }
-        let direction = projection.normalizedDirection(direction), path = selectedPath
+        let direction = path == nil ? .all : projection.normalizedDirection(requestedDirection)
+        pendingScope = requestedScope
         captureProgress = nil; relationshipProgress = nil
-        notice = refresh || prepared == nil ? "Capturing project sources within the existing file and byte limits…"
+        notice = refresh || prepared == nil ? "Discovering and capturing \(requestedScope.locationDescription) within the existing file and byte limits…"
             : "Building \(projection.noun) from the retained source index without rereading files…"
         perform { model, flag in
             let root = model.root, access = model.access
@@ -127,9 +151,12 @@ import Observation
             do {
                 index = try await model.io.perform(cancellation: flag, keepingAlive: [worker, access]) {
                     defer { mailbox.close() }
-                    return try worker.prepare(root: root, cancellation: flag, access: access, progress: { mailbox.offer($0) })
+                    return try worker.prepare(root: root, scope: .all, pathScope: requestedScope.capture,
+                        discoveryPolicy: requestedScope.policy, catalogScope: requestedScope.catalog,
+                        cancellation: flag, access: access, progress: { mailbox.offer($0) })
                 }
             } catch { mailbox.close(); throw error }
+            try requestedScope.validate(index.basis)
             try model.accept(flag)
             // An initial completed capture remains useful after a canceled
             // graph build. A refresh candidate never replaces the old owner
@@ -173,7 +200,7 @@ import Observation
                 model.acceptedPages = [:]
                 model.lastGenerations = [projection: generation]
             }
-            model.indexWorker = worker; model.prepared = index
+            model.indexWorker = worker; model.prepared = index; model.scope = requestedScope
             model.record(current, refreshed: refresh)
             model.relationshipProgress = nil
             model.notice = current.summary
@@ -185,7 +212,8 @@ import Observation
     /// validated: a failed switch must not strand the user's working browser.
     func selectProjection(_ projection: AtlasProjectRelationshipProjection) {
         guard canOperate, projection != self.projection, availableProjections.contains(projection) else { return }
-        prepare(projection: projection, refresh: false)
+        prepare(projection: projection, refresh: false, scope: scope,
+            path: selectedPath, direction: direction)
     }
 
     private func reload(projection: AtlasProjectRelationshipProjection,
@@ -300,6 +328,9 @@ import Observation
         direction: AtlasProjectLinkDirection, path: [UInt8]?, start: UInt64,
         flag: AtlasSearchCancellation) async throws -> AtlasProjectLinksPage {
         let projection = coverage.projection
+        guard path == nil || index.basis.catalogReceipt.scope.containsFile(path!) else {
+            throw AtlasProjectLinksError.outsideDiscoveryScope
+        }
         guard !direction.isGraph || (projection == .imports && !coverage.building && path != nil) else {
             throw AtlasProjectLinksError.invalidInput
         }
@@ -646,7 +677,7 @@ import Observation
     }
     func close() {
         guard !closed else { return }
-        closed = true; cancel(); clearImportPath(); page = nil; captureProgress = nil; relationshipProgress = nil; acceptedPages = [:]
+        closed = true; cancel(); clearImportPath(); page = nil; captureProgress = nil; relationshipProgress = nil; pendingScope = nil; acceptedPages = [:]
         locations.reset()
         if !busy { prepared = nil; indexWorker = nil }
     }
@@ -667,7 +698,7 @@ import Observation
         }
     }
     private func finish() {
-        busy = false; cancellation = nil; task = nil; captureProgress = nil; relationshipProgress = nil
+        busy = false; cancellation = nil; task = nil; captureProgress = nil; relationshipProgress = nil; pendingScope = nil
         if closed { prepared = nil; indexWorker = nil }
     }
     private static func message(_ error: Error) -> String {

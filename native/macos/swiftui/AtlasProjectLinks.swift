@@ -1,7 +1,7 @@
 import Foundation
 
 enum AtlasProjectLinksError: Error, Sendable {
-    case unavailable, invalidInput, invalidResponse, canceled, engine(String)
+    case unavailable, invalidInput, invalidResponse, outsideDiscoveryScope, canceled, engine(String)
     case staleDocumentLink, unindexedDocumentLink, unavailableDocumentTarget
     case staleImportSelection, missingImportSelection, ambiguousImportSelection, unavailableImportTarget
     var message: String {
@@ -9,6 +9,7 @@ enum AtlasProjectLinksError: Error, Sendable {
         case .unavailable: return "Project relationships are unavailable. Capture the project again."
         case .invalidInput: return "Choose a current relationship or an exact relative project path."
         case .invalidResponse: return "The relationship response could not be verified. It is not an empty result."
+        case .outsideDiscoveryScope: return "That path is outside this relationship capture. Choose its folder or exact file in Capture scope, then capture again. The accepted view remains available."
         case .canceled: return "Relationship work was canceled."
         case .staleImportSelection:
             return "Select an import in a reader from the current project capture and build the Imports inventory."
@@ -26,13 +27,68 @@ enum AtlasProjectLinksError: Error, Sendable {
             return "This link has no available target in the retained project capture. Your reading position is unchanged."
         case .engine(let code):
             if ["ATLAS_LINKS_PATH_NOT_FOUND", "ATLAS_IMPORTS_PATH_NOT_FOUND"].contains(code) {
-                return "That exact path is outside this captured atlas catalog. The previous results remain available; refresh to capture the current project."
+                return "That exact path was not admitted to this captured catalog. Choose its folder or exact file in Capture scope, or review Include excluded files. The previous results remain available."
             }
             return "Relationship work was refused (\(code))."
         }
     }
 }
 
+
+/// Discovery starts at this explicit location before any file allowance is
+/// spent. Capture admits all file types there so metadata and targets are not
+/// accidentally excluded by the atlas's display or search-type filters.
+struct AtlasProjectLinksScope: Equatable, Sendable {
+    static let workspace = Self(catalog: .workspace, capture: .workspace, policy: .repositoryRules)
+    let catalog: AtlasSearchCatalogScope
+    let capture: AtlasSearchPathScope
+    let policy: AtlasDiscoveryPolicy
+
+    init(catalogScope: AtlasSearchCatalogScope = .workspace,
+         discoveryPolicy: AtlasDiscoveryPolicy = .repositoryRules) throws {
+        let kind: AtlasSearchPathScope.Kind
+        switch catalogScope.kind {
+        case .workspace: kind = .workspace
+        case .directory: kind = .directory
+        case .file: kind = .file
+        }
+        catalog = catalogScope
+        capture = try AtlasSearchPathScope(kind: kind, rawPath: catalogScope.rawPath)
+        policy = discoveryPolicy
+    }
+    private init(catalog: AtlasSearchCatalogScope, capture: AtlasSearchPathScope, policy: AtlasDiscoveryPolicy) {
+        self.catalog = catalog; self.capture = capture; self.policy = policy
+    }
+    var locationDescription: String {
+        if catalog.isWorkspace { return "Workspace" }
+        let label = catalog.kind == .directory ? "Folder" : "Exact file"
+        let path = String(bytes: catalog.rawPath, encoding: .utf8).map { String(reflecting: $0) }
+            ?? "raw path hex " + catalog.pathHex
+        return "\(label) \(path)"
+    }
+    var summary: String {
+        let policy = self.policy.includesExcluded ? "Include excluded files" : "Repository exclusions respected"
+        return "\(locationDescription); all file types; \(policy). Discovery and capture are bounded within this location."
+    }
+    var neighborhoodExplanation: String {
+        switch catalog.kind {
+        case .workspace:
+            return "Relationships describe this accepted catalog and retained captures; file and byte limits can omit sources or targets."
+        case .directory:
+            return "Only this folder is discovered and captured. Sources and targets outside it are absent; choose Workspace or a wider folder for their relationships."
+        case .file:
+            return "Only this exact file is discovered and captured. Choose its folder or Workspace to include neighboring targets, backlinks, dependencies or dependents."
+        }
+    }
+    func validate(_ basis: AtlasIndexedBasis) throws {
+        guard basis.catalogReceipt.scope == catalog, basis.captureScope.fileScope.isAll,
+              basis.captureScope.pathScope == capture,
+              basis.discoveryPolicyReceipt.map({ policy.admitsAtlasReceipt($0) })
+                ?? (policy == .repositoryRules && catalog.isWorkspace && !basis.catalogReceipt.hasEcho) else {
+            throw AtlasProjectLinksError.invalidResponse
+        }
+    }
+}
 
 /// These are separate retained inventories with independent generations.
 /// A lexical import candidate never acquires Markdown or compiler evidence.
@@ -587,6 +643,7 @@ struct AtlasProjectLinksCoverage: Equatable, Sendable {
     init(_ w: AtlasIndexWire, basis: AtlasIndexedBasis,
          projection: AtlasProjectRelationshipProjection = .documentation) throws {
         self.projection = projection
+        try basis.captureScope.validate(w, files: basis.files)
         resolver = projection == .imports ? try w.text("resolver") : nil
         let population = projection == .documentation ? "markdown" : "source"
         let terminal = projection == .documentation ? "all-markdown-examined" : "all-source-files-examined"
@@ -745,7 +802,9 @@ struct AtlasProjectLinksPage: Identifiable, Sendable {
         projection: AtlasProjectRelationshipProjection = .documentation) throws -> Self {
         guard generation > 0, limit > 0, limit <= 128, direction == .all || path != nil,
               !direction.isGraph || (projection == .imports && command == projection.command("page")),
-              path == nil || AtlasProjectLinkPath.valid(path!) else { throw AtlasProjectLinksError.invalidInput }
+              path == nil || (AtlasProjectLinkPath.valid(path!) && index.basis.catalogReceipt.scope.containsFile(path!)) else {
+            throw AtlasProjectLinksError.invalidInput
+        }
         let w = try AtlasProjectLinksWire.decode(json, projection: projection)
         try AtlasProjectLinksWire.identity(w, basis: index.basis, generation: generation, command: command, projection: projection)
         let coverage = try AtlasProjectLinksCoverage(w, basis: index.basis, projection: projection)
@@ -788,6 +847,7 @@ struct AtlasProjectLinksPage: Identifiable, Sendable {
                   link.source.id <= UInt64(index.basis.files), link.source.revision == index.basis.index,
                   link.targetFile.map({ $0 <= UInt64(index.basis.files) }) != false,
                   link.target.map({ $0.revision == index.basis.index }) != false else { throw AtlasProjectLinksError.invalidResponse }
+            try AtlasProjectLinksWire.validateLocation(link, basis: index.basis)
             previous = link.id
             for (file, rawPath, status) in [(link.source.id, link.source.path.bytes, "captured")]
                 + (link.targetFile.map { [($0, link.targetPath!.bytes, link.resolution)] } ?? []) {
@@ -891,6 +951,9 @@ struct AtlasProjectImportPath: Identifiable, Sendable {
             throw AtlasProjectLinksError.invalidInput
         }
         for endpoint in [source, target] {
+            guard AtlasProjectLinksWire.admitsCapture(endpoint.path.bytes, basis: index.basis) else {
+                throw AtlasProjectLinksError.invalidInput
+            }
             if let proof = endpoint.proof {
                 guard proof.id == endpoint.file, proof.path.bytes == endpoint.path.bytes,
                       proof.revision == index.basis.index else { throw AtlasProjectLinksError.invalidInput }
@@ -944,6 +1007,7 @@ struct AtlasProjectImportPath: Identifiable, Sendable {
                   link.source.id <= UInt64(index.basis.files), destination.id <= UInt64(index.basis.files),
                   link.source.revision == index.basis.index, destination.revision == index.basis.index,
                   previous == nil || previous == link.source else { throw AtlasProjectLinksError.invalidResponse }
+            try AtlasProjectLinksWire.validateLocation(link, basis: index.basis)
             if position == 0 { visited.insert(link.source.id) }
             guard visited.insert(destination.id).inserted else { throw AtlasProjectLinksError.invalidResponse }
             for file in [link.source, destination] {
@@ -977,6 +1041,17 @@ struct AtlasProjectImportPath: Identifiable, Sendable {
 }
 
 enum AtlasProjectLinksWire {
+    static func admitsCapture(_ path: [UInt8], basis: AtlasIndexedBasis) -> Bool {
+        basis.catalogReceipt.scope.containsFile(path) && basis.captureScope.pathScope.admitsRawPath(path)
+            && basis.captureScope.fileScope.admitsRawPath(path)
+    }
+    static func validateLocation(_ link: AtlasProjectLink, basis: AtlasIndexedBasis) throws {
+        guard admitsCapture(link.source.path.bytes, basis: basis),
+              link.targetPath.map({ basis.catalogReceipt.scope.containsFile($0.bytes) }) != false,
+              link.target.map({ admitsCapture($0.path.bytes, basis: basis) }) != false else {
+            throw AtlasProjectLinksError.invalidResponse
+        }
+    }
     static func digest(_ text: String) -> Bool {
         text.utf8.count == 64 && text.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
     }
@@ -999,6 +1074,11 @@ enum AtlasProjectLinksWire {
     static func identity(_ w: AtlasIndexWire, basis: AtlasIndexedBasis, generation: UInt64, command: String,
         projection: AtlasProjectRelationshipProjection = .documentation) throws {
         try w.header(schema: projection.schema, command: command, owner: basis.owner)
+        try w.validateDiscoveryPolicyReceipt(basis.discoveryPolicyReceipt)
+        try w.validateCatalogReceipt(basis.catalogReceipt)
+        if basis.catalogReceipt.hasEcho || w.fields.contains(.init("catalogued_files")) {
+            guard try w.number("catalogued_files") == UInt64(basis.files) else { throw AtlasProjectLinksError.invalidResponse }
+        }
         guard try w.number("source_manifest") == basis.manifest, try w.number("layout_revision") == basis.layout,
               try w.number("index_generation") == basis.index, try w.number("capture_manifest") == basis.captureManifest,
               try w.number("relationship_generation") == generation else { throw AtlasProjectLinksError.invalidResponse }

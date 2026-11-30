@@ -571,9 +571,23 @@ private struct AtlasPreparedProjectRefresh: Sendable {
         let path = direction == .all ? nil
             : (workspaceReader?.relativePath ?? selectedPath.map { Array($0.utf8) })
         guard direction == .all || path != nil else { return }
-        closeProjectLinks()
-        projectLinks = AtlasProjectLinksPresentation(root: authority.root,
-            initialPath: path, direction: direction, projection: projection, access: authority.access)
+        do {
+            // Freeze the accepted atlas location and discovery policy. The
+            // relationship browser discovers this location independently; its
+            // all-file capture does not inherit display extension filters.
+            let catalog: AtlasSearchCatalogScope
+            switch atlasCatalogTarget {
+            case .directory(let directory): catalog = try AtlasSearchCatalogScope(directory: directory.rawPath)
+            case .file(let file): catalog = try AtlasSearchCatalogScope(file: file.rawPath)
+            }
+            let scope = try AtlasProjectLinksScope(catalogScope: catalog,
+                discoveryPolicy: projectBrowser.discoveryPolicy)
+            closeProjectLinks()
+            projectLinks = AtlasProjectLinksPresentation(root: authority.root,
+                initialPath: path, direction: direction, projection: projection, scope: scope, access: authority.access)
+        } catch {
+            status = (error as? AtlasSearchError)?.message ?? AtlasProjectLinksError.invalidInput.message
+        }
     }
 
     private func closeProjectLinks() {

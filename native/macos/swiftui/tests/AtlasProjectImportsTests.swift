@@ -1519,7 +1519,210 @@ import Foundation
         incoming.close()
     }
 
+
+    @MainActor private static func scopedCaptureNavigation() async throws {
+        let fixture = ScopedProjectLinksFixture()
+        let folderBytes = Array("late-".utf8) + [UInt8(0xff), 92]
+        let sourceBytes = folderBytes + Array("/src/lib.rs".utf8)
+        let targetBytes = folderBytes + Array("/src/child.rs".utf8)
+        let folder = try AtlasProjectLinksScope(catalogScope: .init(directory: folderBytes),
+            discoveryPolicy: .includeExcluded)
+        let file = try AtlasProjectLinksScope(catalogScope: .init(file: sourceBytes),
+            discoveryPolicy: .includeExcluded)
+        let model = AtlasProjectLinksModel(root: "/project", projection: .imports, transport: fixture.transport)
+        model.prepare(); await settled(model)
+        let capped = model.page!
+        precondition(!capped.complete && !capped.basis.discoveryComplete && capped.basis.files == 4)
+        model.selectPath(sourceBytes, direction: .outgoing); await settled(model)
+        precondition(model.page?.id == capped.id && model.selectedPath == nil
+            && fixture.index.count("create:") == 1,
+            "A path beyond the global fixture cap cannot be invented by filtering the old catalog")
+
+        fixture.configureNext(folder)
+        model.changeCaptureScope(folder, selectedPath: sourceBytes); await settled(model)
+        let local = model.page!
+        precondition(local.basis.owner != capped.basis.owner && local.total == 70 && local.complete
+            && model.scope == folder && model.pendingScope == nil
+            && local.basis.catalogReceipt.scope == folder.catalog
+            && local.basis.captureScope.fileScope.isAll
+            && local.basis.captureScope.pathScope == folder.capture
+            && local.basis.discoveryPolicyReceipt == AtlasDiscoveryPolicy.includeExcluded.wireName)
+        precondition(local.links.allSatisfy { $0.source.path.bytes == sourceBytes && $0.targetPath?.bytes == targetBytes }
+            && local.coverage.discoveryComplete && local.summary.contains("captured")
+            && local.summary.contains("not establish compiler")
+            && model.scope.summary.contains("Folder") && model.scope.summary.contains("bounded within this location"),
+            "A complete local import inventory still describes only the selected capture and lexical evidence")
+        precondition(fixture.index.trace.contains("discovery-directory:\(folder.catalog.pathHex)")
+            && fixture.index.trace.contains("capture-path:directory:\(folder.catalog.pathHex):")
+            && fixture.index.count("discovery-policy:1") == 1
+            && fixture.index.count("query-begin:") == 0,
+            "Local relationships require direct raw-folder discovery and capture, not a search of the old global index")
+        let reader = try await model.open(local.links[0], from: local, side: .evidence,
+            readerTransport: fixture.readerTransport)
+        let owner = local.basis.owner, creates = fixture.index.count("create:")
+        model.selectProjection(.documentation); await settled(model)
+        precondition(model.page?.projection == .documentation && model.page?.total == 0
+            && model.page?.basis.owner == owner && model.scope == folder
+            && model.selectedPath == sourceBytes)
+        let docsBytes = folderBytes + Array("/docs.md".utf8)
+        model.selectPath(docsBytes, direction: .outgoing); await settled(model)
+        precondition(model.page?.total == 0 && model.page?.complete == false
+            && model.page?.coverage.unsupported == 1 && model.selectedPath == docsBytes
+            && model.page?.basis.catalogReceipt.scope == folder.catalog,
+            "Raw Markdown origins retain the host's explicit unsupported coverage; a scope does not invent parsed links")
+        model.selectProjection(.imports); await settled(model)
+        model.selectPath(sourceBytes, direction: .outgoing); await settled(model)
+        precondition(model.page?.total == 70 && model.page?.basis.owner == owner
+            && fixture.index.count("create:") == creates && fixture.index.count("discovery-policy:1") == 1,
+            "Projection and direction switches retain the same local owner, raw path scope and discovery policy")
+
+        // Exact-file discovery creates its own compact catalog. The source is
+        // useful even though neighboring candidates are outside that catalog.
+        fixture.configureNext(file)
+        model.changeCaptureScope(file, selectedPath: sourceBytes); await settled(model)
+        let exact = model.page!
+        precondition(model.scope == file && exact.basis.owner != owner && exact.basis.files == 1
+            && exact.basis.capturedFiles == 1 && exact.basis.sourceBytes == 4096
+            && exact.basis.catalogReceipt.scope == file.catalog
+            && exact.basis.captureScope.pathScope == file.capture && exact.complete && exact.total == 70
+            && model.scope.summary.contains("Exact file") && model.scope.neighborhoodExplanation.contains("neighboring targets")
+            && exact.links.allSatisfy { $0.source.id == 1 && $0.source.path.bytes == sourceBytes
+                && $0.resolution == "missing" && !$0.canOpenTarget && $0.targetFile == nil })
+        precondition(fixture.index.trace.contains("discovery-file:\(file.catalog.pathHex)")
+            && fixture.index.trace.contains("capture-path:file:\(file.catalog.pathHex):")
+            && fixture.index.count("discovery-policy:1") == 2)
+        let exactReader = try await model.open(exact.links[0], from: exact, side: .evidence,
+            readerTransport: fixture.readerTransport)
+        precondition(exactReader.reader.page?.start == 11 && exactReader.reader.page?.text.hasPrefix("mod child;") == true)
+        let beforeTarget = fixture.engine.log.filter { $0 == "create-reader" }.count
+        do {
+            _ = try await model.open(exact.links[0], from: exact, side: .target, readerTransport: fixture.readerTransport)
+            preconditionFailure("A missing target in an exact-file catalog authorized a reader")
+        } catch {}
+        precondition(fixture.engine.log.filter { $0 == "create-reader" }.count == beforeTarget)
+        let fileCreates = fixture.index.count("create:")
+        model.prepare(refresh: true); await settled(model)
+        precondition(model.scope == file && model.page?.basis.catalogReceipt.scope == file.catalog
+            && model.page?.basis.captureScope.pathScope == file.capture
+            && model.page?.basis.discoveryPolicyReceipt == AtlasDiscoveryPolicy.includeExcluded.wireName
+            && fixture.index.count("create:") == fileCreates + 1)
+        model.close()
+        reader.reader.offsetInput = "0"; reader.reader.goToByte()
+        exactReader.reader.offsetInput = "0"; exactReader.reader.goToByte()
+        let deadline = ProcessInfo.processInfo.systemUptime + 10
+        while (reader.reader.busy || exactReader.reader.busy) && ProcessInfo.processInfo.systemUptime < deadline {
+            await Task.yield()
+        }
+        precondition(!reader.reader.busy && !exactReader.reader.busy
+            && reader.reader.page?.text == ProjectLinksFixture.source(1, projection: .imports)
+            && exactReader.reader.page?.text == ProjectLinksFixture.source(1, projection: .imports),
+            "Independent retained readers keep their old capture and raw path after scope replacement and owner close")
+        reader.reader.close(); exactReader.reader.close()
+    }
+
+    @MainActor private static func scopedCaptureRefusals() async throws {
+        let rawFolder = Array("later".utf8) + [UInt8(0xff)]
+        let rawFile = rawFolder + Array("/src/lib.rs".utf8)
+        let scope = try AtlasProjectLinksScope(catalogScope: .init(directory: rawFolder),
+            discoveryPolicy: .includeExcluded)
+        let replacement = try AtlasProjectLinksScope(catalogScope: .init(file: rawFile),
+            discoveryPolicy: .includeExcluded)
+        // Missing capabilities must be discovered before creating an owner or
+        // opening anything through a broader legacy discovery entry point.
+        for missing in ["directory", "file", "capture", "policy"] {
+            let fixture = ScopedProjectLinksFixture()
+            let requested: AtlasProjectLinksScope
+            if missing == "file" { requested = replacement }
+            else if missing == "policy" { requested = try .init(discoveryPolicy: .includeExcluded) }
+            else { requested = scope }
+            fixture.configureNext(requested)
+            var transport = fixture.index.catalogAwareTransport
+            switch missing {
+            case "directory": transport.openDirectoryWithPolicy = nil
+            case "file": transport.openFileWithPolicy = nil
+            case "capture": transport.scopedIndexBegin = nil
+            default:
+                transport.openWithPolicy = nil; transport.openDirectoryWithPolicy = nil
+                transport.openFileWithPolicy = nil
+            }
+            let model = AtlasProjectLinksModel(root: "/project", projection: .imports,
+                scope: requested, transport: fixture.transport(index: transport))
+            model.prepare(); await settled(model)
+            precondition(model.page == nil && !model.hasPreparedSources && fixture.index.count("create:") == 0
+                && fixture.index.count("open:") == 0 && fixture.index.count("build-begin:") == 0
+                && fixture.engine.log.isEmpty,
+                "A missing scoped capability must refuse before discovery, capture or relationship work")
+            model.close()
+        }
+        let fixture = ScopedProjectLinksFixture()
+        fixture.configureNext(scope)
+        let model = AtlasProjectLinksModel(root: "/project", initialPath: rawFile,
+            direction: .dependencies, projection: .imports, scope: scope, transport: fixture.transport)
+        model.prepare(); await settled(model)
+        let accepted = model.page!
+        model.explainDependency(accepted.links[0], from: accepted); await settled(model)
+        let path = model.importPath!
+        let retained = try await model.openImportPathStep(path.links[0], from: path, side: .evidence,
+            readerTransport: fixture.readerTransport)
+        precondition(path.found && path.hops == 1 && retained.reader.canPin)
+        for damaged in ["discovery", "capture", "policy", "count"] {
+            fixture.configureNext(replacement)
+            fixture.patch { phase, value in
+                var value = value
+                if phase == "imports-step", value["relationships_in_progress"] as? Bool == false {
+                    switch damaged {
+                    case "discovery":
+                        value["discovery_file"] = ScopedProjectLinksFixture.path(Array("different.rs".utf8))
+                    case "capture": value["capture_scope_path_hex"] = ProjectLinksFixture.hex("different.rs".utf8)
+                    case "policy": value["discovery_policy"] = AtlasDiscoveryPolicy.repositoryRules.wireName
+                    default: value["catalogued_files"] = "2"
+                    }
+                }
+                return value
+            }
+            model.changeCaptureScope(replacement, selectedPath: rawFile); await settled(model)
+            precondition(model.scope == scope && model.pendingScope == nil && model.page?.id == accepted.id
+                && model.importPath?.id == path.id && model.importPathIsCurrent
+                && model.direction == .dependencies && model.selectedPath == rawFile && retained.reader.canPin,
+                "A malformed scope/capture receipt must preserve the exact accepted inventory, explanation and readers")
+        }
+        fixture.patch { _, value in value }
+        fixture.configureNext(replacement)
+        fixture.engine.pause("imports-step")
+        model.changeCaptureScope(replacement, selectedPath: rawFile)
+        let deadline = ProcessInfo.processInfo.systemUptime + 10
+        while !fixture.engine.isBlocked && ProcessInfo.processInfo.systemUptime < deadline { await Task.yield() }
+        precondition(fixture.engine.isBlocked && model.pendingScope == replacement && model.scope == scope
+            && model.page?.id == accepted.id && model.importPath?.id == path.id)
+        model.cancel(); fixture.engine.gate.signal(); await settled(model)
+        precondition(model.pendingScope == nil && model.scope == scope && model.page?.id == accepted.id
+            && model.importPath?.id == path.id && model.importPathIsCurrent && retained.reader.canPin)
+        let afterCancel = try await model.openImportPathStep(path.links[0], from: path, side: .target,
+            readerTransport: fixture.readerTransport)
+        precondition(afterCancel.reader.page?.text.hasPrefix("pub struct Child;") == true,
+            "A rejected or canceled scope does not revoke the old captured path's exact target authority")
+        fixture.patch { phase, value in
+            var value = value
+            if phase == "imports-reader" { value["discovery_policy"] = AtlasDiscoveryPolicy.repositoryRules.wireName }
+            return value
+        }
+        let closes = fixture.engine.log.filter { $0 == "close-reader" }.count
+        do {
+            _ = try await model.openImportPathStep(path.links[0], from: path, side: .evidence,
+                readerTransport: fixture.readerTransport)
+            preconditionFailure("A reader with a different discovery policy was admitted")
+        } catch {}
+        precondition(fixture.engine.log.filter { $0 == "close-reader" }.count == closes + 1
+            && model.importPath?.id == path.id && retained.reader.canPin && afterCancel.reader.canPin)
+        fixture.patch { _, value in value }
+        model.close()
+        precondition(retained.reader.canPin && afterCancel.reader.canPin)
+        retained.reader.close(); afterCancel.reader.close()
+    }
+
     @MainActor static func main() async throws {
+        try await scopedCaptureNavigation()
+        try await scopedCaptureRefusals()
         try await graphNavigation()
         try await pathNavigation()
         for encoding in [nil, "utf16le", "utf16be"] as [String?] {

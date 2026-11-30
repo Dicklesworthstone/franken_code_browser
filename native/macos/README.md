@@ -2042,6 +2042,53 @@ pages do not reuse the direct-neighbor map. Authored host/native cases cover sco
 missing targets, zero-edge files, duplicate evidence, map limits, stale layouts
 and malformed geometry; executable and physical-Mac verification are pending.
 
+## Relationship capture scopes
+
+**Project relationships** can prepare a whole project, a selected folder, or
+one exact file. Its initial scope and discovery policy come from the accepted
+atlas. In **Capture scope**, choose **Workspace**, **Folder**, or **Exact file**,
+then **Apply and capture**. **Use selected file** and **Containing folder**
+fill the location directly, including paths that are not UTF-8. **Include
+excluded files** explicitly changes the discovery policy. These controls work
+before the first build and can prepare a replacement while retaining the
+current results. When the draft changes, the primary action becomes **Capture
+proposed scope**; **Refresh sources** always retains the accepted scope.
+
+Folder and exact-file preparation start metadata discovery at that location
+under the unchanged project root grant. They do not filter a previously
+truncated whole-project catalog. The existing catalog, capture, source-byte
+and extraction limits apply independently within the chosen scope. Exact-file
+discovery does not enumerate siblings; folder discovery can include local
+target files and configuration needed by import resolution. All file types
+are eligible inside the location so that a display filter cannot silently
+remove documentation, target candidates or captured resolver metadata.
+
+The discovery policy remains explicit, including the option to include
+excluded files. Folder discovery preserves applicable ancestor ignore rules;
+policy overrides retain root confinement and the existing symlink, special
+object and application-artifact exclusions. The original relative path bytes
+remain the identity of each captured source.
+
+Scope and policy changes prepare a fresh owner and publish only after its
+capture and relationship receipts validate. A failed, unavailable or canceled
+replacement leaves the accepted scope, result page, dependency explanation
+and independent readers available. Switching between Imports and
+Documentation, reloading a page, and refreshing sources preserve the accepted
+scope and policy. Unsupported scoped transports refuse before discovery or
+source reads instead of falling back to a whole-project capture.
+
+Coverage is relative to the selected catalog. Complete extraction in one
+folder or file does not establish whole-project completeness, and missing
+targets or empty incoming/dependency results do not establish absence outside
+that catalog. Choose a containing folder or wider scope when neighboring
+targets or parent resolver metadata are needed. Imported readers continue to
+use their exact captured bytes after the scope changes.
+
+The host and native regression cases cover direct local discovery, raw paths,
+policy and capture receipt mismatches, canceled replacement, and retained
+readers. These additions await independent executable and physical-Mac
+verification.
+
 ## Project import navigation
 
 In **Project relationships**, choose **Imports**, then **Capture and build

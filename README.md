@@ -81,6 +81,16 @@ and [saved imports](native/macos/README.md#following-imports-in-a-saved-reposito
 Regression cases are authored; executable and native qualification remain
 pending.
 
+**Project relationships can start at a folder or one exact file.** Its capture
+controls discover that location directly under the existing project grant, so
+files beyond the whole-project catalog or capture limits can still provide
+import and documentation evidence. The browser inherits the current discovery
+scope and ignore policy, offers explicit replacements, and keeps accepted
+results and captured readers through canceled or failed preparation. Coverage
+names the chosen catalog; a complete folder or file is not a complete project.
+See [relationship capture scopes](native/macos/README.md#relationship-capture-scopes).
+Executable and physical-Mac qualification remain pending.
+
 **Project Files** can start progressive discovery directly in a folder under the
 open project. Enter its project-relative path or choose **Browse containing
 folder**, then use **Back**, **Forward**, **Up**, or **Whole project**. Each change

@@ -8,19 +8,37 @@ import SwiftUI
     let initialPath: [UInt8]?
     let model: AtlasProjectLinksModel
     init(root: String, initialPath: [UInt8]?, direction: AtlasProjectLinkDirection,
-         projection: AtlasProjectRelationshipProjection = .documentation, access: AnyObject?) {
+         projection: AtlasProjectRelationshipProjection = .documentation,
+         scope: AtlasProjectLinksScope = .workspace, access: AnyObject?) {
         self.root = root; self.initialPath = initialPath
         model = AtlasProjectLinksModel(root: root, initialPath: initialPath,
-            direction: direction, projection: projection, access: access, transport: .native)
+            direction: direction, projection: projection, scope: scope, access: access, transport: .native)
     }
     func close() { model.close() }
 }
 
 @MainActor struct AtlasProjectLinksView: View {
+    private enum CaptureLocation: String, CaseIterable, Identifiable {
+        case workspace, folder, file
+        var id: String { rawValue }
+        var label: String { switch self { case .workspace: "Workspace"; case .folder: "Folder"; case .file: "Exact file" } }
+        var catalogKind: AtlasSearchCatalogScope.Kind {
+            switch self { case .workspace: .workspace; case .folder: .directory; case .file: .file }
+        }
+        init(_ kind: AtlasSearchCatalogScope.Kind) {
+            switch kind { case .workspace: self = .workspace; case .directory: self = .folder; case .file: self = .file }
+        }
+    }
     let presentation: AtlasProjectLinksPresentation
     let desk: AtlasReadingDeskModel
     @State private var model: AtlasProjectLinksModel
     @State private var pathInput: String
+    @State private var captureLocation: CaptureLocation
+    @State private var capturePathInput: String
+    /// An undecodable Unix name stays bytes, never the displayed escape text.
+    /// Editing the text field explicitly replaces this native path.
+    @State private var captureRawPath: [UInt8]?
+    @State private var includesExcluded: Bool
     @State private var history = AtlasDocumentLinkHistory<AtlasProjectLinkReaderCapture>(
         retire: { $0.reader.close() },
         failureMessage: { ($0 as? AtlasProjectLinksError)?.message ?? ($0 as? AtlasReaderError)?.message
@@ -36,10 +54,21 @@ import SwiftUI
         self.presentation = presentation; self.desk = desk
         _model = State(initialValue: presentation.model)
         _pathInput = State(initialValue: presentation.initialPath.flatMap { String(bytes: $0, encoding: .utf8) } ?? "")
+        let scope = presentation.model.scope
+        _captureLocation = State(initialValue: CaptureLocation(scope.catalog.kind))
+        _capturePathInput = State(initialValue: String(bytes: scope.catalog.rawPath, encoding: .utf8) ?? "")
+        _captureRawPath = State(initialValue: scope.catalog.rawPath)
+        _includesExcluded = State(initialValue: scope.policy.includesExcluded)
     }
     private var canOperate: Bool { model.canOperate && !history.busy }
+    private var hasCaptureDraftChanges: Bool {
+        let raw = captureLocation == .workspace ? [] : (captureRawPath ?? Array(capturePathInput.utf8))
+        return captureLocation.catalogKind != model.scope.catalog.kind || raw != model.scope.catalog.rawPath
+            || includesExcluded != model.scope.policy.includesExcluded
+    }
     private var prepareTitle: String {
-        model.hasAcceptedProjection ? "Reload view" : (model.hasPreparedSources
+        if hasCaptureDraftChanges { return "Capture proposed scope" }
+        return model.hasAcceptedProjection ? "Reload view" : (model.hasPreparedSources
             ? "Build \(model.projection.noun)" : "Capture and build \(model.projection.noun)")
     }
     private var reader: AtlasProjectLinkReaderCapture? { history.current }
@@ -47,6 +76,7 @@ import SwiftUI
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             header
+            captureControls
             filters
             if let progress = model.captureProgress, model.busy {
                 Text(progress.summary).font(.caption).foregroundStyle(.secondary)
@@ -64,6 +94,7 @@ import SwiftUI
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(page.complete ? Color.secondary : Color.orange)
                 Text(page.summary).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                captureCoverage(page.basis)
             }
             Divider()
             HSplitView {
@@ -91,6 +122,7 @@ import SwiftUI
         .onChange(of: model.selectedPath) { _, path in
             pathInput = path.flatMap { String(bytes: $0, encoding: .utf8) } ?? ""
         }
+        .onChange(of: model.scope) { _, scope in setCaptureDraft(scope) }
         .onDisappear { close() }
     }
 
@@ -100,17 +132,119 @@ import SwiftUI
                 Label("Project relationships", systemImage: "link").font(.title2.weight(.semibold))
                 Spacer()
                 Button(prepareTitle) {
-                    readerNotice = ""; model.prepare()
+                    if hasCaptureDraftChanges { applyCaptureScope() }
+                    else { readerNotice = ""; model.prepare() }
                 }.disabled(!canOperate)
-                    .help("Build an unprepared inventory, or reload its accepted view from the same captured bytes. Use Refresh sources to include file edits.")
+                    .help("Capture a proposed location or policy, build an unprepared inventory, or reload its accepted view from the same bytes. Refresh sources retains the accepted location and policy.")
                 Button("Refresh sources") { readerNotice = ""; model.prepare(refresh: true) }
                     .disabled(!canOperate || !model.hasPreparedSources)
                     .help("Capture current project sources again. The current view stays available if refresh fails or is canceled. Opened readers and pins keep their previous captures.")
                 Button("Done") { close(); dismiss() }.keyboardShortcut(.cancelAction)
             }
             Text(verbatim: presentation.root).font(.caption.monospaced()).lineLimit(2).textSelection(.enabled)
-            Text("Capture the project once, then inspect documentation or imports within those retained bytes. Refresh sources to include edits.")
+            Text("Capture a workspace, folder or exact file, then inspect documentation or imports within those retained bytes. Refresh sources keeps the accepted location and policy.")
                 .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    private var captureControls: some View {
+        GroupBox("Capture scope") {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Picker("Discover and capture", selection: $captureLocation) {
+                        ForEach(CaptureLocation.allCases) { location in Text(location.label).tag(location) }
+                    }.pickerStyle(.segmented).frame(width: 300)
+                    if captureLocation != .workspace {
+                        TextField("Exact project-relative \(captureLocation == .folder ? "folder" : "file")",
+                            text: Binding(get: { capturePathInput }, set: { value in
+                                capturePathInput = value; captureRawPath = nil
+                            }))
+                            .textFieldStyle(.roundedBorder)
+                            .accessibilityLabel("Project-relative location to discover and capture")
+                            .onSubmit { applyCaptureScope() }
+                    }
+                    Spacer(minLength: 0)
+                    Button("Apply and capture", action: applyCaptureScope)
+                        .disabled(!canOperate)
+                }
+                HStack {
+                    Toggle("Include excluded files", isOn: $includesExcluded)
+                        .toggleStyle(.checkbox)
+                        .help("Discover regular files even when repository exclusions would omit them. Symlinks and special objects remain excluded.")
+                    Button("Use selected file") { useCaptureSelection(folder: false) }
+                        .disabled(selectedCapturePath == nil)
+                    Button("Containing folder") { useCaptureSelection(folder: true) }
+                        .disabled(selectedCapturePath == nil)
+                    Spacer()
+                    Text("Choose a location, then Apply and capture.")
+                        .font(.caption2).foregroundStyle(.secondary)
+                }
+                if let raw = captureRawPath, !raw.isEmpty, String(bytes: raw, encoding: .utf8) == nil,
+                   captureLocation != .workspace {
+                    Text("Native filename bytes retained: " + raw.map { String(format: "%02x", $0) }.joined()
+                        + ". Entering a path replaces those bytes.")
+                        .font(.caption2.monospaced()).foregroundStyle(.secondary).textSelection(.enabled)
+                }
+            }.disabled(!canOperate)
+            VStack(alignment: .leading, spacing: 4) {
+                Text((model.hasPreparedSources ? "Accepted capture: " : "Initial capture: ") + model.scope.summary)
+                    .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                Text(model.scope.neighborhoodExplanation)
+                    .font(.caption2).foregroundStyle(.secondary)
+                if let pending = model.pendingScope, model.busy {
+                    Text("Preparing: " + pending.summary + " The accepted view and opened readers remain available.")
+                        .font(.caption2).foregroundStyle(.secondary)
+                }
+            }.frame(maxWidth: .infinity, alignment: .leading).padding(.top, 4)
+        }
+    }
+
+    @ViewBuilder private func captureCoverage(_ basis: AtlasIndexedBasis) -> some View {
+        Text("Source capture: \(basis.capturedFiles) of \(basis.files) catalogued files retained; "
+            + "\(basis.unavailable) unavailable, \(basis.pending) pending and \(basis.captureScope.excludedFiles) outside capture. "
+            + (basis.discoveryComplete ? "Discovery complete within this location." : "Discovery incomplete within this location."))
+            .font(.caption2).foregroundStyle(.secondary).textSelection(.enabled)
+        if let coverage = basis.catalogReceipt.discoveryCoverage {
+            Text("Discovery: \(coverage.excludedEntries) excluded entries, \(coverage.unavailableEntries) unavailable entries, "
+                + "\(coverage.symlinksNotFollowed) symlinks not followed and \(coverage.specialObjects) special objects.")
+                .font(.caption2).foregroundStyle(.secondary).textSelection(.enabled)
+        }
+    }
+
+    private var selectedCapturePath: [UInt8]? {
+        model.selectedPath ?? (model.scope.catalog.kind == .file ? model.scope.catalog.rawPath : nil)
+    }
+    private func setCaptureDraft(_ scope: AtlasProjectLinksScope) {
+        captureLocation = CaptureLocation(scope.catalog.kind)
+        capturePathInput = String(bytes: scope.catalog.rawPath, encoding: .utf8) ?? ""
+        captureRawPath = scope.catalog.rawPath
+        includesExcluded = scope.policy.includesExcluded
+    }
+    private func useCaptureSelection(folder: Bool) {
+        guard canOperate, let selected = selectedCapturePath else { return }
+        let raw: [UInt8]
+        if folder {
+            raw = selected.lastIndex(of: 47).map { Array(selected.prefix($0)) } ?? []
+            captureLocation = raw.isEmpty ? .workspace : .folder
+        } else {
+            raw = selected; captureLocation = .file
+        }
+        capturePathInput = String(bytes: raw, encoding: .utf8) ?? ""
+        captureRawPath = raw
+    }
+    private func applyCaptureScope() {
+        guard canOperate else { return }
+        do {
+            let raw = captureLocation == .workspace ? [] : (captureRawPath ?? Array(capturePathInput.utf8))
+            let catalog = try AtlasSearchCatalogScope(kind: captureLocation.catalogKind, rawPath: raw)
+            let scope = try AtlasProjectLinksScope(catalogScope: catalog,
+                discoveryPolicy: includesExcluded ? .includeExcluded : .repositoryRules)
+            let selected = catalog.kind == .file ? catalog.rawPath
+                : model.selectedPath.flatMap { catalog.containsFile($0) ? $0 : nil }
+            readerNotice = ""
+            model.changeCaptureScope(scope, selectedPath: selected)
+        } catch {
+            readerNotice = (error as? AtlasSearchError)?.message ?? AtlasProjectLinksError.invalidInput.message
         }
     }
 
@@ -143,7 +277,7 @@ import SwiftUI
                     .accessibilityLabel("Exact project-relative path for relationships")
                 Button("Use path", action: selectTypedPath)
                     .disabled(!canOperate || pathInput.isEmpty)
-                Button("Whole project") { readerNotice = ""; model.selectPath(nil) }
+                Button("All in capture") { readerNotice = ""; model.selectPath(nil) }
                     .disabled(!canOperate || model.selectedPath == nil)
             }
             HStack {
@@ -156,7 +290,7 @@ import SwiftUI
                     }
                 }.pickerStyle(.menu).frame(maxWidth: 400).disabled(!canOperate)
                 Spacer()
-                Text(model.selectedPath == nil ? "All project \(model.projection.noun)" : "Exact selected file")
+                Text(model.selectedPath == nil ? "All retained \(model.projection.noun)" : "Exact selected file")
                     .font(.caption).foregroundStyle(.secondary)
             }
             if let path = model.selectedPath, String(bytes: path, encoding: .utf8) == nil {
@@ -230,7 +364,7 @@ import SwiftUI
                         ? "Capture admits up to 4,096 files, 1 MiB per file and 32 MiB total. Link extraction reads retained Markdown up to 256 KiB per document and keeps at most 4,096 links. Omitted documents remain visible in coverage."
                         : "Follow captured Rust, JavaScript/TypeScript, Python, C/C++, Go and Java import evidence. Go uses captured go.mod metadata; Java uses conventional source paths. Build constraints, classpaths and compiler bindings are not established. Up to 1 MiB of original bytes per source and 4,096 occurrences are admitted. Targets remain catalog candidates, without package loading or compiler resolution.")
                         .font(.caption).foregroundStyle(.secondary)
-                    Text("File filters and visible-map selection do not narrow this project capture.")
+                    Text("Capture scope independently discovers the selected location before spending capture limits. File filters below only filter the accepted relationship inventory; all file types within the capture location remain eligible.")
                         .font(.caption).foregroundStyle(.secondary)
                 }.padding(.top, 12).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             }
