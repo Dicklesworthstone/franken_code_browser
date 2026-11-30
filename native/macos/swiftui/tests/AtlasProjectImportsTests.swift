@@ -1349,8 +1349,179 @@ import Foundation
         precondition(normalized.direction == .all); normalized.close()
     }
 
+
+    private static func pathWire(_ index: AtlasPreparedIndex) throws {
+        let parent = try decode(ProjectLinksFixture.importPage(owner: index.basis.owner,
+            generation: 1, command: "imports-page"), index: index)
+        let row = parent.links[0]
+        let source = AtlasProjectImportPathEndpoint(file: row.source.id, path: row.source.path, proof: row.source)
+        let target = AtlasProjectImportPathEndpoint(file: row.target!.id, path: row.target!.path, proof: row.target!)
+        let valid = ProjectLinksFixture.importPath(owner: index.basis.owner, generation: 1,
+            source: "src/lib.rs", target: "src/child.rs")
+        func admit(_ value: [String: Any], from: AtlasProjectImportPathEndpoint? = nil,
+            to: AtlasProjectImportPathEndpoint? = nil, start: UInt64 = 0) throws -> AtlasProjectImportPath {
+            try AtlasProjectImportPath.decode(ProjectLinksFixture.json(value), index: index, parent: parent,
+                source: from ?? source, target: to ?? target, start: start)
+        }
+        func reject(_ value: [String: Any]) {
+            do { _ = try admit(value); preconditionFailure("Malformed import-path receipt admitted") } catch {}
+        }
+        let path = try admit(valid)
+        precondition(path.hops == 1 && path.links.map(\.id) == [1] && path.found && path.next == nil)
+        precondition(path.summary.contains("first retained occurrence") && path.summary.contains("0 import occurrences excluded"))
+        for side in [AtlasProjectLinkSide.evidence, .target] {
+            _ = try AtlasProjectLinkReaderReceipt.decode(ProjectLinksFixture.json(ProjectLinksFixture.importReceipt(
+                owner: index.basis.owner, reader: 77, generation: 1, link: 1, side: side)),
+                index: index, generation: 1, link: path.links[0], side: side, destination: 77)
+        }
+        for key in ["path_policy", "path_source_file_id", "path_target_file_id", "path_source_path",
+            "path_target_path", "path_found", "path_hops", "graph_projection", "graph_nodes", "graph_edges", "graph_omitted_links"] {
+            var bad = valid; bad.removeValue(forKey: key); reject(bad)
+        }
+        for (key, value) in [("command", "imports-page"), ("direction", "dependencies"), ("relationship_generation", "2"),
+            ("index_generation", "2"), ("path_policy", "weighted-cost"), ("path_hops", "01"), ("path_hops", "0"),
+            ("path_source_file_id", "4"), ("path_target_file_id", "3"), ("graph_nodes", "1"),
+            ("graph_edges", "0"), ("graph_edges", "4097"), ("graph_omitted_links", "71"),
+            ("graph_projection", "compiler-dependencies"), ("next_offset", "1")] {
+            var bad = valid; bad[key] = value; reject(bad)
+        }
+        for (key, value) in [("path_found", false as Any), ("path_hops", NSNull() as Any),
+            ("graph_has_cycle", false as Any), ("graph_reachable_files", "1" as Any)] {
+            var bad = valid; bad[key] = value; reject(bad)
+        }
+        for (key, value) in [("target_sha256", String(repeating: "c", count: 64)),
+            ("source_sha256", String(repeating: "c", count: 64)), ("graph_depth", "0"), ("source_revision", "2")] {
+            var bad = valid, badRow = ProjectLinksFixture.importRow(1)
+            badRow[key] = value; bad["links"] = [badRow]; reject(bad)
+        }
+
+        let sameValue = ProjectLinksFixture.importPath(owner: index.basis.owner, generation: 1,
+            source: "src/lib.rs", target: "src/lib.rs")
+        let same = try admit(sameValue, to: source)
+        precondition(same.found && same.hops == 0 && same.links.isEmpty && same.summary.contains("not evidence of a cycle"))
+        let conflicting = AtlasProjectLinkFile(id: source.file, revision: row.source.revision, path: source.path,
+            capturedBytes: row.source.capturedBytes + 1, digest: row.source.digest)
+        do {
+            _ = try admit(sameValue, to: .init(file: source.file, path: source.path, proof: conflicting))
+            preconditionFailure("Zero-hop endpoints with conflicting captures admitted")
+        } catch {}
+        let missing = try admit(ProjectLinksFixture.importPath(owner: index.basis.owner, generation: 1,
+            source: "src/child.rs", target: "src/lib.rs"), from: target, to: source)
+        precondition(!missing.found && missing.hops == nil && missing.links.isEmpty)
+        let doc = AtlasProjectLinkFile(id: 1, revision: index.basis.index, path: try .init(bytes: Array("docs.md".utf8)),
+            capturedBytes: 4096, digest: ProjectLinksFixture.digest(1))
+        let destination = AtlasProjectImportPathEndpoint(file: doc.id, path: doc.path, proof: doc)
+        var chain = ProjectLinksFixture.importPathChain("imports-path", ProjectLinksFixture.importPath(
+            owner: index.basis.owner, generation: 1, source: "src/lib.rs", target: "docs.md"))
+        chain["links"] = ProjectLinksFixture.importPathChainRows(); chain["next_offset"] = NSNull()
+        let full = try admit(chain, to: destination)
+        precondition(full.hops == 2 && full.links.map(\.id) == [5, 1], "Hop order must preserve decreasing occurrence IDs")
+        for mutation in ["join", "repeat", "endpoint", "loop"] {
+            var bad = chain, rows = ProjectLinksFixture.importPathChainRows()
+            switch mutation {
+            case "join": rows[1]["source_sha256"] = String(repeating: "c", count: 64)
+            case "repeat": rows[1]["link_id"] = "5"
+            case "endpoint": rows[1]["target_file_id"] = "2"
+            default:
+                for (to, from) in [("target_file_id", "source_file_id"), ("target_path", "source_path"),
+                    ("target_sha256", "source_sha256"), ("target_bytes", "source_bytes")] { rows[1][to] = rows[0][from] }
+            }
+            bad["links"] = rows
+            do { _ = try admit(bad, to: destination); preconditionFailure("Malformed path chain admitted") } catch {}
+        }
+        var firstValue = chain; firstValue["links"] = [ProjectLinksFixture.importPathChainRows()[0]]; firstValue["next_offset"] = "1"
+        var lastValue = chain; lastValue["offset"] = "1"; lastValue["links"] = [ProjectLinksFixture.importPathChainRows()[1]]
+        let first = try admit(firstValue, to: destination), last = try admit(lastValue, to: destination, start: 1)
+        try first.validateContinuation(last)
+        precondition(first.next == 1 && last.start == 1 && first.matchesRoute(last))
+        var badJoinValue = lastValue, badJoin = ProjectLinksFixture.importPathChainRows()[1]
+        badJoin["source_sha256"] = String(repeating: "c", count: 64); badJoinValue["links"] = [badJoin]
+        let independentPage = try admit(badJoinValue, to: destination, start: 1)
+        do { try first.validateContinuation(independentPage); preconditionFailure("Changed proof at page boundary admitted") } catch {}
+        var changedValue = lastValue; changedValue["graph_omitted_links"] = "1"
+        let changed = try admit(changedValue, to: destination, start: 1)
+        precondition(!first.matchesRoute(changed))
+    }
+
+    @MainActor private static func pathNavigation() async throws {
+        let fixture = ProjectLinksFixture(includesImports: true)
+        fixture.patch(ProjectLinksFixture.importPathChain)
+        let model = AtlasProjectLinksModel(root: "/project", initialPath: Array("src/lib.rs".utf8),
+            direction: .dependencies, projection: .imports, transport: fixture.transport)
+        model.prepare(); await settled(model)
+        let parent = model.page!, endpoint = parent.links[0]
+        precondition(endpoint.targetFile == 1 && endpoint.id == 1)
+        model.explainDependency(endpoint, from: parent); await settled(model)
+        let first = model.importPath!
+        precondition(first.links.map(\.id) == [5] && first.hops == 2 && first.next == 1
+            && model.page?.id == parent.id && model.importPathIsCurrent)
+        let evidence = try await model.openImportPathStep(first.links[0], from: first, side: .evidence,
+            readerTransport: fixture.readerTransport)
+        let target = try await model.openImportPathStep(first.links[0], from: first, side: .target,
+            readerTransport: fixture.readerTransport)
+        precondition(evidence.reader.page?.start == 55 && target.reader.page?.start == 0)
+
+        fixture.patch { phase, value in
+            var changed = ProjectLinksFixture.importPathChain(phase, value)
+            if phase == "imports-path" { changed["graph_edges"] = "3" }
+            return changed
+        }
+        model.loadImportPathPage(start: 1); await settled(model)
+        precondition(model.importPath?.id == first.id && model.previousImportPathStart == nil && model.page?.id == parent.id,
+            "A rejected page must preserve the accepted explanation and its pager")
+        fixture.patch(ProjectLinksFixture.importPathChain)
+        fixture.pause("imports-path"); model.loadImportPathPage(start: 1)
+        let deadline = ProcessInfo.processInfo.systemUptime + 10
+        while !fixture.isBlocked && ProcessInfo.processInfo.systemUptime < deadline { await Task.yield() }
+        precondition(fixture.isBlocked); model.cancel(); fixture.gate.signal(); await settled(model)
+        precondition(model.importPath?.id == first.id && model.previousImportPathStart == nil
+            && evidence.reader.canPin && target.reader.canPin)
+        model.loadImportPathPage(start: 1); await settled(model)
+        let last = model.importPath!
+        precondition(last.start == 1 && last.links.map(\.id) == [1] && model.previousImportPathStart == 0 && last.next == nil)
+        do {
+            _ = try await model.openImportPathStep(first.links[0], from: first, side: .evidence, readerTransport: fixture.readerTransport)
+            preconditionFailure("A previous path pane authorized a reader handoff")
+        } catch {}
+        model.loadImportPathPage(start: model.previousImportPathStart!); await settled(model)
+        precondition(model.importPath?.start == 0 && model.importPath?.links.first?.id == 5 && model.previousImportPathStart == nil)
+        let restored = model.importPath!
+        fixture.patch { phase, value in
+            var changed = ProjectLinksFixture.importPathChain(phase, value)
+            if phase == "imports-path" { changed["relationship_generation"] = "2" }
+            return changed
+        }
+        model.explainDependency(endpoint, from: parent); await settled(model)
+        precondition(model.importPath?.id == restored.id, "A stale replacement must not erase an accepted explanation")
+        fixture.patch(ProjectLinksFixture.importPathChain)
+        model.dismissImportPath()
+        precondition(model.importPath == nil && model.page?.id == parent.id && evidence.reader.canPin)
+        do {
+            _ = try await model.openImportPathStep(restored.links[0], from: restored, side: .evidence,
+                readerTransport: fixture.readerTransport)
+            preconditionFailure("A dismissed path authorized a reader handoff")
+        } catch {}
+        model.explainDependency(endpoint, from: parent); await settled(model)
+        model.selectProjection(.documentation); await settled(model)
+        precondition(model.importPath == nil && model.projection == .documentation && evidence.reader.canPin)
+        model.close(); precondition(evidence.reader.canPin && target.reader.canPin)
+        evidence.reader.close(); target.reader.close()
+
+        // Reverse impact explains source -> selected root using the same outgoing path operation.
+        let incomingFixture = ProjectLinksFixture(includesImports: true)
+        let incoming = AtlasProjectLinksModel(root: "/project", initialPath: Array("src/child.rs".utf8),
+            direction: .dependents, projection: .imports, transport: incomingFixture.transport)
+        incoming.prepare(); await settled(incoming)
+        let incomingParent = incoming.page!
+        incoming.explainDependency(incomingParent.links[0], from: incomingParent); await settled(incoming)
+        precondition(incoming.importPath?.source.file == 3 && incoming.importPath?.target.file == 4
+            && incoming.importPath?.links.first?.id == 1 && incoming.importPath?.hops == 1)
+        incoming.close()
+    }
+
     @MainActor static func main() async throws {
         try await graphNavigation()
+        try await pathNavigation()
         for encoding in [nil, "utf16le", "utf16be"] as [String?] {
             try await selectedImport(encoding: encoding)
         }
@@ -1359,6 +1530,7 @@ import Foundation
         try ProjectLinksGeometryTests.run(index, projection: .imports)
         try wire(index)
         try graphWire(index)
+        try pathWire(index)
         try pythonWire(index)
         try cppWire(index)
         try cppProjectIncludeWire(index)

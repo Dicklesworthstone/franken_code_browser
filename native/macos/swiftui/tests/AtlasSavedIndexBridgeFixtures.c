@@ -5,10 +5,10 @@
 
 /* Public-header-checked foreign boundary. These responses test Swift marshaling
  * and ownership; real archive/posting behavior is exercised in saved_sessions_tests. */
-static uint64_t calls[28];
+static uint64_t calls[29];
 static int result_mode;
 void fixture_saved_index_mode(int mode) { result_mode = mode; }
-uint64_t fixture_saved_index_count(uint64_t index) { assert(index < 28); return calls[index]; }
+uint64_t fixture_saved_index_count(uint64_t index) { assert(index < 29); return calls[index]; }
 static char *reply(void) {
     if (result_mode == 1) return NULL;
     if (result_mode == 2) { char *p = malloc(2); assert(p); p[0] = (char)0xff; p[1] = 0; return p; }
@@ -106,6 +106,12 @@ char *fcb_saved_imports(uint64_t handle, uint64_t generation, uint64_t direction
     uint64_t member, uint64_t start, uint64_t limit) {
     assert(handle == UINT64_MAX - 10 && generation == UINT64_MAX - 9);
     assert(direction == 2 && member == 65535 && start == 4096 && limit == 128); calls[11]++; return reply();
+}
+char *fcb_saved_imports_path(uint64_t handle, uint64_t generation,
+    uint64_t source, uint64_t target, uint64_t start, uint64_t limit) {
+    assert(handle == UINT64_MAX - 10 && generation == UINT64_MAX - 9);
+    assert(source == 65535 && target == 0 && start == 4096 && limit == 128);
+    calls[28]++; return reply();
 }
 char *fcb_saved_clear_imports(uint64_t handle, uint64_t generation) {
     assert(handle == UINT64_MAX - 10 && generation == UINT64_MAX - 9); calls[12]++; return reply();

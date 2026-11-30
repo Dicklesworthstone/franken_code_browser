@@ -1114,30 +1114,12 @@ private final class AtlasSavedTrailArchiveAccess {
             }
             Text("Source imports in Rust, JavaScript/TypeScript/JSX/TSX, Python, C/C++, Go and Java. Captured go.mod metadata can identify a representative local Go package file; Java uses conventional source paths. Targets remain saved-manifest candidates; compiler binding, classpaths and build constraints are not established.")
                 .font(.caption).foregroundStyle(.secondary)
-            if let page = model.imports, model.importsAreCurrent {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(page.complete ? "Lexical coverage complete within the saved manifest" : "Partial lexical import coverage")
-                        .font(.caption.weight(.semibold)).foregroundStyle(page.complete ? Color.secondary : Color.orange)
-                    Text("\(page.scanned) / \(page.sources) eligible members parsed · \(page.retained) imports retained · \(page.sourceBytes) source bytes read")
-                        .font(.caption)
-                    if let graph = page.graph {
-                        Text("\(graph.reachable) reachable captured files · \(graph.edges) distinct candidate edges in inventory · \(graph.omitted) omitted import occurrences")
-                            .font(.caption)
-                        Text("Traversal follows retained captured target candidates. Omitted or unparsed imports can change dependency and cycle results.")
-                            .font(.caption).foregroundStyle(.secondary)
-                        if page.direction == .cycle {
-                            Text(graph.hasCycle ? "The selected file belongs to this captured candidate cycle."
-                                : "No cycle containing the selected file was found in this captured candidate projection.")
-                                .font(.caption).foregroundStyle(.secondary)
-                        }
-                    }
-                    if !page.complete {
-                        Text("Unavailable: \(page.unavailable) · Unsupported: \(page.unsupported) · Source limit: \(page.sourceLimited) · Diagnostics: \(page.diagnostics)")
-                            .font(.caption).foregroundStyle(.secondary)
-                        if page.truncated { Text("Import retention was truncated; additional relationships may be omitted.").font(.caption).foregroundStyle(.orange) }
-                        if !page.identity.discoveryComplete { Text("Archive discovery was incomplete; files outside its manifest are unknown.").font(.caption).foregroundStyle(.orange) }
-                    }
-                }.textSelection(.enabled)
+            if let path = model.importPath, model.importPathIsCurrent {
+                importPathPanel(path)
+            } else if model.importPathPending {
+                ProgressView("Finding a shortest saved import path…").frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if let page = model.imports, model.importsAreCurrent {
+                importCoverage(page)
                 Divider()
                 if page.links.isEmpty {
                     Text(page.graph != nil ? "No matching captured candidate edges in this retained projection."
@@ -1170,6 +1152,31 @@ private final class AtlasSavedTrailArchiveAccess {
             }
         }.padding(.leading, 8)
     }
+    private func importCoverage(_ page: AtlasSavedImports, showGraph: Bool = true) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(page.complete ? "Lexical coverage complete within the saved manifest" : "Partial lexical import coverage")
+                .font(.caption.weight(.semibold)).foregroundStyle(page.complete ? Color.secondary : Color.orange)
+            Text("\(page.scanned) / \(page.sources) eligible members parsed · \(page.retained) imports retained · \(page.sourceBytes) source bytes read")
+                .font(.caption)
+            if showGraph, let graph = page.graph {
+                Text("\(graph.reachable) reachable captured files · \(graph.edges) distinct candidate edges in inventory · \(graph.omitted) omitted import occurrences")
+                    .font(.caption)
+                Text("Traversal follows retained captured target candidates. Omitted or unparsed imports can change dependency and cycle results.")
+                    .font(.caption).foregroundStyle(.secondary)
+                if page.direction == .cycle {
+                    Text(graph.hasCycle ? "The selected file belongs to this captured candidate cycle."
+                        : "No cycle containing the selected file was found in this captured candidate projection.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            if !page.complete {
+                Text("Unavailable: \(page.unavailable) · Unsupported: \(page.unsupported) · Source limit: \(page.sourceLimited) · Diagnostics: \(page.diagnostics)")
+                    .font(.caption).foregroundStyle(.secondary)
+                if page.truncated { Text("Import retention was truncated; additional relationships may be omitted.").font(.caption).foregroundStyle(.orange) }
+                if !page.identity.discoveryComplete { Text("Archive discovery was incomplete; files outside its manifest are unknown.").font(.caption).foregroundStyle(.orange) }
+            }
+        }.textSelection(.enabled)
+    }
     private func importRow(_ link: AtlasSavedImport, in page: AtlasSavedImports) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             Text(verbatim: link.sourcePath.display).font(.caption.weight(.semibold)).lineLimit(2)
@@ -1181,6 +1188,10 @@ private final class AtlasSavedTrailArchiveAccess {
             }
             Text(verbatim: link.resolutionLabel).font(.caption).foregroundStyle(.secondary)
             if let target = link.targetPath { Text(verbatim: target.display).font(.caption).lineLimit(2).textSelection(.enabled) }
+            if page.direction.isGraph, link.canOpenTarget {
+                Button("Explain dependency") { panelNotice = ""; model.explainDependency(link, from: page) }
+                    .disabled(!model.canOperate || readerTask != nil)
+            }
             HStack {
                 Text(verbatim: link.resolutionBasis).font(.caption2).foregroundStyle(.secondary)
                 Spacer()
@@ -1484,6 +1495,63 @@ private final class AtlasSavedTrailArchiveAccess {
                 search: .native, outline: .native, document: .native)
         }
     }
+
+    private func importPathPanel(_ path: AtlasSavedImportPath) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("Dependency explanation").font(.headline)
+                Spacer()
+                Button("Back to imports", action: model.dismissImportPath).disabled(!model.canOperate || readerTask != nil)
+            }
+            Text(verbatim: path.source.path.display + " → " + path.target.path.display)
+                .font(.caption.monospaced()).textSelection(.enabled)
+            importCoverage(path.parent, showGraph: false)
+            Text(path.summary).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+            if path.links.isEmpty {
+                ContentUnavailableView(path.found ? "Same captured file · zero hops" : "No captured candidate path",
+                    systemImage: "point.topleft.down.to.point.bottomright.curvepath",
+                    description: Text(path.found
+                        ? "A file reaches itself without following an import. Use Cycle to inspect cycle evidence."
+                        : "No route connects these endpoints in the saved candidate projection. Omitted or unparsed imports may contain additional dependencies."))
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 10) {
+                        ForEach(Array(path.links.enumerated()), id: \.element.id) { position, link in
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("Hop \(path.start + UInt64(position) + 1) of \(path.hops ?? 0)").font(.caption.weight(.semibold))
+                                Text(verbatim: link.sourcePath.display + " → " + (link.targetPath?.display ?? ""))
+                                    .font(.caption.monospaced()).textSelection(.enabled)
+                                Text(verbatim: link.destination).font(.callout).textSelection(.enabled)
+                                Text("\(link.label) · original bytes \(link.evidence.start)..<\(link.evidence.end)")
+                                    .font(.caption2).foregroundStyle(.secondary)
+                                HStack {
+                                    Button("Read statement") { openImportPathStep(link, path: path, side: .evidence) }
+                                    Button("Open target candidate") { openImportPathStep(link, path: path, side: .target) }
+                                }.disabled(!model.canOperate || readerTask != nil)
+                            }.padding(10).frame(maxWidth: .infinity, alignment: .leading)
+                                .background(Color.primary.opacity(0.035)).clipShape(RoundedRectangle(cornerRadius: 7))
+                        }
+                    }
+                }.frame(maxHeight: .infinity)
+            }
+            HStack {
+                Button("Previous steps") { if let start = model.previousImportPathStart { model.loadImportPathPage(start: start) } }
+                    .disabled(!model.canOperate || readerTask != nil || model.previousImportPathStart == nil)
+                Spacer()
+                Text("\(path.start + UInt64(path.links.isEmpty ? 0 : 1))–\(path.start + UInt64(path.links.count)) of \(path.hops ?? 0)").font(.caption)
+                Spacer()
+                Button("Next steps") { if let next = path.next { model.loadImportPathPage(start: next) } }
+                    .disabled(!model.canOperate || readerTask != nil || path.next == nil)
+            }.controlSize(.small)
+        }
+    }
+    private func openImportPathStep(_ link: AtlasSavedImport, path: AtlasSavedImportPath, side: AtlasSavedLinkSide) {
+        launchReader {
+            try await model.openImportPathStep(link, from: path, side: side, readerTransport: .native,
+                search: .native, outline: .native, document: .native)
+        }
+    }
+
     private func openImport(_ link: AtlasSavedImport, from page: AtlasSavedImports, side: AtlasSavedLinkSide) {
         launchReader {
             try await model.openImport(link, from: page, side: side, readerTransport: .native,

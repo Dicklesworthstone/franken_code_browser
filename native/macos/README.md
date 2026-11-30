@@ -1148,6 +1148,26 @@ metadata without loading archive members again. Host, CLI, bridge and native
 regression cases are authored; executable and physical-Mac verification remain
 pending.
 
+Select **Explain dependency** on a Dependencies, Dependents or Import cycle
+row to open **Dependency explanation**. For Dependencies and Import cycle,
+the chain runs from the selected member to the row's target; for Dependents,
+it runs from the row's source to the selected member. Each hop keeps the
+original statement ID and offers **Read statement** and **Open target
+candidate**. **Previous steps** and **Next steps** follow the actual returned
+page boundaries, and **Back to imports** restores the retained import page.
+Canceling or rejecting a page preserves the accepted explanation and its
+navigation position. Opened readers remain independent of the explanation.
+
+The explanation chooses the fewest captured candidate edges, charging one
+hop per import. Equal-length choices follow ascending file IDs; duplicate
+statements for one edge use its first retained occurrence. Rows appear in hop
+order, so their original occurrence IDs need not increase. Endpoints at the
+same member produce zero hops, which does not establish a cycle. A missing
+route describes only the captured candidate projection; omitted targets and
+unparsed sources remain explicit coverage limits. Path queries read accepted
+metadata without reloading archive payloads. The Reading Desk command is
+`saved-import-path TOKEN GEN FROM_MEMBER TO_MEMBER OFFSET COUNT`.
+
 The build processes one source member at a time, admits at most **1 MiB of
 original source bytes** and **32 MiB** in aggregate, and retains up to **4,096
 import occurrences**. UTF-8 and BOM-marked UTF-16 retain their original
@@ -2048,6 +2068,23 @@ unresolved and uncaptured targets stay in the omission count, while unsupported
 or unparsed sources remain in extraction coverage. An empty result describes
 that captured projection only and does not establish compiler dependency or
 cycle absence.
+
+Choose **Explain dependency** on a graph result to see the ordered shortest
+chain in **Dependency explanation**. Dependencies and Import cycle explain
+the selected file's route to the row's target. Dependents explains the row's
+source route to the selected file. Every hop offers **Read import evidence**
+and **Read target candidate**, using the same exact captures as ordinary
+import navigation. **Previous steps** and **Next steps** retain the accepted
+page boundaries, and **Back to imports** returns to the original result page.
+Failed or canceled requests keep the accepted explanation and its readers.
+
+Each import costs one hop. Equal-length routes follow ascending file IDs;
+duplicate edges use their first retained statement. The statement IDs stay
+unchanged even when hop order makes those IDs decrease. A zero-hop route
+between the same file is distinct from cycle evidence. A no-route response
+is limited to the captured candidate projection and keeps its omission and
+extraction coverage visible. Cross-page steps must join at the exact same
+captured source proof before the next page replaces the current one.
 
 Traversal uses an accepted immutable import inventory, reserves a bounded
 4 MiB allowance and performs no source reads. Cancellation or a refused page

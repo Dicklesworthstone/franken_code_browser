@@ -62,6 +62,8 @@ import Foundation
     _ imports: UInt64, _ bytes: UInt64) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("fcb_saved_imports") private func savedImports(_ h: UInt64, _ generation: UInt64,
     _ direction: UInt64, _ member: UInt64, _ start: UInt64, _ limit: UInt64) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("fcb_saved_imports_path") private func savedImportsPath(_ h: UInt64, _ generation: UInt64,
+    _ source: UInt64, _ target: UInt64, _ start: UInt64, _ limit: UInt64) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("fcb_saved_clear_imports") private func savedClearImports(_ h: UInt64, _ generation: UInt64) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("fcb_saved_open_import_reader") private func savedImportReader(_ h: UInt64, _ reader: UInt64,
     _ generation: UInt64, _ importID: UInt64, _ side: UInt64) -> UnsafeMutablePointer<CChar>?
@@ -225,6 +227,10 @@ extension AtlasSavedTransport {
                   member == nil || member! < 65_536, start <= AtlasSavedImportWire.maximumLinks,
                   (1...128).contains(limit) else { return nil }
             return take(savedImports(handle, generation, direction.code, member ?? 0, start, limit))
+        case .importPath(let generation, let source, let target, let start, let limit):
+            guard generation > 0, source < 65_536, target < 65_536,
+                  start <= AtlasSavedImportWire.maximumLinks, (1...128).contains(limit) else { return nil }
+            return take(savedImportsPath(handle, generation, source, target, start, limit))
         case .clearImports(let generation):
             guard generation > 0 else { return nil }
             return take(savedClearImports(handle, generation))

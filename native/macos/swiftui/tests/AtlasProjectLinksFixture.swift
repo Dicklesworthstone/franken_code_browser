@@ -423,6 +423,56 @@ extension ProjectLinksFixture {
         }
         return value
     }
+    static func importPath(owner: UInt64, generation: UInt64, source: String, target: String,
+        start: UInt64 = 0, limit: UInt64 = 64, encoding: String? = nil) -> [String: Any] {
+        let names = ["docs.md", "guide.md", "src/lib.rs", "src/child.rs"]
+        let sourceID = UInt64(names.firstIndex(of: source)! + 1), targetID = UInt64(names.firstIndex(of: target)! + 1)
+        let found = source == target || (source == "src/lib.rs" && target == "src/child.rs")
+        let hops: UInt64? = found ? (source == target ? 0 : 1) : nil
+        let rows = hops == 1 && start == 0 ? [importRow(1, encoding: encoding)] : []
+        var value = importPage(owner: owner, generation: generation, command: "imports-path", encoding: encoding)
+        value.merge(["direction": "path", "path_policy": "unit-hop-bfs-ascending-file-id-first-occurrence-v1",
+            "graph_projection": "captured-import-candidates-v1", "graph_nodes": String(Set([UInt64(3), 4, sourceID]).count),
+            "graph_edges": "1", "graph_omitted_links": "0",
+            "path_source_file_id": String(sourceID), "path_target_file_id": String(targetID),
+            "path_source_path": path(source), "path_target_path": path(target), "path_found": found,
+            "path_hops": hops.map { String($0) as Any } ?? NSNull(),
+            "offset": String(start), "limit": String(limit), "matching_links": String(hops ?? 0),
+            "links": rows, "next_offset": NSNull()], uniquingKeysWith: { _, next in next })
+        return value
+    }
+
+    /// A scripted two-hop witness with decreasing original occurrence IDs.
+    /// Real BFS tie choices and duplicate-edge selection are tested in Rust.
+    static func importPathChainRows() -> [[String: Any]] {
+        let first = importRow(5)
+        var second = importRow(1)
+        second["source_file_id"] = "4"; second["source_path"] = path("src/child.rs")
+        second["source_sha256"] = digest(2); second["source_bytes"] = "100"; second["source_link_id"] = "1"
+        second["target_file_id"] = "1"; second["target_path"] = path("docs.md")
+        second["target_sha256"] = digest(1); second["target_bytes"] = "4096"
+        second["evidence_range"] = ["start": "0", "end": "26"]; second["specifier_range"] = ["start": "13", "end": "23"]
+        second["destination"] = "../docs.md"; second["lexical_import_kind"] = "rust-include-str"
+        second["resolution_basis"] = "rust-include-file-candidate"
+        return [first, second]
+    }
+    static func importPathChain(_ phase: String, _ value: [String: Any]) -> [String: Any] {
+        var value = value
+        if phase == "imports-page", value["direction"] as? String == "dependencies" {
+            var rows = importPathChainRows().reversed().map { $0 }
+            rows[0]["graph_depth"] = "1"; rows[1]["graph_depth"] = "0"
+            value["links"] = rows; value["matching_links"] = "2"; value["next_offset"] = NSNull()
+            value["graph_nodes"] = "3"; value["graph_edges"] = "2"; value["graph_reachable_files"] = "2"
+        } else if phase == "imports-path" {
+            let offset = Int(value["offset"] as! String)!, rows = importPathChainRows()
+            value["graph_nodes"] = "3"; value["graph_edges"] = "2"
+            value["path_found"] = true; value["path_hops"] = "2"; value["matching_links"] = "2"
+            // Deliberately short pages verify remembered offsets, not start-64.
+            value["links"] = offset < 2 ? [rows[offset]] : []
+            value["next_offset"] = offset == 0 ? "1" as Any : NSNull()
+        }
+        return value
+    }
     static func importReceipt(owner: UInt64, reader: UInt64, generation: UInt64, link: UInt64,
         side: AtlasProjectLinkSide, encoding: String? = nil) -> [String: Any] {
         let file: UInt64 = side == .evidence ? 1 : 2
@@ -486,6 +536,16 @@ extension ProjectLinksFixture {
             self.lock.unlock()
             return self.call("imports-reader", Self.importReceipt(owner: owner, reader: reader,
                 generation: generation, link: link, side: side, encoding: self.largeImportEncoding))
+        }, path: { owner, generation, sourceHex, targetHex, start, limit, _ in
+            guard self.accepts(generation, owner: owner, imports: true) else {
+                return self.call("imports-path", ["schema": "fcb.atlas-imports/1", "status": "error",
+                    "error": ["code": "ATLAS_IMPORTS_STALE_GENERATION"]])
+            }
+            let names = ["docs.md", "guide.md", "src/lib.rs", "src/child.rs"]
+            guard let source = names.first(where: { Self.hex($0.utf8) == sourceHex }),
+                  let target = names.first(where: { Self.hex($0.utf8) == targetHex }) else { return nil }
+            return self.call("imports-path", Self.importPath(owner: owner, generation: generation,
+                source: source, target: target, start: start, limit: limit, encoding: self.largeImportEncoding))
         })
     }
 }

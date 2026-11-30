@@ -292,6 +292,29 @@ extension AtlasReaderTransport {
         precondition(count(26) == 6 && count(27) == 6 && count(6) == 81,
             "whole-archive scope must cross the ABI as null, zero-length path")
 
+        let importPath: AtlasSavedRequest = .importPath(generation: generation,
+            source: 65_535, target: 0, start: 4096, limit: 128)
+        let pathCalls = count(28), releasedPaths = count(6)
+        mode(0)
+        precondition(transport.run(owner, importPath) == "{}")
+        let invalidImportPaths: [AtlasSavedRequest] = [
+            .importPath(generation: 0, source: 65_535, target: 0, start: 4096, limit: 128),
+            .importPath(generation: generation, source: 65_536, target: 0, start: 4096, limit: 128),
+            .importPath(generation: generation, source: 65_535, target: 65_536, start: 4096, limit: 128),
+            .importPath(generation: generation, source: 65_535, target: 0, start: 4097, limit: 128),
+            .importPath(generation: generation, source: 65_535, target: 0, start: 4096, limit: 0),
+            .importPath(generation: generation, source: 65_535, target: 0, start: 4096, limit: 129)
+        ]
+        for request in invalidImportPaths { precondition(transport.run(owner, request) == nil) }
+        precondition(count(28) == pathCalls + 1 && count(6) == releasedPaths + 1,
+            "Invalid import path requests must not cross the native boundary")
+        for invalid in [Int32(1), 2, 3, 4] {
+            mode(invalid)
+            precondition(transport.run(owner, importPath) == nil)
+        }
+        precondition(count(28) == pathCalls + 5 && count(6) == releasedPaths + 4,
+            "Path endpoints, null replies and rejected owned buffers preserve the existing bridge contract")
+
         print("AtlasSavedIndexBridgeTests: public-header signatures, publication/import/path/matching/window requests, native bytes, full-width IDs and offsets, and buffer ownership passed")
     }
 }

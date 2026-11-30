@@ -168,7 +168,12 @@ import SwiftUI
 
     @ViewBuilder private var results: some View {
         VStack(alignment: .leading, spacing: 8) {
-            if let page = model.page {
+            if let path = model.importPath, model.importPathIsCurrent {
+                importPathPanel(path)
+            } else if model.importPathPending {
+                ProgressView("Finding a shortest captured import path…")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if let page = model.page {
                 if let path = page.path {
                     Text(verbatim: path.display).font(.caption.monospaced()).lineLimit(2).textSelection(.enabled)
                 }
@@ -253,6 +258,12 @@ import SwiftUI
                 Button(link.projection == .imports ? "Read target candidate" : "Read captured target") { open(link, page: page, side: .target) }
                     .disabled(!link.canOpenTarget)
             }
+            if page.direction.isGraph, link.canOpenTarget, model.canExplainImports {
+                Button("Explain dependency") { readerNotice = ""; model.explainDependency(link, from: page) }
+                    .help(page.direction == .dependents
+                        ? "Show the shortest captured import path from this source to the selected file."
+                        : "Show the shortest captured import path from the selected file to this target.")
+            }
             HStack {
                 Button(link.projection == .imports ? "Imports from source" : "Links from source") {
                     readerNotice = ""; model.selectPath(link.source.path.bytes, direction: .outgoing)
@@ -322,6 +333,65 @@ import SwiftUI
         guard canOperate, !pathInput.isEmpty else { return }
         readerNotice = ""; model.selectPath(Array(pathInput.utf8))
     }
+
+    private func importPathPanel(_ path: AtlasProjectImportPath) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("Dependency explanation").font(.headline)
+                Spacer()
+                Button("Back to imports") { model.dismissImportPath() }.disabled(!canOperate)
+            }
+            Text(verbatim: path.source.path.display + " → " + path.target.path.display)
+                .font(.caption.monospaced()).textSelection(.enabled)
+            Text(path.summary).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+            if path.links.isEmpty {
+                ContentUnavailableView(path.found ? "Same captured file · zero hops" : "No captured candidate path",
+                    systemImage: "point.topleft.down.to.point.bottomright.curvepath",
+                    description: Text(path.found
+                        ? "A file reaches itself without following an import. Use Cycle to inspect cycle evidence."
+                        : "The retained candidate projection has no route between these endpoints. This does not rule out dependencies omitted by capture or lexical extraction."))
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 10) {
+                        ForEach(Array(path.links.enumerated()), id: \.element.id) { position, link in
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("Hop \(path.start + UInt64(position) + 1) of \(path.hops ?? 0)").font(.caption.weight(.semibold))
+                                Text(verbatim: link.source.path.display + " → " + (link.targetPath?.display ?? ""))
+                                    .font(.caption.monospaced()).textSelection(.enabled)
+                                Text(verbatim: link.destination).font(.callout).textSelection(.enabled)
+                                Text(link.evidenceLabel).font(.caption2).foregroundStyle(.secondary)
+                                HStack {
+                                    Button("Read import evidence") { openPathStep(link, path: path, side: .evidence) }
+                                    Button("Read target candidate") { openPathStep(link, path: path, side: .target) }
+                                }.disabled(!canOperate)
+                            }.padding(10).frame(maxWidth: .infinity, alignment: .leading)
+                                .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 8))
+                        }
+                    }
+                }
+            }
+            HStack {
+                Button("Previous steps") { if let start = model.previousImportPathStart { model.loadImportPathPage(start: start) } }
+                    .disabled(!canOperate || model.previousImportPathStart == nil)
+                Spacer()
+                Text("\(path.start + UInt64(path.links.isEmpty ? 0 : 1))–\(path.start + UInt64(path.links.count)) of \(path.hops ?? 0)")
+                    .font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                Button("Next steps") { if let next = path.next { model.loadImportPathPage(start: next) } }
+                    .disabled(!canOperate || path.next == nil)
+            }.controlSize(.small)
+        }
+    }
+
+    private func openPathStep(_ link: AtlasProjectLink, path: AtlasProjectImportPath, side: AtlasProjectLinkSide) {
+        guard canOperate else { return }
+        readerNotice = ""
+        history.follow {
+            try await model.openImportPathStep(link, from: path, side: side,
+                readerTransport: .native, search: .native, outline: .native, document: .native)
+        }
+    }
+
     private func open(_ link: AtlasProjectLink, page: AtlasProjectLinksPage, side: AtlasProjectLinkSide) {
         guard canOperate, !page.building else { return }
         readerNotice = ""

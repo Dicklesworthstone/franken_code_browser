@@ -67,6 +67,7 @@ struct AtlasProjectLinkOperations: Sendable {
     let step: @Sendable (UInt64, UInt64, AtlasSearchCancellation) throws -> String?
     let page: @Sendable (UInt64, UInt64, AtlasProjectLinkDirection, String?, UInt64, UInt64) throws -> String?
     let openReader: @Sendable (UInt64, UInt64, UInt64, UInt64, AtlasProjectLinkSide) throws -> String?
+    var path: (@Sendable (UInt64, UInt64, String, String, UInt64, UInt64, AtlasSearchCancellation) throws -> String?)? = nil
 }
 
 enum AtlasProjectLinkDirection: String, CaseIterable, Identifiable, Sendable {
@@ -575,6 +576,7 @@ private struct AtlasProjectImportRow: Decodable {
 
 struct AtlasProjectLinksCoverage: Equatable, Sendable {
     let projection: AtlasProjectRelationshipProjection
+    let resolver: String?
     let files, captured, captureUnavailable, outsideScope, uncaptured: Int
     let examined, pending, scanned, unsupported, sourceLimited: Int
     let diagnostics, linksSeen, retained, steps, lastStepFiles: UInt64
@@ -585,6 +587,7 @@ struct AtlasProjectLinksCoverage: Equatable, Sendable {
     init(_ w: AtlasIndexWire, basis: AtlasIndexedBasis,
          projection: AtlasProjectRelationshipProjection = .documentation) throws {
         self.projection = projection
+        resolver = projection == .imports ? try w.text("resolver") : nil
         let population = projection == .documentation ? "markdown" : "source"
         let terminal = projection == .documentation ? "all-markdown-examined" : "all-source-files-examined"
         files = try w.count("\(population)_files", upTo: basis.files)
@@ -646,7 +649,7 @@ struct AtlasProjectLinksCoverage: Equatable, Sendable {
         }
     }
     func validateSuccessor(_ next: Self) throws {
-        guard building, next.projection == projection, next.steps == steps + 1,
+        guard building, next.projection == projection, next.resolver == resolver, next.steps == steps + 1,
               next.files == files, next.captured == captured, next.captureUnavailable == captureUnavailable,
               next.outsideScope == outsideScope, next.uncaptured == uncaptured,
               next.examined >= examined, next.examined <= examined + 1,
@@ -824,6 +827,152 @@ struct AtlasProjectLinksPage: Identifiable, Sendable {
         return Self(basis: index.basis, generation: generation, coverage: coverage, direction: direction,
             path: selected, filterFile: filterFile, start: start, limit: limit, total: total, links: links, next: next,
             geometry: geometry, neighborhood: neighborhood, graph: graph)
+    }
+}
+
+/// A path has its own receipt and hop order. It never borrows a relationship
+/// page's sorted-occurrence invariant or turns a pathname into reader authority.
+struct AtlasProjectImportPathEndpoint: Equatable, Sendable {
+    let file: UInt64
+    let path: AtlasProjectLinkPath
+    let proof: AtlasProjectLinkFile?
+}
+
+struct AtlasProjectImportPath: Identifiable, Sendable {
+    let id = UUID()
+    let origin: UUID
+    let basis: AtlasIndexedBasis
+    let generation: UInt64
+    let coverage: AtlasProjectLinksCoverage
+    let source, target: AtlasProjectImportPathEndpoint
+    let nodes, edges, omitted: UInt64
+    let found: Bool
+    let hops: UInt64?
+    let start, limit: UInt64
+    let links: [AtlasProjectLink]
+    let next: UInt64?
+
+    var summary: String {
+        let result: String
+        if source.file == target.file {
+            result = "The endpoints are the same captured file: zero hops. This is not evidence of a cycle."
+        } else if let hops {
+            result = "Shortest captured candidate path: \(hops) import \(hops == 1 ? "hop" : "hops")."
+        } else {
+            result = "No path was found between these files in the captured candidate projection."
+        }
+        return result + " Each import costs one hop; ties follow ascending file IDs and the first retained occurrence of each edge. "
+            + "\(edges) distinct candidate edges in inventory; \(omitted) import occurrences excluded because they have no captured target. "
+            + "This explains retained lexical candidates; omitted or unparsed imports can change the result."
+    }
+    func matchesRoute(_ other: Self) -> Bool {
+        origin == other.origin && basis == other.basis && generation == other.generation && coverage == other.coverage
+            && source == other.source && target == other.target && nodes == other.nodes && edges == other.edges
+            && omitted == other.omitted && found == other.found && hops == other.hops
+    }
+    /// Consecutive pages must join at the same complete captured-file proof.
+    func validateContinuation(_ nextPage: Self) throws {
+        guard matchesRoute(nextPage), next == nextPage.start,
+              let last = links.last?.target, let first = nextPage.links.first?.source,
+              last == first else { throw AtlasProjectLinksError.invalidResponse }
+        let oldNodes = Set(links.map { $0.source.id })
+        guard nextPage.links.allSatisfy({ !oldNodes.contains($0.source.id) && !oldNodes.contains($0.target!.id) }),
+              Set(links.map(\.id)).isDisjoint(with: nextPage.links.map(\.id)) else {
+            throw AtlasProjectLinksError.invalidResponse
+        }
+    }
+    static func decode(_ json: String?, index: AtlasPreparedIndex, parent: AtlasProjectLinksPage,
+        source: AtlasProjectImportPathEndpoint, target: AtlasProjectImportPathEndpoint,
+        start: UInt64 = 0, limit: UInt64 = 64) throws -> Self {
+        guard parent.projection == .imports, !parent.building, parent.basis == index.basis,
+              (1...128).contains(limit), source.file > 0, target.file > 0,
+              source.file <= UInt64(index.basis.files), target.file <= UInt64(index.basis.files),
+              (source.file == target.file) == (source.path.bytes == target.path.bytes) else {
+            throw AtlasProjectLinksError.invalidInput
+        }
+        for endpoint in [source, target] {
+            if let proof = endpoint.proof {
+                guard proof.id == endpoint.file, proof.path.bytes == endpoint.path.bytes,
+                      proof.revision == index.basis.index else { throw AtlasProjectLinksError.invalidInput }
+            }
+        }
+        if source.file == target.file, let a = source.proof, let b = target.proof, a != b {
+            throw AtlasProjectLinksError.invalidInput
+        }
+        let w = try AtlasProjectLinksWire.decode(json, projection: .imports)
+        try AtlasProjectLinksWire.identity(w, basis: index.basis, generation: parent.generation,
+            command: "imports-path", projection: .imports)
+        let coverage = try AtlasProjectLinksCoverage(w, basis: index.basis, projection: .imports)
+        guard coverage == parent.coverage,
+              try w.text("direction") == "path",
+              try w.text("path_policy") == "unit-hop-bfs-ascending-file-id-first-occurrence-v1",
+              try w.text("graph_projection") == "captured-import-candidates-v1",
+              try w.absent(["graph_reachable_files", "graph_has_cycle", "filter_file_id", "filter_path"]),
+              try w.number("path_source_file_id") == source.file,
+              try w.number("path_target_file_id") == target.file,
+              try AtlasProjectLinkPath(w.object("path_source_path")).bytes == source.path.bytes,
+              try AtlasProjectLinkPath(w.object("path_target_path")).bytes == target.path.bytes,
+              try w.number("offset") == start, try w.number("limit") == limit,
+              w.fields.contains(.init("path_hops")) else { throw AtlasProjectLinksError.invalidResponse }
+        let nodes = try w.number("graph_nodes"), edges = try w.number("graph_edges")
+        let omitted = try w.number("graph_omitted_links"), found = try w.flag("path_found")
+        let hops = try w.optionalNumber("path_hops"), total = try w.number("matching_links")
+        let next = try w.optionalNumber("next_offset")
+        guard nodes > 0, nodes <= min(UInt64(index.basis.files), 8193), edges <= 4096,
+              omitted <= coverage.retained, edges <= coverage.retained - omitted,
+              (edges == 0) == (coverage.retained == omitted), nodes <= edges * 2 + 1,
+              total == (hops ?? 0), found == (hops != nil), total <= edges,
+              !found || total < nodes, source.file != target.file || (found && total == 0),
+              !found || (total == 0) == (source.file == target.file),
+              start <= total else { throw AtlasProjectLinksError.invalidResponse }
+        if let graph = parent.graph {
+            guard nodes == graph.nodes, edges == graph.edges, omitted == graph.omitted else {
+                throw AtlasProjectLinksError.invalidResponse
+            }
+        }
+        let rows: [AtlasProjectImportRow] = try w.rows("links", limit: Int(limit))
+        let links = rows.map(\.link), end = start + UInt64(rows.count)
+        guard UInt64(rows.count) <= min(limit, total - start),
+              start == total ? rows.isEmpty : !rows.isEmpty,
+              next == (end < total ? end : nil) else { throw AtlasProjectLinksError.invalidResponse }
+        var ids = Set<UInt64>(), files: [UInt64: AtlasProjectLinkFile] = [:]
+        var pathFiles: [[UInt8]: UInt64] = [:], visited = Set<UInt64>()
+        var previous: AtlasProjectLinkFile?
+        for (position, link) in links.enumerated() {
+            guard link.projection == .imports, link.graphDepth == nil, link.canOpenTarget, let destination = link.target,
+                  link.id <= coverage.retained, ids.insert(link.id).inserted,
+                  link.source.id <= UInt64(index.basis.files), destination.id <= UInt64(index.basis.files),
+                  link.source.revision == index.basis.index, destination.revision == index.basis.index,
+                  previous == nil || previous == link.source else { throw AtlasProjectLinksError.invalidResponse }
+            if position == 0 { visited.insert(link.source.id) }
+            guard visited.insert(destination.id).inserted else { throw AtlasProjectLinksError.invalidResponse }
+            for file in [link.source, destination] {
+                if let old = files[file.id], old != file { throw AtlasProjectLinksError.invalidResponse }
+                if let old = pathFiles[file.path.bytes], old != file.id { throw AtlasProjectLinksError.invalidResponse }
+                for endpoint in [source, target] {
+                    guard (file.id == endpoint.file) == (file.path.bytes == endpoint.path.bytes),
+                          file.id != endpoint.file || endpoint.proof == nil || file == endpoint.proof else {
+                        throw AtlasProjectLinksError.invalidResponse
+                    }
+                }
+                files[file.id] = file; pathFiles[file.path.bytes] = file.id
+            }
+            // A simple shortest route visits its endpoints only at its ends.
+            guard link.source.id != target.file, destination.id != source.file,
+                  link.source.id != source.file || start + UInt64(position) == 0,
+                  destination.id != target.file || start + UInt64(position) + 1 == total else {
+                throw AtlasProjectLinksError.invalidResponse
+            }
+            previous = destination
+        }
+        guard UInt64(visited.count) <= nodes,
+              start != 0 || links.first == nil || links.first?.source.id == source.file,
+              end != total || links.last == nil || links.last?.target?.id == target.file else {
+            throw AtlasProjectLinksError.invalidResponse
+        }
+        return Self(origin: parent.id, basis: index.basis, generation: parent.generation, coverage: coverage,
+            source: source, target: target, nodes: nodes, edges: edges, omitted: omitted,
+            found: found, hops: hops, start: start, limit: limit, links: links, next: next)
     }
 }
 

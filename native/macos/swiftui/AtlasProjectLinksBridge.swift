@@ -22,6 +22,10 @@ private func projectImportsStep(_ handle: UInt64, _ generation: UInt64,
 @_silgen_name("fcb_atlas_imports_page")
 private func projectImportsPage(_ handle: UInt64, _ generation: UInt64, _ direction: UInt64,
     _ path: UnsafePointer<CChar>?, _ start: UInt64, _ limit: UInt64) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("fcb_atlas_imports_path_cancelable")
+private func projectImportsPath(_ handle: UInt64, _ generation: UInt64,
+    _ source: UnsafePointer<CChar>, _ target: UnsafePointer<CChar>, _ start: UInt64, _ limit: UInt64,
+    _ poll: ProjectLinksPoll?, _ context: UnsafeMutableRawPointer?) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("fcb_atlas_imports_open_reader")
 private func projectImportsReader(_ handle: UInt64, _ reader: UInt64, _ generation: UInt64,
     _ link: UInt64, _ side: UInt64) -> UnsafeMutablePointer<CChar>?
@@ -56,6 +60,14 @@ extension AtlasProjectLinksTransport {
             return try take(projectImportsPage(handle, generation, direction.code, nil, start, limit))
         }, openReader: { handle, reader, generation, link, side in
             try take(projectImportsReader(handle, reader, generation, link, side.code))
+        }, path: { handle, generation, source, target, start, limit, flag in
+            try source.withCString { sourcePointer in
+                try target.withCString { targetPointer in
+                    try polling(flag) { poll, context in
+                        try take(projectImportsPath(handle, generation, sourcePointer, targetPointer, start, limit, poll, context))
+                    }
+                }
+            }
         }))
 
     private static func polling<T>(_ flag: AtlasSearchCancellation,

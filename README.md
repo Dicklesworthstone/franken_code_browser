@@ -69,6 +69,18 @@ distance accompanies each row. See [project import navigation](native/macos/READ
 and [saved import commands](crates/fcb-app/README.md#follow-saved-imports-in-a-persistent-reading-desk).
 Executable and physical-Mac qualification remain pending.
 
+**Explain dependency now shows the shortest captured import chain.** From a
+Dependencies, Dependents or Import cycle result, follow each hop in order and
+open its exact statement evidence or captured target. Project relationships
+and saved repositories keep the original import page available while you page
+through the explanation; a failed or canceled request preserves the accepted
+chain. The same operation is available as `saved-import-path` in the Reading
+Desk CLI. Paths use unit import costs, deterministic tie choices and the
+existing captured-candidate coverage limits. See [project import navigation](native/macos/README.md#project-import-navigation)
+and [saved imports](native/macos/README.md#following-imports-in-a-saved-repository).
+Regression cases are authored; executable and native qualification remain
+pending.
+
 **Project Files** can start progressive discovery directly in a folder under the
 open project. Enter its project-relative path or choose **Browse containing
 folder**, then use **Back**, **Forward**, **Up**, or **Whole project**. Each change

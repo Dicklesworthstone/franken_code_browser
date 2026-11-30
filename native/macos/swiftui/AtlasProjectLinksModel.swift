@@ -6,6 +6,17 @@ import Observation
 @Observable @MainActor final class AtlasProjectLinksModel {
     let root: String
     private(set) var page: AtlasProjectLinksPage?
+    private(set) var importPath: AtlasProjectImportPath?
+    private(set) var importPathPending = false
+    private var importPathPages: [AtlasProjectImportPath] = []
+    var previousImportPathStart: UInt64? { importPathPages.last?.start }
+    var canExplainImports: Bool { transport.imports?.path != nil }
+    var importPathIsCurrent: Bool {
+        guard let path = importPath, let page, !closed else { return false }
+        return page.id == path.origin && prepared?.basis == path.basis
+            && acceptedPages[.imports]?.generation == path.generation
+            && acceptedPages[.imports]?.coverage == path.coverage
+    }
     private(set) var captureProgress: AtlasSearchReport?
     /// Candidate receipts report progress without replacing accepted rows or
     /// lending their generation to the displayed relationship inventory.
@@ -259,6 +270,7 @@ import Observation
     }
 
     private func display(_ next: AtlasProjectLinksPage) {
+        clearImportPath()
         acceptedPages[next.projection] = next
         projection = next.projection; direction = next.direction; selectedPath = next.path?.bytes
         page = next
@@ -303,6 +315,95 @@ import Observation
         }
     }
 
+
+    func explainDependency(_ link: AtlasProjectLink, from parent: AtlasProjectLinksPage) {
+        guard canOperate, canExplainImports, let index = prepared,
+              page?.id == parent.id, parent.projection == .imports, parent.direction.isGraph,
+              !parent.building, parent.links.contains(link), let target = link.target,
+              let root = parent.filterFile, let rootPath = parent.path else { return }
+        let rootProof = link.source.id == root ? link.source : (target.id == root ? target : nil)
+        let rootEndpoint = AtlasProjectImportPathEndpoint(file: root, path: rootPath, proof: rootProof)
+        let source = parent.direction == .dependents
+            ? AtlasProjectImportPathEndpoint(file: link.source.id, path: link.source.path, proof: link.source) : rootEndpoint
+        let destination = parent.direction == .dependents ? rootEndpoint
+            : AtlasProjectImportPathEndpoint(file: target.id, path: target.path, proof: target)
+        importPathPending = true
+        perform { model, flag in
+            defer { model.importPathPending = false }
+            model.notice = "Finding the shortest path through captured import candidates…"
+            let result = try await model.fetchImportPath(index, parent: parent, source: source, target: destination,
+                start: 0, flag: flag)
+            try model.accept(flag)
+            guard model.page?.id == parent.id else { throw AtlasProjectLinksError.canceled }
+            model.importPathPages.removeAll()
+            model.importPath = result; model.notice = result.summary
+        }
+    }
+    func loadImportPathPage(start: UInt64) {
+        guard canOperate, let current = importPath, let parent = page, parent.id == current.origin,
+              let index = prepared, index.basis == current.basis else { return }
+        let prior = importPathPages.last
+        guard current.next == start || prior?.start == start else { return }
+        let forward = current.next == start
+        importPathPending = true
+        perform { model, flag in
+            defer { model.importPathPending = false }
+            let result = try await model.fetchImportPath(index, parent: parent, source: current.source,
+                target: current.target, start: start, flag: flag)
+            try model.accept(flag)
+            guard model.page?.id == parent.id, result.matchesRoute(current) else {
+                throw AtlasProjectLinksError.invalidResponse
+            }
+            if forward {
+                try current.validateContinuation(result)
+                for visited in model.importPathPages {
+                    guard Set(visited.links.map(\.id)).isDisjoint(with: result.links.map(\.id)),
+                          Set(visited.links.map { $0.source.id }).isDisjoint(with: result.links.flatMap { [$0.source.id, $0.target!.id] }) else {
+                        throw AtlasProjectLinksError.invalidResponse
+                    }
+                }
+                model.importPathPages.append(current)
+            } else {
+                guard let prior, result.start == prior.start, result.links == prior.links, result.next == prior.next else {
+                    throw AtlasProjectLinksError.invalidResponse
+                }
+                model.importPathPages.removeLast()
+            }
+            model.importPath = result; model.notice = result.summary
+        }
+    }
+    func dismissImportPath() {
+        guard canOperate else { return }
+        clearImportPath()
+    }
+    private func clearImportPath() {
+        importPath = nil; importPathPending = false; importPathPages.removeAll()
+    }
+    private func fetchImportPath(_ index: AtlasPreparedIndex, parent: AtlasProjectLinksPage,
+        source: AtlasProjectImportPathEndpoint, target: AtlasProjectImportPathEndpoint,
+        start: UInt64, flag: AtlasSearchCancellation) async throws -> AtlasProjectImportPath {
+        guard let operation = transport.imports?.path else { throw AtlasProjectLinksError.unavailable }
+        return try await io.perform(cancellation: flag, keepingAlive: [index.owner]) {
+            try AtlasProjectImportPath.decode(index.owner.call {
+                try operation($0, parent.generation, source.path.hex, target.path.hex, start, 64, flag)
+            }, index: index, parent: parent, source: source, target: target, start: start)
+        }
+    }
+    func openImportPathStep(_ link: AtlasProjectLink, from path: AtlasProjectImportPath, side: AtlasProjectLinkSide,
+        readerTransport: AtlasReaderTransport, search: AtlasReaderSearchTransport? = nil,
+        outline: AtlasReaderOutlineTransport? = nil, document: AtlasReaderDocumentTransport? = nil) async throws -> AtlasProjectLinkReaderCapture {
+        guard canOperate, importPathIsCurrent, importPath?.id == path.id, page?.id == path.origin, path.links.contains(link) else {
+            throw AtlasProjectLinksError.invalidInput
+        }
+        let capture = try await openRetainedOccurrence(link, basis: path.basis, generation: path.generation,
+            coverage: path.coverage, side: side, readerTransport: readerTransport,
+            search: search, outline: outline, document: document)
+        guard importPath?.id == path.id, page?.id == path.origin else {
+            capture.reader.close(); throw AtlasProjectLinksError.canceled
+        }
+        return capture
+    }
+
     func open(_ link: AtlasProjectLink, from page: AtlasProjectLinksPage, side: AtlasProjectLinkSide,
         readerTransport: AtlasReaderTransport, search: AtlasReaderSearchTransport? = nil,
         outline: AtlasReaderOutlineTransport? = nil,
@@ -321,14 +422,24 @@ import Observation
         side: AtlasProjectLinkSide, readerTransport: AtlasReaderTransport,
         search: AtlasReaderSearchTransport?, outline: AtlasReaderOutlineTransport?,
         document: AtlasReaderDocumentTransport?) async throws -> AtlasProjectLinkReaderCapture {
-        guard canOperate, let accepted = acceptedPages[page.projection], !accepted.building,
-              accepted.basis == page.basis, accepted.generation == page.generation,
-              accepted.coverage == page.coverage, page.links.contains(link),
-              let prepared, prepared.basis == page.basis,
+        guard page.links.contains(link) else { throw AtlasProjectLinksError.invalidInput }
+        return try await openRetainedOccurrence(link, basis: page.basis, generation: page.generation,
+            coverage: page.coverage, side: side, readerTransport: readerTransport,
+            search: search, outline: outline, document: document)
+    }
+
+    private func openRetainedOccurrence(_ link: AtlasProjectLink, basis: AtlasIndexedBasis, generation: UInt64,
+        coverage: AtlasProjectLinksCoverage, side: AtlasProjectLinkSide, readerTransport: AtlasReaderTransport,
+        search: AtlasReaderSearchTransport?, outline: AtlasReaderOutlineTransport?,
+        document: AtlasReaderDocumentTransport?) async throws -> AtlasProjectLinkReaderCapture {
+        guard canOperate, let accepted = acceptedPages[coverage.projection], !accepted.building,
+              accepted.basis == basis, accepted.generation == generation,
+              accepted.coverage == coverage,
+              let prepared, prepared.basis == basis,
               let domain = transport.readerDomain, readerTransport.comparison?.domain == domain,
               side == .evidence || link.canOpenTarget else { throw AtlasProjectLinksError.invalidInput }
         let file = side == .evidence ? link.source : link.target!
-        let flag = AtlasSearchCancellation(), operations = try transport.operations(for: page.projection)
+        let flag = AtlasSearchCancellation(), operations = try transport.operations(for: coverage.projection)
         cancellation = flag; busy = true
         let reader = AtlasPagedReaderModel(transport: readerTransport, search: search, outline: outline, document: document)
         let receipt = AtlasProjectLinkReaderReceiptBox()
@@ -338,8 +449,8 @@ import Observation
                 try await reader.openRetained(registryDomain: domain) { destination in
                     guard !flag.isCanceled else { throw AtlasProjectLinksError.canceled }
                     return try prepared.owner.call { handle in
-                        let json = try operations.openReader(handle, destination, page.generation, link.id, side)
-                        let admitted = try AtlasProjectLinkReaderReceipt.decode(json, index: prepared, generation: page.generation,
+                        let json = try operations.openReader(handle, destination, generation, link.id, side)
+                        let admitted = try AtlasProjectLinkReaderReceipt.decode(json, index: prepared, generation: generation,
                             link: link, side: side, destination: destination)
                         try receipt.set(admitted)
                         return AtlasReaderRetainedInitialization(info: admitted.info,
@@ -348,7 +459,7 @@ import Observation
                 }
                 try accept(flag)
                 guard self.prepared?.basis == prepared.basis,
-                      self.acceptedPages[page.projection]?.generation == page.generation,
+                      self.acceptedPages[coverage.projection]?.generation == generation,
                       let initial = reader.page,
                       initial.identity.pathBytes == file.path.bytes,
                       initial.identity.capturedBytes == file.capturedBytes else { throw AtlasProjectLinksError.invalidResponse }
@@ -528,13 +639,14 @@ import Observation
     }
 
     func cancel() {
+        importPathPending = false
         guard busy else { return }
         cancellation?.cancel(); task?.cancel(); io.cancel()
         notice = "Cancel requested. Waiting for entered capture or relationship work to drain."
     }
     func close() {
         guard !closed else { return }
-        closed = true; cancel(); page = nil; captureProgress = nil; relationshipProgress = nil; acceptedPages = [:]
+        closed = true; cancel(); clearImportPath(); page = nil; captureProgress = nil; relationshipProgress = nil; acceptedPages = [:]
         locations.reset()
         if !busy { prepared = nil; indexWorker = nil }
     }

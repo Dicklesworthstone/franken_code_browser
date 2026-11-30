@@ -132,7 +132,15 @@ private final class AtlasSavedSession: @unchecked Sendable {
     private(set) var relationships: AtlasSavedRelationships?
     private(set) var direction: AtlasSavedDirection = .all
     private(set) var relationshipGeneration: UInt64?
-    private(set) var imports: AtlasSavedImports?
+    private(set) var imports: AtlasSavedImports? { didSet { clearImportPath() } }
+    private(set) var importPath: AtlasSavedImportPath?
+    private(set) var importPathPending = false
+    private var importPathPages: [AtlasSavedImportPath] = []
+    var previousImportPathStart: UInt64? { importPathPages.last?.start }
+    var importPathIsCurrent: Bool {
+        guard !closed, importsAreCurrent, let path = importPath, let imports else { return false }
+        return imports.id == path.parent.id && info?.identity == path.identity && importGeneration == path.generation
+    }
     private(set) var importDirection: AtlasSavedImportDirection = .all
     private(set) var importGeneration: UInt64?
     private(set) var pathPage: AtlasSavedPaths?
@@ -1261,6 +1269,84 @@ private final class AtlasSavedSession: @unchecked Sendable {
         }
     }
 
+
+    func explainDependency(_ link: AtlasSavedImport, from parent: AtlasSavedImports) {
+        guard canOperate, importsAreCurrent, imports?.id == parent.id, parent.direction.isGraph,
+              parent.links.contains(where: { $0.matches(link) }), link.canOpenTarget,
+              let selectedMember, selectedMember.id == parent.member,
+              let root = try? AtlasSavedImportPathFile(selectedMember),
+              let from = try? AtlasSavedImportPathFile(link, side: .evidence),
+              let to = try? AtlasSavedImportPathFile(link, side: .target) else { return }
+        let source = parent.direction == .dependents ? from : root
+        let target = parent.direction == .dependents ? root : to
+        importPathPending = true
+        perform { model, flag in
+            defer { model.importPathPending = false }
+            guard let lease = model.session else { throw AtlasSavedError.unavailable }
+            model.notice = "Finding the shortest path through saved import candidates…"
+            let result = try AtlasSavedImportPath.decode(await model.run(lease,
+                .importPath(generation: parent.generation, source: source.member, target: target.member, start: 0, limit: 64),
+                flag: flag), parent: parent, source: source, target: target)
+            guard !model.closed, !flag.isCanceled, model.session === lease,
+                  model.importsAreCurrent, model.imports?.id == parent.id else { throw AtlasSavedError.canceled }
+            model.importPathPages.removeAll()
+            model.importPath = result; model.notice = result.summary
+        }
+    }
+    func loadImportPathPage(start: UInt64) {
+        guard canOperate, importPathIsCurrent, let current = importPath else { return }
+        let prior = importPathPages.last, forward = current.next == start
+        guard forward || prior?.start == start else { return }
+        importPathPending = true
+        perform { model, flag in
+            defer { model.importPathPending = false }
+            guard let lease = model.session else { throw AtlasSavedError.unavailable }
+            let result = try AtlasSavedImportPath.decode(await model.run(lease,
+                .importPath(generation: current.generation, source: current.source.member,
+                    target: current.target.member, start: start, limit: 64), flag: flag),
+                parent: current.parent, source: current.source, target: current.target, start: start)
+            guard !model.closed, !flag.isCanceled, model.session === lease, model.importsAreCurrent,
+                  model.imports?.id == current.parent.id, result.matchesRoute(current) else { throw AtlasSavedError.invalidResponse }
+            if forward {
+                try current.validateContinuation(result)
+                for visited in model.importPathPages {
+                    guard Set(visited.links.map(\.id)).isDisjoint(with: result.links.map(\.id)),
+                          Set(visited.links.map(\.sourceMember)).isDisjoint(with: result.links.flatMap { [$0.sourceMember, $0.targetMember!] }) else {
+                        throw AtlasSavedError.invalidResponse
+                    }
+                }
+                model.importPathPages.append(current)
+            } else {
+                guard let prior, result.start == prior.start, result.next == prior.next,
+                      result.links.count == prior.links.count,
+                      zip(result.links, prior.links).allSatisfy({ $0.0.matches($0.1) }) else { throw AtlasSavedError.invalidResponse }
+                model.importPathPages.removeLast()
+            }
+            model.importPath = result; model.notice = result.summary
+        }
+    }
+    func dismissImportPath() {
+        guard canOperate else { return }
+        clearImportPath()
+    }
+    private func clearImportPath() {
+        importPath = nil; importPathPending = false; importPathPages.removeAll()
+    }
+    func openImportPathStep(_ link: AtlasSavedImport, from path: AtlasSavedImportPath, side: AtlasSavedLinkSide,
+        readerTransport: AtlasReaderTransport, search: AtlasReaderSearchTransport? = nil,
+        outline: AtlasReaderOutlineTransport? = nil, document: AtlasReaderDocumentTransport? = nil) async throws -> AtlasSavedReaderCapture {
+        guard canOperate, importPathIsCurrent, importPath?.id == path.id,
+              path.links.contains(where: { $0.matches(link) }), side == .evidence || link.canOpenTarget,
+              let ordinal = side == .evidence ? link.sourceMember : link.targetMember else { throw AtlasSavedError.invalidInput }
+        let capture = try await openReader(saved: path.identity, ordinal: ordinal, expected: nil,
+            origin: .importLink(generation: path.generation, link: link, side: side), readerTransport: readerTransport,
+            search: search, outline: outline, document: document)
+        guard importPathIsCurrent, importPath?.id == path.id else {
+            capture.reader.close(); throw AtlasSavedError.canceled
+        }
+        return capture
+    }
+
     func openImport(_ link: AtlasSavedImport, from page: AtlasSavedImports, side: AtlasSavedLinkSide,
         readerTransport: AtlasReaderTransport, search: AtlasReaderSearchTransport? = nil,
         outline: AtlasReaderOutlineTransport? = nil, document: AtlasReaderDocumentTransport? = nil) async throws -> AtlasSavedReaderCapture {
@@ -2084,6 +2170,7 @@ private final class AtlasSavedSession: @unchecked Sendable {
     }
 
     func cancel() {
+        importPathPending = false
         guard busy else { return }
         cancellation?.cancel(); session?.cancel(); pending?.cancel()
         if indexBuildInProgress {

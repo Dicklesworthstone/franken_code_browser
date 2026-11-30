@@ -435,6 +435,8 @@ struct AtlasSavedImport: Decodable, Sendable, Identifiable {
 }
 
 struct AtlasSavedImports: Sendable {
+    let id = UUID()
+    let resolver: String
     let identity: AtlasSavedIdentity
     let generation: UInt64
     let direction: AtlasSavedImportDirection
@@ -448,7 +450,7 @@ struct AtlasSavedImports: Sendable {
     let sourceBytes, readCalls, peakSourceBytes, maxLinks, maxSourceBytes: UInt64
 
     func matchesInventory(_ other: Self) -> Bool {
-        identity == other.identity && generation == other.generation && direction == other.direction && member == other.member
+        resolver == other.resolver && identity == other.identity && generation == other.generation && direction == other.direction && member == other.member
             && graph == other.graph
             && complete == other.complete && truncated == other.truncated && matching == other.matching
             && sources == other.sources && scanned == other.scanned && unavailable == other.unavailable
@@ -543,7 +545,7 @@ struct AtlasSavedImports: Sendable {
             let end = start + UInt64(w.links.count)
             let next = end < w.matching_links.value ? end : nil
             guard w.next_offset?.value == next else { throw AtlasSavedError.invalidResponse }
-            return Self(identity: identity, generation: generation, direction: direction, graph: graph, member: member,
+            return Self(resolver: w.resolver, identity: identity, generation: generation, direction: direction, graph: graph, member: member,
                 start: start, limit: limit, matching: w.matching_links.value, links: w.links, next: next,
                 complete: w.imports_complete, truncated: w.truncated, sources: sources, scanned: scanned,
                 unavailable: unavailable, unsupported: unsupported, sourceLimited: limited, diagnosticSources: diagnostic,
@@ -553,7 +555,22 @@ struct AtlasSavedImports: Sendable {
         } catch let error as AtlasSavedError { throw error }
         catch { throw AtlasSavedError.invalidResponse }
     }
-    private struct Wire: Decodable {
+    /// A path receipt must describe this exact accepted extraction inventory.
+    func matchesCoverage(_ w: Wire) -> Bool {
+        generation == w.import_generation.value && resolver == w.resolver
+            && w.completeness_scope == "parsed-source-imports-in-saved-manifest"
+            && w.source_observation == "verified-saved-members"
+            && complete == w.imports_complete && truncated == w.truncated
+            && sources == w.source_members.value && scanned == w.scanned_source_members.value
+            && unavailable == w.unavailable_source_members.value && unsupported == w.unsupported_source_members.value
+            && sourceLimited == w.source_limited_members.value && diagnosticSources == w.diagnostic_source_members.value
+            && diagnostics == w.parser_diagnostics.value && retained == w.retained_links.value && seen == w.links_seen.value
+            && sourceBytes == w.member_bytes_read.value && readCalls == w.member_read_calls.value
+            && peakSourceBytes == w.peak_source_bytes.value && maxLinks == w.max_links.value
+            && maxSourceBytes == w.max_source_bytes.value && w.retained_source_payload_bytes.value == 0
+            && w.max_member_source_bytes.value == AtlasSavedImportWire.maximumMemberBytes
+    }
+    struct Wire: Decodable {
         let import_generation, offset, limit, matching_links: AtlasSavedNumber
         let direction, completeness_scope, source_observation, resolver: String
         let filter_member, next_offset: AtlasSavedNumber?
@@ -566,5 +583,167 @@ struct AtlasSavedImports: Sendable {
         let graph_nodes, graph_edges, graph_omitted_links, graph_reachable_files: AtlasSavedNumber?
         let graph_has_cycle: Bool?
         let links: [AtlasSavedImport]
+    }
+}
+
+
+/// Exact captured file identity used at the ends and joins of an import route.
+struct AtlasSavedImportPathFile: Sendable, Equatable {
+    let member: UInt64
+    let path: AtlasSavedPath
+    let bytes: UInt64
+    let digest: String
+    var file: UInt64 { member + 1 }
+
+    init(_ member: AtlasSavedMember) throws {
+        guard member.captured, let digest = member.digest else { throw AtlasSavedError.invalidInput }
+        self.member = member.id; path = member.path; bytes = member.observedBytes; self.digest = digest
+    }
+    init(_ link: AtlasSavedImport, side: AtlasSavedLinkSide) throws {
+        if side == .evidence {
+            member = link.sourceMember; path = link.sourcePath; bytes = link.sourceBytes; digest = link.sourceDigest
+        } else {
+            guard link.canOpenTarget, let member = link.targetMember, let path = link.targetPath,
+                  let bytes = link.targetBytes, let digest = link.targetDigest else { throw AtlasSavedError.invalidResponse }
+            self.member = member; self.path = path; self.bytes = bytes; self.digest = digest
+        }
+    }
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.member == rhs.member && lhs.path.bytes == rhs.path.bytes && lhs.bytes == rhs.bytes && lhs.digest == rhs.digest
+    }
+}
+
+/// Hop-ordered evidence is separate from the sorted ordinary imports page.
+struct AtlasSavedImportPath: Sendable, Identifiable {
+    let id = UUID()
+    let parent: AtlasSavedImports
+    let source, target: AtlasSavedImportPathFile
+    let nodes, edges, omitted: UInt64
+    let found: Bool
+    let hops: UInt64?
+    let start, limit: UInt64
+    let links: [AtlasSavedImport]
+    let next: UInt64?
+    var identity: AtlasSavedIdentity { parent.identity }
+    var generation: UInt64 { parent.generation }
+
+    var summary: String {
+        let result: String
+        if source.member == target.member {
+            result = "The endpoints are the same captured file: zero hops. This is not evidence of a cycle."
+        } else if let hops {
+            result = "Shortest captured candidate path: \(hops) import \(hops == 1 ? "hop" : "hops")."
+        } else {
+            result = "No path was found between these files in the captured candidate projection."
+        }
+        return result + " Each import costs one hop; ties follow ascending file IDs and the first retained occurrence of each edge. "
+            + "\(edges) distinct candidate edges in inventory; \(omitted) import occurrences excluded because they have no captured target. "
+            + "Omitted or unparsed imports can change the result; compiler dependencies are not established."
+    }
+    func matchesRoute(_ other: Self) -> Bool {
+        parent.id == other.parent.id && parent.matchesInventory(other.parent) && source == other.source && target == other.target
+            && nodes == other.nodes && edges == other.edges && omitted == other.omitted && found == other.found && hops == other.hops
+    }
+    func validateContinuation(_ nextPage: Self) throws {
+        guard matchesRoute(nextPage), next == nextPage.start, let last = links.last, let first = nextPage.links.first,
+              try AtlasSavedImportPathFile(last, side: .target) == AtlasSavedImportPathFile(first, side: .evidence),
+              Set(links.map(\.id)).isDisjoint(with: nextPage.links.map(\.id)),
+              Set(links.map(\.sourceMember)).isDisjoint(with: nextPage.links.flatMap { [$0.sourceMember, $0.targetMember!] }) else {
+            throw AtlasSavedError.invalidResponse
+        }
+    }
+    static func decode(_ json: String?, parent: AtlasSavedImports, source: AtlasSavedImportPathFile,
+        target: AtlasSavedImportPathFile, start: UInt64 = 0, limit: UInt64 = 64) throws -> Self {
+        guard parent.generation > 0, source.member < parent.identity.members, target.member < parent.identity.members,
+              (source.member == target.member) == (source.path.bytes == target.path.bytes),
+              source.member != target.member || source == target,
+              (1...128).contains(limit) else { throw AtlasSavedError.invalidInput }
+        let data = try AtlasSavedWire.admit(json, handle: parent.identity.owner, command: "imports-path", identity: parent.identity)
+        do {
+            try AtlasSavedImportWire.validateContract(data)
+            let w = try JSONDecoder().decode(AtlasSavedImports.Wire.self, from: data)
+            let route = try JSONDecoder().decode(Wire.self, from: data)
+            guard parent.matchesCoverage(w), w.direction == "path", w.filter_member == nil,
+                  w.offset.value == start, w.limit.value == limit,
+                  route.path_policy == "unit-hop-bfs-ascending-file-id-first-occurrence-v1",
+                  w.graph_projection == "captured-import-candidates-v1",
+                  w.graph_reachable_files == nil, w.graph_has_cycle == nil,
+                  route.path_source_member.value == source.member, route.path_target_member.value == target.member,
+                  route.path_source_file_id.value == source.file, route.path_target_file_id.value == target.file,
+                  route.path_source_path.isMember, route.path_target_path.isMember,
+                  route.path_source_path.bytes == source.path.bytes, route.path_target_path.bytes == target.path.bytes,
+                  let nodes = w.graph_nodes?.value, let edges = w.graph_edges?.value, let omitted = w.graph_omitted_links?.value,
+                  nodes > 0, nodes <= min(parent.identity.members, 8193), edges <= 4096,
+                  omitted <= parent.retained, edges <= parent.retained - omitted,
+                  (edges == 0) == (parent.retained == omitted), nodes <= edges * 2 + 1 else {
+                throw AtlasSavedError.invalidResponse
+            }
+            let found = route.path_found, hops = route.path_hops?.value, total = w.matching_links.value
+            guard total == (hops ?? 0), found == (hops != nil), total <= edges,
+                  !found || total < nodes, source.member != target.member || (found && total == 0),
+                  !found || (total == 0) == (source.member == target.member),
+                  start <= total, UInt64(w.links.count) <= min(limit, total - start),
+                  start == total ? w.links.isEmpty : !w.links.isEmpty else { throw AtlasSavedError.invalidResponse }
+            if let graph = parent.graph {
+                guard edges == graph.edges, omitted == graph.omitted, nodes == graph.nodes else { throw AtlasSavedError.invalidResponse }
+            }
+            let end = start + UInt64(w.links.count), next = w.next_offset?.value
+            guard next == (end < total ? end : nil) else { throw AtlasSavedError.invalidResponse }
+            var ids = Set<UInt64>(), visited = Set<UInt64>(), files: [UInt64: AtlasSavedImportPathFile] = [:]
+            var paths: [[UInt8]: UInt64] = [:], previous: AtlasSavedImportPathFile?
+            for (position, link) in w.links.enumerated() {
+                guard link.graphDepth == nil, link.canOpenTarget, link.id <= parent.retained,
+                      ids.insert(link.id).inserted, link.sourceMember < parent.identity.members,
+                      let targetMember = link.targetMember, targetMember < parent.identity.members else { throw AtlasSavedError.invalidResponse }
+                let from = try AtlasSavedImportPathFile(link, side: .evidence)
+                let to = try AtlasSavedImportPathFile(link, side: .target)
+                guard previous == nil || previous == from else { throw AtlasSavedError.invalidResponse }
+                if position == 0 { visited.insert(from.member) }
+                guard visited.insert(to.member).inserted else { throw AtlasSavedError.invalidResponse }
+                for file in [from, to] {
+                    if let old = files[file.member], old != file { throw AtlasSavedError.invalidResponse }
+                    if let old = paths[file.path.bytes], old != file.member { throw AtlasSavedError.invalidResponse }
+                    for endpoint in [source, target] {
+                        guard (file.member == endpoint.member) == (file.path.bytes == endpoint.path.bytes),
+                              file.member != endpoint.member || file == endpoint else { throw AtlasSavedError.invalidResponse }
+                    }
+                    files[file.member] = file; paths[file.path.bytes] = file.member
+                }
+                guard from.member != target.member, to.member != source.member,
+                      from.member != source.member || start + UInt64(position) == 0,
+                      to.member != target.member || start + UInt64(position) + 1 == total else { throw AtlasSavedError.invalidResponse }
+                previous = to
+            }
+            guard UInt64(visited.count) <= nodes,
+                  start != 0 || w.links.first == nil || w.links.first?.sourceMember == source.member,
+                  end != total || w.links.last == nil || w.links.last?.targetMember == target.member else { throw AtlasSavedError.invalidResponse }
+            return Self(parent: parent, source: source, target: target, nodes: nodes, edges: edges, omitted: omitted,
+                found: found, hops: hops, start: start, limit: limit, links: w.links, next: next)
+        } catch let error as AtlasSavedError { throw error }
+        catch { throw AtlasSavedError.invalidResponse }
+    }
+    private struct Wire: Decodable {
+        let path_policy: String
+        let path_source_member, path_target_member, path_source_file_id, path_target_file_id: AtlasSavedNumber
+        let path_source_path, path_target_path: AtlasSavedPath
+        let path_found: Bool
+        let path_hops: AtlasSavedNumber?
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            path_policy = try c.decode(String.self, forKey: .path_policy)
+            path_source_member = try c.decode(AtlasSavedNumber.self, forKey: .path_source_member)
+            path_target_member = try c.decode(AtlasSavedNumber.self, forKey: .path_target_member)
+            path_source_file_id = try c.decode(AtlasSavedNumber.self, forKey: .path_source_file_id)
+            path_target_file_id = try c.decode(AtlasSavedNumber.self, forKey: .path_target_file_id)
+            path_source_path = try c.decode(AtlasSavedPath.self, forKey: .path_source_path)
+            path_target_path = try c.decode(AtlasSavedPath.self, forKey: .path_target_path)
+            path_found = try c.decode(Bool.self, forKey: .path_found)
+            guard c.contains(.path_hops) else { throw AtlasSavedError.invalidResponse }
+            path_hops = try c.decodeIfPresent(AtlasSavedNumber.self, forKey: .path_hops)
+        }
+        enum CodingKeys: CodingKey {
+            case path_policy, path_source_member, path_target_member, path_source_file_id, path_target_file_id
+            case path_source_path, path_target_path, path_found, path_hops
+        }
     }
 }

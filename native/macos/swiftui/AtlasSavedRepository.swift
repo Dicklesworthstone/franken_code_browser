@@ -785,6 +785,7 @@ enum AtlasSavedRequest: Sendable {
     case openRelationship(reader: UInt64, generation: UInt64, link: UInt64, side: AtlasSavedLinkSide)
     case prepareImports(generation: UInt64, imports: UInt64, bytes: UInt64)
     case imports(generation: UInt64, direction: AtlasSavedImportDirection, member: UInt64?, start: UInt64, limit: UInt64)
+    case importPath(generation: UInt64, source: UInt64, target: UInt64, start: UInt64, limit: UInt64)
     case clearImports(generation: UInt64)
     case openImport(reader: UInt64, generation: UInt64, importID: UInt64, side: AtlasSavedLinkSide)
     case pathSearch(generation: UInt64, query: [UInt8], mode: AtlasSavedPathMode, caseSensitive: Bool, results: UInt64, work: UInt64)

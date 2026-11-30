@@ -50,6 +50,33 @@ extension AtlasReaderTransport {
             _ = try operations.step(owner, generation, flag)
             precondition(count(4) == released + 11 + graphCalls, "Cancellation callback observes the exact request flag")
         }
+        let documentation = try transport.operations(for: .documentation)
+        precondition(documentation.path == nil,
+            "Documentation has no import path operation")
+        guard let path = try transport.operations(for: .imports).path else {
+            preconditionFailure("Native import path operation is unavailable")
+        }
+        let flag = AtlasSearchCancellation(), released = count(4), pathCalls = count(9)
+        func explain() throws -> String? {
+            try path(owner, generation, "ff2e7273", "7461726765742e7273", UInt64.max - 7, 64, flag)
+        }
+        mode(0)
+        precondition(tryValue { try explain() } == "{}")
+        precondition(count(9) == pathCalls + 1 && count(4) == released + 1)
+        mode(1)
+        precondition(tryValue { try explain() } == nil && count(4) == released + 1)
+        for invalid in [Int32(2), 3, 4] {
+            mode(invalid)
+            do { _ = try explain(); preconditionFailure("Malformed path response was accepted") }
+            catch AtlasProjectLinksError.invalidResponse {}
+        }
+        precondition(count(9) == pathCalls + 5 && count(4) == released + 4,
+            "Every non-null path response is released exactly once")
+        flag.cancel(); mode(5)
+        _ = try explain()
+        precondition(count(9) == pathCalls + 6 && count(4) == released + 5,
+            "Path cancellation observes its exact flag while both raw path strings are borrowed")
+
         print("AtlasProjectLinksBridgeTests: both projections, full-width IDs, callbacks and buffer ownership passed")
     }
     private static func tryValue(_ body: () throws -> String?) -> String? { try! body() }

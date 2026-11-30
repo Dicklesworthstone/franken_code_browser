@@ -205,6 +205,202 @@ private final class SavedImportFixture: @unchecked Sendable {
     }
 }
 
+
+
+/// Fixed route receipts exercise native admission and lifecycle. The Rust host
+/// tests establish extraction, shortest-path choice and original occurrence IDs.
+private final class SavedImportPathFixture: @unchecked Sendable {
+    let imports = SavedImportFixture()
+    var base: SavedRepositoryFixture { imports.base }
+    let entered = DispatchSemaphore(value: 0), resume = DispatchSemaphore(value: 0)
+    private let lock = NSLock()
+    private var generation: UInt64?
+    private var attempt: UInt64 = 0
+    private var fault: String?
+    private var blocked = false
+    private var operations: [String] = []
+    private func locked<T>(_ body: () -> T) -> T { lock.lock(); defer { lock.unlock() }; return body() }
+    var calls: [String] { locked { operations } }
+    func corrupt(_ value: String) { locked { fault = value } }
+    func blockNextPath() { locked { blocked = true } }
+
+    func link(_ id: UInt64) -> [String: Any] {
+        let endpoints: (UInt64, UInt64, UInt64)
+        switch id {
+        case 1: endpoints = (0, 2, 1)
+        case 2: endpoints = (1, 0, 1)
+        case 3: endpoints = (1, 0, 2)
+        case 4: endpoints = (1, 4, 3)
+        case 5: endpoints = (2, 3, 1)
+        default: preconditionFailure("unknown path occurrence")
+        }
+        let (source, target, local) = endpoints
+        let from = base.members[Int(source)], to = base.members[Int(target)]
+        let ranges: [UInt64: (UInt64, UInt64, UInt64, UInt64)] = [
+            0: (3, 9, 5, 8), 1: (202, 208, 204, 206), 2: (404, 416, 408, 412),
+        ]
+        let (start, end, specifierStart, specifierEnd) = ranges[source]!
+        return [
+            "link_id": String(id), "source_member": String(source), "source_file_id": String(source + 1),
+            "source_revision": String(source + 1), "source_digest": from.digest!,
+            "source_path": base.path(from.path, from.display), "source_bytes": String(from.bytes!.count),
+            "source_link_id": String(local), "evidence_range": ["start": String(start), "end": String(end)],
+            "specifier_range": ["start": String(specifierStart), "end": String(specifierEnd)],
+            "language": "rust", "lexical_import_kind": "rust-module", "destination": "saved",
+            "resolution": to.bytes == nil ? "unavailable" : "captured", "resolution_basis": "rust-module-file-candidate",
+            "target_member": String(target), "target_file_id": String(target + 1),
+            "target_path": base.path(to.path, to.display),
+            "target_revision": to.bytes == nil ? NSNull() : String(target + 1) as Any,
+            "target_digest": to.digest.map { $0 as Any } ?? NSNull(),
+            "target_bytes": to.bytes.map { String($0.count) as Any } ?? NSNull(),
+        ]
+    }
+    func page(_ owner: UInt64, generation: UInt64, direction: AtlasSavedImportDirection = .all,
+        member: UInt64? = nil, start: UInt64 = 0, limit: UInt64 = 64, preparing: Bool = false) -> [String: Any] {
+        var out = imports.page(owner, generation: generation, preparing: preparing)
+        let ids: [UInt64]
+        if direction.isGraph {
+            let included = (direction == .dependencies && member == 1) || (direction == .dependents && member == 3)
+            ids = included ? [1, 2, 3, 5] : []
+            out.merge(["graph_projection": "captured-import-candidates-v1", "graph_nodes": "4", "graph_edges": "3",
+                "graph_omitted_links": "1", "graph_reachable_files": included ? "3" : "0", "graph_has_cycle": false]) { _, next in next }
+        } else {
+            ids = [1, 2, 3, 4, 5].filter { id in
+                let row = link(id)
+                return direction == .all || (direction == .outgoing
+                    ? row["source_member"] as? String == member.map { String($0) }
+                    : row["target_member"] as? String == member.map { String($0) })
+            }
+        }
+        let rows = Array(ids.dropFirst(Int(start)).prefix(Int(limit))).map { id -> [String: Any] in
+            var row = link(id)
+            if direction.isGraph {
+                let source = row["source_member"] as! String
+                let depths = direction == .dependencies ? ["0": "1", "1": "0", "2": "2"] : ["0": "2", "1": "3", "2": "1"]
+                row["graph_depth"] = depths[source]!
+            }
+            return row
+        }
+        let sourceBytes = [0, 1, 2].map { base.members[$0].bytes!.count }
+        out.merge([
+            "source_members": "3", "scanned_source_members": "3", "retained_links": "5", "links_seen": "5",
+            "member_bytes_read": String(sourceBytes.reduce(0, +)), "member_read_calls": "3",
+            "peak_source_bytes": String(sourceBytes.max()!), "direction": direction.rawValue,
+            "filter_member": member.map { String($0) as Any } ?? NSNull(),
+            "offset": String(start), "limit": String(limit), "matching_links": String(ids.count), "links": rows,
+            "next_offset": start + UInt64(rows.count) < UInt64(ids.count) ? String(start + UInt64(rows.count)) as Any : NSNull(),
+        ]) { _, next in next }
+        return out
+    }
+    func path(_ owner: UInt64, generation: UInt64, source: UInt64, target: UInt64,
+        start: UInt64 = 0, limit: UInt64 = 64, short: Bool = false) -> [String: Any] {
+        let ids: [UInt64]?
+        switch (source, target) {
+        case let (a, b) where a == b: ids = []
+        case (1, 0): ids = [2]
+        case (1, 2): ids = [2, 1]
+        case (1, 3): ids = [2, 1, 5]
+        case (0, 2): ids = [1]
+        case (0, 3): ids = [1, 5]
+        case (2, 3): ids = [5]
+        default: ids = nil
+        }
+        let hops = ids?.count ?? 0, rows = Array((ids ?? []).dropFirst(Int(start)).prefix(Int(short ? min(limit, 1) : limit))).map(link)
+        let from = base.members[Int(source)], to = base.members[Int(target)]
+        var out = page(owner, generation: generation)
+        out.removeValue(forKey: "filter_member")
+        out.merge([
+            "command": "imports-path", "direction": "path", "path_policy": "unit-hop-bfs-ascending-file-id-first-occurrence-v1",
+            "graph_projection": "captured-import-candidates-v1", "graph_nodes": "4", "graph_edges": "3", "graph_omitted_links": "1",
+            "path_source_member": String(source), "path_target_member": String(target),
+            "path_source_file_id": String(source + 1), "path_target_file_id": String(target + 1),
+            "path_source_path": base.path(from.path, from.display), "path_target_path": base.path(to.path, to.display),
+            "path_found": ids != nil, "path_hops": ids.map { String($0.count) as Any } ?? NSNull(),
+            "offset": String(start), "limit": String(limit), "matching_links": String(hops), "links": rows,
+            "next_offset": start + UInt64(rows.count) < UInt64(hops) ? String(start + UInt64(rows.count)) as Any : NSNull(),
+        ]) { _, next in next }
+        return out
+    }
+
+    var transport: AtlasSavedTransport {
+        let saved = base.savedTransport
+        return AtlasSavedTransport(create: saved.create, run: { [self] owner, request in
+            if case .importPath = request {
+                let shouldBlock = locked { let value = blocked; blocked = false; return value }
+                if shouldBlock { entered.signal(); resume.wait() }
+            }
+            switch request {
+            case .open, .info:
+                guard let reply = saved.run(owner, request) else { return nil }
+                return locked {
+                    var out = imports.object(reply)
+                    out["accepted_import_generation"] = generation.map { String($0) as Any } ?? NSNull()
+                    out["last_import_attempt"] = String(attempt)
+                    return base.encode(out)
+                }
+            case .prepareImports(let next, let links, let bytes):
+                return locked {
+                    precondition(links == 4096 && bytes == 33_554_432 && next > attempt)
+                    attempt = next; generation = next; operations.append("prepare:\(next)")
+                    return base.encode(page(owner, generation: next, preparing: true))
+                }
+            case .imports(let next, let direction, let member, let start, let limit):
+                return locked {
+                    guard generation == next else { return nil }
+                    operations.append("page:\(next):\(direction.rawValue):\(start)")
+                    return base.encode(page(owner, generation: next, direction: direction, member: member, start: start, limit: limit))
+                }
+            case .importPath(let next, let source, let target, let start, let limit):
+                return locked {
+                    guard generation == next else { return nil }
+                    operations.append("path:\(next):\(source):\(target):\(start)")
+                    var out = path(owner, generation: next, source: source, target: target, start: start, limit: limit, short: true)
+                    if let corrupt = fault {
+                        fault = nil
+                        switch corrupt {
+                        case "path-lost": return nil
+                        case "path-policy": out["path_policy"] = "untrusted"
+                        case "path-generation": out["import_generation"] = String(next + 1)
+                        case "path-join":
+                            var rows = out["links"] as! [[String: Any]]
+                            rows[0]["source_digest"] = String(repeating: "e", count: 64); out["links"] = rows
+                        default: preconditionFailure("unknown path fixture fault")
+                        }
+                    }
+                    return base.encode(out)
+                }
+            case .clearImports(let next):
+                return locked {
+                    guard next > attempt else { return nil }
+                    attempt = next; generation = nil; operations.append("clear:\(next)")
+                    var out = base.header(owner, "imports-clear")
+                    out["accepted_import_generation"] = NSNull(); out["last_import_attempt"] = String(next); out["retained_links"] = "0"
+                    return base.encode(out)
+                }
+            case .openImport(let reader, let next, let id, let side):
+                guard locked({ generation == next && (1...5).contains(id) && (side == .evidence || id != 4) }) else { return nil }
+                let row = link(id), key = side == .evidence ? "source_member" : "target_member"
+                let ordinal = UInt64(row[key] as! String)!
+                guard let reply = saved.run(owner, .openMember(reader: reader, member: ordinal)) else { return nil }
+                var out = imports.object(reply)
+                out.merge(imports.contract) { _, next in next }
+                let range = row["evidence_range"] as! [String: String]
+                let start = UInt64(range["start"]!)!, end = UInt64(range["end"]!)!
+                let member = base.members[Int(ordinal)]
+                out["command"] = "imports-open-reader"; out["import_generation"] = String(next)
+                out["link_id"] = String(id); out["side"] = side.rawValue; out["relationship"] = row
+                out["path"] = base.path(member.path, member.display); out["source_bytes"] = String(member.bytes!.count)
+                out["offset"] = side == .evidence ? String(start) : "0"
+                out["selection"] = side == .evidence ? ["start": String(start), "end": String(end)] as Any : NSNull()
+                let offset = side == .evidence ? start - min(start, 128) : 0
+                out["window"] = imports.object(base.readerTransport().window(reader, offset, 16 * 1024))
+                return locked { operations.append("open:\(next):\(id):\(side.rawValue)"); return base.encode(out) }
+            default: return saved.run(owner, request)
+            }
+        }, cancel: saved.cancel, close: saved.close, retirementFailed: saved.retirementFailed, readerDomain: base.domain)
+    }
+}
+
 @main private enum AtlasSavedImportTests {
     @MainActor private static func wait(_ message: String, _ ready: () -> Bool) async {
         for _ in 0..<2000 { if ready() { return }; try? await Task.sleep(nanoseconds: 1_000_000) }
@@ -1109,7 +1305,214 @@ private final class SavedImportFixture: @unchecked Sendable {
             direction: .all, member: nil, start: 0, limit: 64) }
     }
 
+
+    private static func shortestPathWire(_ fixture: SavedImportPathFixture, identity: AtlasSavedIdentity,
+        members: [AtlasSavedMember]) throws {
+        let parentWire = fixture.page(identity.owner, generation: 1, direction: .dependencies, member: 1)
+        func inventory() throws -> AtlasSavedImports {
+            try AtlasSavedImports.decode(fixture.base.encode(parentWire), identity: identity, generation: 1,
+                direction: .dependencies, member: 1, start: 0, limit: 64)
+        }
+        let parent = try inventory(), source = try AtlasSavedImportPathFile(members[1])
+        let target = try AtlasSavedImportPathFile(members[3])
+        func decode(_ value: [String: Any], start: UInt64 = 0) throws -> AtlasSavedImportPath {
+            try AtlasSavedImportPath.decode(fixture.base.encode(value), parent: parent, source: source, target: target, start: start)
+        }
+        let wire = fixture.path(identity.owner, generation: 1, source: 1, target: 3)
+        let route = try decode(wire)
+        precondition(route.found && route.hops == 3 && route.nodes == 4 && route.edges == 3 && route.omitted == 1)
+        precondition(route.links.map(\.id) == [2, 1, 5], "Route rows preserve hop order, including decreasing original IDs")
+        precondition(!route.links.contains(where: { $0.id == 3 }), "The first retained parallel occurrence is the witness")
+        precondition(route.source.path.bytes == fixture.base.rawPath && route.target.member == 3)
+        precondition(route.summary.contains("compiler dependencies are not established"))
+        precondition(route.links.allSatisfy { $0.graphDepth == nil && $0.canOpenTarget })
+        let first = try decode(fixture.path(identity.owner, generation: 1, source: 1, target: 3, short: true))
+        let second = try decode(fixture.path(identity.owner, generation: 1, source: 1, target: 3, start: 1, short: true), start: 1)
+        let last = try decode(fixture.path(identity.owner, generation: 1, source: 1, target: 3, start: 2, short: true), start: 2)
+        try first.validateContinuation(second); try second.validateContinuation(last)
+        precondition(first.next == 1 && second.next == 2 && last.next == nil && route.matchesRoute(last))
+        let end = try decode(fixture.path(identity.owner, generation: 1, source: 1, target: 3, start: 3), start: 3)
+        precondition(end.links.isEmpty && end.hops == 3 && end.next == nil)
+        let replacementParent = try inventory()
+        let replaced = try AtlasSavedImportPath.decode(fixture.base.encode(wire), parent: replacementParent,
+            source: source, target: target)
+        precondition(!route.matchesRoute(replaced), "A new accepted ordinary page owns a separate route identity")
+
+        for key in ["path_policy", "path_source_member", "path_target_member", "path_source_file_id",
+            "path_target_file_id", "path_source_path", "path_target_path", "path_found", "path_hops",
+            "graph_nodes", "graph_edges", "graph_omitted_links"] {
+            var bad = wire; bad.removeValue(forKey: key); reject { _ = try decode(bad) }
+        }
+        for (key, value) in [
+            ("command", "imports" as Any), ("import_generation", "2"), ("path_policy", "arbitrary-dfs"),
+            ("path_source_member", "0"), ("path_target_member", "2"), ("path_source_file_id", "1"),
+            ("path_target_file_id", "3"), ("path_hops", "03"), ("path_hops", 3), ("path_found", "true"),
+            ("path_hops", "4"), ("matching_links", "2"), ("next_offset", "3"), ("offset", "1"), ("limit", "63"),
+            ("graph_nodes", "0"), ("graph_nodes", "8194"), ("graph_edges", "4"), ("graph_omitted_links", "0"),
+            ("graph_projection", "compiler-dependencies"), ("graph_has_cycle", false), ("graph_reachable_files", "3"),
+            ("filter_member", "1"), ("source_members", "2"), ("member_read_calls", "4"),
+            ("retained_source_payload_bytes", "1"),
+        ] {
+            var bad = wire; bad[key] = value; reject { _ = try decode(bad) }
+        }
+        for (key, value) in [
+            ("source_digest", String(repeating: "e", count: 64) as Any),
+            ("target_digest", String(repeating: "e", count: 64)), ("graph_depth", "0"), ("link_id", "6"),
+            ("evidence_range", ["start": "202", "end": "999"]),
+        ] {
+            var bad = wire, rows = wire["links"] as! [[String: Any]]
+            rows[0][key] = value; bad["links"] = rows; reject { _ = try decode(bad) }
+        }
+        var disconnected = wire, rows = wire["links"] as! [[String: Any]]
+        disconnected["links"] = [rows[1], rows[0], rows[2]]
+        reject { _ = try decode(disconnected) }
+        rows[1]["link_id"] = "2"; var duplicate = wire; duplicate["links"] = rows
+        reject { _ = try decode(duplicate) }
+        var changedJoin = fixture.path(identity.owner, generation: 1, source: 1, target: 3, start: 1, short: true)
+        var joined = changedJoin["links"] as! [[String: Any]]
+        joined[0]["source_digest"] = String(repeating: "e", count: 64); changedJoin["links"] = joined
+        let isolatedPage = try decode(changedJoin, start: 1)
+        reject { try first.validateContinuation(isolatedPage) }
+        reject { try first.validateContinuation(last) }
+
+        let zeroWire = fixture.path(identity.owner, generation: 1, source: 1, target: 1)
+        let zero = try AtlasSavedImportPath.decode(fixture.base.encode(zeroWire), parent: parent, source: source, target: source)
+        precondition(zero.found && zero.hops == 0 && zero.links.isEmpty && zero.next == nil)
+        precondition(zero.summary.contains("not evidence of a cycle"))
+        for (key, value) in [("source_digest", String(repeating: "e", count: 64)), ("source_bytes", "210")] {
+            var forged = fixture.link(2); forged[key] = value
+            let changed = try JSONDecoder().decode(AtlasSavedImport.self, from: Data(fixture.base.encode(forged).utf8))
+            let wrongIdentity = try AtlasSavedImportPathFile(changed, side: .evidence)
+            reject { _ = try AtlasSavedImportPath.decode(fixture.base.encode(zeroWire), parent: parent,
+                source: source, target: wrongIdentity) }
+        }
+        let absentWire = fixture.path(identity.owner, generation: 1, source: 3, target: 1)
+        let absent = try AtlasSavedImportPath.decode(fixture.base.encode(absentWire), parent: parent, source: target, target: source)
+        precondition(!absent.found && absent.hops == nil && absent.links.isEmpty && absent.next == nil)
+        var missingHopField = absentWire; missingHopField.removeValue(forKey: "path_hops")
+        reject { _ = try AtlasSavedImportPath.decode(fixture.base.encode(missingHopField), parent: parent, source: target, target: source) }
+        reject { _ = try AtlasSavedImportPath.decode(fixture.base.encode(absentWire), parent: parent, source: target, target: source, start: 1) }
+        reject { _ = try AtlasSavedImportPath.decode(fixture.base.encode(wire), parent: parent, source: source, target: target, limit: 0) }
+        reject { _ = try AtlasSavedImportPath.decode(fixture.base.encode(wire), parent: parent, source: source, target: target, limit: 129) }
+    }
+
+    @MainActor private static func shortestPathWorkflow() async throws {
+        let fixture = SavedImportPathFixture()
+        let browser = AtlasSavedRepositoryModel(transport: fixture.transport)
+        browser.open(path: "/saved/repository.fcbs", accessLease: nil)
+        await wait("path archive open") { !browser.busy }
+        let identity = browser.info!.identity
+        try shortestPathWire(fixture, identity: identity, members: browser.members!.items)
+        browser.prepareImports(); await wait("path inventory build") { !browser.busy }
+        browser.selectMember(browser.members!.items[1], from: identity, forImports: true)
+        browser.loadImports(direction: .dependencies); await wait("path dependency scope") { !browser.busy }
+        let parent = browser.imports!, terminal = parent.links.first { $0.id == 5 }!
+        precondition(parent.graph?.nodes == 4 && parent.graph?.edges == 3 && parent.graph?.omitted == 1)
+        browser.explainDependency(terminal, from: parent)
+        precondition(browser.importPathPending && browser.busy)
+        await wait("first path page") { !browser.busy }
+        let first = browser.importPath!
+        precondition(browser.importPathIsCurrent && !browser.importPathPending && first.links.map(\.id) == [2])
+        precondition(first.next == 1 && browser.previousImportPathStart == nil && browser.imports?.id == parent.id)
+        for fault in ["path-policy", "path-generation", "path-lost"] {
+            fixture.corrupt(fault); browser.explainDependency(terminal, from: parent)
+            await wait("failed path replacement") { !browser.busy }
+            precondition(browser.importPath?.id == first.id && browser.importPathIsCurrent && browser.previousImportPathStart == nil)
+        }
+        fixture.blockNextPath(); browser.explainDependency(terminal, from: parent)
+        await wait("replacement path entered") { fixture.entered.wait(timeout: .now()) == .success }
+        browser.cancel()
+        precondition(browser.busy && browser.importPath?.id == first.id && !browser.importPathPending)
+        fixture.resume.signal(); await wait("replacement path cancellation drained") { !browser.busy }
+        precondition(browser.importPath?.id == first.id && browser.importPathIsCurrent)
+        fixture.corrupt("path-join"); browser.loadImportPathPage(start: 1)
+        await wait("wrong cross-page proof") { !browser.busy }
+        precondition(browser.importPath?.id == first.id && browser.previousImportPathStart == nil)
+        browser.loadImportPathPage(start: 1); await wait("second short path page") { !browser.busy }
+        let second = browser.importPath!
+        precondition(second.start == 1 && second.links.map(\.id) == [1] && second.next == 2)
+        precondition(browser.previousImportPathStart == 0)
+        let requests = fixture.calls.count
+        browser.loadImportPathPage(start: 64)
+        precondition(!browser.busy && fixture.calls.count == requests, "Only actual accepted page boundaries can be requested")
+        fixture.blockNextPath(); browser.loadImportPathPage(start: 2)
+        await wait("path page entered") { fixture.entered.wait(timeout: .now()) == .success }
+        browser.cancel()
+        precondition(browser.busy && browser.importPath?.id == second.id && browser.previousImportPathStart == 0)
+        fixture.resume.signal(); await wait("path page cancellation drained") { !browser.busy }
+        precondition(browser.importPath?.id == second.id && browser.previousImportPathStart == 0 && browser.importPathIsCurrent)
+        browser.loadImportPathPage(start: 2); await wait("third short path page") { !browser.busy }
+        precondition(browser.importPath?.links.map(\.id) == [5] && browser.previousImportPathStart == 1)
+        browser.loadImportPathPage(start: browser.previousImportPathStart!); await wait("previous middle page") { !browser.busy }
+        precondition(browser.importPath?.start == 1 && browser.importPath?.links.map(\.id) == [1]
+            && browser.previousImportPathStart == 0, "Previous must restore short-page offsets, not subtract the requested limit")
+        browser.loadImportPathPage(start: browser.previousImportPathStart!); await wait("previous first page") { !browser.busy }
+        let restored = browser.importPath!
+        precondition(restored.start == 0 && restored.links.map(\.id) == [2] && browser.previousImportPathStart == nil)
+        do {
+            _ = try await browser.openImportPathStep(first.links[0], from: first, side: .evidence,
+                readerTransport: fixture.base.readerTransport())
+            preconditionFailure("An earlier path-page identity authorized a reader")
+        } catch {}
+        let source = try await browser.openImportPathStep(restored.links[0], from: restored, side: .evidence,
+            readerTransport: fixture.base.readerTransport())
+        let shown = source.reader.page!, evidence = restored.links[0].evidence
+        let selectedHex = String(shown.originalHex.dropFirst(Int((evidence.start - shown.start) * 2))
+            .prefix(Int((evidence.end - evidence.start) * 2)))
+        precondition(source.member.id == 1 && source.reader.page?.identity.pathBytes == fixture.base.rawPath)
+        precondition(selectedHex == fixture.base.hex(fixture.base.members[1].bytes![Int(evidence.start)..<Int(evidence.end)]))
+        browser.loadImportPathPage(start: 1); await wait("middle page for terminal target") { !browser.busy }
+        browser.loadImportPathPage(start: 2); await wait("last page for terminal target") { !browser.busy }
+        let last = browser.importPath!
+        let target = try await browser.openImportPathStep(last.links[0], from: last, side: .target,
+            readerTransport: fixture.base.readerTransport())
+        precondition(target.member.id == 3 && target.reader.page?.start == 0 && target.reader.page?.identity.encoding == "utf16be")
+        precondition(fixture.calls.filter { $0.hasPrefix("prepare:") }.count == 1
+            && !fixture.base.calls.contains("LIVE-OPEN"), "Path paging and readers reuse the accepted archive")
+
+        browser.loadImports(direction: .dependencies); await wait("ordinary page replacement") { !browser.busy }
+        precondition(browser.importPath == nil && !browser.importPathIsCurrent && browser.previousImportPathStart == nil)
+        do {
+            _ = try await browser.openImportPathStep(last.links[0], from: last, side: .target,
+                readerTransport: fixture.base.readerTransport())
+            preconditionFailure("A retired route authorized a reader")
+        } catch {}
+        let current = browser.imports!, currentTerminal = current.links.first { $0.id == 5 }!
+        let count = fixture.calls.count
+        browser.explainDependency(terminal, from: parent)
+        precondition(!browser.busy && fixture.calls.count == count, "A stale parent cannot request a path")
+        browser.explainDependency(currentTerminal, from: current); await wait("route before dismissal") { !browser.busy }
+        let dismissed = browser.importPath!
+        browser.dismissImportPath()
+        precondition(browser.importPath == nil && browser.previousImportPathStart == nil)
+        do {
+            _ = try await browser.openImportPathStep(dismissed.links[0], from: dismissed, side: .evidence,
+                readerTransport: fixture.base.readerTransport())
+            preconditionFailure("A dismissed route authorized a reader")
+        } catch {}
+        browser.explainDependency(currentTerminal, from: current); await wait("route before refresh") { !browser.busy }
+        browser.prepareImports(); await wait("new import generation") { !browser.busy }
+        precondition(browser.importGeneration == 2 && browser.importPath == nil && source.reader.canPin && target.reader.canPin)
+        browser.loadImports(direction: .dependencies); await wait("new generation scope") { !browser.busy }
+        let next = browser.imports!
+        browser.explainDependency(next.links.first { $0.id == 5 }!, from: next)
+        await wait("new generation path") { !browser.busy }
+        fixture.blockNextPath(); browser.loadImportPathPage(start: 1)
+        await wait("closing path entered") { fixture.entered.wait(timeout: .now()) == .success }
+        browser.close()
+        precondition(browser.closed && browser.importPath == nil && !browser.importPathIsCurrent)
+        fixture.resume.signal(); await wait("closed path worker drained") { !browser.busy }
+        precondition(browser.importPath == nil && source.reader.canPin && target.reader.canPin)
+        source.reader.offsetInput = "202"; source.reader.goToByte()
+        await wait("retained path source after close") { !source.reader.busy }
+        precondition(source.reader.page?.originalHex == fixture.base.hex(fixture.base.members[1].bytes![202...])
+            && target.reader.page?.originalHex == fixture.base.hex(fixture.base.members[3].bytes!)
+            && !fixture.base.calls.contains("LIVE-OPEN"))
+        source.reader.close(); target.reader.close()
+    }
+
     @MainActor static func main() async throws {
+        try await shortestPathWorkflow()
         try await largeSourceReaders()
         let f = SavedImportFixture()
         let browser = AtlasSavedRepositoryModel(transport: f.transport)
