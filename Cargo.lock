@@ -25,6 +25,7 @@ dependencies = [
  "fcb-search",
  "fcb-source",
  "fcb-test-support",
+ "fnx-kernel",
  "franken_markdown",
 ]
 
@@ -147,6 +148,11 @@ source = "git+https://github.com/Dicklesworthstone/franken_markdown.git?rev=d6fb
 dependencies = [
  "fmd-font",
 ]
+
+[[package]]
+name = "fnx-kernel"
+version = "0.4.1"
+source = "git+https://github.com/Dicklesworthstone/franken_networkx.git?rev=e92b84f3bbc1f59d647848c9e4777c7d73017b42#e92b84f3bbc1f59d647848c9e4777c7d73017b42"
 
 [[package]]
 name = "franken-macos"

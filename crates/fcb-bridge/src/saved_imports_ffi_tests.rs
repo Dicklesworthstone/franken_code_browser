@@ -56,6 +56,21 @@ fn actual_c_imports_deliver_exact_evidence_and_independent_offline_target_reader
     assert!(prepared.contains("\"evidence_precision\":\"exact-import-source-range\""));
     assert!(prepared.contains("\"resolution\":\"unavailable\""));
     assert!(prepared.contains("\"imports_complete\":false"));
+    let dependencies = take(fcb_saved_imports(saved, 1, 3, 0, 0, 64));
+    assert!(dependencies.contains("\"direction\":\"dependencies\""));
+    assert!(dependencies.contains("\"graph_projection\":\"captured-import-candidates-v1\""));
+    assert_eq!(number(&dependencies, "graph_edges"), 1);
+    assert_eq!(number(&dependencies, "graph_omitted_links"), 3);
+    assert_eq!(number(&dependencies, "graph_reachable_files"), 1);
+    assert_eq!(number(&dependencies, "matching_links"), 1);
+    assert_eq!(number(&dependencies, "graph_depth"), 0);
+    let dependents = take(fcb_saved_imports(saved, 1, 4, 1, 0, 64));
+    assert!(dependents.contains("\"direction\":\"dependents\""));
+    assert_eq!(number(&dependents, "matching_links"), 1);
+    assert_eq!(number(&dependents, "graph_depth"), 1);
+    let cycle = take(fcb_saved_imports(saved, 1, 5, 0, 0, 64));
+    assert!(cycle.contains("\"graph_has_cycle\":false"));
+    assert_eq!(number(&cycle, "matching_links"), 0);
     let retained_page = fcb_saved_imports(saved, 1, 2, 1, 0, 64);
     std::fs::rename(root.join("saved.fcbs"), root.join("moved.fcbs")).unwrap();
     let evidence_reader = crate::reader_ffi::fcb_reader_create();
@@ -87,7 +102,7 @@ fn c_import_validation_and_unresolved_targets_leave_empty_readers_and_source_cou
     let (_, path) = fixture(); let saved = fcb_saved_create();
     take(unsafe { fcb_saved_open(saved, path.as_ptr()) });
     take(fcb_saved_prepare_imports(saved, 1, 64, 4096));
-    for (direction, member) in [(3, 0), (0, 1), (2, u64::MAX)] {
+    for (direction, member) in [(6, 0), (0, 1), (2, u64::MAX), (3, u64::MAX), (4, u64::MAX), (5, u64::MAX)] {
         assert!(take(fcb_saved_imports(saved, 1, direction, member, 0, 64)).contains("\"status\":\"error\""));
     }
     let before = take(fcb_saved_info(saved));

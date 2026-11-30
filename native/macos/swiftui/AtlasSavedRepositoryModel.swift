@@ -133,7 +133,7 @@ private final class AtlasSavedSession: @unchecked Sendable {
     private(set) var direction: AtlasSavedDirection = .all
     private(set) var relationshipGeneration: UInt64?
     private(set) var imports: AtlasSavedImports?
-    private(set) var importDirection: AtlasSavedDirection = .all
+    private(set) var importDirection: AtlasSavedImportDirection = .all
     private(set) var importGeneration: UInt64?
     private(set) var pathPage: AtlasSavedPaths?
     private(set) var pathGeneration: UInt64?
@@ -1196,7 +1196,7 @@ private final class AtlasSavedSession: @unchecked Sendable {
             }
         }
     }
-    func loadImports(direction: AtlasSavedDirection, start: UInt64 = 0) {
+    func loadImports(direction: AtlasSavedImportDirection, start: UInt64 = 0) {
         guard let info, let generation = importGeneration else { return }
         let member = direction == .all ? nil : selectedMember?.id
         guard direction == .all || member != nil else { return }

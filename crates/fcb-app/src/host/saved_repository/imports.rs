@@ -9,6 +9,7 @@
 
 use std::mem::size_of;
 use fcb::ByteRange;
+use fcb::search::imports::graph::{ImportGraphError, ImportGraphFilter, ImportGraphMode, IMPORT_GRAPH_MAX_BYTES};
 use fcb::search::{CaptureRequest, imports::{CapturedCargoManifest, CapturedGoModule, CapturedTypeScriptConfig, TypeScriptConfigLocation, CapturedImports, ImportError, ImportKind,
     ImportLanguage, ImportResolutionKind, find_cargo_manifest, find_cargo_workspace_manifest, find_go_module, go_package_source, is_rust_dependency_import,
     find_typescript_config, is_typescript_config_import, resolve_typescript_import,
@@ -25,10 +26,18 @@ pub const MAX_SAVED_IMPORTS: usize = MAX_IMPORT_ITEMS;
 pub const MAX_SAVED_IMPORT_SOURCE_BYTES: u64 = 32 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SavedImportDirection { All, Outgoing, Incoming }
+pub enum SavedImportDirection { All, Outgoing, Incoming, Dependencies, Dependents, Cycle }
 impl SavedImportDirection {
     pub const fn name(self) -> &'static str {
-        match self { Self::All => "all", Self::Outgoing => "outgoing", Self::Incoming => "incoming" }
+        match self { Self::All => "all", Self::Outgoing => "outgoing", Self::Incoming => "incoming",
+            Self::Dependencies => "dependencies", Self::Dependents => "dependents", Self::Cycle => "cycle" }
+    }
+    const fn graph_mode(self) -> Option<ImportGraphMode> {
+        match self {
+            Self::Dependencies => Some(ImportGraphMode::Dependencies),
+            Self::Dependents => Some(ImportGraphMode::Dependents), Self::Cycle => Some(ImportGraphMode::Cycle),
+            Self::All | Self::Outgoing | Self::Incoming => None,
+        }
     }
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -38,13 +47,14 @@ impl SavedImportSide {
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SavedImportError {
-    Saved(SavedRepositoryError), Import(ImportError), InvalidLimits, MissingImports,
+    Saved(SavedRepositoryError), Import(ImportError), Graph(ImportGraphError), InvalidLimits, MissingImports,
     StaleGeneration, MissingImport, UnresolvedTarget, TargetUnavailable, OwnerMismatch,
 }
 impl std::fmt::Display for SavedImportError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Saved(error) => write!(f, "{error}"), Self::Import(error) => write!(f, "{error}"),
+            Self::Graph(error) => write!(f, "{error}"),
             Self::InvalidLimits => f.write_str("SAVED_IMPORT_INVALID_LIMITS"),
             Self::MissingImports => f.write_str("SAVED_IMPORT_NOT_PREPARED"),
             Self::StaleGeneration => f.write_str("SAVED_IMPORT_STALE_GENERATION"),
@@ -58,13 +68,15 @@ impl std::fmt::Display for SavedImportError {
 impl std::error::Error for SavedImportError {}
 impl From<SavedRepositoryError> for SavedImportError { fn from(error: SavedRepositoryError) -> Self { Self::Saved(error) } }
 impl From<ImportError> for SavedImportError { fn from(error: ImportError) -> Self { Self::Import(error) } }
+impl From<ImportGraphError> for SavedImportError { fn from(error: ImportGraphError) -> Self { Self::Graph(error) } }
 impl From<OutputError> for SavedImportError { fn from(error: OutputError) -> Self { Self::Saved(error.into()) } }
 impl From<AppError> for SavedImportError { fn from(error: AppError) -> Self { Self::Saved(error.into()) } }
 impl From<PagedSearchError> for SavedImportError { fn from(error: PagedSearchError) -> Self { Self::Saved(error.into()) } }
 impl From<ReaderSessionError> for SavedImportError { fn from(error: ReaderSessionError) -> Self { Self::Saved(error.into()) } }
 impl SavedImportError {
     pub fn is_canceled(self) -> bool {
-        match self { Self::Saved(error) => error.is_canceled(), Self::Import(ImportError::Canceled) => true, _ => false }
+        match self { Self::Saved(error) => error.is_canceled(),
+            Self::Import(ImportError::Canceled) | Self::Graph(ImportGraphError::Canceled) => true, _ => false }
     }
 }
 
@@ -91,7 +103,11 @@ struct Link {
     basis: &'static str, target_member: Option<usize>, target: Option<SourceProof>, _text_lease: ResourceLease,
 }
 impl Link {
-    fn matches(&self, member: Option<usize>, direction: SavedImportDirection) -> bool {
+    fn matches(&self, member: Option<usize>, direction: SavedImportDirection, graph: Option<&ImportGraphFilter>) -> bool {
+        if let Some(graph) = graph {
+            return self.resolution == Resolution::Captured
+                && self.target.is_some_and(|target| graph.includes(self.source.file.get(), target.file.get()));
+        }
         match (member, direction) {
             (None, SavedImportDirection::All) => true,
             (Some(id), SavedImportDirection::All) => self.source.member == id || self.target_member == Some(id),
@@ -101,6 +117,7 @@ impl Link {
         }
     }
 }
+struct SavedImportGraph { filter: ImportGraphFilter, omitted: usize, _lease: ResourceLease }
 pub(super) struct AcceptedImports {
     generation: u64, owner: ArenaOwnerId, archive: Sha256Digest, links: Vec<Link>,
     max_links: usize, max_source_bytes: u64, sources: u64, scanned: u64, unavailable: u64,
@@ -310,7 +327,7 @@ impl SavedRepositorySession {
         candidate.complete = self.archive.directory().discovery_complete()
             && candidate.scanned == candidate.sources && candidate.diagnostics == 0 && !candidate.truncated;
         let mut out = self.output("imports-prepare")?;
-        self.encode_import_page(&mut out, &candidate, None, SavedImportDirection::All, 0, 64, &mut canceled)?;
+        self.encode_import_page(&mut out, &candidate, None, SavedImportDirection::All, 0, 64, None, &mut canceled)?;
         let response = self.finish(out, !candidate.complete, &mut canceled)?;
         self.imports = Some(candidate);
         Ok(response)
@@ -413,7 +430,7 @@ impl SavedRepositorySession {
     }
 
     /// Metadata-only filtering and pagination. Occurrence IDs do not change
-    /// under incoming/outgoing filters, and no archived source is loaded again.
+    /// under direct and transitive filters, and no archived source is loaded again.
     pub fn import_page(&mut self, generation: u64, member: Option<usize>, direction: SavedImportDirection,
         start: usize, limit: usize, mut canceled: impl FnMut() -> bool) -> Result<HostResponse, SavedImportError> {
         check(&mut canceled)?;
@@ -421,11 +438,36 @@ impl SavedRepositorySession {
         if member.is_some_and(|id| id >= self.archive.directory().len())
             || (member.is_none() && direction != SavedImportDirection::All)
             || !(1..=MAX_SAVED_PAGE).contains(&limit) { return Err(SavedImportError::InvalidLimits); }
+        let graph = self.import_graph(generation, member, direction, &mut canceled)?;
         let mut out = self.output("imports")?;
         let index = self.accepted_imports(generation)?;
-        self.encode_import_page(&mut out, index, member, direction, start, limit, &mut canceled)?;
+        self.encode_import_page(&mut out, index, member, direction, start, limit, graph.as_ref(), &mut canceled)?;
         let partial = !index.complete;
         Ok(self.finish(out, partial, &mut canceled)?)
+    }
+
+    /// Freeze only retained occurrences with two exact saved-member proofs.
+    /// The numeric IDs are meaningful solely within this accepted archive and
+    /// generation. The upstream graph kernel supplies traversal, not resolution.
+    fn import_graph(&mut self, generation: u64, member: Option<usize>, direction: SavedImportDirection,
+        canceled: &mut impl FnMut() -> bool) -> Result<Option<SavedImportGraph>, SavedImportError> {
+        let Some(mode) = direction.graph_mode() else { return Ok(None); };
+        let root = member_id(member.ok_or(SavedImportError::InvalidLimits)?)?;
+        let [allocation] = self.allocations()?;
+        let lease = self.budget.try_reserve_managed(self.owner(), allocation,
+            ByteLength::new(IMPORT_GRAPH_MAX_BYTES as u64)).map_err(|_| AppError::Admission)?;
+        let index = self.accepted_imports(generation)?;
+        let mut edges = Vec::new();
+        edges.try_reserve_exact(index.links.len()).map_err(|_| AppError::Admission)?;
+        let mut omitted = 0;
+        for link in &index.links {
+            check(canceled)?;
+            if let Some(target) = link.target.filter(|_| link.resolution == Resolution::Captured) {
+                edges.push((link.source.file.get(), target.file.get()));
+            } else { omitted += 1; }
+        }
+        let filter = ImportGraphFilter::build(root, &edges, mode, &mut *canceled)?;
+        Ok(Some(SavedImportGraph { filter, omitted, _lease: lease }))
     }
 
     pub fn clear_imports(&mut self, generation: u64, mut canceled: impl FnMut() -> bool)
@@ -466,7 +508,7 @@ impl SavedRepositorySession {
         out.literal(",\"import_generation\":")?; out.integer(generation)?;
         out.literal(",\"link_id\":")?; out.integer(link_id)?;
         out.literal(",\"side\":")?; out.quoted(side.name())?;
-        out.literal(",\"relationship\":")?; self.encode_import(&mut out, link_id, self.import_link(generation, link_id)?)?;
+        out.literal(",\"relationship\":")?; self.encode_import(&mut out, link_id, self.import_link(generation, link_id)?, None)?;
         out.literal(",\"member\":")?; out.integer(selected.member as u64)?;
         out.literal(",\"file_id\":")?; out.integer(selected.file.get())?;
         out.literal(",\"source_revision\":")?; out.integer(selected.revision.get())?;
@@ -530,9 +572,10 @@ impl SavedRepositorySession {
     }
     #[allow(clippy::too_many_arguments)]
     fn encode_import_page(&self, out: &mut Output, index: &AcceptedImports, member: Option<usize>,
-        direction: SavedImportDirection, start: usize, limit: usize,
+        direction: SavedImportDirection, start: usize, limit: usize, graph: Option<&SavedImportGraph>,
         canceled: &mut impl FnMut() -> bool) -> Result<(), SavedImportError> {
-        let count = index.links.iter().filter(|link| link.matches(member, direction)).count();
+        let filter = graph.map(|graph| &graph.filter);
+        let count = index.links.iter().filter(|link| link.matches(member, direction, filter)).count();
         if start > count { return Err(SavedImportError::InvalidLimits); }
         contract(out)?;
         out.literal(",\"import_generation\":")?; out.integer(index.generation)?;
@@ -552,15 +595,23 @@ impl SavedRepositorySession {
         }
         out.literal(",\"retained_source_payload_bytes\":\"0\",\"direction\":")?; out.quoted(direction.name())?;
         out.literal(",\"filter_member\":")?; optional(out, member.map(|n| n as u64))?;
+        if let Some(graph) = graph {
+            out.literal(",\"graph_projection\":\"captured-import-candidates-v1\"")?;
+            for (key, value) in [("graph_nodes", graph.filter.node_count()), ("graph_edges", graph.filter.edge_count()),
+                ("graph_omitted_links", graph.omitted), ("graph_reachable_files", graph.filter.reachable_files())] {
+                out.literal(",")?; out.quoted(key)?; out.literal(":")?; out.integer(value as u64)?;
+            }
+            out.literal(",\"graph_has_cycle\":")?; out.boolean(graph.filter.has_cycle())?;
+        }
         out.literal(",\"links\":[")?;
         let mut emitted = 0usize;
-        for (id, link) in index.links.iter().enumerate().filter(|(_, link)| link.matches(member, direction))
+        for (id, link) in index.links.iter().enumerate().filter(|(_, link)| link.matches(member, direction, filter))
             .skip(start).take(limit) {
             check(canceled)?;
             let checkpoint = out.checkpoint();
             let encoded = (|| {
                 if emitted != 0 { out.literal(",")?; }
-                self.encode_import(out, id as u64 + 1, link)?;
+                self.encode_import(out, id as u64 + 1, link, filter)?;
                 if out.remaining_bytes() < 128 { return Err(SavedImportError::from(OutputError::Limit)); }
                 Ok(())
             })();
@@ -576,7 +627,8 @@ impl SavedRepositorySession {
         out.literal("}\n")?;
         Ok(())
     }
-    fn encode_import(&self, out: &mut Output, id: u64, link: &Link) -> Result<(), SavedImportError> {
+    fn encode_import(&self, out: &mut Output, id: u64, link: &Link,
+        graph: Option<&ImportGraphFilter>) -> Result<(), SavedImportError> {
         let source = self.archive.directory().member(link.source.member).ok_or(SavedImportError::MissingImport)?;
         out.literal("{\"link_id\":")?; out.integer(id)?;
         out.literal(",\"source_member\":")?; out.integer(link.source.member as u64)?;
@@ -605,6 +657,9 @@ impl SavedRepositorySession {
         out.literal(",\"target_digest\":")?;
         if let Some(target) = link.target { out.quoted(&target.digest.to_hex())?; } else { out.literal("null")?; }
         out.literal(",\"target_bytes\":")?; optional(out, link.target.map(|target| target.bytes))?;
+        if let Some(graph) = graph {
+            out.literal(",\"graph_depth\":")?; optional(out, graph.source_depth(link.source.file.get()).map(|n| n as u64))?;
+        }
         out.literal("}")?;
         Ok(())
     }

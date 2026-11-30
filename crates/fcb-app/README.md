@@ -1376,6 +1376,9 @@ Use these commands with the returned token and import generation:
 | `saved-imports-page TOKEN IMPORT_GEN OFFSET COUNT` | Page all retained occurrences. |
 | `saved-imports-from TOKEN IMPORT_GEN MEMBER OFFSET COUNT` | Page imports originating in one member. |
 | `saved-importers TOKEN IMPORT_GEN MEMBER OFFSET COUNT` | Page occurrences whose unique catalog target is that member. |
+| `saved-import-dependencies TOKEN IMPORT_GEN MEMBER OFFSET COUNT` | Follow captured import candidates outward through every reachable level. |
+| `saved-import-dependents TOKEN IMPORT_GEN MEMBER OFFSET COUNT` | Follow captured candidates backward to files that can reach this member. |
+| `saved-import-cycle TOKEN IMPORT_GEN MEMBER OFFSET COUNT` | Page the selected member's cyclic component, including a self-import. |
 | `saved-import-source TOKEN IMPORT_GEN LINK_ID` | Import and select the exact original statement in the Desk. |
 | `saved-import-target TOKEN IMPORT_GEN LINK_ID` | Import a captured target at byte zero. |
 | `saved-imports-clear TOKEN NEW_IMPORT_GEN` | Discard the projection while retaining activated Desk sources. |
@@ -1393,6 +1396,24 @@ not Python runtime binding or imported-member resolution.
 These are lexical relationships with `compiler_resolved: false` and
 `semantic_complete: false`. They do not inspect a runtime import path, execute
 project code, install dependencies, or fetch external packages.
+
+The three transitive commands operate on the accepted inventory without reading
+archive members again. They admit an edge only when both endpoints have exact
+capture proofs. Original occurrence IDs, duplicate statements, evidence ranges
+and reader activation remain unchanged. `graph_depth` is the source file's
+minimum number of import steps from the selected member, or to it for
+`saved-import-dependents`. The cycle command includes only the selected member's
+strongly connected component when it contains a cycle; a cycle farther down a
+dependency chain does not place the selected member in that component.
+
+Graph receipts identify `captured-import-candidates-v1` and report the topology's
+node/unique-edge counts, reachable files excluding the selected member, whether
+the selected member belongs to a cycle, and omitted import occurrences.
+`graph_omitted_links` includes unresolved and uncaptured targets; extraction
+coverage and source-limit counters still apply. A graph page with zero matches
+describes this retained candidate projection only. Traversal reserves a bounded
+4 MiB allowance and uses the dependency-free FrankenNetworkX kernel pinned in
+`Cargo.lock`. Cancellation preserves the accepted inventory.
 
 Rust path dependencies participate in these same commands when the archive
 contains the importing package's and target package's `Cargo.toml` captures.

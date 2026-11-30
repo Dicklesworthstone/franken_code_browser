@@ -26,6 +26,38 @@ fn error(row: &Json) -> &str { row.get("error").get("code").text() }
 fn hex(bytes: &[u8]) -> String { bytes.iter().map(|byte| format!("{byte:02x}")).collect() }
 
 #[test]
+fn saved_import_graph_commands_follow_multiple_hops_and_keep_selected_cycle_scope() {
+    let f = Fixture::new(&[entry(b"a.js", b"import './b';\n"), entry(b"b.js", b"import './c';\n"),
+        entry(b"c.js", b"import './b';\n")], true);
+    let script = format!(
+        "0\tsaved-open\t{}\n\
+         0\tsaved-imports-build\t1\t9\t64\t4096\n\
+         0\tsaved-import-dependencies\t1\t9\t0\t0\t64\n\
+         0\tsaved-import-dependents\t1\t9\t2\t0\t64\n\
+         0\tsaved-import-cycle\t1\t9\t1\t0\t64\n\
+         0\tsaved-import-cycle\t1\t9\t0\t0\t64\n\
+         0\tquit\n", f.path.display());
+    let (exit, rows) = invoke(&script);
+    assert_eq!(exit, EXIT_OK); assert_eq!(rows.len(), 7);
+    assert_eq!(result(&rows[2]).get("direction").text(), "dependencies");
+    assert_eq!(result(&rows[2]).get("matching_links").number(), 3);
+    assert_eq!(result(&rows[2]).get("graph_reachable_files").number(), 2);
+    assert_eq!(result(&rows[3]).get("direction").text(), "dependents");
+    assert_eq!(result(&rows[3]).get("matching_links").number(), 3);
+    let cycle = result(&rows[4]);
+    assert_eq!(cycle.get("direction").text(), "cycle");
+    assert!(cycle.get("graph_has_cycle").flag());
+    assert_eq!(cycle.get("links").array().iter().map(|row| row.get("link_id").number()).collect::<Vec<_>>(), vec![2, 3]);
+    assert_eq!(result(&rows[5]).get("matching_links").number(), 0);
+    assert!(!result(&rows[5]).get("graph_has_cycle").flag());
+    for row in &rows[2..6] {
+        assert_eq!(row.get("accepted_revision").number(), 0);
+        assert_eq!(row.get("saved_import_generation").number(), 9);
+        assert_eq!(result(row).get("graph_projection").text(), "captured-import-candidates-v1");
+    }
+}
+
+#[test]
 fn saved_import_browsing_enters_annotations_and_restorable_desk_without_live_source_files() {
     let f = Fixture::new(&[entry(b"pkg/helper.py", TARGET), entry(b"pkg/main.py", SOURCE)], true);
     let checkpoint = f.root.join("import-notes.fcbk");

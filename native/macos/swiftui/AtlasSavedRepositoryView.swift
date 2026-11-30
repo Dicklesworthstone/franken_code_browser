@@ -1104,12 +1104,12 @@ private final class AtlasSavedTrailArchiveAccess {
                 Button("Clear", action: model.clearImports).disabled(model.importGeneration == nil)
             }.disabled(!model.canOperate)
             Picker("Import direction", selection: Binding(get: { model.importDirection }, set: { model.loadImports(direction: $0) })) {
-                Text("All imports").tag(AtlasSavedDirection.all)
-                Text("Outgoing").tag(AtlasSavedDirection.outgoing).disabled(model.selectedMember == nil)
-                Text("Imported by").tag(AtlasSavedDirection.incoming).disabled(model.selectedMember == nil)
-            }.pickerStyle(.segmented).disabled(!model.canOperate || model.importGeneration == nil)
+                ForEach(AtlasSavedImportDirection.allCases) { direction in
+                    Text(direction.label).tag(direction).disabled(direction != .all && model.selectedMember == nil)
+                }
+            }.pickerStyle(.menu).disabled(!model.canOperate || model.importGeneration == nil)
             if model.importDirection != .all, let member = model.selectedMember {
-                Text("\(model.importDirection == .incoming ? "Imports targeting" : "Imports declared in") \(member.path.display)")
+                Text("\(model.importDirection.selectionLabel) \(member.path.display)")
                     .font(.caption).lineLimit(2).textSelection(.enabled)
             }
             Text("Source imports in Rust, JavaScript/TypeScript/JSX/TSX, Python, C/C++, Go and Java. Captured go.mod metadata can identify a representative local Go package file; Java uses conventional source paths. Targets remain saved-manifest candidates; compiler binding, classpaths and build constraints are not established.")
@@ -1120,6 +1120,17 @@ private final class AtlasSavedTrailArchiveAccess {
                         .font(.caption.weight(.semibold)).foregroundStyle(page.complete ? Color.secondary : Color.orange)
                     Text("\(page.scanned) / \(page.sources) eligible members parsed · \(page.retained) imports retained · \(page.sourceBytes) source bytes read")
                         .font(.caption)
+                    if let graph = page.graph {
+                        Text("\(graph.reachable) reachable captured files · \(graph.edges) distinct candidate edges · \(graph.omitted) omitted import occurrences")
+                            .font(.caption)
+                        Text("Traversal follows retained captured target candidates. Omitted or unparsed imports can change dependency and cycle results.")
+                            .font(.caption).foregroundStyle(.secondary)
+                        if page.direction == .cycle {
+                            Text(graph.hasCycle ? "The selected file belongs to this captured candidate cycle."
+                                : "No cycle containing the selected file was found in this captured candidate projection.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
                     if !page.complete {
                         Text("Unavailable: \(page.unavailable) · Unsupported: \(page.unsupported) · Source limit: \(page.sourceLimited) · Diagnostics: \(page.diagnostics)")
                             .font(.caption).foregroundStyle(.secondary)
@@ -1129,7 +1140,8 @@ private final class AtlasSavedTrailArchiveAccess {
                 }.textSelection(.enabled)
                 Divider()
                 if page.links.isEmpty {
-                    Text(page.complete ? "No matching lexical imports in the parsed saved members."
+                    Text(page.graph != nil ? "No matching captured candidate edges in this retained projection."
+                        : page.complete ? "No matching lexical imports in the parsed saved members."
                         : "No matching retained imports. Partial coverage cannot establish that this member has no imports or incoming dependencies.")
                         .foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 } else {
@@ -1151,7 +1163,7 @@ private final class AtlasSavedTrailArchiveAccess {
             } else {
                 VStack(alignment: .leading, spacing: 10) {
                     Text(model.busy ? "Preparing saved import metadata…" : "Build imports to inspect source dependencies.").font(.headline)
-                    Text("Select a saved member to inspect its outgoing statements or incoming catalog candidates. Read the exact statement or open a captured target without a working-tree checkout.")
+                    Text("Select a saved member to inspect direct imports, transitive dependencies and dependents, or its import cycle. Read the exact statement or open a captured target without a working-tree checkout.")
                     Text("Each build admits up to 4,096 statements and 32 MiB of source, with a 1 MiB original-byte limit per source member. Unavailable, unsupported and limited sources remain visible in coverage.")
                         .font(.caption).foregroundStyle(.secondary)
                 }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading).padding(.top, 12)
@@ -1163,6 +1175,10 @@ private final class AtlasSavedTrailArchiveAccess {
             Text(verbatim: link.sourcePath.display).font(.caption.weight(.semibold)).lineLimit(2)
             Text(verbatim: link.destination.debugDescription).font(.callout).lineLimit(4).textSelection(.enabled)
             Text("\(link.label) · original bytes \(link.evidence.start)..<\(link.evidence.end)").font(.caption).foregroundStyle(.secondary)
+            if let depth = link.graphDepth {
+                Text("\(depth) import steps \(page.direction == .dependents ? "to" : "from") the selected file")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             Text(verbatim: link.resolutionLabel).font(.caption).foregroundStyle(.secondary)
             if let target = link.targetPath { Text(verbatim: target.display).font(.caption).lineLimit(2).textSelection(.enabled) }
             HStack {

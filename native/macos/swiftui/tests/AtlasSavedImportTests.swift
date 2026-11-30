@@ -86,13 +86,31 @@ private final class SavedImportFixture: @unchecked Sendable {
         }
         return row
     }
-    func page(_ owner: UInt64, generation: UInt64, direction: AtlasSavedDirection = .all, member: UInt64? = nil,
+    func page(_ owner: UInt64, generation: UInt64, direction: AtlasSavedImportDirection = .all, member: UInt64? = nil,
         start: UInt64 = 0, limit: UInt64 = 64, preparing: Bool = false) -> [String: Any] {
         var out = base.header(owner, preparing ? "imports-prepare" : "imports")
         out.merge(contract) { _, next in next }
-        let matches = [UInt64(1), 2].filter { direction == .all ||
-            (direction == .outgoing ? member == sourceOrdinal : member == ($0 == 1 ? 3 : 4)) }
-        let rows = Array(matches.dropFirst(Int(start)).prefix(Int(limit))).map(link)
+        let matches: [UInt64]
+        if direction.isGraph {
+            // One captured edge sourceOrdinal -> 3 and one omitted unavailable
+            // occurrence. These fixed vectors exercise admission, not extraction.
+            let included = direction == .dependencies ? member == sourceOrdinal
+                : (direction == .dependents ? member == 3 : sourceOrdinal == 3 && member == 3)
+            matches = included ? [1] : []
+            let reachable = !included || sourceOrdinal == 3 ? 0 : 1
+            out.merge(["graph_projection": "captured-import-candidates-v1",
+                "graph_nodes": String(Set([sourceOrdinal, 3, member!]).count), "graph_edges": "1",
+                "graph_omitted_links": "1", "graph_reachable_files": String(reachable),
+                "graph_has_cycle": sourceOrdinal == 3 && member == 3]) { _, next in next }
+        } else {
+            matches = [UInt64(1), 2].filter { direction == .all ||
+                (direction == .outgoing ? member == sourceOrdinal : member == ($0 == 1 ? 3 : 4)) }
+        }
+        let rows = Array(matches.dropFirst(Int(start)).prefix(Int(limit))).map { id -> [String: Any] in
+            var row = link(id)
+            if direction.isGraph { row["graph_depth"] = member == sourceOrdinal ? "0" : "1" }
+            return row
+        }
         out.merge(["import_generation": String(generation), "completeness_scope": "parsed-source-imports-in-saved-manifest",
             "source_observation": "verified-saved-members", "imports_complete": true, "truncated": false,
             "source_members": "1", "scanned_source_members": "1", "unavailable_source_members": "0",
@@ -1042,6 +1060,52 @@ private final class SavedImportFixture: @unchecked Sendable {
         }
     }
 
+    private static func graphWire(_ f: SavedImportFixture, identity: AtlasSavedIdentity) throws {
+        let decode: ([String: Any]) throws -> AtlasSavedImports = {
+            try AtlasSavedImports.decode(f.base.encode($0), identity: identity, generation: 1,
+                direction: .dependencies, member: f.sourceOrdinal, start: 0, limit: 64)
+        }
+        let value = f.page(identity.owner, generation: 1, direction: .dependencies, member: f.sourceOrdinal)
+        let accepted = try decode(value)
+        precondition(accepted.graph?.edges == 1 && accepted.graph?.omitted == 1 && accepted.graph?.reachable == 1)
+        precondition(accepted.links.count == 1 && accepted.links[0].graphDepth == 0 && accepted.links[0].canOpenTarget)
+        let incoming = try AtlasSavedImports.decode(f.base.encode(f.page(identity.owner, generation: 1,
+            direction: .dependents, member: 3)), identity: identity, generation: 1,
+            direction: .dependents, member: 3, start: 0, limit: 64)
+        precondition(incoming.links.first?.graphDepth == 1 && incoming.graph?.reachable == 1)
+        let cycle = try AtlasSavedImports.decode(f.base.encode(f.page(identity.owner, generation: 1,
+            direction: .cycle, member: f.sourceOrdinal)), identity: identity, generation: 1,
+            direction: .cycle, member: f.sourceOrdinal, start: 0, limit: 64)
+        precondition(cycle.links.isEmpty && cycle.graph?.hasCycle == false)
+        for key in ["graph_projection", "graph_nodes", "graph_edges", "graph_omitted_links", "graph_reachable_files", "graph_has_cycle"] {
+            var bad = value; bad.removeValue(forKey: key); reject { _ = try decode(bad) }
+        }
+        for (key, invalid) in [("graph_projection", "compiler-dependencies"), ("graph_nodes", "0"),
+            ("graph_nodes", "8194"), ("graph_edges", "4097"), ("graph_omitted_links", "3"), ("graph_reachable_files", "2")] {
+            var bad = value; bad[key] = invalid; reject { _ = try decode(bad) }
+        }
+        for invalid in [NSNull() as Any, "1", "2"] {
+            var bad = value, row = f.link(1); row["graph_depth"] = invalid; bad["links"] = [row]
+            reject { _ = try decode(bad) }
+        }
+        var unavailable = value, row = f.link(2); row["graph_depth"] = "0"; unavailable["links"] = [row]
+        reject { _ = try decode(unavailable) }
+        var noReachable = value; noReachable["graph_reachable_files"] = "0"
+        reject { _ = try decode(noReachable) }
+        var changed = value; changed["graph_omitted_links"] = "0"
+        let changedPage = try decode(changed)
+        precondition(!accepted.matchesInventory(changedPage), "graph coverage belongs to page identity")
+        for (key, invalid) in [("graph_has_cycle", true as Any), ("graph_reachable_files", "1" as Any)] {
+            var bad = f.page(identity.owner, generation: 1, direction: .cycle, member: f.sourceOrdinal)
+            bad[key] = invalid
+            reject { _ = try AtlasSavedImports.decode(f.base.encode(bad), identity: identity, generation: 1,
+                direction: .cycle, member: f.sourceOrdinal, start: 0, limit: 64) }
+        }
+        var direct = f.page(identity.owner, generation: 1); direct["graph_projection"] = "captured-import-candidates-v1"
+        reject { _ = try AtlasSavedImports.decode(f.base.encode(direct), identity: identity, generation: 1,
+            direction: .all, member: nil, start: 0, limit: 64) }
+    }
+
     @MainActor static func main() async throws {
         try await largeSourceReaders()
         let f = SavedImportFixture()
@@ -1065,6 +1129,7 @@ private final class SavedImportFixture: @unchecked Sendable {
         try javaWire(f, identity: identity)
         try pythonAbsoluteWire(f, identity: identity)
         try javascriptLoadWire(f, identity: identity)
+        try graphWire(f, identity: identity)
         precondition(accepted.complete && accepted.links[0].sourcePath.bytes == f.base.rawPath)
         precondition(accepted.links[0].canOpenTarget && !accepted.links[1].canOpenTarget)
         // Scripted host evidence for conventional inline modules keeps source
@@ -1139,6 +1204,14 @@ private final class SavedImportFixture: @unchecked Sendable {
             precondition(source.reader.canPin && browser.importGeneration == first.generation)
         }
         browser.selectMember(browser.members!.items[3], from: identity, forImports: true)
+        browser.loadImports(direction: .dependents); await wait("transitive dependents") { !browser.busy }
+        precondition(browser.imports?.graph?.reachable == 1 && browser.imports?.links.first?.graphDepth == 1)
+        let graphPage = browser.imports!
+        let graphReader = try await browser.openImport(graphPage.links[0], from: graphPage, side: .evidence,
+            readerTransport: f.base.readerTransport())
+        precondition(graphReader.reader.canPin); graphReader.reader.close()
+        browser.loadImports(direction: .cycle); await wait("selected import cycle") { !browser.busy }
+        precondition(browser.imports?.links.isEmpty == true && browser.imports?.graph?.hasCycle == false)
         browser.loadImports(direction: .incoming); await wait("incoming page") { !browser.busy }
         precondition(browser.imports?.links.count == 1 && browser.imports?.links.first?.id == 1)
         let builds = f.calls.filter { $0.hasPrefix("prepare:") }.count

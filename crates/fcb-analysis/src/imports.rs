@@ -22,6 +22,7 @@ mod rust;
 mod rust_include;
 mod go;
 mod java;
+pub mod graph;
 pub use resolve::{resolve_import, ImportResolution, ImportResolutionKind};
 pub use resolve::{CapturedTypeScriptConfig, TypeScriptConfigLocation,
     find_typescript_config, is_typescript_config_import, resolve_typescript_import,

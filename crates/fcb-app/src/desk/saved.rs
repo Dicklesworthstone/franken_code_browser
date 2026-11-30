@@ -51,6 +51,9 @@ pub(super) const SAVED_HELP: &str = "\nOffline FCBS repositories (not FCBK readi
   saved-imports-build TOKEN IMPORT_GEN MAX_LINKS MAX_SOURCE_BYTES\n\
   saved-imports-page TOKEN IMPORT_GEN OFFSET COUNT\n\
   saved-imports-from TOKEN IMPORT_GEN MEMBER OFFSET COUNT\n\
+  saved-import-dependencies TOKEN IMPORT_GEN MEMBER OFFSET COUNT\n\
+  saved-import-dependents TOKEN IMPORT_GEN MEMBER OFFSET COUNT\n\
+  saved-import-cycle TOKEN IMPORT_GEN MEMBER OFFSET COUNT\n\
   saved-importers TOKEN IMPORT_GEN MEMBER OFFSET COUNT\n\
   saved-import-source TOKEN IMPORT_GEN LINK_ID | saved-import-target TOKEN IMPORT_GEN LINK_ID\n\
   saved-imports-clear TOKEN NEW_IMPORT_GEN\n\
@@ -292,9 +295,15 @@ impl SavedCommands {
             ("saved-imports-page", [token, generation, first, limit]) =>
                 Ok(self.get(number(token)?)?.import_page(number(generation)?, None, SavedImportDirection::All,
                     count(first)?, count(limit)?, &mut *canceled)?),
-            ("saved-imports-from" | "saved-importers", [token, generation, member, first, limit]) => {
-                let direction = if command == "saved-imports-from" { SavedImportDirection::Outgoing }
-                    else { SavedImportDirection::Incoming };
+            ("saved-imports-from" | "saved-importers" | "saved-import-dependencies" | "saved-import-dependents"
+                | "saved-import-cycle", [token, generation, member, first, limit]) => {
+                let direction = match command {
+                    "saved-imports-from" => SavedImportDirection::Outgoing,
+                    "saved-import-dependencies" => SavedImportDirection::Dependencies,
+                    "saved-import-dependents" => SavedImportDirection::Dependents,
+                    "saved-import-cycle" => SavedImportDirection::Cycle,
+                    _ => SavedImportDirection::Incoming,
+                };
                 Ok(self.get(number(token)?)?.import_page(number(generation)?, Some(count(member)?), direction,
                     count(first)?, count(limit)?, &mut *canceled)?)
             }

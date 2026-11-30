@@ -15,7 +15,8 @@ pub extern "C" fn fcb_saved_prepare_imports(handle: u64, generation: u64,
         Command::PrepareImports { generation, max_links: number(max_links)?, max_source_bytes }, || false)))
 }
 
-/// direction 0 = all (member must be zero), 1 = outgoing, 2 = incoming.
+/// direction 0 = all (member must be zero), 1 = outgoing, 2 = incoming,
+/// 3 = dependencies, 4 = dependents, 5 = the selected member's import cycle.
 /// Member ordinals are zero-based; pages read accepted metadata only.
 #[unsafe(no_mangle)]
 pub extern "C" fn fcb_saved_imports(handle: u64, generation: u64, direction: u64,
@@ -25,6 +26,9 @@ pub extern "C" fn fcb_saved_imports(handle: u64, generation: u64, direction: u64
             0 if member == 0 => (SavedImportDirection::All, None),
             1 => (SavedImportDirection::Outgoing, Some(number(member)?)),
             2 => (SavedImportDirection::Incoming, Some(number(member)?)),
+            3 => (SavedImportDirection::Dependencies, Some(number(member)?)),
+            4 => (SavedImportDirection::Dependents, Some(number(member)?)),
+            5 => (SavedImportDirection::Cycle, Some(number(member)?)),
             _ => return Err(AccessError::InvalidArgument),
         };
         sessions.execute(handle, Command::Imports { generation, member, direction,

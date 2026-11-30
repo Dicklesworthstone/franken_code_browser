@@ -659,8 +659,15 @@ char *fcb_saved_clear_relationships(uint64_t handle, uint64_t generation);
  * interpreting an empty incoming/outgoing page. Accepted rows retain metadata;
  * source payloads are loaded one member at a time during extraction.
  *
- * direction 0 = all (member MUST be 0), 1 = outgoing, 2 = incoming. Ordinals and
- * filtered offsets are zero-based; link IDs are one-based. Page limit is 1..128.
+ * direction 0 = all (member MUST be 0), 1 = outgoing, 2 = incoming,
+ * 3 = transitive dependencies, 4 = transitive dependents, 5 = the selected
+ * member's strongly connected import cycle. Graph modes use only retained
+ * occurrences with captured source and target proofs. Their graph_projection
+ * is captured-import-candidates-v1; graph_omitted_links counts occurrences
+ * without those endpoints. Reachable file counts exclude the selected member.
+ * graph_depth is the source's shortest distance from the selected member in
+ * the chosen traversal direction. Coverage remains qualified by imports_complete.
+ * Ordinals and filtered offsets are zero-based; link IDs are one-based. Page limit is 1..128.
  * Pagination reads no member payload. Missing, unavailable, ambiguous, external
  * and unsupported destinations remain explicit; only a unique captured target
  * can authorize target navigation. Calls execute synchronously on a host worker.

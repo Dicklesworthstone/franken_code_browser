@@ -1130,6 +1130,24 @@ Both actions reverify the member digest from the already opened archive before
 installing an independent reader; in-place corruption never substitutes live
 source. Opened readers remain usable after the import inventory or archive closes.
 
+The import direction menu also offers **Dependencies**, **Dependents** and
+**Import cycle** for the selected member. Dependencies follows captured target
+candidates through every reachable level; Dependents follows them backward to
+files that can reach the selected member. Import cycle shows the selected
+member's cyclic component, including self-imports. A downstream cycle that does
+not return to the selected member is outside that component.
+
+These pages preserve each original statement's ID and exact source actions.
+Rows show the source file's minimum import distance from the selected member,
+or to it for Dependents. The summary counts reachable captured files, distinct
+candidate edges and omitted import occurrences. Missing, unavailable, external,
+ambiguous and unresolved targets cannot become graph edges; unparsed sources
+remain visible in the existing coverage summary. An empty result describes
+only the retained candidate projection. Changing graph modes reads accepted
+metadata without loading archive members again. Host, CLI, bridge and native
+regression cases are authored; executable and physical-Mac verification remain
+pending.
+
 The build processes one source member at a time, admits at most **1 MiB of
 original source bytes** and **32 MiB** in aggregate, and retains up to **4,096
 import occurrences**. UTF-8 and BOM-marked UTF-16 retain their original
