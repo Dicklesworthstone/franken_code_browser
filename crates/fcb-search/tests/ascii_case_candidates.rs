@@ -213,7 +213,6 @@ fn unicode_terms_sources_and_incompatible_decoders_keep_exact_fallback() {
         (utf16("abİ", true, true), "abi", insensitive, None, Some(1), true),
         (utf16("Kelvin", false, true), "kelvin", insensitive, None, Some(1), true),
         (utf16("Kelvin", true, true), "Kelvin", insensitive, None, Some(1), true),
-        (utf16("K", true, true), "k", insensitive, None, Some(1), true),
         // A declared incompatible decoder cannot borrow the BOM's proof.
         (utf16("NEEDLE", false, true), "absent", insensitive,
             Some(DetectedEncoding::Utf8 { has_bom: false }), None, false),
@@ -334,4 +333,55 @@ fn incremental_owned_builder_retains_each_captures_ascii_proof() {
     drop(cursor);
     drop(owned);
     assert_eq!(budget.accounting().reserved().get(), 0);
+}
+
+#[test]
+fn short_literals_skip_noise_with_only_the_matching_captures_byte_budget() {
+    for (text, needle) in [("abc:UI", "ui"), ("abcdK", "k")] {
+        for encoding in [None, Some(true), Some(false)] {
+            let encode = |s: &str| match encoding {
+                Some(little) => utf16(s, little, true),
+                None => s.as_bytes().to_vec(),
+            };
+            let target = encode(text);
+            let captures = [capture(1, &encode(&"no match here ".repeat(256))), capture(2, &target)];
+            let documents: Vec<_> = captures.iter().map(document).collect();
+            let budget = budget();
+            let index = build_index(&documents, IndexLimits::default(), &budget);
+            let query = ParsedQuery::parse(needle).unwrap();
+            let opts = options(insensitive_modes()[0]);
+            let expected = ReferenceScanOracle::scan_collection(&documents, &query, &opts).unwrap();
+            let mut bounded = opts;
+            bounded.max_bytes_scanned = Some(target.len() as u64);
+            let report = index.search(&query, bounded, &budget, allocation(2), || false).unwrap();
+            ReferenceScanOracle::verify_oracle_match(report.capture_results(), &expected).unwrap();
+            assert!(report.is_complete());
+            assert_eq!(report.skipped_by_index(), 1);
+            assert_eq!(report.scan_attempts(), 1);
+            assert_eq!(report.fallback_attempts(), 0);
+            assert_eq!(report.capture_results().scanned_bytes, target.len() as u64);
+            assert_eq!(report.capture_results().matches.len(), 1);
+        }
+    }
+}
+
+#[test]
+fn short_prefix_probes_cover_every_start_and_tiny_capture() {
+    for bytes in [b"".as_slice(), b"x", b"aB", b"ABx", b"xABy", b"abABA"] {
+        let source = capture(1, bytes);
+        let documents = [document(&source)];
+        let budget = budget();
+        let index = build_index(&documents, IndexLimits::default(), &budget);
+        for needle in ["a", "b", "x", "y", "z", "ab", "ba", "xa", "by", "bx", "xx"] {
+            let query = ParsedQuery::parse(needle).unwrap();
+            for mode in [SearchMode::default(), insensitive_modes()[0]] {
+                let present = bytes.windows(needle.len()).any(|w| {
+                    if mode == SearchMode::default() { w == needle.as_bytes() }
+                    else { w.eq_ignore_ascii_case(needle.as_bytes()) }
+                });
+                assert_eq!(index.may_match(0, &query, &options(mode)).unwrap(), present,
+                    "{bytes:?}, {needle}, {mode:?}");
+            }
+        }
+    }
 }

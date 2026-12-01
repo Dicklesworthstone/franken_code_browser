@@ -186,6 +186,9 @@ pub enum SegmentCoverage { Indexed, Uncovered(UncoveredReason) }
 
 #[derive(Clone, Copy, Debug)]
 struct Segment {
+    // Prefixes of trigrams cover all starts except the final two bytes.
+    tail: [u8; 2],
+    tail_len: u8,
     start: usize,
     len: usize,
     utf8: bool,
@@ -271,6 +274,7 @@ impl<'a> EphemeralIndex<'a> {
                 refusal = Some(UncoveredReason::BuildByteLimit);
             }
             let mut segment = Segment {
+                tail: [0; 2], tail_len: 0,
                 start: grams.len(), len: 0, utf8: false, ascii: false, lowercase_ascii_from_ascii: false, valid_utf16: None,
                 coverage: SegmentCoverage::Indexed,
             };
@@ -304,6 +308,9 @@ impl<'a> EphemeralIndex<'a> {
                         segment.valid_utf16 = Some(encoding);
                         segment.lowercase_ascii_from_ascii = ascii_proof;
                     }
+                    let tail = &bytes[bytes.len().saturating_sub(2)..];
+                    segment.tail[..tail.len()].copy_from_slice(tail);
+                    segment.tail_len = tail.len() as u8;
                     segment.len = scratch.len();
                     grams.extend_from_slice(&scratch);
                 }
@@ -339,7 +346,7 @@ impl<'a> EphemeralIndex<'a> {
     /// negatives. ASCII normalization uses bounded case variants of raw grams.
     /// Exact UTF-16 terms probe their encoded bytes when the entire capture
     /// proves the matching byte order and valid surrogate structure.
-    /// Short terms need verification, but do not disable probes for other terms.
+    /// One- and two-byte terms probe sorted gram prefixes plus the captured tail.
     /// Exclusions and metadata filters never become required source trigrams.
     pub fn may_match(
         &self, document_index: usize, query: &ParsedQuery, options: &QueryOptions,
@@ -381,11 +388,15 @@ fn may_match_segment(segment: &Segment, grams: &[u32], query: &ParsedQuery,
         .take(crate::MAX_QUERY_TOKENS) {
         if let Some(encoding) = utf16 {
             if utf16_probe_supported(needle, options.mode)
-                && !utf16_prefix_present(keys, needle, encoding, options.mode) { return Ok(false); }
+                && !utf16_prefix_present(segment, keys, needle, encoding, options.mode) { return Ok(false); }
             continue;
         }
         let needle = needle.as_bytes();
         if !compatible_needle(needle, options.mode) { continue; }
+        if needle.len() < 3 {
+            if !contains_short(segment, keys, needle, options.mode) { return Ok(false); }
+            continue;
+        }
         let last = needle.len() - 3;
         for offset in [0, last / 2, last] {
             if !contains_gram(keys, &needle[offset..offset + 3], options.mode) { return Ok(false); }
@@ -427,13 +438,13 @@ fn utf16_query_encoding(segment: &Segment, options: &QueryOptions) -> Option<Det
 fn utf16_probe_supported(needle: &str, mode: SearchMode) -> bool {
     // Only a whole-capture ASCII-origin proof licenses lowercase variants.
     // The query itself must also be ASCII: a non-ASCII needle may lower to ASCII.
-    (mode == SearchMode::default() || needle.is_ascii()) && needle.encode_utf16().nth(1).is_some()
+    (mode == SearchMode::default() || needle.is_ascii()) && !needle.is_empty()
 }
 
 // Only the first four UTF-16 units are needed. Each of their raw trigrams
 // must occur in the file if this term occurs; incidental unaligned grams
-// merely admit extra candidates. A single BMP scalar yields no certificate.
-fn utf16_prefix_present(keys: &[u32], needle: &str, encoding: DetectedEncoding, mode: SearchMode) -> bool {
+// merely admit extra candidates. A single BMP scalar uses a two-byte probe.
+fn utf16_prefix_present(segment: &Segment, keys: &[u32], needle: &str, encoding: DetectedEncoding, mode: SearchMode) -> bool {
     let mut prefix = [0u8; 8];
     let mut len = 0;
     for unit in needle.encode_utf16().take(4) {
@@ -442,6 +453,7 @@ fn utf16_prefix_present(keys: &[u32], needle: &str, encoding: DetectedEncoding, 
         prefix[len..len + 2].copy_from_slice(&bytes);
         len += 2;
     }
+    if len == 2 { return contains_short(segment, keys, &prefix[..2], mode); }
     prefix[..len].windows(3).all(|triple| contains_gram(keys, triple, mode))
 }
 
@@ -479,7 +491,7 @@ fn compatible_segment(segment: &Segment, options: &QueryOptions) -> bool {
     }
 }
 fn compatible_needle(needle: &[u8], mode: SearchMode) -> bool {
-    needle.len() >= 3 && match mode {
+    !needle.is_empty() && match mode {
         SearchMode::RawBytes |
         SearchMode::DecodedText { case_sensitive: true, normalization: UnicodeNormalization::Exact } => true,
         // A Unicode needle can fold to ASCII (for example Kelvin sign to k).
@@ -491,10 +503,37 @@ fn segment_uses_fallback(segment: &Segment, options: &QueryOptions, needle: &str
     if utf16_query_encoding(segment, options).is_some() { return !utf16_probe_supported(needle, options.mode); }
     !compatible_segment(segment, options) || !compatible_needle(needle.as_bytes(), options.mode)
 }
+// All starts before the final two bytes occur as the high byte(s) of a
+// stored trigram. Each case variant therefore costs one lower-bound lookup,
+// independent of file size; the tail also handles captures shorter than three.
+fn contains_short(segment: &Segment, keys: &[u32], bytes: &[u8], mode: SearchMode) -> bool {
+    let insensitive = ascii_variants(mode);
+    if segment.tail[..usize::from(segment.tail_len)].windows(bytes.len()).any(|end| {
+        if insensitive { end.eq_ignore_ascii_case(bytes) } else { end == bytes }
+    }) {
+        return true;
+    }
+    let mut padded = [0; 3];
+    padded[..bytes.len()].copy_from_slice(bytes);
+    let missing_bits = (3 - bytes.len()) * 8;
+    let suffix_mask = (1u32 << missing_bits) - 1;
+    any_gram_variant(&padded, insensitive, |prefix| {
+        let position = keys.partition_point(|&key| key < prefix);
+        keys.get(position).is_some_and(|&key| key <= (prefix | suffix_mask))
+    })
+}
+
+fn ascii_variants(mode: SearchMode) -> bool {
+    matches!(mode, SearchMode::DecodedText { case_sensitive: false, .. }
+        | SearchMode::DecodedText { normalization: UnicodeNormalization::CaseFold, .. })
+}
+
 fn contains_gram(keys: &[u32], bytes: &[u8], mode: SearchMode) -> bool {
-    let insensitive = matches!(mode, SearchMode::DecodedText { case_sensitive: false, .. }
-        | SearchMode::DecodedText { normalization: UnicodeNormalization::CaseFold, .. });
-    if !insensitive { return keys.binary_search(&gram(bytes)).is_ok(); }
+    any_gram_variant(bytes, ascii_variants(mode), |key| keys.binary_search(&key).is_ok())
+}
+
+fn any_gram_variant(bytes: &[u8], insensitive: bool, mut present: impl FnMut(u32) -> bool) -> bool {
+    if !insensitive { return present(gram(bytes)); }
     let lower = [bytes[0].to_ascii_lowercase(), bytes[1].to_ascii_lowercase(), bytes[2].to_ascii_lowercase()];
     let case_bits = gram(&lower.map(|byte| if byte.is_ascii_lowercase() { 0x20 } else { 0 }));
     let folded = gram(&lower);
@@ -502,7 +541,7 @@ fn contains_gram(keys: &[u32], bytes: &[u8], mode: SearchMode) -> bool {
     // At most eight raw spellings per trigram, independent of needle length.
     // Any present spelling admits exact verification; it never proves a hit.
     loop {
-        if keys.binary_search(&(folded ^ variant)).is_ok() { return true; }
+        if present(folded ^ variant) { return true; }
         if variant == 0 { return false; }
         variant = (variant - 1) & case_bits;
     }

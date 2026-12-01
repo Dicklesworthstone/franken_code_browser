@@ -115,9 +115,9 @@ fn positives_short_terms_exclusions_and_false_positives_preserve_exact_occurrenc
     let opts = options();
     // A short anchor still permits a certificate from a longer required term.
     assert!(!index.may_match(1, &ParsedQuery::parse("a allow").unwrap(), &opts).unwrap());
-    // Short conjuncts cannot certify absence; exclusions/metadata are not
-    // positive content needles. Existing exact filtering owns these decisions.
-    for raw in ["ana z", "ana -missing", "ana -allow", "ana path:absent/ lang:python"] {
+    assert!(!index.may_match(0, &ParsedQuery::parse("ana z").unwrap(), &opts).unwrap());
+    // Exclusions and metadata are not required source literals.
+    for raw in ["ana -missing", "ana -allow", "ana path:absent/ lang:python"] {
         assert!(index.may_match(0, &ParsedQuery::parse(raw).unwrap(), &opts).unwrap(), "{raw}");
     }
     // All grams can exist without the required literal being present.
