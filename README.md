@@ -396,6 +396,13 @@ raw-path/UTF-8 hex forms and bounded pages; later structural match windows do
 not alias earlier hit IDs. `fcb desk --help` lists the protocol commands.
 This source addition awaits independent executable verification.
 
+**Recover a bookmarked passage after code moves.** Compare a saved note with a
+retained pane in the Reading Desk. If alignment loses the passage, the desk can
+search for the exact original bytes anywhere in that capture. A unique match
+shows both passages for review. Multiple copies or an unfinished search leave
+the choice with the reader. Confirming a move checks the saved and destination
+bytes again and preserves the note text.
+
 **Reading Desk recovery preserves accepted work between sessions.** The native
 desk's **Recovery…** controls can enable local automatic checkpoints containing
 captured sources, bookmarks, reading locations and accepted notes. The bounded

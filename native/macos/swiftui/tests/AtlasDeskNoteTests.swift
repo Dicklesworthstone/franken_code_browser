@@ -256,7 +256,7 @@ private final class NoteFixture: @unchecked Sendable {
         }
         fatalError("note operation did not enter the fixture")
     }
-    @MainActor static func started(_ fixture: NoteFixture) async -> AtlasReadingDeskModel {
+    @MainActor private static func started(_ fixture: NoteFixture) async -> AtlasReadingDeskModel {
         let model = AtlasReadingDeskModel(transport: fixture.transport)
         model.start(); await idle(model); precondition(model.state?.active != nil); return model
     }
@@ -665,8 +665,8 @@ extension AtlasDeskNoteTests {
         func encoded(_ value: [String: Any]) -> String {
             String(decoding: try! JSONSerialization.data(withJSONObject: value), as: UTF8.self)
         }
-        func rejects(_ value: [String: Any]) {
-            do { _ = try AtlasDeskReattachmentProposal.decode(encoded(value), target: target); fatalError("invalid comparison accepted") }
+        func rejects(_ value: [String: Any], line: UInt = #line) {
+            do { _ = try AtlasDeskReattachmentProposal.decode(encoded(value), target: target); fatalError("invalid comparison accepted", line: line) }
             catch { }
         }
         let valid = try AtlasDeskReattachmentProposal.decode(encoded(base), target: target)
@@ -716,6 +716,18 @@ extension AtlasDeskNoteTests {
         changed["outcome"] = "changed"
         let edited = try AtlasDeskReattachmentProposal.decode(encoded(changed), target: target)
         precondition(edited.outcome == .changed && AtlasDeskReattachment(proposal: edited) == nil)
+
+        changed = base; changed["outcome"] = "relocated"; rejects(changed)
+        changed["passage_search"] = "unique"; changed["passage_work_units"] = "256"
+        let relocated = try AtlasDeskReattachmentProposal.decode(encoded(changed), target: target)
+        precondition(relocated.outcome == .relocated && AtlasDeskReattachment(proposal: relocated) != nil)
+        changed["passage_work_units"] = "1"; rejects(changed)
+        changed["passage_work_units"] = "999999999"; rejects(changed)
+        changed["passage_work_units"] = "256"; changed["passage_search"] = "multiple"; rejects(changed)
+        changed["outcome"] = "ambiguous"; rejects(changed)
+        changed["target_range"] = NSNull(); changed["after_preview"] = NSNull()
+        let ambiguous = try AtlasDeskReattachmentProposal.decode(encoded(changed), target: target)
+        precondition(ambiguous.outcome == .ambiguous && AtlasDeskReattachment(proposal: ambiguous) == nil)
 
         let unchangedFixture = NoteFixture(); unchangedFixture.seedBookmark()
         let unchangedState = try AtlasDeskState.decode(unchangedFixture.stateJSON, handle: unchangedFixture.owner)

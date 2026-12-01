@@ -85,13 +85,14 @@ char *fcb_desk_edit_bookmark(uint64_t handle, uint64_t expected, uint64_t attemp
  * original capture survives pane closure. Compare against an explicitly chosen
  * retained pane, with <=67108864 work units and <=512 edit-distance allowance.
  * Each source is <=4 MiB; zero work/edits are valid partial-comparison budgets.
- * command="suggest-reattachment" reports mapped/unchanged/changed/unresolved,
- * original/target byte ranges, both capture identities, bounded logical-text
- * previews and exact/work-limit/edit-limit comparison quality. A mapped range
- * lies wholly in a byte-verified equal span even if other spans are unresolved.
- * This deterministic alignment is NOT identity continuity. Repeated text may
- * have other correspondences. No note, pane, revision or attempt changes and
- * no source is reopened. Preview text never grants source coordinates. */
+ * command="suggest-reattachment" reports both capture identities, bounded
+ * previews, original byte ranges and alignment quality. An unchanged or mapped
+ * range lies wholly within a verified equal span. When alignment cannot map the
+ * selection, the remaining work budget can locate one exact copy (relocated)
+ * or establish that several exist (ambiguous). Only verified target ranges
+ * may be confirmed. changed/unresolved can carry passage_search=work-limit.
+ * passage_work_units counts additional work against the same budget. The
+ * operation reads retained captures and leaves the desk and bookmark intact. */
 char *fcb_desk_suggest_reattachment(uint64_t handle, uint64_t expected,
     uint64_t bookmark, uint64_t sequence, uint64_t pane, uint64_t max_work, uint64_t max_edits);
 /* Explicit confirmation, independent of the proposal receipt: validates current

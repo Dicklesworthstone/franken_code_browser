@@ -215,7 +215,7 @@ struct AtlasDeskReattachment: Sendable {
         guard isCurrent(in: state) else { return nil }
     }
     init?(proposal: AtlasDeskReattachmentProposal) {
-        guard proposal.outcome == .mapped, let range = proposal.targetRange,
+        guard proposal.outcome == .mapped || proposal.outcome == .relocated, let range = proposal.targetRange,
               proposal.target.bookmark.updateSequence < UInt64.max else { return nil }
         let target = proposal.target, state = target.state
         owner = state.owner; baseRevision = state.revision
@@ -1095,6 +1095,13 @@ struct AtlasDeskReattachmentPreview: Decodable, Sendable {
             // (for example an encoding BOM). Original bytes remain authority.
             guard selected.start >= original_range.start, selected.end <= original_range.end, range.start <= range.end,
                   range.end <= UInt64(text.utf8.count) else { throw AtlasReadingDeskError.invalidResponse }
+            // In a lossless UTF-8 window the source and display offsets advance
+            // by the same bytes, including in a capture with a leading BOM.
+            if content_start.value != 2, !has_replacements, original_range.start >= content_start.value,
+               original_range.end - original_range.start == UInt64(text.utf8.count) {
+                guard range.start == selected.start - original_range.start,
+                      range.end == selected.end - original_range.start else { throw AtlasReadingDeskError.invalidResponse }
+            }
             let bytes = Array(text.utf8)
             guard (range.start == UInt64(bytes.count) || bytes[Int(range.start)] & 0xC0 != 0x80),
                   (range.end == UInt64(bytes.count) || bytes[Int(range.end)] & 0xC0 != 0x80) else {
@@ -1105,9 +1112,10 @@ struct AtlasDeskReattachmentPreview: Decodable, Sendable {
 }
 
 struct AtlasDeskReattachmentProposal: Sendable {
-    enum Outcome: String, Decodable, Sendable { case mapped, unchanged, changed, unresolved }
+    enum Outcome: String, Decodable, Sendable { case mapped, unchanged, changed, unresolved, relocated, ambiguous }
     let target: AtlasDeskComparisonTarget
     let outcome: Outcome
+    let passageSearchLimited: Bool
     let targetRange: AtlasDeskRange?
     let complete: Bool
     let quality: String
@@ -1140,8 +1148,23 @@ struct AtlasDeskReattachmentProposal: Sendable {
             }
             try w.before_preview.validate(selected: w.original_range, sourceBytes: w.before_source.bytes.value)
             let range = w.target_range.value, preview = w.after_preview.value
+            // Older desk engines only reported alignment. A relocation or ambiguity
+            // requires both the exact-passage outcome and its bounded work receipt.
+            switch (w.passage_search, w.passage_work_units?.value) {
+            case (nil, nil):
+                guard w.outcome != .relocated, w.outcome != .ambiguous else { throw AtlasReadingDeskError.invalidResponse }
+            case (let status?, let work?):
+                guard work <= target.maxWork - w.work_units.value else { throw AtlasReadingDeskError.invalidResponse }
+                switch w.outcome {
+                case .relocated: guard status == "unique", work > 0, work >= w.after_source.bytes.value else { throw AtlasReadingDeskError.invalidResponse }
+                case .ambiguous: guard status == "multiple", work > 0 else { throw AtlasReadingDeskError.invalidResponse }
+                case .unchanged, .mapped: guard status == "not-needed", work == 0 else { throw AtlasReadingDeskError.invalidResponse }
+                case .changed, .unresolved: guard status == "absent" || status == "work-limit" else { throw AtlasReadingDeskError.invalidResponse }
+                }
+            default: throw AtlasReadingDeskError.invalidResponse
+            }
             switch w.outcome {
-            case .mapped, .unchanged:
+            case .mapped, .unchanged, .relocated:
                 guard let range, let preview, range.start < range.end, range.end <= w.after_source.bytes.value,
                       range.end - range.start == w.original_range.end - w.original_range.start else {
                     throw AtlasReadingDeskError.invalidResponse
@@ -1150,13 +1173,13 @@ struct AtlasDeskReattachmentProposal: Sendable {
                     && target.bookmark.location.revision == target.pane.location.revision && range == w.original_range
                 guard (w.outcome == .unchanged) == unchanged else { throw AtlasReadingDeskError.invalidResponse }
                 try preview.validate(selected: range, sourceBytes: w.after_source.bytes.value)
-            case .changed, .unresolved:
+            case .changed, .unresolved, .ambiguous:
                 guard range == nil, preview == nil, w.outcome != .unresolved || !w.comparison_complete else {
                     throw AtlasReadingDeskError.invalidResponse
                 }
             }
-            return Self(target: target, outcome: w.outcome, targetRange: range,
-                complete: w.comparison_complete, quality: w.comparison_quality, workUnits: w.work_units.value,
+            return Self(target: target, outcome: w.outcome, passageSearchLimited: w.passage_search == "work-limit", targetRange: range,
+                complete: w.comparison_complete, quality: w.comparison_quality, workUnits: w.work_units.value + (w.passage_work_units?.value ?? 0),
                 beforeSource: w.before_source, afterSource: w.after_source,
                 beforePreview: w.before_preview, afterPreview: preview)
         } catch let error as AtlasReadingDeskError { throw error }
@@ -1165,6 +1188,8 @@ struct AtlasDeskReattachmentProposal: Sendable {
     private struct Wire: Decodable {
         let model_revision, last_attempt, bookmark, update_sequence, target_pane: AtlasDeskNumber
         let outcome: Outcome
+        let passage_search: String?
+        let passage_work_units: AtlasDeskNumber?
         let original_range: AtlasDeskRange
         let target_range: AtlasDeskPresentOptional<AtlasDeskRange>
         let comparison_complete: Bool

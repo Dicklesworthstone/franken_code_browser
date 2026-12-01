@@ -563,6 +563,14 @@ private struct AtlasDeskComparisonReview: Identifiable {
             Text("The saved selection has an exact byte match in this alignment.").font(.headline)
             Text("Review both captures before confirming. Repeated text can have several possible alignments; equal bytes alone do not establish that the files are versions of one another.")
                 .font(.caption).foregroundStyle(.secondary)
+        case .relocated:
+            Text("The saved passage occurs once in the target capture.").font(.headline)
+            Text("Review the original passage and its new location before moving this note.")
+                .font(.caption).foregroundStyle(.secondary)
+        case .ambiguous:
+            Text("The target contains multiple exact copies of this passage.").font(.headline)
+            Text("Select the intended copy in the target pane to move the note there.")
+                .font(.caption).foregroundStyle(.secondary)
         case .unchanged:
             Text("This is already the same saved source range.").font(.headline)
         case .changed:
@@ -574,8 +582,12 @@ private struct AtlasDeskComparisonReview: Identifiable {
             Text("Try the larger budget, or review the source and select a byte-identical destination range manually.")
                 .font(.caption).foregroundStyle(.secondary)
         }
+        if value.passageSearchLimited {
+            Text("The passage search reached its work limit before it could verify a unique location.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
         if !value.complete {
-            Text("The full comparison stopped at the \(value.quality == "work-limit" ? "work" : "edit-distance") limit. Any proposed range shown here was verified byte for byte; unresolved regions are excluded.")
+            Text("The full comparison stopped at the \(value.quality == "work-limit" ? "work" : "edit-distance") limit. Any proposed range shown here was verified byte for byte.")
                 .font(.caption).foregroundStyle(.secondary)
         }
         HStack(alignment: .top, spacing: 12) {
