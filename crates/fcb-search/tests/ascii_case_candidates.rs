@@ -209,9 +209,14 @@ fn unicode_terms_sources_and_incompatible_decoders_keep_exact_fallback() {
         ("ßß".as_bytes().to_vec(), "sss", folded, None, None, true),
         ("ßß".as_bytes().to_vec(), "ss", folded, None, None, true),
         ("cafe\u{301}".as_bytes().to_vec(), "café", canonical, None, Some(1), true),
-        // Valid UTF-16 needs its own encoded probes.
-        (utf16("NEEDLE", true, true), "needle", insensitive, None, Some(1), true),
-        (utf16("NEEDLE", false, true), "needle", insensitive, None, Some(1), true),
+        // ASCII matches can be supplied by a non-ASCII source or query scalar.
+        (utf16("abİ", true, true), "abi", insensitive, None, Some(1), true),
+        (utf16("Kelvin", false, true), "kelvin", insensitive, None, Some(1), true),
+        (utf16("Kelvin", true, true), "Kelvin", insensitive, None, Some(1), true),
+        (utf16("K", true, true), "k", insensitive, None, Some(1), true),
+        // A declared incompatible decoder cannot borrow the BOM's proof.
+        (utf16("NEEDLE", false, true), "absent", insensitive,
+            Some(DetectedEncoding::Utf8 { has_bom: false }), None, false),
         // BOMless ASCII UTF-16 byte pairs pass bytes.is_ascii(): the declared
         // decoder must independently prohibit raw UTF-8 gram certificates.
         (utf16("NEEDLE", true, false), "needle", insensitive, Some(DetectedEncoding::Utf16Le), Some(1), true),
@@ -238,6 +243,35 @@ fn unicode_terms_sources_and_incompatible_decoders_keep_exact_fallback() {
         if let Some(count) = count { assert_eq!(report.capture_results().matches.len(), count); }
         if !complete {
             assert_eq!(report.capture_results().unsupported_files, [source.request().file()]);
+        }
+    }
+}
+
+#[test]
+fn lowercase_utf16_queries_skip_absent_required_terms_in_both_byte_orders() {
+    for little in [true, false] {
+        let quiet = utf16("let xy = 42; // 東京 😀", little, true);
+        for mask in 0..8 {
+            let text = format!("東京 xY {} 😀", case_variant(mask));
+            let target = utf16(&text, little, true);
+            let captures = [capture(1, &quiet), capture(2, &target)];
+            let documents: Vec<_> = captures.iter().map(document).collect();
+            let budget = budget();
+            let index = build_index(&documents, IndexLimits::default(), &budget);
+            let query = ParsedQuery::parse("xy AbC").unwrap();
+            let opts = options(insensitive_modes()[0]);
+            let expected = ReferenceScanOracle::scan_collection(&documents, &query, &opts).unwrap();
+            let mut bounded = opts;
+            bounded.max_bytes_scanned = Some(target.len() as u64);
+            let report = index.search(&query, bounded, &budget, allocation(2), || false).unwrap();
+            ReferenceScanOracle::verify_oracle_match(report.capture_results(), &expected).unwrap();
+            assert!(report.is_complete());
+            assert_eq!(report.skipped_by_index(), 1);
+            assert_eq!(report.fallback_attempts(), 0);
+            assert_eq!(report.capture_results().scanned_bytes, target.len() as u64);
+            let hit = &report.capture_results().matches[0];
+            assert_eq!(hit.matched_text, "xY");
+            assert_eq!((hit.original_byte_range.start().get(), hit.original_byte_range.end().get()), (8, 12));
         }
     }
 }

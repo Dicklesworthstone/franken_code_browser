@@ -300,8 +300,10 @@ impl<'a> EphemeralIndex<'a> {
                     } else if let Ok(text) = std::str::from_utf8(bytes) {
                         segment.utf8 = true;
                         segment.lowercase_ascii_from_ascii = lowercase_ascii_from_ascii(text, &mut canceled)?;
+                    } else if let Some((encoding, ascii_proof)) = validated_utf16(bytes, &mut canceled)? {
+                        segment.valid_utf16 = Some(encoding);
+                        segment.lowercase_ascii_from_ascii = ascii_proof;
                     }
-                    segment.valid_utf16 = validated_utf16(bytes, &mut canceled)?;
                     segment.len = scratch.len();
                     grams.extend_from_slice(&scratch);
                 }
@@ -378,7 +380,8 @@ fn may_match_segment(segment: &Segment, grams: &[u32], query: &ParsedQuery,
         .chain(query.conjunction_terms.iter().map(String::as_str))
         .take(crate::MAX_QUERY_TOKENS) {
         if let Some(encoding) = utf16 {
-            if !utf16_prefix_present(keys, needle, encoding) { return Ok(false); }
+            if utf16_probe_supported(needle, options.mode)
+                && !utf16_prefix_present(keys, needle, encoding, options.mode) { return Ok(false); }
             continue;
         }
         let needle = needle.as_bytes();
@@ -393,7 +396,7 @@ fn may_match_segment(segment: &Segment, grams: &[u32], query: &ParsedQuery,
 // A malformed member must reach the exact scanner even for an absent term:
 // it contributes an unsupported file to the coverage report.
 fn validated_utf16(bytes: &[u8], canceled: &mut impl FnMut() -> bool)
-    -> Result<Option<DetectedEncoding>, IndexError> {
+    -> Result<Option<(DetectedEncoding, bool)>, IndexError> {
     let encoding = detect_encoding(bytes);
     if !encoding.is_utf16() || bytes.len() % 2 != 0 { return Ok(None); }
     let units = bytes.chunks_exact(2).map(|pair| {
@@ -401,23 +404,36 @@ fn validated_utf16(bytes: &[u8], canceled: &mut impl FnMut() -> bool)
         if encoding == DetectedEncoding::Utf16Le { u16::from_le_bytes(bytes) }
         else { u16::from_be_bytes(bytes) }
     });
+    let mut ascii_proof = true;
     for (i, scalar) in char::decode_utf16(units).enumerate() {
         if i % 8192 == 0 && canceled() { return Err(IndexError::Canceled); }
-        if scalar.is_err() { return Ok(None); }
+        let Ok(ch) = scalar else { return Ok(None); };
+        ascii_proof = ascii_proof && lowercase_preserves_ascii_origin(ch);
     }
-    Ok(Some(encoding))
+    Ok(Some((encoding, ascii_proof)))
 }
 
 fn utf16_query_encoding(segment: &Segment, options: &QueryOptions) -> Option<DetectedEncoding> {
     let encoding = segment.valid_utf16?;
-    (options.mode == SearchMode::default()
-        && options.declared_encoding.is_none_or(|declared| declared == encoding)).then_some(encoding)
+    let supported = match options.mode {
+        SearchMode::DecodedText { case_sensitive, normalization: UnicodeNormalization::Exact } => {
+            case_sensitive || segment.lowercase_ascii_from_ascii
+        }
+        _ => false,
+    };
+    (supported && options.declared_encoding.is_none_or(|declared| declared == encoding)).then_some(encoding)
+}
+
+fn utf16_probe_supported(needle: &str, mode: SearchMode) -> bool {
+    // Only a whole-capture ASCII-origin proof licenses lowercase variants.
+    // The query itself must also be ASCII: a non-ASCII needle may lower to ASCII.
+    (mode == SearchMode::default() || needle.is_ascii()) && needle.encode_utf16().nth(1).is_some()
 }
 
 // Only the first four UTF-16 units are needed. Each of their raw trigrams
 // must occur in the file if this term occurs; incidental unaligned grams
 // merely admit extra candidates. A single BMP scalar yields no certificate.
-fn utf16_prefix_present(keys: &[u32], needle: &str, encoding: DetectedEncoding) -> bool {
+fn utf16_prefix_present(keys: &[u32], needle: &str, encoding: DetectedEncoding, mode: SearchMode) -> bool {
     let mut prefix = [0u8; 8];
     let mut len = 0;
     for unit in needle.encode_utf16().take(4) {
@@ -426,7 +442,7 @@ fn utf16_prefix_present(keys: &[u32], needle: &str, encoding: DetectedEncoding) 
         prefix[len..len + 2].copy_from_slice(&bytes);
         len += 2;
     }
-    prefix[..len].windows(3).all(|triple| keys.binary_search(&gram(triple)).is_ok())
+    prefix[..len].windows(3).all(|triple| contains_gram(keys, triple, mode))
 }
 
 // Scalar lowercase never deletes a scalar. If every non-ASCII scalar emits
@@ -437,9 +453,13 @@ fn utf16_prefix_present(keys: &[u32], needle: &str, encoding: DetectedEncoding) 
 fn lowercase_ascii_from_ascii(text: &str, canceled: &mut impl FnMut() -> bool) -> Result<bool, IndexError> {
     for (i, ch) in text.chars().enumerate() {
         if i % 8192 == 0 && canceled() { return Err(IndexError::Canceled); }
-        if !ch.is_ascii() && ch.to_lowercase().any(|unit| unit.is_ascii()) { return Ok(false); }
+        if !lowercase_preserves_ascii_origin(ch) { return Ok(false); }
     }
     Ok(true)
+}
+
+fn lowercase_preserves_ascii_origin(ch: char) -> bool {
+    ch.is_ascii() || !ch.to_lowercase().any(|unit| unit.is_ascii())
 }
 
 fn compatible_segment(segment: &Segment, options: &QueryOptions) -> bool {
@@ -450,7 +470,7 @@ fn compatible_segment(segment: &Segment, options: &QueryOptions) -> bool {
             segment.utf8 && matches!(options.declared_encoding, None | Some(DetectedEncoding::Utf8 { .. }))
         }
         SearchMode::DecodedText { case_sensitive: false, normalization: UnicodeNormalization::Exact } => {
-            segment.lowercase_ascii_from_ascii
+            segment.utf8 && segment.lowercase_ascii_from_ascii
                 && matches!(options.declared_encoding, None | Some(DetectedEncoding::Utf8 { .. }))
         }
         SearchMode::DecodedText { .. } => {
@@ -468,7 +488,7 @@ fn compatible_needle(needle: &[u8], mode: SearchMode) -> bool {
     }
 }
 fn segment_uses_fallback(segment: &Segment, options: &QueryOptions, needle: &str) -> bool {
-    if utf16_query_encoding(segment, options).is_some() { return needle.encode_utf16().nth(1).is_none(); }
+    if utf16_query_encoding(segment, options).is_some() { return !utf16_probe_supported(needle, options.mode); }
     !compatible_segment(segment, options) || !compatible_needle(needle.as_bytes(), options.mode)
 }
 fn contains_gram(keys: &[u32], bytes: &[u8], mode: SearchMode) -> bool {

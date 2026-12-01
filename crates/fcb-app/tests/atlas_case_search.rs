@@ -286,6 +286,30 @@ fn lowercase_file_and_directory_scope_admission_precedes_work_and_hit_limits() {
 }
 
 #[test]
+fn lowercase_indexed_utf16_hits_open_the_original_capture_with_only_its_byte_budget() {
+    for little in [true, false] {
+        let noise = utf16("no hits here — 東京", little);
+        let target = utf16("東京 NeEdLe!", little);
+        let mut f = Fixture::new(&[("a.rs", &noise), ("b.rs", &target)]);
+        f.build(1);
+        fs::write(f.root.join("b.rs"), b"replacement").unwrap();
+        let response = f.search.search_indexed_scoped(&f.atlas, 2, 1, "needle", insensitive(),
+            10, target.len() as u64, || false).unwrap();
+        let page = json(&response);
+        assert!(page.get("search_complete").flag());
+        assert_eq!(page.get("skipped_by_index").number(), 1);
+        assert_eq!(page.get("verified_files").number(), 1);
+        assert_eq!(page.get("verification_source_bytes").number(), target.len() as u64);
+        assert_eq!(page.get("source_bytes_read").number(), 0);
+        let hit = f.search.hit(&f.atlas, 2, 1).unwrap();
+        assert_eq!((hit.original_range.start().get(), hit.original_range.end().get()), (8, 20));
+        assert_eq!(page.get("hits").array()[0].get("matched_text").text(), "NeEdLe");
+        let (reader, _) = f.search.open_reader(&f.atlas, owner(99105), 2, 1, || false).unwrap();
+        assert_eq!(reader.capture().bytes(), target);
+    }
+}
+
+#[test]
 fn expanded_original_spelling_can_drive_exact_reader_find_after_search_replacement() {
     let query = "k".repeat(MAX_ATLAS_SEARCH_NEEDLE_BYTES);
     let source = "K".repeat(MAX_ATLAS_SEARCH_NEEDLE_BYTES);
