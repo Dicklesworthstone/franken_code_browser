@@ -91,6 +91,68 @@ import AppKit
 /// handler rechecks the actual first responder before accepting the event.
 @MainActor final class AtlasReaderTextView: NSTextView {
     weak var readerCommands: AtlasReaderCommands?
+    weak var lineIndex: AtlasReaderLineIndex?
+    var showsIndentGuides = false
+    var firstLineStartsHere = true
+    var guideColor: NSColor = .textColor
+
+    // Inspect only visible physical lines. Mark each leading tab and each
+    // complete group of four spaces at its actual TextKit glyph position.
+    // The guides describe whitespace and imply no lexical nesting.
+    func indentationGuides(in dirtyRect: NSRect) -> [NSRect] {
+        guard showsIndentGuides, let lineIndex, let storage = textStorage,
+              lineIndex.utf16Length == storage.length,
+              let layout = layoutManager, let container = textContainer else { return [] }
+        let area = dirtyRect.intersection(visibleRect)
+        guard !area.isEmpty else { return [] }
+        let origin = textContainerOrigin
+        let band = NSRect(x: 0, y: area.minY - origin.y,
+            width: max(1, area.maxX - origin.x), height: area.height)
+        let glyphs = layout.glyphRange(forBoundingRectWithoutAdditionalLayout: band, in: container)
+        guard glyphs.location != NSNotFound, glyphs.length > 0 else { return [] }
+        let chars = layout.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
+        guard let first = lineIndex.line(containing: chars.location) else { return [] }
+        let units = storage.mutableString
+        var guides: [NSRect] = []
+        var remainingUnits = 8192
+        for line in first..<min(first + 2048, lineIndex.starts.count) {
+            let start = Int(lineIndex.starts[line])
+            if start >= NSMaxRange(chars) || remainingUnits == 0 || guides.count == 2048 { break }
+            if line == 0 && !firstLineStartsHere { continue }
+            var spaces = 0
+            for at in start..<min(start + 256, units.length) {
+                if remainingUnits == 0 || guides.count == 2048 { break }
+                remainingUnits -= 1
+                let unit = units.character(at: at)
+                let marker: Int
+                if unit == 9 {
+                    spaces = 0
+                    marker = at
+                } else if unit == 32 {
+                    spaces += 1
+                    if spaces < 4 { continue }
+                    spaces = 0
+                    marker = at - 3
+                } else { break }
+                if !NSLocationInRange(marker, chars) { continue }
+                let glyph = layout.glyphIndexForCharacter(at: marker)
+                guard NSLocationInRange(glyph, glyphs), layout.isValidGlyphIndex(glyph) else { continue }
+                let row = layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
+                let x = origin.x + row.minX + layout.location(forGlyphAt: glyph).x
+                let guide = NSRect(x: x, y: origin.y + row.minY, width: 1, height: row.height)
+                if guide.intersects(area) { guides.append(guide) }
+            }
+        }
+        return guides
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        guard showsIndentGuides else { return }
+        guideColor.withAlphaComponent(0.35).setFill()
+        for guide in indentationGuides(in: dirtyRect) { guide.fill() }
+    }
+
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         if let command = AtlasReaderCommands.command(for: event),
            readerCommands?.perform(command, in: window) == true { return true }
@@ -196,6 +258,8 @@ struct AtlasReaderSelection {
     var wrapsLines = false
     var showsLineNumbers = false
     var showsWhitespace = false
+    var showsIndentGuides = false
+    var firstLineStartsHere = true
     var firstPhysicalLine: UInt64? = nil
     var backgroundColor: NSColor = .textBackgroundColor
     var foregroundColor: NSColor = .textColor
@@ -213,7 +277,8 @@ struct AtlasReaderSelection {
         context.coordinator.setReaderCommands(readerCommands)
         context.coordinator.update(source: source, navigation: navigation,
             selection: selection, selectionReset: selectionReset, wrapsLines: wrapsLines, showsLineNumbers: showsLineNumbers,
-            showsWhitespace: showsWhitespace, firstPhysicalLine: firstPhysicalLine,
+            showsWhitespace: showsWhitespace, showsIndentGuides: showsIndentGuides,
+            firstLineStartsHere: firstLineStartsHere, firstPhysicalLine: firstPhysicalLine,
             backgroundColor: usesSyntaxPalette ? appearance.background.nsColor : backgroundColor,
             foregroundColor: usesSyntaxPalette ? appearance.color("plain").nsColor : foregroundColor,
             palette: usesSyntaxPalette ? appearance : .canonical,
@@ -327,7 +392,8 @@ struct AtlasReaderSelection {
     func update(source: AtlasSource, navigation: UUID, selection: AtlasReaderSelection?,
                 selectionReset: UUID? = nil,
                 wrapsLines: Bool = false, showsLineNumbers: Bool = false,
-                showsWhitespace: Bool = false, firstPhysicalLine: UInt64? = nil,
+                showsWhitespace: Bool = false, showsIndentGuides: Bool = false,
+                firstLineStartsHere: Bool = true, firstPhysicalLine: UInt64? = nil,
                 backgroundColor: NSColor = .textBackgroundColor, foregroundColor: NSColor = .textColor,
                 palette: AtlasAppearancePalette = .canonical,
                 onSelectionChange: ((AtlasSource, UUID, NSRange?) -> Void)? = nil,
@@ -387,6 +453,15 @@ struct AtlasReaderSelection {
                 palette.apply(to: storage, canonical: canonicalContent)
             }
             installedPalette = palette
+        }
+        if let native = textView as? AtlasReaderTextView,
+           changed || native.showsIndentGuides != showsIndentGuides
+                || native.firstLineStartsHere != firstLineStartsHere || native.guideColor != foregroundColor {
+            native.lineIndex = lineRuler.lineIndex
+            native.showsIndentGuides = showsIndentGuides
+            native.firstLineStartsHere = firstLineStartsHere
+            native.guideColor = foregroundColor
+            native.needsDisplay = true
         }
         setReadingGuides(showsLineNumbers: showsLineNumbers, showsWhitespace: showsWhitespace,
             firstPhysicalLine: firstPhysicalLine, foregroundColor: foregroundColor,

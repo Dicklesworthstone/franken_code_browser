@@ -108,6 +108,7 @@ import AppKit
     @State private var wrapsLines = false
     @State private var showsLineNumbers = true
     @State private var showsWhitespace = false
+    @State private var showsIndentGuides = false
     @State private var linkHistory = AtlasDocumentLinkHistory<AtlasProjectBrowserCapture>(
         retire: { $0.reader.close() },
         failureMessage: { ($0 as? AtlasProjectBrowserError)?.message
@@ -524,7 +525,9 @@ import AppKit
                     selection: model.nativeSelectionRange.map { AtlasReaderSelection(source: source, range: $0) },
                     selectionReset: model.currentByteSelection?.id,
                     wrapsLines: wrapsLines, showsLineNumbers: showsLineNumbers,
-                    showsWhitespace: showsWhitespace, firstPhysicalLine: physicalLineBase(page),
+                    showsWhitespace: showsWhitespace, showsIndentGuides: showsIndentGuides,
+                    firstLineStartsHere: page?.start == 0 || page?.firstLineStartsHere == true,
+                    firstPhysicalLine: physicalLineBase(page),
                     usesSyntaxPalette: true, readerCommands: readerCommands,
                     onSelectionChange: { source, navigation, range in
                         copyNotice = ""
@@ -687,6 +690,8 @@ import AppKit
                 Menu("Display") {
                     Toggle("Line numbers", isOn: $showsLineNumbers)
                     Toggle("Visible whitespace", isOn: $showsWhitespace)
+                    Toggle("Indent guides", isOn: $showsIndentGuides)
+                        .help("Mark leading tabs and groups of four spaces on visible source lines.")
                     Toggle("Wrap lines", isOn: $wrapsLines)
                 }
                 .disabled(model.source == nil)

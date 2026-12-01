@@ -29,6 +29,7 @@ extension AtlasObservedReaderModel {
     @State private var wrapsLines = false
     @State private var showsLineNumbers = true
     @State private var showsWhitespace = false
+    @State private var showsIndentGuides = false
     @State private var copyNotice = ""
     @State private var showsReadingDesk = false
     @State private var keptPassageRequested = false
@@ -177,7 +178,9 @@ extension AtlasObservedReaderModel {
                     AtlasSourceReader(source: source, navigation: model.navigation,
                         selection: model.searchSelection.map { AtlasReaderSelection(source: source, range: $0) },
                         wrapsLines: wrapsLines, showsLineNumbers: showsLineNumbers,
-                        showsWhitespace: showsWhitespace, firstPhysicalLine: page.firstPhysicalLine,
+                        showsWhitespace: showsWhitespace, showsIndentGuides: showsIndentGuides,
+                        firstLineStartsHere: page.visibleRange.start == 0 || page.observation.requestedVisible.start == 0 || page.lineNavigation != nil,
+                        firstPhysicalLine: page.firstPhysicalLine,
                         backgroundColor: Monokai.background, foregroundColor: Monokai.color("plain"),
                         readerCommands: readerCommands,
                         onSelectionChange: { source, navigation, range in
@@ -240,6 +243,8 @@ extension AtlasObservedReaderModel {
                 Menu("Display") {
                     Toggle("Line numbers", isOn: $showsLineNumbers)
                     Toggle("Visible whitespace", isOn: $showsWhitespace)
+                    Toggle("Indent guides", isOn: $showsIndentGuides)
+                        .help("Mark leading tabs and groups of four spaces on visible source lines.")
                     Toggle("Wrap lines", isOn: $wrapsLines)
                 }
                 .menuStyle(.borderlessButton).fixedSize()

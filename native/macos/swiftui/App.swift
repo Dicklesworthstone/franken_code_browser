@@ -391,6 +391,7 @@ private struct AtlasPreparedProjectRefresh: Sendable {
     @State private var wrapsSourceLines = false
     @State private var showsSourceLineNumbers = true
     @State private var showsSourceWhitespace = false
+    @State private var showsSourceIndentGuides = false
     @State private var sourceIO = AtlasProjectIO()
     @State private var sourceTask: Task<Void, Never>?
     @State private var sourceCancellation: AtlasSearchCancellation?
@@ -2429,6 +2430,8 @@ private struct AtlasPreparedProjectRefresh: Sendable {
                             Menu("Display") {
                                 Toggle("Line numbers", isOn: $showsSourceLineNumbers)
                                 Toggle("Visible whitespace", isOn: $showsSourceWhitespace)
+                                Toggle("Indent guides", isOn: $showsSourceIndentGuides)
+                                    .help("Mark leading tabs and groups of four spaces on visible source lines.")
                                 Toggle("Wrap lines", isOn: $wrapsSourceLines)
                             }
                             .menuStyle(.borderlessButton).fixedSize().controlSize(.small)
@@ -2483,7 +2486,7 @@ private struct AtlasPreparedProjectRefresh: Sendable {
                         AtlasSourceReader(source: source, navigation: focusRequest,
                             selection: (searchIsCurrent ? selectedReaderSelection : nil) ?? retainedReaderSelection,
                             wrapsLines: wrapsSourceLines,
-                            showsLineNumbers: showsSourceLineNumbers, showsWhitespace: showsSourceWhitespace,
+                            showsLineNumbers: showsSourceLineNumbers, showsWhitespace: showsSourceWhitespace, showsIndentGuides: showsSourceIndentGuides,
                             firstPhysicalLine: 1, usesSyntaxPalette: true) {
                             if let document = atlasDocuments[source.path],
                                document.source.path.utf8.elementsEqual(source.path.utf8),

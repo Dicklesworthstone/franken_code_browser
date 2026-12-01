@@ -27,6 +27,7 @@ import Foundation
         lineBasesAreExplicitAndOverflowSafe()
         rulerUsesPhysicalStartsAcrossWrapping()
         horizontalScrollKeepsShortAndBlankLineLabels()
+        indentationGuidesUseOnlyKnownLeadingWhitespace()
         readingGuideTogglesPreserveSourceSelectionStylesAndViewport()
         emptyAndTerminatedSourcesDoNotNumberExtraLayoutLine()
         replacementSourcesRetireOldLineMetadata()
@@ -38,7 +39,7 @@ import Foundation
         noncontiguousSelectionCannotBecomeAnEnclosingRange()
         separateReaderCallbacksRemainIndependent()
         originalByteRangeClearsLocalSelectionWithoutScrolling()
-        print("AtlasSourceReader: 30 native selection, layout, appearance, reading-guide and source-identity scenarios passed")
+        print("AtlasSourceReader: 31 native selection, layout, appearance, reading-guide and source-identity scenarios passed")
     }
     static func present(_ reader: AtlasSourceReaderController, _ source: AtlasSource,
                         _ range: NSRange?, navigation: UUID = UUID()) -> Bool {
@@ -504,6 +505,39 @@ import Foundation
         precondition(reader.scrollView.contentView.bounds.minX > 0)
         precondition(reader.lineRuler.visibleLabels().map(\.text) == ["800", "801", "802", "803"],
                      "horizontal scrolling hid short or blank physical line labels")
+    }
+
+    static func indentationGuidesUseOnlyKnownLeadingWhitespace() {
+        let source = AtlasSource(path: "guides", text: "    item    tail\r\n\t    café\r   three\nplain    ")
+        let reader = AtlasSourceReaderController(), window = host(reader), navigation = UUID()
+        defer { window.close() }
+        let text = reader.textView as! AtlasReaderTextView
+        var installs = 0
+        func update(_ enabled: Bool, firstLineStartsHere: Bool) {
+            precondition(reader.update(source: source, navigation: navigation, selection: nil,
+                showsIndentGuides: enabled, firstLineStartsHere: firstLineStartsHere) {
+                installs += 1
+                return NSAttributedString(string: source.text, attributes: [
+                    .font: NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
+                ])
+            })
+            _ = layout(reader)
+        }
+        update(false, firstLineStartsHere: true)
+        let manual = (source.text as NSString).range(of: "café")
+        text.setSelectedRange(manual)
+        precondition(text.indentationGuides(in: text.visibleRect).isEmpty)
+        update(true, firstLineStartsHere: true)
+        let complete = text.indentationGuides(in: text.visibleRect)
+        // Four leading spaces on row one, then one tab and four spaces on row two.
+        precondition(complete.count == 3 && complete[0].minY < complete[1].minY
+            && complete[1].minY == complete[2].minY && complete[1].minX < complete[2].minX)
+        update(true, firstLineStartsHere: false)
+        precondition(text.indentationGuides(in: text.visibleRect) == Array(complete.dropFirst()),
+            "a byte window starting mid-line invented an indent guide")
+        update(false, firstLineStartsHere: true)
+        precondition(text.indentationGuides(in: text.visibleRect).isEmpty && installs == 1)
+        precondition(text.selectedRange() == manual && text.string.utf8.elementsEqual(source.text.utf8))
     }
 
     static func readingGuideTogglesPreserveSourceSelectionStylesAndViewport() {

@@ -508,6 +508,7 @@ struct AtlasReaderPage: Sendable {
     let position: AtlasReaderPosition?
     /// A request from byte zero can display its first scalar after an encoding BOM.
     private let requestedFromStart: Bool
+    let firstLineStartsHere: Bool
 
     var previousWindow: AtlasReaderRequest? {
         guard start > 0, !requestedFromStart else { return nil }
@@ -525,7 +526,7 @@ struct AtlasReaderPage: Sendable {
          boundariesAdjusted: Bool, hasReplacements: Bool, highlight: AtlasReaderHighlight?,
          selection: AtlasReaderHitSelection?, symbolSelection: AtlasReaderSymbolSelection?,
          position: AtlasReaderPosition? = nil, referenceSelection: AtlasReaderReferenceSelection? = nil,
-         requestedFromStart: Bool = false) {
+         requestedFromStart: Bool = false, firstLineStartsHere: Bool = false) {
         self.identity = identity; self.start = start; self.end = end; self.text = text
         self.originalHex = originalHex; self.firstPhysicalLine = firstPhysicalLine
         self.rangeLimited = rangeLimited; self.boundariesAdjusted = boundariesAdjusted
@@ -533,6 +534,7 @@ struct AtlasReaderPage: Sendable {
         self.selection = selection; self.symbolSelection = symbolSelection; self.position = position
         self.referenceSelection = referenceSelection
         self.requestedFromStart = requestedFromStart
+        self.firstLineStartsHere = requestedFromStart || firstLineStartsHere
     }
 
     static func decode(_ json: String?, info: AtlasReaderInfo, request: AtlasReaderRequest) throws -> Self {
@@ -743,7 +745,8 @@ struct AtlasReaderPage: Sendable {
                 rangeLimited: wire.range_limited, boundariesAdjusted: wire.boundaries_adjusted,
                 hasReplacements: wire.has_replacements, highlight: highlight,
                 selection: selection, symbolSelection: symbolSelection, position: position,
-                referenceSelection: referenceSelection, requestedFromStart: requested.start == 0)
+                referenceSelection: referenceSelection, requestedFromStart: requested.start == 0,
+                firstLineStartsHere: firstLine != nil)
         } catch let error as AtlasReaderError { throw error }
         catch { throw AtlasReaderError.invalidResponse }
     }
