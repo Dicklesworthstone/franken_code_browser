@@ -311,3 +311,51 @@ fn guided_mapping_keeps_bom_and_partial_scalar_byte_ranges_separate_from_logical
         assert_eq!(value.get("before_preview").get("selection_window_utf8_range"), &Json::Null);
     }
 }
+
+#[test]
+fn moved_bookmark_is_proposed_only_after_a_unique_exact_passage_search() {
+    let old = b"old SMALL preserved region much longer than the note";
+    let new = b"new preserved region much longer than the note SMALL!";
+    let (mut desk, pane, bookmark) = anchored(old, new, 4, 9);
+    let limits = DeskComparisonLimits { max_edit_distance: 0, max_work: 2048, ..Default::default() };
+    let page = json(&desk.suggest_bookmark_reattachment(6, bookmark, 1, pane, limits, || false).unwrap());
+    assert_eq!(page.get("outcome").text(), "relocated");
+    assert_eq!(page.get("passage_search").text(), "unique");
+    let at = new.len() as u64 - 6;
+    assert_eq!(page.get("target_range").get("start").number(), at);
+    assert_eq!(page.get("target_range").get("end").number(), at + 5);
+    assert_eq!(page.get("additional_source_bytes_read").number(), 0);
+    assert_eq!(desk.model().bookmarks()[0].location().offset, 4);
+    assert_eq!(desk.model().revision(), 6);
+}
+
+#[test]
+fn overlapping_or_partly_scanned_matches_cannot_be_proposed_as_unique() {
+    for (target, limit, status) in [
+        (&b"xxxxababa!"[..], 120, "multiple"),
+        (&b"xxxxaba!---------------"[..], 14, "work-limit"),
+        (&b"xxxabb!"[..], 120, "absent"),
+    ] {
+        let (mut desk, pane, bookmark) = anchored(b"@aba~", target, 1, 4);
+        let limits = DeskComparisonLimits { max_edit_distance: 0, max_work: limit, ..Default::default() };
+        let p = json(&desk.suggest_bookmark_reattachment(6, bookmark, 1, pane, limits, || false).unwrap());
+        assert_eq!(p.get("passage_search").text(), status);
+        if status == "multiple" { assert_eq!(p.get("outcome").text(), "ambiguous"); }
+        assert_eq!(p.get("target_range"), &Json::Null);
+        assert!(p.get("work_units").number() + p.get("passage_work_units").number() <= limit);
+    }
+}
+
+#[test]
+fn moved_passage_verifies_the_tail_beyond_the_matcher_prefix() {
+    let mut needle = vec![b'x'; 65_536]; needle.extend_from_slice(b"\xffchosen");
+    let mut original = vec![b'@']; original.extend_from_slice(&needle); original.push(b'~');
+    let mut target = vec![b'!']; target.extend_from_slice(&needle[..65_536]); target.extend_from_slice(b"\xffother!");
+    let at = target.len();
+    target.extend_from_slice(&needle); target.push(b'*');
+    let (mut desk, pane, bookmark) = anchored(&original, &target, 1, 1 + needle.len() as u64);
+    let limits = DeskComparisonLimits { max_edit_distance: 0, ..Default::default() };
+    let p = json(&desk.suggest_bookmark_reattachment(6, bookmark, 1, pane, limits, || false).unwrap());
+    assert_eq!(p.get("outcome").text(), "relocated");
+    assert_eq!(p.get("target_range").get("start").number(), at as u64);
+}

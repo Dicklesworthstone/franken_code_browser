@@ -15,6 +15,8 @@
 //! a file to capture explicitly; it does not pretend to pin unread source.
 //! Native identities never pass through lossy strings or escaped labels.
 
+pub use fcb_search::stream::{ByteMatch, ByteSearchCursor, MAX_STREAM_NEEDLE_BYTES};
+
 pub mod reader;
 pub mod reading_window;
 pub mod lens;

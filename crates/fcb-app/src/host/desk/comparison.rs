@@ -233,10 +233,9 @@ fn encode_span(out: &mut Output, span: Correspondence) -> Result<(), OutputError
 impl DeskSession {
     /// Read-only assistance for a saved personal anchor. The original pane may
     /// already be closed: the bookmark itself retains its exact capture. The
-    /// existing bounded comparison engine proposes only a nonempty range wholly
-    /// inside one verified equal span. Repeated text is a deterministic alignment,
-    /// not evidence of identity continuity. Nothing moves until a separate,
-    /// explicit ReattachBookmarkRange command rechecks the actual source bytes.
+    /// comparison first checks for an unchanged span. If the alignment loses
+    /// a passage, an overlapping byte search can propose its unique occurrence
+    /// in the target capture. Confirmation rechecks both original byte ranges.
     pub fn suggest_bookmark_reattachment(&mut self, expected: u64, bookmark: u64,
         expected_update_sequence: u64, target: DeskPaneId, limits: DeskComparisonLimits,
         mut canceled: impl FnMut() -> bool) -> Result<HostResponse, DeskComparisonError> {
@@ -268,22 +267,38 @@ impl DeskSession {
         let generation = QueryGeneration::new(self.model().owner(), expected.max(1)).map_err(|_| ComparisonError::Stale)?;
         let comparison = CaptureComparison::build(before.capture(), after.capture(), generation,
             limits, &self.budget, engine_id, &mut canceled)?;
-        let mapped = comparison.corresponding_after(selected);
-        let outcome = match mapped {
-            Some(range) if original.file == target_location.file && original.revision == target_location.revision
-                && selected == range => "unchanged",
-            Some(_) => "mapped",
-            None if comparison.spans().iter().any(|span| span.kind() == CorrespondenceKind::Unresolved
-                && span.before().start() < selected.end() && selected.start() < span.before().end()) => "unresolved",
-            None => "changed",
-        };
+        let aligned = comparison.corresponding_after(selected);
         let quality = comparison.quality();
         let stats = comparison.stats();
+        let unresolved = comparison.spans().iter().any(|span| span.kind() == CorrespondenceKind::Unresolved
+            && span.before().start() < selected.end() && selected.start() < span.before().end());
+        drop(comparison);
+        let (outcome, mapped, passage, passage_work) = match aligned {
+            Some(range) => {
+                let same = original.file == target_location.file && original.revision == target_location.revision && selected == range;
+                (if same { "unchanged" } else { "mapped" }, Some(range), "not-needed", 0)
+            }
+            None => {
+                let (start, end) = selected.as_usize_bounds().map_err(|_| ComparisonError::InvalidRange)?;
+                let needle = old.bytes().get(start..end).ok_or(ComparisonError::InvalidRange)?;
+                let (found, work) = locate_passage(self, needle, new.bytes(),
+                    limits.max_work - stats.work_units, &mut canceled)?;
+                let unmapped = if unresolved { "unresolved" } else { "changed" };
+                match found {
+                    Passage::Unique(range) => ("relocated", Some(range), "unique", work),
+                    Passage::Ambiguous => ("ambiguous", None, "multiple", work),
+                    Passage::Missing => (unmapped, None, "absent", work),
+                    Passage::Limited => (unmapped, None, "work-limit", work),
+                }
+            }
+        };
         let mut out = self.output("suggest-reattachment")?;
         out.literal(",\"bookmark\":")?; out.integer(bookmark)?;
         out.literal(",\"update_sequence\":")?; out.integer(expected_update_sequence)?;
         out.literal(",\"target_pane\":")?; out.integer(target.get())?;
         out.literal(",\"outcome\":")?; out.quoted(outcome)?;
+        out.literal(",\"passage_search\":")?; out.quoted(passage)?;
+        out.literal(",\"passage_work_units\":")?; out.integer(passage_work)?;
         out.literal(",\"original_range\":")?; out.range(selected)?;
         out.literal(",\"target_range\":")?;
         match mapped { Some(range) => out.range(range)?, None => out.literal("null")? }
@@ -310,6 +325,57 @@ impl DeskSession {
         out.literal("}\n")?;
         Ok(self.finish(out, if quality == ComparisonQuality::Exact { EXIT_OK } else { EXIT_PARTIAL }, &mut canceled)?)
     }
+}
+
+enum Passage { Unique(ByteRange), Ambiguous, Missing, Limited }
+
+/// Probe with the existing overlapping matcher. For long selections a bounded
+/// prefix locates candidates, then their remaining bytes are verified exactly.
+/// A single match is authoritative only after the entire viable domain is read.
+fn locate_passage(desk: &mut DeskSession, needle: &[u8], target: &[u8], max_work: u64,
+    canceled: &mut impl FnMut() -> bool) -> Result<(Passage, u64), DeskComparisonError> {
+    use fcb::search::{ByteMatch, ByteSearchCursor, MAX_STREAM_NEEDLE_BYTES};
+    const QUANTUM: usize = 4096;
+    check(canceled)?;
+    if needle.is_empty() { return Err(ComparisonError::InvalidRange.into()); }
+    if needle.len() > target.len() { return Ok((Passage::Missing, 0)); }
+    let prefix_len = needle.len().min(MAX_STREAM_NEEDLE_BYTES);
+    let mut work = prefix_len as u64;
+    if work > max_work { return Ok((Passage::Limited, 0)); }
+    let id = desk.next_id()?;
+    let scratch = prefix_len * size_of::<usize>() + size_of::<ByteMatch>();
+    let _lease = desk.budget.try_reserve_managed(desk.model().owner(), id, ByteLength::new(scratch as u64))
+        .map_err(|_| ComparisonError::ResourceDenied)?;
+    let (prefix, tail) = needle.split_at(prefix_len);
+    let mut cursor = ByteSearchCursor::new(prefix).map_err(|_| ComparisonError::ResourceDenied)?;
+    let domain = &target[..target.len() - tail.len()];
+    let mut found = None;
+    while (cursor.scanned_bytes() as usize) < domain.len() {
+        check(canceled)?;
+        let quantum = (max_work - work).min(QUANTUM as u64) as usize;
+        if quantum == 0 { return Ok((Passage::Limited, work)); }
+        let batch = cursor.step(&domain[cursor.scanned_bytes() as usize..], quantum, 1)
+            .map_err(|_| ComparisonError::ResourceDenied)?;
+        work += batch.consumed as u64;
+        let Some(hit) = batch.hits.first() else { continue };
+        let mut verified = 0;
+        while verified < tail.len() {
+            check(canceled)?;
+            let len = (tail.len() - verified).min(QUANTUM).min((max_work - work) as usize);
+            if len == 0 { return Ok((Passage::Limited, work)); }
+            let at = hit.end as usize + verified;
+            work += len as u64;
+            if target[at..at + len] != tail[verified..verified + len] { break; }
+            verified += len;
+        }
+        if verified == tail.len() {
+            if found.is_some() { return Ok((Passage::Ambiguous, work)); }
+            let range = ByteRange::new(ByteOffset::new(hit.start), ByteOffset::new(hit.end + tail.len() as u64))
+                .map_err(|_| ComparisonError::InvalidRange)?;
+            found = Some(range);
+        }
+    }
+    Ok((found.map_or(Passage::Missing, Passage::Unique), work))
 }
 
 /// SourceReader supplies logical text and the original-byte-to-text map. A
