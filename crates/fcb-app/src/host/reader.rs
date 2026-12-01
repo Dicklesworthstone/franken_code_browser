@@ -462,6 +462,34 @@ impl ReaderSession {
         out.literal("}\n")?;
         self.finish_output(out, EXIT_OK, canceled)
     }
+    /// Count through the unit containing the first displayed byte. This keeps
+    /// a split CRLF on its original line and does not need a per-line table.
+    /// Persist only whole 64 KiB checkpoints, shared with line/column jumps.
+    fn physical_line_at(&mut self, offset: ByteOffset, canceled: &mut impl FnMut() -> bool)
+        -> Result<u64, ReaderSessionError> {
+        // Retained captures are bounded at 32 MiB. The extent decoder floors
+        // UTF-16 starts to unit boundaries, including a final malformed byte.
+        let width = if self.encoding.is_utf16() { 2 } else { 1 };
+        let through = (offset.get() + width).min(self.length());
+        let beyond_capture = LineNumber::new(self.length() + 1)?;
+        let mut scan = self.line_checkpoints.iter().flatten()
+            .filter(|cursor| cursor.bytes_scanned() <= through)
+            .max_by_key(|cursor| cursor.bytes_scanned())
+            .map(|cursor| cursor.retarget(beyond_capture, 1))
+            .unwrap_or_else(|| LineWindowScanner::new(beyond_capture, 1, self.encoding))?;
+        while scan.bytes_scanned() < through {
+            check(canceled)?;
+            let at = scan.bytes_scanned() as usize;
+            let step = LINE_SCAN_STEP - at % LINE_SCAN_STEP;
+            scan.step(ByteOffset::new(at as u64), &self.capture.bytes()[at..through as usize], step)?;
+            let scanned = scan.bytes_scanned() as usize;
+            if scanned.is_multiple_of(LINE_SCAN_STEP) {
+                self.line_checkpoints[scanned / LINE_SCAN_STEP] = Some(scan.clone());
+            }
+        }
+        if through == self.length() { scan.finish()?; }
+        Ok(scan.lines_seen())
+    }
     fn window(&mut self, command: &str, requested: ByteRange, max_bytes: usize,
         selected: Option<(SelectionIdentity, ByteRange)>, first_line: Option<u64>, canceled: &mut impl FnMut() -> bool)
         -> Result<HostResponse, ReaderSessionError> {
@@ -486,6 +514,11 @@ impl ReaderSession {
         let text = view.decode(visible, self.encoding,
             QueryGeneration::new(self.owner(), 1).map_err(|_| ReaderSessionError::IdentityExhausted)?,
             &self.budget, decode_id, &mut *canceled)?;
+        // Older clients require first_physical_line to be null for byte and
+        // selection windows. Supply their verified gutter base additively.
+        let visible_start_line = if first_line.is_none() && !text.range().is_empty() {
+            Some(self.physical_line_at(text.range().start(), canceled)?)
+        } else { None };
         let limited = end < requested.end().get();
         let mut out = self.output(command)?;
         out.literal(",\"text_kind\":\"logical-captured-text-not-shaped\",\"requested_original_range\":")?; out.range(requested)?;
@@ -494,6 +527,9 @@ impl ReaderSession {
         out.literal(",\"boundaries_adjusted\":")?; out.boolean(visible != text.range())?;
         out.literal(",\"first_physical_line\":")?;
         if let Some(line) = first_line { out.integer(line)?; } else { out.literal("null")?; }
+        if let Some(line) = visible_start_line {
+            out.literal(",\"visible_start_line\":")?; out.integer(line)?;
+        }
         out.literal(",\"text\":")?; out.quoted(text.text())?;
         out.literal(",\"original_hex\":")?; out.hex(view.raw_selection(text.range())?)?;
         out.literal(",\"has_replacements\":")?; out.boolean(text.has_replacements())?;

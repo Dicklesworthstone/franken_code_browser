@@ -3332,10 +3332,11 @@ Wrapping changes visual rows; the gutter continues to identify physical source
 lines, treating CR, LF, and CRLF as source line endings. Whitespace markers use
 AppKit's display support without inserting characters into the captured text.
 
-Paged reading uses the engine's qualified starting line when available. For a
-byte or search-hit page whose absolute line is unknown, the gutter uses explicit
-page-relative labels (`+1`, `+2`, …) and the reader identifies them as **Page
-lines (+)**. It does not present those labels as file coordinates. Display
+Retained byte, Find hit, position, outline and occurrence pages show absolute
+physical line numbers, including pages beginning mid-line. The worker resolves
+the first displayed byte against the immutable capture, reusing sparse line
+checkpoints. An observed range or older engine without a verified starting
+line uses page-relative labels (`+1`, `+2`, …) and **Page lines (+)**. Display
 changes preserve source identity, manual selection, and the viewport anchor;
 ordinary text copy and the separate original-byte hex actions keep their
 existing semantics.

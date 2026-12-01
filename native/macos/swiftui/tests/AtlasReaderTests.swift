@@ -177,6 +177,17 @@ private final class Driver: @unchecked Sendable {
             request: .window(offset: start, bytes: UInt64(text.utf8.count)))
         check(page.start == start && page.nextOffset == start + UInt64(text.utf8.count)
             && page.text.utf8.elementsEqual(text.utf8), "far byte page lost original coordinates or source")
+        var indexed = pageWire(text, start: start)
+        indexed["visible_start_line"] = "900001"
+        let indexedPage = try AtlasReaderPage.decode(json(indexed), info: info,
+            request: .window(offset: start, bytes: UInt64(text.utf8.count)))
+        check(indexedPage.firstPhysicalLine == 900_001 && indexedPage.originalHex == page.originalHex,
+              "byte page lost its capture-bound absolute gutter or changed the source")
+        indexed["visible_start_line"] = String(start + 2)
+        rejects("byte page supplied an impossible absolute line") {
+            _ = try AtlasReaderPage.decode(json(indexed), info: info,
+                request: .window(offset: start, bytes: UInt64(text.utf8.count)))
+        }
         let line = try AtlasReaderPage.decode(json(pageWire(text, start: start, command: "lines", first: 900_001)),
             info: info, request: .lines(first: 900_001, count: 1, bytes: 64))
         check(line.start == start && line.firstPhysicalLine == 900_001, "far physical-line response was narrowed")

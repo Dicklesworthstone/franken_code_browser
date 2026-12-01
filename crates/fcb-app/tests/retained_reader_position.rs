@@ -303,3 +303,52 @@ fn navigation_and_copy_use_retained_bytes_after_disk_replacement() {
     let copied = reader.copy_range(expected, expected + 6, || false).unwrap();
     assert_eq!(json(&copied).get("original_hex").text(), "746172676574");
 }
+
+#[test]
+fn byte_pages_use_the_line_containing_the_decoded_start_in_original_coordinates() {
+    for encoding in 0..3 {
+        // Independent physical rows include CR, LF, CRLF, an empty line,
+        // multibyte scalars, and UTF-16 units with a byte that resembles LF.
+        let rows = ["\u{feff}α🦀\r\n", "\r", "\u{0a41}x\n", "last"];
+        let mut bytes = Vec::new();
+        let mut starts = Vec::new();
+        for row in rows {
+            starts.push(bytes.len());
+            bytes.extend(encode(row, encoding));
+        }
+        let mut reader = source(&bytes);
+        for offset in (0..bytes.len()).rev() {
+            let page = json(&reader.read_window(offset as u64, 8, || false).unwrap());
+            let visible_start = page.get("visible_range").get("start").number() as usize;
+            let expected = starts.partition_point(|start| *start <= visible_start);
+            assert_eq!(page.get("visible_start_line").number(), expected as u64);
+            assert_eq!(page.get("first_physical_line"), &Json::Null, "legacy wire contract");
+        }
+        let eof = reader.read_window(bytes.len() as u64, 4, || false).unwrap();
+        assert!(!eof.as_str().contains("\"visible_start_line\""), "empty page has no gutter row");
+    }
+}
+
+#[test]
+fn far_hit_and_byte_pages_share_checkpoints_with_typed_navigation() {
+    let text = "x\r\n".repeat(500_000) + "needle\r\nlast";
+    let mut reader = source(text.as_bytes());
+    let far = 1_500_000;
+    reader.search(1, "needle", 1, text.len() as u64, || false).unwrap();
+    reader.read_window(0, 16, || false).unwrap(); // Prepare syntax outside the work comparison.
+    let mut cold = 0;
+    let page = json(&reader.read_window(far, 8, || { cold += 1; false }).unwrap());
+    assert_eq!(page.get("visible_start_line").number(), 500_001);
+    let mut warm = 0;
+    let same = json(&reader.read_window(far, 8, || { warm += 1; false }).unwrap());
+    assert_eq!(page, same);
+    assert!(cold > warm + 15, "cold {cold} vs warm {warm}");
+    let hit = json(&reader.hit_window(1, 0, 12, || false).unwrap());
+    let start = hit.get("visible_range").get("start").number();
+    assert_eq!(hit.get("visible_start_line").number(), start / 3 + 1);
+    let position = json(&reader.read_position(500_001, 1, ReaderColumnKind::UnicodeScalar,
+        32, || false).unwrap());
+    let start = position.get("visible_range").get("start").number();
+    assert_eq!(position.get("visible_start_line").number(), start / 3 + 1);
+    assert_eq!(position.get("position").get("line").number(), 500_001);
+}

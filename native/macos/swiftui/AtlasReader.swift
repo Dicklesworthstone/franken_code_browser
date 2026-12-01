@@ -555,6 +555,13 @@ struct AtlasReaderPage: Sendable {
                 guard let value = AtlasReaderWire.integer(text), value > 0 else { throw AtlasReaderError.invalidResponse }
                 return value
             }
+            // Older engines only report the start line for physical-line requests.
+            let visibleStartLine = try wire.visible_start_line.map { text in
+                guard let line = AtlasReaderWire.integer(text), line > 0,
+                      visible.start < visible.end, line - 1 <= visible.start,
+                      firstLine == nil || firstLine == line else { throw AtlasReaderError.invalidResponse }
+                return line
+            }
             var selection: AtlasReaderHitSelection?
             var symbolSelection: AtlasReaderSymbolSelection?
             var referenceSelection: AtlasReaderReferenceSelection?
@@ -714,7 +721,7 @@ struct AtlasReaderPage: Sendable {
             let highlight = try wire.highlight?.validated(text: wire.text, encoding: identity.encoding,
                                                          hasReplacements: wire.has_replacements)
             return Self(identity: identity, start: visible.start, end: visible.end,
-                text: wire.text, originalHex: wire.original_hex, firstPhysicalLine: firstLine,
+                text: wire.text, originalHex: wire.original_hex, firstPhysicalLine: visibleStartLine ?? firstLine,
                 rangeLimited: wire.range_limited, boundariesAdjusted: wire.boundaries_adjusted,
                 hasReplacements: wire.has_replacements, highlight: highlight,
                 selection: selection, symbolSelection: symbolSelection, position: position,
@@ -728,7 +735,7 @@ struct AtlasReaderPage: Sendable {
         let text_kind, text, original_hex: String
         let requested_original_range, visible_range: AtlasReaderWire.Range
         let range_limited, boundaries_adjusted, has_replacements: Bool
-        let first_physical_line, next_offset: String?
+        let first_physical_line, visible_start_line, next_offset: String?
         let highlight: AtlasReaderHighlight.Wire?
         // A matching accepted search, outline or occurrence request admits its
         // own namespace. Byte/line pages cannot borrow selection authority.
@@ -750,7 +757,7 @@ struct AtlasReaderPage: Sendable {
         }
         enum CodingKeys: CodingKey {
             case text_kind, text, original_hex, requested_original_range, visible_range,
-                 range_limited, boundaries_adjusted, has_replacements, first_physical_line, next_offset, selection, highlight, position
+                 range_limited, boundaries_adjusted, has_replacements, first_physical_line, visible_start_line, next_offset, selection, highlight, position
         }
         init(from decoder: Decoder) throws {
             header = try .init(from: decoder)
@@ -764,6 +771,7 @@ struct AtlasReaderPage: Sendable {
             boundaries_adjusted = try c.decode(Bool.self, forKey: .boundaries_adjusted)
             has_replacements = try c.decode(Bool.self, forKey: .has_replacements)
             first_physical_line = try c.decodeIfPresent(String.self, forKey: .first_physical_line)
+            visible_start_line = try c.decodeIfPresent(String.self, forKey: .visible_start_line)
             next_offset = try c.decodeIfPresent(String.self, forKey: .next_offset)
             selection = try c.decodeIfPresent(Selection.self, forKey: .selection)
             if c.contains(.selection) { selectionIsNull = try c.decodeNil(forKey: .selection) }
