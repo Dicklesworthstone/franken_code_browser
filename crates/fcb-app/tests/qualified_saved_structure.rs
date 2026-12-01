@@ -115,3 +115,23 @@ fn saved_inherent_method_windows_retain_original_leaf_bytes_after_search_and_arc
         assert_eq!(reader.capture().bytes(), source);
     }
 }
+
+#[test]
+fn saved_go_receiver_lookup_opens_only_the_requested_methods_leaf() {
+    let source = utf16("package svc\nfunc (s *Server[T]) Start() {}\nfunc (s Other) Start() {}\n", false);
+    let fixture = Fixture::new(&[entry(b"svc/methods.go", &source)], true);
+    let mut saved = fixture.open(88470);
+    let response = json(&saved.structure_search_scoped_page(1, StructureMode::Symbols, SymbolNameMode::Exact,
+        "server.start", 8, source.len() as u64, false, true, 0, StructureScope::Directory(b"svc"), || false).unwrap());
+    assert!(response.get("complete").flag());
+    assert_eq!(response.get("matches_seen").number(), 1);
+    let row = &response.get("hits").array()[0];
+    let evidence = row.get("structure");
+    assert_eq!(evidence.get("name").text(), "Start");
+    assert_eq!(evidence.get("qualified_name").text(), "Server.Start");
+    assert_eq!(evidence.get("qualification_basis").text(), "go-declared-receiver-v1");
+    let (reader, receipt) = saved.open_structure_hit_reader(owner(88471), 1, 1, || false).unwrap();
+    assert_eq!(json(&receipt).get("selection").get("original_hex").text(), hex(&utf16("Start", false)[2..]));
+    drop(saved);
+    assert_eq!(reader.capture().bytes(), source);
+}

@@ -393,7 +393,7 @@ impl<'text> Tokens<'text> {
             value.push_str(self.word(i));
             if let Some(target) = target.filter(|name| name.start == self.spans[i].start
                 && name.end == self.spans[i].end) {
-                scope_name = Some(SymbolScopeName { label_start, label_end: value.len(),
+                scope_name = Some(SymbolScopeName::ImplTarget { label_start, label_end: value.len(),
                     original_range: mapped(map, target.start as u64, target.end as u64)? });
             }
         }

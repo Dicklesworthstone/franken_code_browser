@@ -6,7 +6,7 @@
 //! text candidates. Neither route claims compiler name or reference resolution.
 
 pub use fcb_analysis::symbols::{CapturedSymbols, SymbolCandidate, SymbolError, SymbolLanguage,
-    SymbolNameMode, QualifiedSymbolName, SYMBOL_QUALIFICATION_BASIS,
+    SymbolNameMode, OwnedQualifiedSymbolName, QualifiedSymbolName, SYMBOL_QUALIFICATION_BASIS,
     MAX_SYMBOL_QUERY_BYTES, symbol_name_matches, symbol_name_match_scratch_bytes,
     MAX_SYMBOL_ITEMS, MAX_SYMBOL_SOURCE_BYTES};
 pub use fcb_analysis::OutlineItemKind;

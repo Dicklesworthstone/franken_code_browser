@@ -16,7 +16,7 @@ use fcb_core::{ByteLength, ByteRange, FileId, QueryGeneration, ResourceAllocatio
 use super::{CaptureRequest, SymbolLanguage, SymbolNameMode};
 use super::snapshot_scope::SnapshotScope;
 use super::symbols::{CapturedReferences, CapturedSymbols, ReferenceError, SymbolError,
-    QualifiedSymbolName, symbol_name_matches, symbol_name_match_scratch_bytes,
+    OwnedQualifiedSymbolName, QualifiedSymbolName, symbol_name_matches, symbol_name_match_scratch_bytes,
     MAX_REFERENCE_SOURCE_BYTES, MAX_SYMBOL_ITEMS, MAX_SYMBOL_SOURCE_BYTES, validate_reference_name};
 use super::paged_snapshot::{PagedCapture, PagedMemberData, PagedSearchError,
     PagedSnapshot, PagedSnapshotError, Sha256Digest};
@@ -153,7 +153,7 @@ pub struct StructureHit {
     range: ByteRange,
     evidence: ByteRange,
     name: String,
-    qualified_name: Option<String>,
+    qualified_name: Option<OwnedQualifiedSymbolName>,
     kind: &'static str,
     language: &'static str,
     candidate: u64,
@@ -169,7 +169,8 @@ impl StructureHit {
     pub const fn original_range(&self) -> ByteRange { self.range }
     pub const fn evidence_range(&self) -> ByteRange { self.evidence }
     pub fn name(&self) -> &str { &self.name }
-    pub fn qualified_name(&self) -> Option<&str> { self.qualified_name.as_deref() }
+    pub fn qualified_name(&self) -> Option<&str> { self.qualified_name.as_ref().map(OwnedQualifiedSymbolName::text) }
+    pub fn qualified_symbol(&self) -> Option<&OwnedQualifiedSymbolName> { self.qualified_name.as_ref() }
     pub const fn kind(&self) -> &'static str { self.kind }
     pub const fn language(&self) -> &'static str { self.language }
     pub const fn candidate_id(&self) -> u64 { self.candidate }
@@ -512,7 +513,7 @@ impl<'archive, R: Read + Seek> StructureQuery<'archive, R> {
             generation: self.options.generation, archive: self.archive.directory().digest(), source: identity.digest,
             range: selected, evidence, name: copy_text(name)?, kind, language, candidate,
             slug: slug.map(copy_text).transpose()?,
-            qualified_name: qualified.map(copy_qualified_name).transpose()? };
+            qualified_name: qualified.map(QualifiedSymbolName::try_to_owned).transpose().map_err(symbol_query_error)? };
         self.stats.metadata_bytes += bytes;
         self.hits.push(row);
         Ok(true)
@@ -618,13 +619,6 @@ fn symbol_query_error(error: SymbolError) -> StructureError {
         SymbolError::InvalidLimits => StructureError::InvalidLimits,
         _ => StructureError::InvalidHit,
     }
-}
-fn copy_qualified_name(name: &QualifiedSymbolName<'_>) -> Result<String, StructureError> {
-    let mut value = String::new();
-    value.try_reserve_exact(name.byte_len()).map_err(|_| StructureError::ResourceDenied)?;
-    if value.capacity() > name.byte_len() { return Err(StructureError::ResourceDenied); }
-    name.append_to(&mut value).map_err(symbol_query_error)?;
-    Ok(value)
 }
 /// Filename eligibility for Markdown heading searches over repository membership.
 pub fn is_markdown_path(path: &[u8]) -> bool {

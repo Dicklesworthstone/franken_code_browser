@@ -244,9 +244,9 @@ enum AtlasIndexedStructure {
             language: value.text("language"), evidence: value.text("evidence_level"),
             candidate: value.number("candidate_id"), headingSlug: value.optionalText("heading_slug"),
             evidenceStart: range.number("start"), evidenceEnd: range.number("end"),
-            occurrence: value.optionalNumber("occurrence_id"), qualifiedName: qualifiedName)
+            occurrence: value.optionalNumber("occurrence_id"), qualifiedName: qualifiedName, isGoReceiver: basis == AtlasSearchQualification.goReceiver)
         guard AtlasSearchQualification.admits(name: structure.name, qualifiedName: qualifiedName, qualificationBasis: basis,
-            language: structure.language, evidence: structure.evidence, headingSlug: structure.headingSlug) else {
+            language: structure.language, evidence: structure.evidence, headingSlug: structure.headingSlug, kind: structure.kind) else {
             throw AtlasIndexWire.invalid()
         }
         return structure
@@ -256,8 +256,8 @@ enum AtlasIndexedStructure {
         guard !mode.isTextual, hit.actualText == nil, let value = hit.structure,
               value.mode == mode, value.evidence == mode.evidence,
               AtlasSearchQualification.admits(name: value.name, qualifiedName: value.qualifiedName,
-                qualificationBasis: value.qualifiedName.map { _ in AtlasSearchQualification.basis },
-                language: value.language, evidence: value.evidence, headingSlug: value.headingSlug),
+                qualificationBasis: value.qualifiedName.map { _ in value.isGoReceiver ? AtlasSearchQualification.goReceiver : AtlasSearchQualification.basis },
+                language: value.language, evidence: value.evidence, headingSlug: value.headingSlug, kind: value.kind),
               !value.name.isEmpty, value.name.utf8.count <= 4096,
               !value.kind.isEmpty, value.kind.utf8.count <= 64, !value.kind.utf8.contains(0),
               !value.language.isEmpty, value.language.utf8.count <= 64,

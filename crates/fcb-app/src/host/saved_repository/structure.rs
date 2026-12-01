@@ -9,7 +9,6 @@ use std::mem::size_of;
 use fcb_core::ResourceLease;
 use fcb::{ArenaOwnerId, ByteLength, ByteRange, FileId, QueryGeneration, SourceRevision};
 pub use fcb::search::SymbolNameMode;
-use fcb::search::symbols::SYMBOL_QUALIFICATION_BASIS;
 pub use fcb::search::snapshot_structure::{StructureMode, StructureScope};
 use fcb::search::snapshot_structure::{StructureError, StructureHit, StructureOptions,
     StructureQuery, StructureReport, StructureState};
@@ -202,9 +201,9 @@ impl AcceptedStructure {
 
 fn structure_fields(out: &mut Output, hit: &StructureHit, mode: StructureMode) -> Result<(), SavedRepositoryError> {
     out.literal(",\"structure\":{\"name\":")?; out.quoted(hit.name())?;
-    if let Some(name) = hit.qualified_name() {
-        out.literal(",\"qualified_name\":")?; out.quoted(name)?;
-        out.literal(",\"qualification_basis\":")?; out.quoted(SYMBOL_QUALIFICATION_BASIS)?;
+    if let Some(name) = hit.qualified_symbol() {
+        out.literal(",\"qualified_name\":")?; out.quoted(name.text())?;
+        out.literal(",\"qualification_basis\":")?; out.quoted(name.basis())?;
     }
     out.literal(",\"kind\":")?; out.quoted(hit.kind())?;
     out.literal(",\"language\":")?; out.quoted(hit.language())?;

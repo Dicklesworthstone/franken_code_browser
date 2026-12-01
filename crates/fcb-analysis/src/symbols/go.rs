@@ -7,14 +7,14 @@
 //! const/var bindings, including grouped declarations. Explicit struct fields
 //! and interface methods retain their named type as a lexical parent. Anonymous
 //! nested types, interface type sets, function bodies and initializers remain
-//! opaque. Receiver names and promoted members are not resolved to types, and
+//! opaque. A written receiver base may qualify a method. No types or promoted members are resolved, and
 //! candidates never claim compiler binding/completeness.
 //! Delimiter traversal and declaration walking are iterative and bounded.
 
 use super::source_map::SourceMap;
 use franken_markdown::highlight::{Span, Tok, highlight_into};
 
-use super::{MAX_RECURSIVE_SCOPES, SymbolCandidate, SymbolError, mapped};
+use super::{MAX_RECURSIVE_SCOPES, SymbolCandidate, SymbolError, SymbolScopeName, mapped};
 use crate::OutlineItemKind;
 
 const UNPAIRED: usize = usize::MAX;
@@ -366,6 +366,40 @@ impl<'text> Tokens<'text> {
             )
     }
 
+    /// Admit one receiver parameter with an optional name, pointer and declared
+    /// type parameter names. A qualified type or another ambiguous expression
+    /// leaves the ordinary method candidate usable by its bare name.
+    fn receiver_type(&self, open: usize) -> Option<usize> {
+        if self.word(open) != "(" { return None; }
+        let close = self.closes[open];
+        if close <= open + 1 || close - open > 256 { return None; }
+        if (open + 1..close).any(|i| self.boundary(i, i + 1)) { return None; }
+        let mut end = close;
+        if self.word(end - 1) == "," { end -= 1; }
+        let mut at = open + 1;
+        if self.identifier(at) && (self.identifier(at + 1) || self.word(at + 1) == "*") {
+            at += 1;
+        }
+        if self.word(at) == "*" { at += 1; }
+        if at >= end || !self.identifier(at) || self.word(at) == "_" { return None; }
+        let base = at;
+        at += 1;
+        if at == end { return Some(base); }
+        if self.word(at) != "[" || self.closes[at] != end - 1 { return None; }
+        at += 1;
+        let args_end = end - 1;
+        if at == args_end { return None; }
+        while at < args_end {
+            if !self.identifier(at) { return None; }
+            at += 1;
+            if at < args_end {
+                if self.word(at) != "," { return None; }
+                at += 1;
+            }
+        }
+        Some(base)
+    }
+
     fn function(
         &self,
         start: usize,
@@ -696,7 +730,15 @@ pub(super) fn extract(
         let keyword = tokens.word(i);
         if tokens.spans[i].kind == Tok::Keyword && keyword == "func" {
             if let Some((name, kind, end)) = tokens.function(i, tokens.spans.len(), canceled)? {
-                output.add(&tokens, name, kind, tokens.spans[i].start, end.byte, None)?;
+                let added = output.add(&tokens, name, kind, tokens.spans[i].start, end.byte, None)?;
+                if added.is_some() && let Some(base) = tokens.receiver_type(i + 1) {
+                    let span = tokens.spans[base];
+                    let candidate = output.candidates.last_mut().ok_or(SymbolError::InvalidEvidence)?;
+                    candidate.scope_name = Some(SymbolScopeName::GoReceiver {
+                        name: map.copy_name(tokens.word(base))?,
+                        original_range: mapped(map, span.start as u64, span.end as u64)?,
+                    });
+                }
                 i = end.next;
                 continue;
             }

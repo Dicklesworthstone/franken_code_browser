@@ -5,7 +5,6 @@
 //! source access. Trusted catalogs retain their explicit integrity boundary.
 
 use fcb::search::SymbolNameMode;
-use fcb::search::symbols::SYMBOL_QUALIFICATION_BASIS;
 use fcb::search::snapshot_structure::{StructureError, StructureMode, StructureOptions,
     StructureQuery, StructureScope, StructureState};
 use crate::{allocation, file_id, generation, revision, EXIT_OK, EXIT_NO_MATCH, EXIT_PARTIAL};
@@ -137,9 +136,9 @@ pub(super) fn execute(settings: &Settings, out: &mut Output, budget: &ResourceBu
             out.literal(",\"original_range\":")?; out.range(hit.original_range())?;
             out.literal(",\"evidence_range\":")?; out.range(hit.evidence_range())?;
             out.literal(",\"name\":")?; out.quoted(hit.name())?;
-            if let Some(name) = hit.qualified_name() {
-                out.literal(",\"qualified_name\":")?; out.quoted(name)?;
-                out.literal(",\"qualification_basis\":")?; out.quoted(SYMBOL_QUALIFICATION_BASIS)?;
+            if let Some(name) = hit.qualified_symbol() {
+                out.literal(",\"qualified_name\":")?; out.quoted(name.text())?;
+                out.literal(",\"qualification_basis\":")?; out.quoted(name.basis())?;
             }
             out.literal(",\"kind\":")?; out.quoted(hit.kind())?;
             out.literal(",\"language\":")?; out.quoted(hit.language())?;

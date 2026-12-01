@@ -318,6 +318,7 @@ enum AtlasSearchNameMode: String, CaseIterable, Identifiable, Sendable {
 /// They are presentation and matching witnesses; leaf/source ranges stay exact.
 enum AtlasSearchQualification {
     static let basis = "lexical-named-ancestors-v1"
+    static let goReceiver = "go-declared-receiver-v1"
     static let maximumBytes = 4096
 
     static func separator(language: String) -> String? {
@@ -329,9 +330,9 @@ enum AtlasSearchQualification {
     }
 
     static func admits(name: String, qualifiedName: String?, qualificationBasis: String?,
-        language: String, evidence: String, headingSlug: String?) -> Bool {
+        language: String, evidence: String, headingSlug: String?, kind: String? = nil) -> Bool {
         guard qualifiedName != nil || qualificationBasis != nil else { return true }
-        guard let qualifiedName, qualificationBasis == basis,
+        guard let qualifiedName, qualificationBasis == basis || qualificationBasis == goReceiver,
               evidence == AtlasSearchMode.symbols.evidence, headingSlug == nil,
               let separator = separator(language: language),
               !name.isEmpty, !name.utf8.contains(0), !qualifiedName.utf8.contains(0),
@@ -340,6 +341,9 @@ enum AtlasSearchQualification {
         guard qualifiedName.utf8.count > suffix.count,
               qualifiedName.utf8.suffix(suffix.count).elementsEqual(suffix) else { return false }
         let ancestors = String(decoding: qualifiedName.utf8.dropLast(suffix.count), as: UTF8.self)
+        if qualificationBasis == goReceiver {
+            return language == "go" && kind == "method" && !ancestors.isEmpty && !ancestors.contains(".") && !name.contains(".")
+        }
         // C++ namespace names can contain multiple components and punctuation.
         // Do not impose an identifier grammar on the extractor's exact spelling.
         return ancestors.components(separatedBy: separator).allSatisfy { !$0.isEmpty }
@@ -377,6 +381,7 @@ struct AtlasSearchStructure: Hashable, Sendable {
     /// and live extraction do not provide a cross-window occurrence identity.
     var occurrence: UInt64? = nil
     var qualifiedName: String? = nil
+    var isGoReceiver = false
     var displayName: String { qualifiedName ?? name }
     var metadataBytes: Int { name.utf8.count + (headingSlug?.utf8.count ?? 0) + (qualifiedName?.utf8.count ?? 0) }
     var mode: AtlasSearchMode {
@@ -393,7 +398,7 @@ struct AtlasSearchStructure: Hashable, Sendable {
             && AtlasSearchText.sameActualText(a.headingSlug, b.headingSlug)
             && AtlasSearchText.sameActualText(a.qualifiedName, b.qualifiedName)
             && a.evidenceStart == b.evidenceStart && a.evidenceEnd == b.evidenceEnd
-            && a.occurrence == b.occurrence
+            && a.occurrence == b.occurrence && a.isGoReceiver == b.isGoReceiver
     }
     func hash(into hasher: inout Hasher) {
         hasher.combine(name.utf8.count)
@@ -407,7 +412,7 @@ struct AtlasSearchStructure: Hashable, Sendable {
             for byte in qualifiedName.utf8 { hasher.combine(byte) }
         }
         hasher.combine(evidenceStart); hasher.combine(evidenceEnd)
-        hasher.combine(occurrence)
+        hasher.combine(occurrence); hasher.combine(isGoReceiver)
     }
 }
 

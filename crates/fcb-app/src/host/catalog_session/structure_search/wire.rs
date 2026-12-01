@@ -205,8 +205,8 @@ fn encode_hit(out: &mut Output, hit: &Hit, position: usize) -> Result<(), Output
     out.literal(",\"evidence_range\":")?; out.range(hit.row.evidence)?;
     out.literal(",\"name\":")?; out.quoted(&hit.row.name)?;
     if let Some(name) = &hit.row.qualified_name {
-        out.literal(",\"qualified_name\":")?; out.quoted(name)?;
-        out.literal(",\"qualification_basis\":")?; out.quoted(SYMBOL_QUALIFICATION_BASIS)?;
+        out.literal(",\"qualified_name\":")?; out.quoted(name.text())?;
+        out.literal(",\"qualification_basis\":")?; out.quoted(name.basis())?;
     }
     out.literal(",\"kind\":")?; out.quoted(hit.row.kind)?;
     out.literal(",\"language\":")?; out.quoted(hit.row.language)?;

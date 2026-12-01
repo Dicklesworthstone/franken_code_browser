@@ -145,7 +145,7 @@ fn bounded_ancestry_checks_cancellation_and_never_allocates_unadmitted_labels() 
     assert_eq!(name.copy_to(&mut tiny), None);
     assert_eq!(tiny, [0xa5; 4]);
     let mut polls = 0;
-    assert!(matches!(symbols.qualified_name(id, || { polls += 1; polls == 3; }),
+    assert!(matches!(symbols.qualified_name(id, || { polls += 1; polls == 3 }),
         Err(SymbolError::Canceled)));
     assert!(symbols.matches_qualified_name(id, "n::run", SymbolNameMode::Exact, true, || false).unwrap());
     assert!(matches!(symbols.matches_qualified_name(id, "n::run", SymbolNameMode::Exact, true, || true),
@@ -195,5 +195,43 @@ fn go_member_qualification_uses_declared_type_and_exact_embedded_leaf_without_pa
         for absent in ["model.Server.Port", "Server.io.Reader", "Server[T].Box", "Service.Closer", "io.Reader"] {
             assert!(matches(&symbols, absent, SymbolNameMode::Exact, true).is_empty(), "{absent}");
         }
+    }
+}
+
+
+#[test]
+fn written_go_receivers_qualify_out_of_line_methods_in_all_capture_encodings() {
+    let text = "// 😀\r\npackage svc\r\nfunc (s *Server[T, U]) Serve() {}\r\nfunc (Worker) Serve() {}\r\nfunc (*Other[X]) Serve() {}\r\nfunc Serve() {}\r\n";
+    for (bytes, encoding) in [(text.as_bytes().to_vec(), None), (utf16(text, true), Some(true)), (utf16(text, false), Some(false))] {
+        let budget = budget();
+        let symbols = build(&bytes, SymbolLanguage::Go, &budget);
+        assert_eq!(matches(&symbols, "Serve", SymbolNameMode::Exact, true).len(), 4);
+        for receiver in ["Server", "Worker", "Other"] {
+            let ids = matches(&symbols, &format!("{receiver}.se"), SymbolNameMode::Prefix, false);
+            assert_eq!(ids.len(), 1, "{receiver}");
+            let method = symbols.candidate(ids[0]).unwrap();
+            assert!(method.parent_id().is_none());
+            let (name, range) = method.declared_go_receiver().unwrap();
+            assert_eq!(name, receiver);
+            let encoded = |s: &str| encoding.map_or_else(|| s.as_bytes().to_vec(), |le| utf16(s, le)[2..].to_vec());
+            assert_eq!(&bytes[range.start().get() as usize..range.end().get() as usize], encoded(receiver));
+            assert_eq!(symbols.name_bytes(method.id()).unwrap().unwrap(), encoded("Serve"));
+            let qualified = symbols.qualified_name(method.id(), || false).unwrap().unwrap();
+            assert_eq!(qualified.basis(), "go-declared-receiver-v1");
+            assert_eq!(qualified.try_to_owned().unwrap().text(), format!("{receiver}.Serve"));
+        }
+        for invalid in ["svc.Server.Serve", "s.Serve", "U.Serve", "erver.Serve"] {
+            assert!(matches(&symbols, invalid, SymbolNameMode::Exact, false).is_empty());
+        }
+    }
+}
+
+#[test]
+fn unsupported_go_receiver_forms_do_not_acquire_qualified_names() {
+    for receiver in ["x, y Thing", "x pkg.Thing", "x **Thing", "x Thing[]", "x Thing[p.Q]", "x Thing[T T]", "x _", "x\nThing"] {
+        let text = format!("package svc\nfunc ({receiver}) Method() {{}}");
+        let budget = budget();
+        let symbols = build(text.as_bytes(), SymbolLanguage::Go, &budget);
+        assert!(symbols.candidates().iter().all(|candidate| candidate.declared_go_receiver().is_none()), "{receiver}");
     }
 }

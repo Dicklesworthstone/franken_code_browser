@@ -11,7 +11,6 @@ use fcb::source::CancelFlag;
 use fcb::search::{CaptureRequest, DetectedEncoding, ExtentConsistency, ExtentReadState,
     ExtentStepBudget, FileRangeReader, ObservedExtent, RawPath, ResourceBudget, RootId, SearchManifestId};
 use fcb::search::symbols::{CapturedSymbols, SymbolError, SymbolLanguage, SymbolNameMode,
-    SYMBOL_QUALIFICATION_BASIS,
     MAX_SYMBOL_ITEMS, MAX_SYMBOL_SOURCE_BYTES, MAX_REFERENCE_SOURCE_BYTES, validate_reference_name};
 use fcb::search::paged_snapshot::{PagedMemberData, PagedSnapshot};
 use fcb::search::snapshot::SnapshotLimits;
@@ -487,9 +486,9 @@ fn analyze(settings: &Settings, request: CaptureRequest, path: &[u8], route: Ana
             out.literal(",\"depth\":")?; out.integer(candidate.depth() as u64)?;
             out.literal(",\"path\":")?; out.path(&RawPath::from_bytes(path).to_path_buf())?;
             out.literal(",\"name\":")?; out.quoted(candidate.name())?;
-            if let Some(name) = qualified_name {
+            if let (Some(name), Some(label)) = (qualified_name, qualified.as_ref()) {
                 out.literal(",\"qualified_name\":")?; out.quoted(name)?;
-                out.literal(",\"qualification_basis\":")?; out.quoted(SYMBOL_QUALIFICATION_BASIS)?;
+                out.literal(",\"qualification_basis\":")?; out.quoted(label.basis())?;
             }
             out.literal(",\"kind\":")?; out.quoted(candidate.kind().label())?;
             out.literal(",\"language\":")?; out.quoted(language.name())?;

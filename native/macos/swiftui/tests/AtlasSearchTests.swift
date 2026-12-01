@@ -9,10 +9,16 @@ import Foundation
     static func qualifiedStructureWitnesses() throws {
         func accepts(_ qualified: String?, basis: String? = AtlasSearchQualification.basis,
             name: String = "run", language: String = "typescript",
-            evidence: String = AtlasSearchMode.symbols.evidence, slug: String? = nil) -> Bool {
+            evidence: String = AtlasSearchMode.symbols.evidence, slug: String? = nil, kind: String? = nil) -> Bool {
             AtlasSearchQualification.admits(name: name, qualifiedName: qualified, qualificationBasis: basis,
-                language: language, evidence: evidence, headingSlug: slug)
+                language: language, evidence: evidence, headingSlug: slug, kind: kind)
         }
+        let receiver = AtlasSearchQualification.goReceiver
+        check(accepts("Service.run", basis: receiver, language: "go", kind: "method"), "Go receiver method admitted")
+        check(!accepts("Service.run", basis: receiver, kind: "method")
+            && !accepts("Service.run", basis: receiver, language: "go", kind: "function")
+            && !accepts("pkg.Service.run", basis: receiver, language: "go", kind: "method"),
+            "Receiver evidence does not authorize other languages, free functions or package bindings")
         check(accepts(nil, basis: nil), "Legacy leaf witnesses remain valid")
         check(accepts("Service.run") && accepts("outer::inner::run", language: "cpp"),
             "Lexical ancestor labels retain language-specific separators")

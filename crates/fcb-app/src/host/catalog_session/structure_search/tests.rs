@@ -491,7 +491,7 @@ fn progressive_qualified_symbol_windows_preserve_scope_case_and_exact_leaf_captu
     assert_eq!(session.matches_seen, 2);
     assert_eq!(session.hits.len(), 1);
     assert_eq!(session.hits[0].row.name, "Runner");
-    assert_eq!(session.hits[0].row.qualified_name.as_deref(), Some("api::Runner"));
+    assert_eq!(session.hits[0].row.qualified_name.as_ref().map(OwnedQualifiedSymbolName::text), Some("api::Runner"));
     assert_eq!(session.hits[0].row.occurrence, 2);
     assert_eq!(session.metadata_bytes, "Runner".len() + "api::Runner".len());
     assert_eq!(selected_bytes(&session.hits[0]), &utf16("Runner", false)[2..]);

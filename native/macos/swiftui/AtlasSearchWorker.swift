@@ -864,7 +864,7 @@ private struct SearchStream {
                   value.evidence_level == mode.evidence,
                   AtlasSearchQualification.admits(name: value.name, qualifiedName: value.qualified_name,
                     qualificationBasis: value.qualification_basis, language: value.language,
-                    evidence: value.evidence_level, headingSlug: value.heading_slug),
+                    evidence: value.evidence_level, headingSlug: value.heading_slug, kind: value.kind),
                   value.heading_slug == nil || (value.heading_slug!.utf8.count <= 4096 && !value.heading_slug!.utf8.contains(0)),
                   length <= mode.atlasStructureFileByteLimit else { throw invalid() }
             let candidate = try number(value.candidate_id)
@@ -888,7 +888,8 @@ private struct SearchStream {
             }
             structure = AtlasSearchStructure(name: value.name, kind: value.kind, language: value.language,
                 evidence: value.evidence_level, candidate: candidate, headingSlug: value.heading_slug,
-                evidenceStart: evidenceStart, evidenceEnd: evidenceEnd, qualifiedName: value.qualified_name)
+                evidenceStart: evidenceStart, evidenceEnd: evidenceEnd, qualifiedName: value.qualified_name,
+                isGoReceiver: value.qualification_basis == AtlasSearchQualification.goReceiver)
         }
         return SearchHit(id: position, path: wire.path.display, sourcePath: String(bytes: raw, encoding: .utf8),
             start: start, end: end, captureSHA256: wire.capture_sha256, captureByteLength: length,

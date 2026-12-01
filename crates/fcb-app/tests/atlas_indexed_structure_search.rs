@@ -680,3 +680,23 @@ fn malformed_occurrence_sources_keep_partial_coverage_even_for_absent_literals()
     count(&page, "retained_hits", 0); count(&page, "pending_files", 0);
     count(&page, "verification_source_bytes", b"malformed\xff".len() as u64);
 }
+
+#[test]
+fn captured_go_receiver_lookup_distinguishes_methods_after_live_source_replacement() {
+    let source = b"package app\nfunc (s *Server[T]) Serve() {}\nfunc (Other) Serve() {}\n";
+    let fixture = Fixture::new(&[("svc.go", source)]);
+    let atlas = fixture.open();
+    let mut search = RetainedAtlasSearch::new(&atlas).unwrap();
+    search.prepare_index(&atlas, 1, index_options(), || false).unwrap();
+    fs::write(fixture.0.join("svc.go"), b"package replaced").unwrap();
+    search.begin_indexed_structure_window(&atlas, 2, 1, "Server.Serve", AtlasSearchScope::all(),
+        options(AtlasStructureMode::Symbols), AtlasResultWindow { result_offset: 0, count_all_matches: true },
+        || false).unwrap();
+    let page = finish(&mut search, &atlas, 2);
+    count(&page, "matches_seen", 1);
+    count(&page, "source_bytes_read", 0);
+    assert!(page.contains("\"qualification_basis\":\"go-declared-receiver-v1\""));
+    assert!(page.contains("\"qualified_name\":\"Server.Serve\""));
+    let hit = search.hit(&atlas, 2, 1).unwrap();
+    assert_eq!(&source[hit.original_range.start().get() as usize..hit.original_range.end().get() as usize], b"Serve");
+}

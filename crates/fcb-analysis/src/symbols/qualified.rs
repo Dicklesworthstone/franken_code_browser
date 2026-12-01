@@ -8,6 +8,7 @@ use fcb_search::normalized::{NormalizedCursor, SourceScalar, matched_text_capaci
 use super::{CapturedSymbols, SymbolError, SymbolLanguage, SymbolNameMode, MAX_RECURSIVE_SCOPES};
 
 pub const MAX_SYMBOL_QUERY_BYTES: usize = 1024;
+const GO_RECEIVER_BASIS: &str = "go-declared-receiver-v1";
 pub const SYMBOL_QUALIFICATION_BASIS: &str = "lexical-named-ancestors-v1";
 
 /// An allocation-free view of named lexical ancestors, nearest first internally.
@@ -18,9 +19,29 @@ pub struct QualifiedSymbolName<'symbols> {
     names: [&'symbols str; MAX_RECURSIVE_SCOPES + 1],
     count: usize,
     separator: &'static str,
+    basis: &'static str,
     bytes: usize,
 }
+/// A bounded retained spelling together with its evidence discriminator.
+#[derive(Debug)]
+pub struct OwnedQualifiedSymbolName {
+    text: String,
+    basis: &'static str,
+}
+impl OwnedQualifiedSymbolName {
+    pub fn text(&self) -> &str { &self.text }
+    pub const fn basis(&self) -> &'static str { self.basis }
+}
+
 impl QualifiedSymbolName<'_> {
+    pub const fn basis(&self) -> &'static str { self.basis }
+    pub fn try_to_owned(&self) -> Result<OwnedQualifiedSymbolName, SymbolError> {
+        let mut text = String::new();
+        text.try_reserve_exact(self.bytes).map_err(|_| SymbolError::ResourceDenied)?;
+        if text.capacity() > self.bytes { return Err(SymbolError::ResourceDenied); }
+        self.append_to(&mut text)?;
+        Ok(OwnedQualifiedSymbolName { text, basis: self.basis })
+    }
     pub const fn byte_len(&self) -> usize { self.bytes }
     pub const fn separator(&self) -> &'static str { self.separator }
     pub fn components(&self) -> impl DoubleEndedIterator<Item = &str> {
@@ -58,9 +79,8 @@ impl QualifiedSymbolName<'_> {
 }
 
 impl CapturedSymbols<'_> {
-    /// Recover only ancestry proved by this exact outline's parent IDs and
-    /// exact lexical scope-name evidence. Rust/C++ use `::`; other supported
-    /// languages use `.`. A leaf or a child below an unnamed scope returns None.
+    /// Recover a written Go method receiver or named lexical ancestors proved
+    /// by this outline's parent IDs. The leaf retains its exact source range.
     pub fn qualified_name(&self, id: u64, mut canceled: impl FnMut() -> bool)
         -> Result<Option<QualifiedSymbolName<'_>>, SymbolError> {
         check(&mut canceled)?;
@@ -71,9 +91,17 @@ impl CapturedSymbols<'_> {
         };
         let mut result = QualifiedSymbolName {
             names: [""; MAX_RECURSIVE_SCOPES + 1], count: 1,
-            separator, bytes: candidate.name().len(),
+            separator, basis: SYMBOL_QUALIFICATION_BASIS, bytes: candidate.name().len(),
         };
         result.names[0] = candidate.name();
+        if let Some((receiver, _)) = candidate.declared_go_receiver() {
+            result.names[1] = receiver;
+            result.count = 2;
+            result.bytes = result.bytes.checked_add(separator.len()).and_then(|n| n.checked_add(receiver.len()))
+                .ok_or(SymbolError::ResourceDenied)?;
+            result.basis = GO_RECEIVER_BASIS;
+            return Ok(Some(result));
+        }
         while let Some(parent) = candidate.parent_id() {
             check(&mut canceled)?;
             if parent >= candidate.id() || result.count == result.names.len() {

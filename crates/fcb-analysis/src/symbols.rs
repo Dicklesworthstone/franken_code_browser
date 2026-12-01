@@ -31,7 +31,7 @@ mod go;
 mod python;
 mod cpp;
 mod qualified;
-pub use qualified::{QualifiedSymbolName, SYMBOL_QUALIFICATION_BASIS,
+pub use qualified::{OwnedQualifiedSymbolName, QualifiedSymbolName, SYMBOL_QUALIFICATION_BASIS,
     MAX_SYMBOL_QUERY_BYTES, symbol_name_matches, symbol_name_match_scratch_bytes};
 
 pub const MAX_SYMBOL_SOURCE_BYTES: usize = 1024 * 1024;
@@ -96,14 +96,12 @@ impl std::error::Error for SymbolError {}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SymbolNameMode { Exact, Prefix, Contains }
-/// A source-written scope name inside a synthesized display label. Keeping
-/// offsets into the existing label avoids a second retained name allocation.
-/// This is lexical evidence, never a resolved type or compiler binding.
-#[derive(Clone, Copy, Debug)]
-struct SymbolScopeName {
-    label_start: usize,
-    label_end: usize,
-    original_range: ByteRange,
+/// Extra scope evidence for declarations whose visible name alone cannot
+/// qualify a child or distinguish otherwise identical out-of-line methods.
+#[derive(Clone, Debug)]
+enum SymbolScopeName {
+    ImplTarget { label_start: usize, label_end: usize, original_range: ByteRange },
+    GoReceiver { name: String, original_range: ByteRange },
 }
 
 #[derive(Clone, Debug)]
@@ -132,15 +130,28 @@ impl SymbolCandidate {
     /// synthesized display label and absent declaration-name range.
     pub fn lexical_scope_name(&self) -> Option<&str> {
         if self.name_range.is_some() { return Some(&self.name); }
-        let scope = self.scope_name?;
-        self.name.get(scope.label_start..scope.label_end)
+        match &self.scope_name {
+            Some(SymbolScopeName::ImplTarget { label_start, label_end, .. }) => self.name.get(*label_start..*label_end),
+            _ => None,
+        }
     }
     /// Exact original bytes for `lexical_scope_name`, distinct from the
     /// synthesized declaration label. Generic arguments are not part of it.
     pub const fn lexical_scope_name_range(&self) -> Option<ByteRange> {
         match self.name_range {
             Some(range) => Some(range),
-            None => match self.scope_name { Some(scope) => Some(scope.original_range), None => None },
+            None => match &self.scope_name {
+                Some(SymbolScopeName::ImplTarget { original_range, .. }) => Some(*original_range),
+                _ => None,
+            },
+        }
+    }
+    /// The written base type in a Go method receiver and its exact original
+    /// range. It identifies a spelling without resolving a type declaration.
+    pub fn declared_go_receiver(&self) -> Option<(&str, ByteRange)> {
+        match &self.scope_name {
+            Some(SymbolScopeName::GoReceiver { name, original_range }) => Some((name, *original_range)),
+            _ => None,
         }
     }
     pub const fn line(&self) -> u64 { self.line }
@@ -208,7 +219,14 @@ impl<'source> CapturedSymbols<'source> {
             candidates.capacity().checked_mul(size_of::<SymbolCandidate>())
                 .and_then(|bytes| bytes.checked_add(size_of::<Self>()))
                 .ok_or(SymbolError::ResourceDenied)?,
-            |bytes, candidate| bytes.checked_add(candidate.name.capacity()).ok_or(SymbolError::ResourceDenied))?;
+            |bytes, candidate| {
+                let receiver_bytes = match &candidate.scope_name {
+                    Some(SymbolScopeName::GoReceiver { name, .. }) => name.capacity(),
+                    _ => 0,
+                };
+                bytes.checked_add(candidate.name.capacity()).and_then(|n| n.checked_add(receiver_bytes))
+                    .ok_or(SymbolError::ResourceDenied)
+            })?;
         if retained > charge { return Err(SymbolError::ResourceDenied); }
         lease.reconcile(ByteLength::new(retained as u64)).map_err(|_| SymbolError::ResourceDenied)?;
         if canceled() { return Err(SymbolError::Canceled); }

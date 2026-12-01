@@ -12,7 +12,7 @@ use fcb::search::index::export::LiteralCandidate;
 use fcb::search::{CaptureRequest, CapturedSymbols, QueryGeneration, QueryOptions, SearchMode, UnicodeNormalization, SymbolError,
     SymbolLanguage, SymbolNameMode, MAX_SYMBOL_ITEMS, MAX_SYMBOL_SOURCE_BYTES};
 use fcb::search::symbols::{CapturedReferences, ReferenceError, MAX_REFERENCE_ITEMS,
-    QualifiedSymbolName, SYMBOL_QUALIFICATION_BASIS, symbol_name_matches, symbol_name_match_scratch_bytes,
+    OwnedQualifiedSymbolName, QualifiedSymbolName, symbol_name_matches, symbol_name_match_scratch_bytes,
     MAX_REFERENCE_SOURCE_BYTES, validate_reference_name};
 use fcb_core::{DocumentGeneration, DocumentId};
 use crate::workspace;
@@ -151,7 +151,7 @@ impl StructureQuery {
 
 pub(super) struct StructureRow {
     name: String,
-    qualified_name: Option<String>,
+    qualified_name: Option<OwnedQualifiedSymbolName>,
     kind: &'static str,
     language: &'static str,
     candidate_id: u64,
@@ -164,8 +164,8 @@ impl StructureRow {
     pub(super) fn encode(&self, out: &mut Output) -> Result<(), AtlasSearchError> {
         out.literal(",\"structure\":{\"name\":")?; out.quoted(&self.name)?;
         if let Some(name) = &self.qualified_name {
-            out.literal(",\"qualified_name\":")?; out.quoted(name)?;
-            out.literal(",\"qualification_basis\":")?; out.quoted(SYMBOL_QUALIFICATION_BASIS)?;
+            out.literal(",\"qualified_name\":")?; out.quoted(name.text())?;
+            out.literal(",\"qualification_basis\":")?; out.quoted(name.basis())?;
         }
         out.literal(",\"kind\":")?; out.quoted(self.kind)?;
         out.literal(",\"language\":")?; out.quoted(self.language)?;
@@ -657,7 +657,7 @@ fn retain_row(candidate: &mut Snapshot, work: &StructureWork, file: FileId,
     }
     let row = StructureRow { name: copy_text(name)?, kind, language, candidate_id,
         occurrence_id: window.map(|_| occurrence_id),
-        heading_slug: slug.map(copy_text).transpose()?, qualified_name: qualified.map(copy_qualified_name).transpose()?,
+        heading_slug: slug.map(copy_text).transpose()?, qualified_name: qualified.map(QualifiedSymbolName::try_to_owned).transpose().map_err(symbol_query_error)?,
         evidence, level: work.options.mode.realized() };
     query.metadata_bytes += bytes;
     candidate.structure_rows.push(row);
@@ -672,13 +672,6 @@ fn symbol_query_error(error: SymbolError) -> AtlasSearchError {
         SymbolError::InvalidLimits => AtlasSearchError::InvalidLimits,
         _ => AtlasSearchError::WrongAtlas,
     }
-}
-fn copy_qualified_name(name: &QualifiedSymbolName<'_>) -> Result<String, AtlasSearchError> {
-    let mut value = String::new();
-    value.try_reserve_exact(name.byte_len()).map_err(|_| AppError::Admission)?;
-    if value.capacity() > name.byte_len() { return Err(AppError::Admission.into()); }
-    name.append_to(&mut value).map_err(symbol_query_error)?;
-    Ok(value)
 }
 fn is_markdown(path: &[u8]) -> bool {
     let basename = path.rsplit(|&byte| byte == b'/').next().unwrap_or(path);

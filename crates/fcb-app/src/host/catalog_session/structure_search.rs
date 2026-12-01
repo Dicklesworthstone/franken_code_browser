@@ -18,7 +18,7 @@ use fcb::{ArenaOwnerId, ByteLength, ByteRange, FileId, QueryGeneration, SourceRe
 use fcb::document::reader::{DocumentReadError, DocumentReadOptions, DocumentReader, MAX_HEADING_SEARCH_SOURCE_BYTES};
 use fcb::search::{CapturedSymbols, CompleteCapture, SymbolError, SymbolLanguage,
     SymbolNameMode, MAX_SYMBOL_ITEMS, MAX_SYMBOL_SOURCE_BYTES};
-use fcb::search::symbols::{QualifiedSymbolName, SYMBOL_QUALIFICATION_BASIS,
+use fcb::search::symbols::{OwnedQualifiedSymbolName, QualifiedSymbolName,
     symbol_name_matches, symbol_name_match_scratch_bytes};
 use fcb::source::{CaptureRequest, NormalizedPath, RootGrant, SourceError};
 use fcb::store::{Sha256, Sha256Digest};
@@ -128,7 +128,7 @@ struct RetainedSource { path: NormalizedPath, capture: CompleteCapture, digest: 
 struct Row {
     occurrence: u64, candidate_id: u64, selected: ByteRange, evidence: ByteRange,
     name: String, kind: &'static str, language: &'static str, heading_slug: Option<String>,
-    qualified_name: Option<String>,
+    qualified_name: Option<OwnedQualifiedSymbolName>,
 }
 struct Hit { source: Arc<RetainedSource>, row: Row }
 #[derive(Clone, Copy)]
@@ -482,7 +482,7 @@ impl CatalogStructureSearchSession {
         result.metadata_bytes += bytes;
         result.rows.push(Row { occurrence, candidate_id, selected, evidence, name: name.to_owned(),
             kind, language, heading_slug: heading_slug.map(str::to_owned),
-            qualified_name: qualified.map(copy_qualified_name).transpose()? });
+            qualified_name: qualified.map(QualifiedSymbolName::try_to_owned).transpose().map_err(symbol_query_error)? });
         Ok(())
     }
     fn problem(&mut self, file: FileId, problem: Problem, code: &'static str) -> Result<(), CatalogStructureSearchError> {
@@ -513,13 +513,6 @@ fn symbol_query_error(error: SymbolError) -> CatalogStructureSearchError {
         SymbolError::ResourceDenied => AppError::Admission.into(),
         _ => CatalogStructureSearchError::InvalidLimits,
     }
-}
-fn copy_qualified_name(name: &QualifiedSymbolName<'_>) -> Result<String, CatalogStructureSearchError> {
-    let mut value = String::new();
-    value.try_reserve_exact(name.byte_len()).map_err(|_| AppError::Admission)?;
-    if value.capacity() > name.byte_len() { return Err(AppError::Admission.into()); }
-    name.append_to(&mut value).map_err(symbol_query_error)?;
-    Ok(value)
 }
 fn is_markdown(path: &[u8]) -> bool {
     let basename = path.rsplit(|&byte| byte == b'/').next().unwrap_or(path);
