@@ -23,10 +23,10 @@ import SwiftUI
             }
             Text(verbatim: root).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
             HStack {
-                TextField("Filename or path…", text: $model.text)
+                TextField("Filename, path, or path:line:column…", text: $model.text)
                     .textFieldStyle(.roundedBorder).focused($queryFocused)
                     .accessibilityLabel("Filename or path to find in the project")
-                    .onSubmit { if model.canOpen { activate() } else if !model.busy { model.submit() } }
+                    .onSubmit { if model.canOpen { activate() } else if !model.busy && !model.destination.invalidPosition { model.submit() } }
                     .onKeyPress(.downArrow) { model.move(backwards: false); return .handled }
                     .onKeyPress(.upArrow) { model.move(backwards: true); return .handled }
                 Button("Find") { model.submit() }.disabled(model.text.isEmpty)
@@ -44,6 +44,15 @@ import SwiftUI
                     .help("When off, uses Unicode lowercase mapping, not full case folding or canonical normalization")
                 Spacer()
                 Text("Workspace filenames").font(.caption).foregroundStyle(.secondary)
+            }
+            HStack {
+                Toggle("Literal filename", isOn: $model.literalFilename).toggleStyle(.checkbox)
+                    .help("Search the entire input as a filename, including colons and numbers")
+                if model.destination.invalidPosition {
+                    Text("Enter a positive line and column, or choose Literal filename.").font(.caption)
+                } else if let position = model.destination.position {
+                    Text("Open at line \(position.line), column \(position.column) · Unicode scalars").font(.caption)
+                }
             }
             if model.supportsDiscoveryPolicy {
                 Toggle("Include ignored files", isOn: Binding(
@@ -101,7 +110,7 @@ import SwiftUI
                 .font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
                 Button("Reload results", action: model.reload).disabled(!model.canReload)
                     .help("Recover the accepted result snapshot without advancing discovery")
-                Button("Read current ranges", action: observeSelected)
+                Button(model.destination.position == nil ? "Read current ranges" : "Read ranges from start", action: observeSelected)
                     .disabled(!model.canOpen || !canObserveCurrentProject())
                     .help("Open the selected current file in bounded ranges without requiring a complete source capture")
                 Button("Open file", action: activate).disabled(!model.canOpen)

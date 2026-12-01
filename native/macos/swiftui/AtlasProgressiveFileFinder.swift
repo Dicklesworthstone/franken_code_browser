@@ -2,6 +2,58 @@ import Foundation
 import Observation
 import Dispatch
 
+/// Only the filename enters discovery. A suffix is a request against the
+/// selected retained capture, never authorization to open a display label.
+struct AtlasQuickOpenInput {
+    struct Position: Equatable {
+        let line, column: UInt64
+    }
+    let filename: String
+    var position: Position?
+    var invalidPosition = false
+
+    init(_ text: String, literal: Bool, root: String) {
+        if literal { filename = text; return }
+        // Accept diagnostics copied with the exact current project prefix. Keep
+        // root matching byte-exact, including canonically distinct Unicode names.
+        var bytes = text.utf8[...]
+        if root == "/", bytes.first == 47 {
+            bytes = bytes.dropFirst()
+        } else if !root.isEmpty, bytes.starts(with: root.utf8) {
+            let tail = bytes.dropFirst(root.utf8.count)
+            if tail.first == 47 { bytes = tail.dropFirst() }
+        }
+        if bytes.starts(with: [46, 47]) { bytes = bytes.dropFirst(2) }
+        // 256 filename bytes and two colon-prefixed u64 components.
+        guard bytes.prefix(299).count <= 298 else { filename = text; return }
+        guard let colon = bytes.lastIndex(of: 58) else {
+            filename = String(decoding: bytes, as: UTF8.self); return
+        }
+        let suffix = bytes[bytes.index(after: colon)...]
+        guard suffix.allSatisfy({ (48...57).contains($0) }) else {
+            filename = String(decoding: bytes, as: UTF8.self); return
+        }
+        var path = bytes[..<colon]
+        var lineDigits = suffix
+        var column: UInt64? = 1
+        if let previous = path.lastIndex(of: 58) {
+            let possibleLine = path[path.index(after: previous)...]
+            if !possibleLine.isEmpty && possibleLine.allSatisfy({ (48...57).contains($0) }) {
+                lineDigits = possibleLine
+                column = UInt64(String(decoding: suffix, as: UTF8.self))
+                path = path[..<previous]
+            }
+        }
+        filename = String(decoding: path, as: UTF8.self)
+        if !filename.isEmpty, let line = UInt64(String(decoding: lineDigits, as: UTF8.self)),
+           line > 0, let column, column > 0 {
+            position = Position(line: line, column: column)
+        } else {
+            invalidPosition = true
+        }
+    }
+}
+
 enum AtlasProgressiveFileError: Error, Sendable {
     case unavailable, invalidResponse, stale, canceled
     case engine(String)
@@ -414,7 +466,17 @@ private final class AtlasProgressiveFileSession: @unchecked Sendable {
 /// a fresh bounded Rust traversal; edits never accumulate full path catalogs.
 /// Empty progress snapshots advance automatically until useful hits or Stop.
 @Observable @MainActor final class AtlasProgressiveQuickOpenModel {
-    var text = "" { didSet { if !oldValue.utf8.elementsEqual(text.utf8) { submit(debounce: true) } } }
+    var text = "" {
+        didSet { if !oldValue.utf8.elementsEqual(text.utf8) {
+            edited(from: AtlasQuickOpenInput(oldValue, literal: literalFilename, root: root))
+        } }
+    }
+    var literalFilename = false {
+        didSet { if oldValue != literalFilename {
+            edited(from: AtlasQuickOpenInput(text, literal: oldValue, root: root))
+        } }
+    }
+    var destination: AtlasQuickOpenInput { AtlasQuickOpenInput(text, literal: literalFilename, root: root) }
     var mode: AtlasFileFindMode = .fuzzy { didSet { if oldValue != mode { submit(debounce: true) } } }
     var matchCase = false { didSet { if oldValue != matchCase { submit(debounce: true) } } }
     var discoveryPolicy: AtlasDiscoveryPolicy = .repositoryRules {
@@ -449,7 +511,7 @@ private final class AtlasProgressiveFileSession: @unchecked Sendable {
             && report.query == query && session.query == query
             && session.discoveryPolicy == discoveryPolicy
     }
-    var canOpen: Bool { !busy && isCurrent && selected.flatMap { report?.row($0) } != nil }
+    var canOpen: Bool { !busy && isCurrent && !destination.invalidPosition && selected.flatMap { report?.row($0) } != nil }
     var canContinue: Bool { !busy && isCurrent && report?.more == true }
     var canReload: Bool { !busy && !closed && session != nil && session?.query == (try? input())
         && session?.discoveryPolicy == discoveryPolicy }
@@ -529,7 +591,7 @@ private final class AtlasProgressiveFileSession: @unchecked Sendable {
         deliver: @escaping @MainActor (AtlasProgressiveFileCapture) -> Void) {
         guard canOpen, let report, let id = selected, let row = report.row(id), let lease = session,
               let domain = transport.readerDomain, readerTransport.comparison?.domain == domain else { return }
-        let ticket = version, root = root
+        let ticket = version, root = root, position = destination.position
         opening = true
         perform { model, flag in
             let reader = AtlasPagedReaderModel(transport: readerTransport, search: search, outline: outline, document: document)
@@ -549,7 +611,16 @@ private final class AtlasProgressiveFileSession: @unchecked Sendable {
                 guard model.accepts(lease, ticket: ticket), !flag.isCanceled, model.selected == id,
                       model.report?.revision == report.revision else { throw AtlasProgressiveFileError.canceled }
                 try receipt.accepted().validate(reader.page)
+                if let position {
+                    guard reader.canGoToPosition else { throw AtlasReaderError.unavailable }
+                    reader.lineInput = String(position.line)
+                    reader.columnInput = String(position.column)
+                    reader.columnKind = .unicodeScalar
+                }
+                // Workspace history admits an idle capture. Transfer it before
+                // starting reader-owned navigation, which survives sheet dismissal.
                 deliver(AtlasProgressiveFileCapture(root: root, report: report, file: row, reader: reader))
+                if position != nil, reader.canGoToPosition { reader.goToPosition() }
             } catch {
                 reader.close()
                 if model.accepts(lease, ticket: ticket) { model.notice = Self.message(error) }
@@ -564,7 +635,18 @@ private final class AtlasProgressiveFileSession: @unchecked Sendable {
         report = nil; selected = nil; access = nil
         if !busy { session = nil }
     }
-    private func input() throws -> AtlasFileQuery { try .init(text: text, mode: mode, matchCase: matchCase) }
+    private func edited(from previous: AtlasQuickOpenInput) {
+        let current = destination
+        if !previous.filename.utf8.elementsEqual(current.filename.utf8) {
+            submit(debounce: true)
+        } else if opening && (previous.position != current.position || previous.invalidPosition != current.invalidPosition) {
+            flag?.cancel()
+            session?.cancel()
+        }
+    }
+    private func input() throws -> AtlasFileQuery {
+        try .init(text: destination.filename, mode: mode, matchCase: matchCase)
+    }
     private func accepts(_ lease: AtlasProgressiveFileSession, ticket: UUID) -> Bool {
         !closed && version == ticket && session === lease && (try? input()) == lease.query
             && discoveryPolicy == lease.discoveryPolicy

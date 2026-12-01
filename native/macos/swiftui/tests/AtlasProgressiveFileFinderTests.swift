@@ -230,7 +230,14 @@ private final class ProgressiveFinderFixture: @unchecked Sendable {
         window: { [self] owner, start, limit in locked {
             guard let raw = readers[owner] else { return nil }
             return json(window(owner, raw: raw, start: start, limit: limit))
-        } }, lines: { _, _, _, _ in nil }, cancel: { _ in true },
+        } }, lines: { _, _, _, _ in nil }, position: { [self] owner, line, column, kind, limit in locked {
+            guard let raw = readers[owner], line == 1, (1...8).contains(column), kind == 1 else { return nil }
+            var out = window(owner, raw: raw, start: 0, limit: limit)
+            out["command"] = "position"
+            out["position"] = ["line": "1", "column": String(column), "column_kind": "unicode_scalar",
+                "original_offset": String(column - 1), "window_utf8_offset": String(column - 1)]
+            return json(out)
+        } }, cancel: { _ in true },
         close: { [self] owner in locked { readers.removeValue(forKey: owner); log.append("reader-close:\(owner)") }; return true },
         retirementFailed: { fatalError("reader retirement failed") },
         comparison: .init(domain: domain, compare: { _, _, _, _, _ in nil }))
@@ -258,6 +265,7 @@ private final class ProgressiveFinderFixture: @unchecked Sendable {
         try await autoProgressStopRecoveryAndSelection()
         await editsCoalesceAndRevokeOldRows()
         await discoveryPolicyReplacesAndRecovers()
+        await pastedPositionsReuseDiscoveryAndNavigateCapturedBytes()
         await exactRawCaptureAndForgedReceipts()
         await ruleAwareCaptureReceipts()
         await closeDrainsGrantAndCapture()
@@ -461,6 +469,53 @@ private final class ProgressiveFinderFixture: @unchecked Sendable {
         precondition(!legacy.supportsDiscoveryPolicy && !legacy.canOpen && legacy.report == nil
             && legacyFixture.calls.filter { $0.hasPrefix("open:") }.count == 1)
         legacy.close()
+    }
+    @MainActor private static func pastedPositionsReuseDiscoveryAndNavigateCapturedBytes() async {
+        let nested = AtlasQuickOpenInput("dir:one/file:18446744073709551615:3", literal: false, root: "/repo")
+        precondition(nested.filename == "dir:one/file" && nested.position == .init(line: UInt64.max, column: 3))
+        let outside = AtlasQuickOpenInput("/repository/file:4", literal: false, root: "/repo")
+        precondition(outside.filename == "/repository/file")
+        let literal = AtlasQuickOpenInput("notes:12:5", literal: true, root: "/repo")
+        precondition(literal.filename == "notes:12:5" && literal.position == nil)
+        let fixture = ProgressiveFinderFixture(), model = await started(fixture)
+        let original = model.selected
+        let calls = fixture.calls
+        for text in ["rs:", "rs:0", "rs:1:", "rs:18446744073709551616"] {
+            model.text = text
+            precondition(model.isCurrent && model.destination.invalidPosition && !model.canOpen)
+            precondition(model.selected == original && fixture.calls == calls)
+        }
+        model.text = "/repo/rs:7"
+        precondition(model.destination.position == .init(line: 7, column: 1))
+        model.text = "./rs:1:4"
+        precondition(model.canOpen && model.selected == original && fixture.calls == calls)
+        var capture: AtlasProgressiveFileCapture?
+        model.openSelected(readerTransport: fixture.readerTransport) {
+            precondition(!$0.reader.busy, "Workspace history must be able to adopt the capture")
+            capture = $0
+        }
+        await wait("capture with a location did not finish") { !model.busy }
+        model.close()
+        guard let capture else { preconditionFailure("no captured reader delivered") }
+        await wait("retained reader did not resolve the column") { !capture.reader.busy }
+        precondition(capture.reader.page?.position?.originalOffset == 3)
+        precondition(capture.reader.page?.identity.pathBytes == fixture.raw(3))
+        precondition(!fixture.calls.contains("LABEL-OPEN"))
+        capture.reader.close()
+
+        let other = await started(fixture)
+        other.text = "rs:12"
+        fixture.blockNext()
+        other.openSelected(readerTransport: fixture.readerTransport) { _ in preconditionFailure("old position delivered") }
+        await wait("capture did not enter") { fixture.entered.wait(timeout: .now()) == .success }
+        other.text = "rs:13"
+        fixture.resume.signal()
+        await wait("superseded location did not drain") { !other.busy }
+        precondition(other.isCurrent && other.canOpen)
+        other.literalFilename = true
+        await wait("literal filename did not replace query") { !other.busy }
+        precondition(other.report?.query.text == "rs:13" && other.destination.position == nil)
+        other.close()
     }
     @MainActor private static func exactRawCaptureAndForgedReceipts() async {
         let fixture = ProgressiveFinderFixture(), model = await started(fixture)
