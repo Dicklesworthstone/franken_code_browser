@@ -22,9 +22,9 @@ import SwiftUI
                 ForEach(AtlasOutlineLanguage.allCases) { Text($0.label).tag($0) }
             }
             HStack {
-                TextField("Symbol name…", text: $model.outlineNeedle)
+                TextField("Symbol or qualified name…", text: $model.outlineNeedle)
                     .textFieldStyle(.roundedBorder)
-                    .accessibilityLabel("Filter retained symbol names")
+                    .accessibilityLabel("Filter retained symbol or qualified names")
                     .onSubmit(model.filterOutline)
                 Picker("Name matching", selection: $model.outlineMode) {
                     ForEach(AtlasOutlineNameMode.allCases) { Text($0.rawValue).tag($0) }
@@ -44,7 +44,7 @@ import SwiftUI
                                 if let target = page.target(id: symbol.id) { model.openSymbol(target) }
                             } label: {
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text(String(reflecting: symbol.name))
+                                    Text(String(reflecting: symbol.displayName))
                                         .font(.system(.body, design: .monospaced)).lineLimit(1)
                                     Text("\(symbol.kind) · line \(symbol.line)" + (symbol.nameRange == nil ? " · declaration evidence" : ""))
                                         .font(.caption2).foregroundStyle(.secondary)
@@ -55,7 +55,7 @@ import SwiftUI
                             }
                             .buttonStyle(.plain)
                             .disabled(!model.outlineIsCurrent || model.busy)
-                            .accessibilityLabel("Open outline candidate " + String(reflecting: symbol.name))
+                            .accessibilityLabel("Open outline candidate " + String(reflecting: symbol.displayName))
                             .help("Navigate this candidate in the retained capture; this is not compiler-proven name resolution")
                             if let findOccurrences {
                                 Button("Occurrences") {

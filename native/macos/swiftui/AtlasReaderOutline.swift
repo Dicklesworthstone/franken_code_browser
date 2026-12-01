@@ -54,6 +54,9 @@ struct AtlasOutlineSymbol: Equatable, Identifiable, Sendable {
     let parent: UInt64?
     let depth: UInt64
     let name: String
+    var qualifiedName: String? = nil
+    var qualificationBasis: String? = nil
+    var displayName: String { qualifiedName ?? name }
     let kind: String
     let line: UInt64
     let evidence: AtlasOutlineRange
@@ -62,6 +65,7 @@ struct AtlasOutlineSymbol: Equatable, Identifiable, Sendable {
     static func == (a: Self, b: Self) -> Bool {
         a.id == b.id && a.parent == b.parent && a.depth == b.depth && a.line == b.line
             && a.name.utf8.elementsEqual(b.name.utf8) && a.kind == b.kind
+            && AtlasSearchText.sameActualText(a.qualifiedName, b.qualifiedName) && a.qualificationBasis == b.qualificationBasis
             && a.evidence == b.evidence && a.nameRange == b.nameRange
     }
 }
@@ -94,10 +98,12 @@ struct AtlasOutlineInventory: Sendable {
     let retained: UInt64
     let limited: Bool
     let noDeclarations: Bool
+    var qualifiedNamesOmitted: UInt64 = 0
     func matches(_ other: Self) -> Bool {
         identity.matches(other.identity) && generation == other.generation
             && language == other.language && retained == other.retained
             && limited == other.limited && noDeclarations == other.noDeclarations
+            && qualifiedNamesOmitted == other.qualifiedNamesOmitted
     }
 }
 
@@ -123,7 +129,8 @@ struct AtlasOutlinePage: Sendable {
             return "No declarations recognized. This is not proof that the file has no symbols."
         }
         let coverage = inventory.limited ? "Partial outline; extraction reached its item limit." : "Heuristic outline, not compiler resolution."
-        return "\(matched) matching retained candidates / \(inventory.retained). \(coverage)"
+        let omitted = inventory.qualifiedNamesOmitted == 0 ? "" : " Qualified names omitted for \(inventory.qualifiedNamesOmitted) candidates."
+        return "\(matched) matching retained candidates / \(inventory.retained). \(coverage)\(omitted)"
     }
 
     static func decode(_ json: String?, info: AtlasReaderInfo, generation: UInt64,
@@ -145,6 +152,8 @@ struct AtlasOutlinePage: Sendable {
                   wire.needle.utf8.elementsEqual(request.needle.utf8), wire.name_mode == request.mode.rawValue,
                   let retained = AtlasReaderWire.integer(wire.retained_symbols), retained <= maxItems,
                   let matched = AtlasReaderWire.integer(wire.matched_symbols), matched <= retained,
+                  let omitted = AtlasReaderWire.integer(wire.qualified_names_omitted ?? "0"), omitted <= retained,
+                  let filterMode = AtlasSearchNameMode(rawValue: request.mode.rawValue),
                   request.start <= matched, !request.needle.isEmpty || matched == retained,
                   !wire.no_recognized_declarations || retained == 0 else { throw AtlasReaderError.invalidResponse }
             let expectedCount = min(request.limit, matched - request.start)
@@ -162,13 +171,13 @@ struct AtlasOutlinePage: Sendable {
             }
             let basis = AtlasOutlineInventory(identity: identity, generation: generation,
                 language: wire.language, retained: retained, limited: wire.output_limited,
-                noDeclarations: wire.no_recognized_declarations)
+                noDeclarations: wire.no_recognized_declarations, qualifiedNamesOmitted: omitted)
             if let inventory, !inventory.matches(basis) { throw AtlasReaderError.invalidResponse }
             var previous: UInt64 = 0
             let rows = try wire.symbols.map { row -> AtlasOutlineSymbol in
                 guard let id = AtlasReaderWire.integer(row.symbol_id), id > previous, id <= retained,
                       let depth = AtlasReaderWire.integer(row.depth), depth <= maxItems,
-                      let line = AtlasReaderWire.integer(row.declaration_line), (1...maxLines).contains(line),
+                      let line = AtlasReaderWire.integer(row.declaration_line), (1...min(maxLines, identity.capturedBytes + 1)).contains(line),
                       !row.name.isEmpty, row.name.utf8.count <= Int(sourceLimit),
                       !row.kind.isEmpty, row.kind.utf8.count <= 128 else { throw AtlasReaderError.invalidResponse }
                 previous = id
@@ -182,8 +191,17 @@ struct AtlasOutlinePage: Sendable {
                 let evidence = try row.evidence_range.admit(length: identity.capturedBytes)
                 let name = try row.name_range.map { try $0.admit(length: identity.capturedBytes) }
                 if let name, !evidence.contains(name) { throw AtlasReaderError.invalidResponse }
+                guard AtlasSearchQualification.admits(name: row.name, qualifiedName: row.qualified_name,
+                          qualificationBasis: row.qualification_basis, language: wire.language,
+                          evidence: AtlasSearchMode.symbols.evidence, headingSlug: nil, kind: row.kind),
+                      row.qualified_name == nil || name != nil,
+                      row.qualification_basis != AtlasSearchQualification.basis || parent != nil,
+                      row.qualification_basis != AtlasSearchQualification.goReceiver || parent == nil,
+                      request.needle.isEmpty || AtlasSearchQualification.matchesExactCase(name: row.name,
+                          qualifiedName: row.qualified_name, language: wire.language, needle: request.needle,
+                          mode: filterMode) else { throw AtlasReaderError.invalidResponse }
                 return AtlasOutlineSymbol(id: id, parent: parent, depth: depth, name: row.name,
-                    kind: row.kind, line: line, evidence: evidence, nameRange: name)
+                    qualifiedName: row.qualified_name, qualificationBasis: row.qualification_basis, kind: row.kind, line: line, evidence: evidence, nameRange: name)
             }
             return Self(id: UUID(), inventory: basis, request: request, matched: matched, rows: rows, nextOffset: next)
         } catch let error as AtlasReaderError { throw error }
@@ -194,19 +212,20 @@ struct AtlasOutlinePage: Sendable {
         let header: AtlasReaderWire.Header
         let outline_generation, language, evidence_level, retained_symbols, matched_symbols: String
         let count_basis, name_case, needle, name_mode: String
+        let qualified_names_omitted: String?
         let semantic_complete, output_limited, no_recognized_declarations: Bool
         let symbols: [Row]
         let next_offset: String?
         struct Row: Decodable {
             let symbol_id, depth, name, kind, declaration_line: String
-            let parent_id: String?
+            let parent_id, qualified_name, qualification_basis: String?
             let evidence_range: AtlasReaderWire.Range
             let name_range: AtlasReaderWire.Range?
         }
         enum CodingKeys: CodingKey {
             case outline_generation, language, evidence_level, retained_symbols, matched_symbols,
                  count_basis, name_case, needle, name_mode, semantic_complete, output_limited,
-                 no_recognized_declarations, symbols, next_offset
+                 no_recognized_declarations, qualified_names_omitted, symbols, next_offset
         }
         init(from decoder: Decoder) throws {
             header = try .init(from: decoder)
@@ -216,6 +235,7 @@ struct AtlasOutlinePage: Sendable {
             evidence_level = try c.decode(String.self, forKey: .evidence_level)
             retained_symbols = try c.decode(String.self, forKey: .retained_symbols)
             matched_symbols = try c.decode(String.self, forKey: .matched_symbols)
+            qualified_names_omitted = try c.decodeIfPresent(String.self, forKey: .qualified_names_omitted)
             count_basis = try c.decode(String.self, forKey: .count_basis)
             name_case = try c.decode(String.self, forKey: .name_case)
             needle = try c.decode(String.self, forKey: .needle)

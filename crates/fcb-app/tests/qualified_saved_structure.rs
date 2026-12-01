@@ -135,3 +135,53 @@ fn saved_go_receiver_lookup_opens_only_the_requested_methods_leaf() {
     drop(saved);
     assert_eq!(reader.capture().bytes(), source);
 }
+
+#[test]
+fn detached_reader_outline_filters_qualified_names_and_copies_the_captured_leaf() {
+    let source = utf16("package svc\nfunc (s *Server[T]) Start() {}\nfunc (s Other) Start() {}\nfunc Start() {}\n", true);
+    let fixture = Fixture::new(&[entry(b"pkg/server.go", &source)], true);
+    let mut saved = fixture.open(88480);
+    saved.structure_search_scoped_page(1, StructureMode::Symbols, SymbolNameMode::Exact, "Other.Start",
+        8, source.len() as u64, true, true, 0, StructureScope::Archive, || false).unwrap();
+    let (mut reader, _) = saved.open_structure_hit_reader(owner(88481), 1, 1, || false).unwrap();
+    drop(saved);
+    fs::rename(&fixture.path, fixture.root.join("moved.fcbs")).unwrap();
+
+    let outline = json(&reader.prepare_outline(1, Default::default(), || false).unwrap());
+    assert_eq!(outline.get("qualified_names_omitted").number(), 0);
+    let all = json(&reader.symbol_page(1, "Start", SymbolNameMode::Exact, 0, 8, || false).unwrap());
+    assert_eq!(all.get("matched_symbols").number(), 3);
+    let page = json(&reader.symbol_page(1, "Server.St", SymbolNameMode::Prefix, 0, 8, || false).unwrap());
+    assert_eq!(page.get("matched_symbols").number(), 1);
+    let row = &page.get("symbols").array()[0];
+    assert_eq!(row.get("name").text(), "Start");
+    assert_eq!(row.get("qualified_name").text(), "Server.Start");
+    assert_eq!(row.get("qualification_basis").text(), "go-declared-receiver-v1");
+    assert_eq!(row.get("declaration_line").number(), 2);
+    let id = row.get("symbol_id").number();
+    let range = reader.symbol_range(1, id, false).unwrap();
+    assert_eq!(&reader.capture().bytes()[range.start().get() as usize..range.end().get() as usize], &utf16("Start", true)[2..]);
+    for query in ["erver.Start", "svc.Server.Start", "server.Start"] {
+        let empty = json(&reader.symbol_page(1, query, SymbolNameMode::Contains, 0, 8, || false).unwrap());
+        assert_eq!(empty.get("matched_symbols").number(), 0);
+    }
+    assert!(reader.prepare_outline(2, Default::default(), || true).is_err());
+    assert_eq!(json(&reader.symbol_page(1, "Server.St", SymbolNameMode::Prefix, 0, 8, || false).unwrap()), page);
+}
+
+#[test]
+fn oversized_reader_ancestry_reports_omission_and_keeps_bare_leaf_navigation() {
+    let text = format!("mod {} {{ mod {} {{ fn run() {{}} }} }}", "A".repeat(2050), "B".repeat(2050));
+    let fixture = Fixture::new(&[entry(b"long.rs", text.as_bytes())], true);
+    let mut saved = fixture.open(88482);
+    saved.structure_search_scoped_page(1, StructureMode::Symbols, SymbolNameMode::Exact, "run",
+        8, text.len() as u64, true, true, 0, StructureScope::Archive, || false).unwrap();
+    let (mut reader, _) = saved.open_structure_hit_reader(owner(88483), 1, 1, || false).unwrap();
+    let initial = json(&reader.prepare_outline(1, Default::default(), || false).unwrap());
+    assert_eq!(initial.get("qualified_names_omitted").number(), 2);
+    let bare = json(&reader.symbol_page(1, "run", SymbolNameMode::Exact, 0, 8, || false).unwrap());
+    assert_eq!(bare.get("matched_symbols").number(), 1);
+    let id = bare.get("symbols").array()[0].get("symbol_id").number();
+    let range = reader.symbol_range(1, id, false).unwrap();
+    assert_eq!(&reader.capture().bytes()[range.start().get() as usize..range.end().get() as usize], b"run");
+}

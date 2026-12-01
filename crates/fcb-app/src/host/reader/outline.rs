@@ -6,6 +6,7 @@
 //! presentation records. Repeated filtering, navigation and copies reuse them.
 
 use std::mem::size_of;
+use fcb::search::symbols::OwnedQualifiedSymbolName;
 use fcb::search::{CapturedSymbols, SymbolLanguage, SymbolNameMode, MAX_SYMBOL_ITEMS};
 use super::{check, range, reserve, AppError, ByteLength, ByteRange, HostResponse,
     Output, OutputError, QueryGeneration, ReaderSession, ReaderSessionError,
@@ -14,6 +15,7 @@ use super::{check, range, reserve, AppError, ByteLength, ByteRange, HostResponse
 pub const MAX_READER_SYMBOL_PAGE: usize = 128;
 pub const MAX_READER_SYMBOL_QUERY_BYTES: usize = 256;
 const MAX_OUTLINE_RECORD_BYTES: usize = 1024 * 1024;
+const MAX_QUALIFIED_NAME_BYTES: usize = 4096;
 
 #[derive(Clone, Copy, Debug)]
 pub struct ReaderOutlineOptions {
@@ -36,17 +38,26 @@ struct Row {
     line: u64,
 }
 impl Row {
-    fn matches(&self, needle: &str, mode: SymbolNameMode) -> bool {
-        if needle.is_empty() { return true; }
-        match mode {
-            SymbolNameMode::Exact => self.name == needle,
-            SymbolNameMode::Prefix => self.name.starts_with(needle),
-            SymbolNameMode::Contains => self.name.contains(needle),
+    fn matches(&self, qualified: Option<&OwnedQualifiedSymbolName>, language: SymbolLanguage,
+        needle: &str, mode: SymbolNameMode,
+        canceled: &mut impl FnMut() -> bool) -> Result<bool, ReaderSessionError> {
+        if needle.is_empty() { return Ok(true); }
+        if fcb::search::symbols::symbol_name_matches(&self.name, needle, mode, true, &mut *canceled)? {
+            return Ok(true);
+        }
+        match qualified {
+            Some(name) => Ok(name.matches_qualified(&self.name, language, needle, mode, true, canceled)?),
+            None => Ok(false),
         }
     }
     fn selection(&self, whole_declaration: bool) -> ByteRange {
         if whole_declaration { self.evidence } else { self.name_range.unwrap_or(self.evidence) }
     }
+}
+
+struct QualifiedRow {
+    symbol_id: u64,
+    name: OwnedQualifiedSymbolName,
 }
 
 pub(super) struct AcceptedOutline {
@@ -55,7 +66,16 @@ pub(super) struct AcceptedOutline {
     rows: Vec<Row>,
     limited: bool,
     no_declarations: bool,
+    qualified_rows: Vec<QualifiedRow>,
+    qualification_omitted: usize,
     _lease: ResourceLease,
+}
+
+impl AcceptedOutline {
+    fn qualified(&self, row: &Row) -> Option<&OwnedQualifiedSymbolName> {
+        self.qualified_rows.binary_search_by_key(&row.id, |entry| entry.symbol_id)
+            .ok().map(|index| &self.qualified_rows[index].name)
+    }
 }
 
 /// Search occurrences, outline symbols and document selections have disjoint
@@ -125,21 +145,55 @@ impl ReaderSession {
             check(&mut canceled)?;
             charge = charge.checked_add(symbol.name().len()).ok_or(AppError::Admission)?;
         }
-        if charge > MAX_OUTLINE_RECORD_BYTES { return Err(AppError::Admission.into()); }
-        let lease = self.budget.try_reserve_managed(self.owner(), rows_id, ByteLength::new(charge as u64))
-            .map_err(|_| AppError::Admission)?;
+        // Preserve the original bare-record allowance. Optional qualified
+        // evidence has a separate, bounded reservation and can be omitted.
+        let extra_header = size_of::<Vec<QualifiedRow>>() + size_of::<usize>();
+        if charge > MAX_OUTLINE_RECORD_BYTES + extra_header { return Err(AppError::Admission.into()); }
+        let mut qualification_bytes = 0;
+        let mut qualified_count = 0;
+        for symbol in symbols.candidates() {
+            if let Some(label) = symbols.qualified_name(symbol.id(), &mut canceled)?
+                && label.byte_len() <= MAX_QUALIFIED_NAME_BYTES {
+                let bytes = size_of::<QualifiedRow>() + label.byte_len();
+                if bytes <= MAX_OUTLINE_RECORD_BYTES - qualification_bytes {
+                    qualification_bytes += bytes;
+                    qualified_count += 1;
+                }
+            }
+        }
+        let reserve_records = |bytes| self.budget.try_reserve_managed(self.owner(), rows_id, ByteLength::new(bytes as u64));
+        let lease = match reserve_records(charge + qualification_bytes) {
+            Ok(lease) => lease,
+            Err(_) if qualification_bytes != 0 => {
+                qualified_count = 0;
+                qualification_bytes = 0;
+                reserve_records(charge).map_err(|_| AppError::Admission)?
+            }
+            Err(_) => return Err(AppError::Admission.into()),
+        };
         let mut rows = reserve(count)?;
+        let mut qualified_rows = reserve(qualified_count)?;
+        let mut remaining = qualification_bytes;
+        let mut qualification_omitted = 0;
         for symbol in symbols.candidates() {
             check(&mut canceled)?;
             let mut name = String::new();
             name.try_reserve_exact(symbol.name().len()).map_err(|_| AppError::Admission)?;
             if name.capacity() > symbol.name().len() { return Err(AppError::Admission.into()); }
             name.push_str(symbol.name());
+            if let Some(label) = symbols.qualified_name(symbol.id(), &mut canceled)? {
+                if label.byte_len() <= MAX_QUALIFIED_NAME_BYTES && size_of::<QualifiedRow>() + label.byte_len() <= remaining {
+                    remaining -= size_of::<QualifiedRow>() + label.byte_len();
+                    qualified_rows.push(QualifiedRow { symbol_id: symbol.id(), name: label.try_to_owned()? });
+                } else {
+                    qualification_omitted += 1;
+                }
+            }
             rows.push(Row { id: symbol.id(), parent: symbol.parent_id(), depth: symbol.depth(),
                 name, kind: symbol.kind().label(), evidence: symbol.original_range(),
                 name_range: symbol.name_range(), line: symbol.line() });
         }
-        let candidate = AcceptedOutline { generation, language, rows,
+        let candidate = AcceptedOutline { generation, language, rows, qualified_rows, qualification_omitted,
             limited: symbols.output_limited(), no_declarations: symbols.no_recognized_declarations(), _lease: lease };
         drop(symbols); // End the source borrow and release extraction scratch.
         let mut out = self.output("outline")?;
@@ -238,17 +292,18 @@ impl ReaderSession {
 }
 
 fn outline_exit(outline: &AcceptedOutline) -> u8 {
-    if outline.limited || outline.no_declarations { EXIT_PARTIAL } else { EXIT_OK }
+    if outline.limited || outline.no_declarations || outline.qualification_omitted != 0 { EXIT_PARTIAL } else { EXIT_OK }
 }
 fn encode_page(out: &mut Output, outline: &AcceptedOutline, needle: &str, mode: SymbolNameMode,
     start: usize, limit: usize, canceled: &mut impl FnMut() -> bool) -> Result<(), ReaderSessionError> {
     let mut matches = 0usize;
-    for row in &outline.rows { check(canceled)?; if row.matches(needle, mode) { matches += 1; } }
+    for row in &outline.rows { check(canceled)?; if row.matches(outline.qualified(row), outline.language, needle, mode, canceled)? { matches += 1; } }
     if start > matches { return Err(ReaderSessionError::InvalidRange); }
     out.literal(",\"outline_generation\":")?; out.integer(outline.generation)?;
     out.literal(",\"language\":")?; out.quoted(outline.language.name())?;
     out.literal(",\"evidence_level\":\"heuristic-outline-candidate\",\"semantic_complete\":false,\"output_limited\":")?;
     out.boolean(outline.limited)?;
+    out.literal(",\"qualified_names_omitted\":")?; out.integer(outline.qualification_omitted as u64)?;
     out.literal(",\"no_recognized_declarations\":")?; out.boolean(outline.no_declarations)?;
     out.literal(",\"retained_symbols\":")?; out.integer(outline.rows.len() as u64)?;
     out.literal(",\"matched_symbols\":")?; out.integer(matches as u64)?;
@@ -260,7 +315,7 @@ fn encode_page(out: &mut Output, outline: &AcceptedOutline, needle: &str, mode: 
     let mut ordinal = 0usize;
     for row in &outline.rows {
         check(canceled)?;
-        if !row.matches(needle, mode) { continue; }
+        if !row.matches(outline.qualified(row), outline.language, needle, mode, canceled)? { continue; }
         let position = ordinal; ordinal += 1;
         if position < start { continue; }
         if position >= end { break; }
@@ -270,6 +325,10 @@ fn encode_page(out: &mut Output, outline: &AcceptedOutline, needle: &str, mode: 
         if let Some(id) = row.parent { out.integer(id)?; } else { out.literal("null")?; }
         out.literal(",\"depth\":")?; out.integer(row.depth as u64)?;
         out.literal(",\"name\":")?; out.quoted(&row.name)?;
+        if let Some(qualified) = outline.qualified(row) {
+            out.literal(",\"qualified_name\":")?; out.quoted(qualified.text())?;
+            out.literal(",\"qualification_basis\":")?; out.quoted(qualified.basis())?;
+        }
         out.literal(",\"kind\":")?; out.quoted(row.kind)?;
         out.literal(",\"declaration_line\":")?; out.integer(row.line)?;
         out.literal(",\"evidence_range\":")?; out.range(row.evidence)?;

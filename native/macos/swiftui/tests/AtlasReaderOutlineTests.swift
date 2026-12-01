@@ -309,6 +309,39 @@ private final class Driver: @unchecked Sendable {
         parentRows[1]["parent_id"] = "1"; parentRows[1]["depth"] = "1"; parented["symbols"] = parentRows
         let nested = try decode(parented)
         check(nested.rows[1].parent == 1 && nested.rows[1].depth == 1, "hierarchy discarded")
+        let scopedRequest = AtlasOutlinePageRequest(needle: "Service.sec", mode: .prefix, start: 0, limit: 64)
+        var qualified = Fixture.outline(command: "symbols", request: scopedRequest, language: "go")
+        var row = Fixture.row(2)
+        row["kind"] = "method"; row["qualified_name"] = "Service.second"
+        row["qualification_basis"] = "go-declared-receiver-v1"
+        qualified["matched_symbols"] = "1"; qualified["qualified_names_omitted"] = "0"; qualified["symbols"] = [row]
+        func qualifiedPage(_ object: [String: Any]) throws -> AtlasOutlinePage {
+            try AtlasOutlinePage.decode(Fixture.json(object), info: info, generation: 1, request: scopedRequest)
+        }
+        let receiverPage = try qualifiedPage(qualified)
+        check(receiverPage.rows.first?.displayName == "Service.second" && receiverPage.rows.first?.name == "second",
+            "Qualified display and exact leaf evidence were conflated")
+        for (key, value) in [("qualification_basis", "unknown"), ("qualified_name", "Other.second"),
+            ("qualified_name", "Service.wrong"), ("qualified_name", "pkg.Service.second"), ("kind", "function")] {
+            var changed = row; changed[key] = value
+            var bad = qualified; bad["symbols"] = [changed]
+            rejects("Qualified row admitted incompatible " + key) { _ = try qualifiedPage(bad) }
+        }
+        var wrongLanguage = qualified; wrongLanguage["language"] = "python"
+        rejects("Receiver evidence escaped Go method scope") { _ = try qualifiedPage(wrongLanguage) }
+        var incomplete = qualified; incomplete["qualified_names_omitted"] = "3"
+        rejects("Impossible qualified omission count") { _ = try qualifiedPage(incomplete) }
+        incomplete["qualified_names_omitted"] = "1"
+        let partialQualification = try qualifiedPage(incomplete)
+        check(partialQualification.summary.contains("Qualified names omitted for 1"), "Partial qualified coverage hidden")
+        var lexicalRow = row; lexicalRow["qualified_name"] = "Outer.Service.second"
+        lexicalRow["qualification_basis"] = "lexical-named-ancestors-v1"
+        lexicalRow["parent_id"] = "1"; lexicalRow["depth"] = "1"
+        var lexical = qualified; lexical["language"] = "python"; lexical["symbols"] = [lexicalRow]
+        let lexicalPage = try qualifiedPage(lexical)
+        check(lexicalPage.rows.first?.displayName == "Outer.Service.second", "Lexical suffix matching lost")
+        lexicalRow["qualified_name"] = "Outer.Elsewhere.second"; lexical["symbols"] = [lexicalRow]
+        rejects("Different lexical parent lent authority to a qualifier") { _ = try qualifiedPage(lexical) }
         let fallback = try decode(Fixture.outline(fallback: true))
         let fallbackPage = try AtlasReaderPage.decode(Fixture.json(Fixture.window(command: "symbol", fallback: true)),
             info: info, request: .symbol(fallback.target(id: 1)!))

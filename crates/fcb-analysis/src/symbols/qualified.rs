@@ -86,9 +86,7 @@ impl CapturedSymbols<'_> {
         check(&mut canceled)?;
         let mut candidate = self.candidate(id).ok_or(SymbolError::NotFound)?;
         if candidate.name_range().is_none() { return Ok(None); }
-        let separator = match self.language() {
-            SymbolLanguage::Rust | SymbolLanguage::Cpp => "::", _ => ".",
-        };
+        let separator = separator(self.language());
         let mut result = QualifiedSymbolName {
             names: [""; MAX_RECURSIVE_SCOPES + 1], count: 1,
             separator, basis: SYMBOL_QUALIFICATION_BASIS, bytes: candidate.name().len(),
@@ -132,24 +130,44 @@ impl CapturedSymbols<'_> {
             return Ok(true);
         }
         let Some(qualified) = self.qualified_name(id, &mut canceled)? else { return Ok(false); };
-        if !needle.contains(qualified.separator) { return Ok(false); }
-        let mut query = needle.rsplit(qualified.separator);
-        let leaf = query.next().ok_or(SymbolError::InvalidLimits)?;
-        if leaf.is_empty() || !symbol_name_matches(candidate.name(), leaf, mode, case_sensitive, &mut canceled)? {
+        let names = qualified.names[1..qualified.count].iter()
+            .flat_map(|name| name.rsplit(qualified.separator));
+        matches_components(candidate.name(), qualified.separator, names, needle, mode, case_sensitive, &mut canceled)
+    }
+}
+
+impl OwnedQualifiedSymbolName {
+    /// Match only the qualified form. The caller can match the bare leaf first.
+    /// Strip its verified suffix before splitting ancestors so punctuation in
+    /// the source declaration name cannot be mistaken for another scope.
+    pub fn matches_qualified(&self, leaf: &str, language: SymbolLanguage, needle: &str,
+        mode: SymbolNameMode, case_sensitive: bool, mut canceled: impl FnMut() -> bool)
+        -> Result<bool, SymbolError> {
+        let separator = separator(language);
+        let ancestors = self.text.strip_suffix(leaf).and_then(|prefix| prefix.strip_suffix(separator))
+            .ok_or(SymbolError::InvalidEvidence)?;
+        matches_components(leaf, separator, ancestors.rsplit(separator), needle, mode, case_sensitive, &mut canceled)
+    }
+}
+
+fn matches_components<'a>(name: &str, separator: &str, mut ancestors: impl Iterator<Item = &'a str>,
+    needle: &str, mode: SymbolNameMode, case_sensitive: bool, canceled: &mut impl FnMut() -> bool)
+    -> Result<bool, SymbolError> {
+    if !needle.contains(separator) { return Ok(false); }
+    let mut query = needle.rsplit(separator);
+    let leaf = query.next().ok_or(SymbolError::InvalidLimits)?;
+    if leaf.is_empty() || !symbol_name_matches(name, leaf, mode, case_sensitive, &mut *canceled)? {
+        return Ok(false);
+    }
+    for component in query {
+        check(canceled)?;
+        if component.is_empty() { return Ok(false); }
+        let Some(name) = ancestors.next() else { return Ok(false); };
+        if !symbol_name_matches(name, component, SymbolNameMode::Exact, case_sensitive, &mut *canceled)? {
             return Ok(false);
         }
-        let mut names = qualified.names[1..qualified.count].iter()
-            .flat_map(|name| name.rsplit(qualified.separator));
-        for component in query {
-            check(&mut canceled)?;
-            if component.is_empty() { return Ok(false); }
-            let Some(name) = names.next() else { return Ok(false); };
-            if !symbol_name_matches(name, component, SymbolNameMode::Exact, case_sensitive, &mut canceled)? {
-                return Ok(false);
-            }
-        }
-        Ok(true)
     }
+    Ok(true)
 }
 
 /// Scratch admission for Unicode-lowercase Contains, the only allocating route.
@@ -195,6 +213,9 @@ pub fn symbol_name_matches(name: &str, needle: &str, mode: SymbolNameMode, case_
     Ok(false)
 }
 
+fn separator(language: SymbolLanguage) -> &'static str {
+    match language { SymbolLanguage::Rust | SymbolLanguage::Cpp => "::", _ => "." }
+}
 fn validate(needle: &str) -> Result<(), SymbolError> {
     if needle.is_empty() || needle.len() > MAX_SYMBOL_QUERY_BYTES || needle.as_bytes().contains(&0) {
         Err(SymbolError::InvalidLimits)
