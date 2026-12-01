@@ -1180,6 +1180,15 @@ EXPECTED_REV  suggest-reattachment  BOOKMARK  UPDATE_SEQUENCE  TARGET_PANE  [MAX
 EXPECTED_REV  reattach-range  BOOKMARK  UPDATE_SEQUENCE  TARGET_PANE  FILE_ID  SOURCE_REVISION  START  END
 ```
 
+Use `bookmark-copies BOOKMARK UPDATE_SEQUENCE TARGET_PANE START_BYTE [MAX_WORK]` to
+review repeated passages in a retained pane. Start at byte zero. Each page
+returns up to four verified ranges with readable context. Pass
+`next_start_byte` back to continue, including for overlapping copies. A null
+cursor means the scan reached the end. If a work cutoff returns the same cursor,
+increase the work budget. Choose a range and confirm it with `reattach-range`.
+Browsing copies leaves the original note in place.
+
+
 The first command examines both retained captures without changing the desk.
 Review `before_preview` and `after_preview`. A proposed `target_range` can come
 from an aligned span or a uniquely relocated passage. A null range means the

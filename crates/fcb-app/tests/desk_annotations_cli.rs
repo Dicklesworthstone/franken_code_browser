@@ -131,6 +131,12 @@ fn review_and_confirm_moved_note_against_two_retained_captures() {
     assert_eq!(proposal.get("outcome").text(), "relocated");
     assert_eq!(proposal.get("passage_search").text(), "unique");
     assert_eq!(proposal.get("additional_source_bytes_read").number(), 0);
+    let copies = send("bookmark-copies\t1\t1\t2\t0\t2048");
+    assert_eq!(copies.get("accepted_revision").number(), revision);
+    let alternatives = copies.get("result");
+    assert_eq!(alternatives.get("copies").array().len(), 1);
+    assert_eq!(alternatives.get("copies").array()[0].get("range"), proposal.get("target_range"));
+    assert_eq!(alternatives.get("next_start_byte"), &Json::Null);
     let start = proposal.get("target_range").get("start").number();
     let end = proposal.get("target_range").get("end").number();
     assert_eq!(&moved[start as usize..end as usize], b"SMALL");

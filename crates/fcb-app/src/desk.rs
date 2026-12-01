@@ -58,6 +58,7 @@ Commands (arguments separated by literal TABs, not spaces):\n\
   annotate PANE LABEL BODY | annotate-hex PANE LABEL_UTF8_HEX BODY_UTF8_HEX\n\
   edit-bookmark BOOKMARK LABEL BODY | edit-bookmark-hex BOOKMARK LABEL_UTF8_HEX BODY_UTF8_HEX\n\
   suggest-reattachment BOOKMARK UPDATE_SEQUENCE TARGET_PANE [MAX_WORK MAX_EDITS]\n\
+  bookmark-copies BOOKMARK UPDATE_SEQUENCE TARGET_PANE START_BYTE [MAX_WORK]\n\
   reattach-range BOOKMARK UPDATE_SEQUENCE TARGET_PANE FILE_ID SOURCE_REVISION START END\n\
   observed-passage PASSAGE | forget-observed-passage PASSAGE UPDATE_SEQUENCE\n\
   edit-observed-passage PASSAGE UPDATE_SEQUENCE LABEL BODY\n\
@@ -503,6 +504,12 @@ fn execute(session: &mut DeskSession, attempt: u64, frame: &str,
             let target = pane(session, target)?;
             return Ok((session.suggest_bookmark_reattachment(expected, number(id)?, number(sequence)?,
                 target, limits, &mut *canceled)?, false));
+        }
+        ("bookmark-copies", [id, sequence, target, start] | [id, sequence, target, start, _]) => {
+            let work = if let Some(work) = args.get(4) { number(work)? } else { DeskComparisonLimits::default().max_work };
+            let target = pane(session, target)?;
+            return Ok((session.bookmark_copies(expected, number(id)?, number(sequence)?, target,
+                number(start)?, work, &mut *canceled)?, false));
         }
         ("reattach-range", [id, sequence, target, file, revision, start, end]) => {
             let owner = session.model().owner();

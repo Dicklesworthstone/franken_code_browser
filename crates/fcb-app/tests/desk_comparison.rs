@@ -377,3 +377,50 @@ fn completed_alignment_with_an_unfinished_passage_search_reports_partial() {
     assert_eq!(page.get("target_range"), &Json::Null);
     assert_eq!(desk.model().revision(), 6);
 }
+
+#[test]
+fn copy_pages_enumerate_overlaps_and_preserve_notes_after_pane_closure() {
+    let (mut desk, pane, bookmark) = anchored(b"@aaa!", b"aaaaaaaaaa", 1, 4);
+    let original = desk.model().bookmarks()[0].location();
+    let mut starts = Vec::new();
+    let mut cursor = 0;
+    loop {
+        let r = desk.bookmark_copies(6, bookmark, 1, pane, cursor, 1024, || false).unwrap();
+        let page = json(&r);
+        assert_eq!(page.get("start_byte").number(), cursor);
+        assert_eq!(page.get("additional_source_bytes_read").number(), 0);
+        for row in page.get("copies").array() {
+            let at = row.get("range").get("start").number();
+            assert_eq!(row.get("range").get("end").number(), at + 3);
+            assert!(row.get("preview").get("text").text().contains("aaa"));
+            starts.push(at);
+        }
+        if page.get("next_start_byte") == &Json::Null { assert_eq!(r.exit_code(), EXIT_OK); break; }
+        let next = page.get("next_start_byte").number();
+        assert!(next > cursor); cursor = next;
+        assert_eq!(r.exit_code(), EXIT_PARTIAL);
+    }
+    assert_eq!(starts, (0..8).collect::<Vec<_>>());
+    assert_eq!(desk.model().bookmarks()[0].location(), original);
+    assert_eq!(desk.model().last_attempt(), 6);
+    for (seq, start, cancel) in [(2, 0, false), (1, 11, false), (1, 0, true)] {
+        assert!(desk.bookmark_copies(6, bookmark, seq, pane, start, 1024, || cancel).is_err());
+    }
+}
+
+#[test]
+fn copy_search_resumes_across_a_work_cutoff_without_skipping_matches() {
+    let (mut desk, pane, id) = anchored(b"abc", b"xabcxxabc", 0, 3);
+    let mut cursor = 0;
+    let mut matches = Vec::new();
+    for _ in 0..10 {
+        let page = json(&desk.bookmark_copies(6, id, 1, pane, cursor, 6, || false).unwrap());
+        matches.extend(page.get("copies").array().iter().map(|row| row.get("range").get("start").number()));
+        if page.get("next_start_byte") == &Json::Null { break; }
+        let next = page.get("next_start_byte").number(); assert!(next > cursor); cursor = next;
+    }
+    assert_eq!(matches, vec![1, 6]);
+    let limited = json(&desk.bookmark_copies(6, id, 1, pane, 1, 0, || false).unwrap());
+    assert!(limited.get("work_limited").flag());
+    assert_eq!(limited.get("next_start_byte").number(), 1);
+}

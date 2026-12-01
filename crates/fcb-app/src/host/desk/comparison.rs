@@ -239,27 +239,13 @@ impl DeskSession {
     pub fn suggest_bookmark_reattachment(&mut self, expected: u64, bookmark: u64,
         expected_update_sequence: u64, target: DeskPaneId, limits: DeskComparisonLimits,
         mut canceled: impl FnMut() -> bool) -> Result<HostResponse, DeskComparisonError> {
-        let target_location = self.model().location(target, expected)?;
-        let mark = self.model().bookmarks().iter().find(|mark| mark.id() == bookmark)
-            .ok_or(DeskError::MissingBookmark)?;
-        if mark.update_sequence() != expected_update_sequence { return Err(DeskError::StaleBookmark.into()); }
-        let original = mark.location();
-        let selected = original.selection.filter(|range| !range.is_empty()).ok_or(DeskError::InvalidLocation)?;
-        let old = self.model().retained_capture(expected, original.file, original.revision)?;
-        let new = self.model().source(target, expected)?;
-        if limits.max_source_bytes > MAX_DIFF_SOURCE_BYTES || limits.max_edit_distance > MAX_DIFF_EDITS
-            || limits.max_work > MAX_DIFF_WORK || old.bytes().len() > limits.max_source_bytes
-            || new.bytes().len() > limits.max_source_bytes { return Err(ComparisonError::Limits.into()); }
-        let labels = old.logical_path().len() + new.logical_path().len();
+        if limits.max_edit_distance > MAX_DIFF_EDITS || limits.max_work > MAX_DIFF_WORK {
+            return Err(ComparisonError::Limits.into());
+        }
         check(&mut canceled)?;
-        let [metadata_id, engine_id] = self.ids()?;
-        // These worker-local source adapters share bytes already owned by this
-        // locked desk. Account their copied labels/metadata until output drains;
-        // no comparison or uncharged capture clone escapes this operation.
-        let _metadata = self.budget.try_reserve_managed(self.model().owner(), metadata_id,
-            ByteLength::new((4 * labels + 4096) as u64)).map_err(|_| ComparisonError::ResourceDenied)?;
-        let old = self.model().retained_capture(expected, original.file, original.revision)?.clone();
-        let new = self.model().source(target, expected)?.clone();
+        let (old, new, selected, _metadata) = self.bookmark_sources(expected, bookmark, expected_update_sequence,
+            target, limits.max_source_bytes)?;
+        let engine_id = self.next_id()?;
         let session = BrowserSession::new(self.model().owner());
         let before = session.prepare_search_capture(old.clone()).map_err(|_| ComparisonError::Stale)?;
         check(&mut canceled)?;
@@ -275,20 +261,19 @@ impl DeskSession {
         drop(comparison);
         let (outcome, mapped, passage, passage_work) = match aligned {
             Some(range) => {
-                let same = original.file == target_location.file && original.revision == target_location.revision && selected == range;
+                let same = old.file() == new.file() && old.revision() == new.revision() && selected == range;
                 (if same { "unchanged" } else { "mapped" }, Some(range), "not-needed", 0)
             }
             None => {
                 let (start, end) = selected.as_usize_bounds().map_err(|_| ComparisonError::InvalidRange)?;
                 let needle = old.bytes().get(start..end).ok_or(ComparisonError::InvalidRange)?;
-                let (found, work) = locate_passage(self, needle, new.bytes(),
-                    limits.max_work - stats.work_units, &mut canceled)?;
+                let page = find_passages(self, needle, new.bytes(), 0, 2, limits.max_work - stats.work_units, &mut canceled)?;
                 let unmapped = if unresolved { "unresolved" } else { "changed" };
-                match found {
-                    Passage::Unique(range) => ("relocated", Some(range), "unique", work),
-                    Passage::Ambiguous => ("ambiguous", None, "multiple", work),
-                    Passage::Missing => (unmapped, None, "absent", work),
-                    Passage::Limited => (unmapped, None, "work-limit", work),
+                match page.ranges() {
+                    [range] if page.next.is_none() => ("relocated", Some(*range), "unique", page.work),
+                    [_, _, ..] => ("ambiguous", None, "multiple", page.work),
+                    [] if page.next.is_none() => (unmapped, None, "absent", page.work),
+                    _ => (unmapped, None, "work-limit", page.work),
                 }
             }
         };
@@ -311,12 +296,7 @@ impl DeskSession {
         out.literal(",\"max_work\":")?; out.integer(limits.max_work)?;
         out.literal(",\"max_edit_distance\":")?; out.integer(limits.max_edit_distance as u64)?;
         out.literal(",\"max_source_bytes\":")?; out.integer(limits.max_source_bytes as u64)?;
-        for (name, source) in [("before_source", &old), ("after_source", &new)] {
-            out.literal(",")?; out.quoted(name)?; out.literal(":{\"file_id\":")?; out.integer(source.file().get())?;
-            out.literal(",\"source_revision\":")?; out.integer(source.revision().get())?;
-            out.literal(",\"bytes\":")?; out.integer(source.bytes().len() as u64)?;
-            out.literal(",\"label\":")?; out.quoted(source.logical_path())?; out.literal("}")?;
-        }
+        bookmark_source_fields(&mut out, &old, &new)?;
         out.literal(",\"before_preview\":")?;
         reattachment_preview(self, &mut out, &old, selected, generation, &mut canceled)?;
         out.literal(",\"after_preview\":")?;
@@ -326,23 +306,117 @@ impl DeskSession {
         let complete = quality == ComparisonQuality::Exact && passage != "work-limit";
         Ok(self.finish(out, if complete { EXIT_OK } else { EXIT_PARTIAL }, &mut canceled)?)
     }
+
+    /// Inspect exact copies in source order without moving the bookmark or pane.
+    pub fn bookmark_copies(&mut self, expected: u64, bookmark: u64, sequence: u64, target: DeskPaneId,
+        start: u64, max_work: u64, mut canceled: impl FnMut() -> bool) -> Result<HostResponse, DeskComparisonError> {
+        if max_work > MAX_DIFF_WORK { return Err(ComparisonError::Limits.into()); }
+        check(&mut canceled)?;
+        let (old, new, selected, _metadata) = self.bookmark_sources(expected, bookmark, sequence, target, MAX_DIFF_SOURCE_BYTES)?;
+        let (first, end) = selected.as_usize_bounds().map_err(|_| ComparisonError::InvalidRange)?;
+        let needle = old.bytes().get(first..end).ok_or(ComparisonError::InvalidRange)?;
+        let page = find_passages(self, needle, new.bytes(), start, COPY_WINDOW, max_work, &mut canceled)?;
+        let generation = QueryGeneration::new(self.model().owner(), expected.max(1)).map_err(|_| ComparisonError::Stale)?;
+        let mut out = self.output("bookmark-copies")?;
+        out.literal(",\"bookmark\":")?; out.integer(bookmark)?;
+        out.literal(",\"update_sequence\":")?; out.integer(sequence)?;
+        out.literal(",\"target_pane\":")?; out.integer(target.get())?;
+        out.literal(",\"original_range\":")?; out.range(selected)?;
+        bookmark_source_fields(&mut out, &old, &new)?;
+        out.literal(",\"start_byte\":")?; out.integer(start)?;
+        out.literal(",\"next_start_byte\":")?;
+        if let Some(next) = page.next { out.integer(next)?; } else { out.literal("null")?; }
+        out.literal(",\"work_limited\":")?; out.boolean(page.limited)?;
+        out.literal(",\"work_units\":")?; out.integer(page.work)?;
+        out.literal(",\"max_work\":")?; out.integer(max_work)?;
+        out.literal(",\"copies\":[")?;
+        if !page.ranges().is_empty() {
+            let reader_id = self.next_id()?;
+            let mut reader = fcb::search::SourceReader::new(&new, super::ReaderLimits::default(), &self.budget, reader_id)
+                .map_err(DeskSessionError::from)?;
+            for (i, &range) in page.ranges().iter().enumerate() {
+                if i > 0 { out.literal(",")?; }
+                // Share sparse line checkpoints across the ascending previews.
+                while reader.progress().indexed_through < range.start() {
+                    if reader.index_step(64 * 1024, &mut canceled).map_err(DeskSessionError::from)?.canceled {
+                        return Err(DeskError::Canceled.into());
+                    }
+                }
+                out.literal("{\"range\":")?; out.range(range)?;
+                out.literal(",\"preview\":")?; write_reattachment_preview(self, &mut out, &reader, range, generation, &mut canceled)?;
+                out.literal("}")?;
+            }
+        }
+        out.literal("]}\n")?;
+        Ok(self.finish(out, if page.next.is_some() { EXIT_PARTIAL } else { EXIT_OK }, &mut canceled)?)
+    }
+
+    fn bookmark_sources(&mut self, expected: u64, bookmark: u64, expected_update_sequence: u64,
+        target: DeskPaneId, max_bytes: usize)
+        -> Result<(super::SourceCapture, super::SourceCapture, ByteRange, ResourceLease), DeskComparisonError> {
+        self.model().location(target, expected)?;
+        let mark = self.model().bookmarks().iter().find(|mark| mark.id() == bookmark)
+            .ok_or(DeskError::MissingBookmark)?;
+        if mark.update_sequence() != expected_update_sequence { return Err(DeskError::StaleBookmark.into()); }
+        let original = mark.location();
+        let selected = original.selection.filter(|range| !range.is_empty()).ok_or(DeskError::InvalidLocation)?;
+        let old = self.model().retained_capture(expected, original.file, original.revision)?;
+        let new = self.model().source(target, expected)?;
+        if max_bytes > MAX_DIFF_SOURCE_BYTES || old.bytes().len() > max_bytes || new.bytes().len() > max_bytes { return Err(ComparisonError::Limits.into()); }
+        let labels = old.logical_path().len() + new.logical_path().len();
+        let metadata_id = self.next_id()?;
+        // These worker-local source adapters share bytes already owned by this
+        // locked desk. Account their copied labels/metadata until output drains;
+        // no comparison or uncharged capture clone escapes this operation.
+        let metadata = self.budget.try_reserve_managed(self.model().owner(), metadata_id,
+            ByteLength::new((4 * labels + 4096) as u64)).map_err(|_| ComparisonError::ResourceDenied)?;
+        let old = self.model().retained_capture(expected, original.file, original.revision)?.clone();
+        let new = self.model().source(target, expected)?.clone();
+        Ok((old, new, selected, metadata))
+    }
 }
 
-enum Passage { Unique(ByteRange), Ambiguous, Missing, Limited }
+fn bookmark_source_fields(out: &mut Output, old: &super::SourceCapture, new: &super::SourceCapture) -> Result<(), OutputError> {
+    for (name, source) in [("before_source", old), ("after_source", new)] {
+        out.literal(",")?; out.quoted(name)?; out.literal(":{\"file_id\":")?; out.integer(source.file().get())?;
+        out.literal(",\"source_revision\":")?; out.integer(source.revision().get())?;
+        out.literal(",\"bytes\":")?; out.integer(source.bytes().len() as u64)?;
+        out.literal(",\"label\":")?; out.quoted(source.logical_path())?; out.literal("}")?;
+    }
+    Ok(())
+}
 
-/// Probe with the existing overlapping matcher. For long selections a bounded
-/// prefix locates candidates, then their remaining bytes are verified exactly.
-/// A single match is authoritative only after the entire viable domain is read.
-fn locate_passage(desk: &mut DeskSession, needle: &[u8], target: &[u8], max_work: u64,
-    canceled: &mut impl FnMut() -> bool) -> Result<(Passage, u64), DeskComparisonError> {
+const COPY_WINDOW: usize = 4;
+struct PassagePage {
+    slots: [ByteRange; COPY_WINDOW],
+    count: usize,
+    work: u64,
+    next: Option<u64>,
+    limited: bool,
+}
+impl PassagePage {
+    fn ranges(&self) -> &[ByteRange] { &self.slots[..self.count] }
+    fn cutoff(mut self, next: u64) -> Self { self.next = Some(next); self.limited = true; self }
+}
+
+/// Scan from the first unexamined candidate start. A cutoff during long-tail
+/// verification retries that candidate. Starting one byte beyond a verified
+/// occurrence includes any overlapping match on the following page.
+fn find_passages(desk: &mut DeskSession, needle: &[u8], target: &[u8], start: u64,
+    limit: usize, max_work: u64, canceled: &mut impl FnMut() -> bool) -> Result<PassagePage, DeskComparisonError> {
     use fcb::search::{ByteMatch, ByteSearchCursor, MAX_STREAM_NEEDLE_BYTES};
     const QUANTUM: usize = 4096;
     check(canceled)?;
-    if needle.is_empty() { return Err(ComparisonError::InvalidRange.into()); }
-    if needle.len() > target.len() { return Ok((Passage::Missing, 0)); }
+    if needle.is_empty() || start > target.len() as u64 || !(1..=COPY_WINDOW).contains(&limit) {
+        return Err(ComparisonError::InvalidRange.into());
+    }
+    let point = ByteRange::new(ByteOffset::new(start), ByteOffset::new(start)).map_err(|_| ComparisonError::InvalidRange)?;
+    let mut page = PassagePage { slots: [point; COPY_WINDOW], count: 0, work: 0, next: None, limited: false };
+    let target = &target[start as usize..];
+    if needle.len() > target.len() { return Ok(page); }
     let prefix_len = needle.len().min(MAX_STREAM_NEEDLE_BYTES);
-    let mut work = prefix_len as u64;
-    if work > max_work { return Ok((Passage::Limited, 0)); }
+    if prefix_len as u64 > max_work { return Ok(page.cutoff(start)); }
+    page.work = prefix_len as u64;
     let id = desk.next_id()?;
     let scratch = prefix_len * size_of::<usize>() + size_of::<ByteMatch>();
     let _lease = desk.budget.try_reserve_managed(desk.model().owner(), id, ByteLength::new(scratch as u64))
@@ -350,33 +424,37 @@ fn locate_passage(desk: &mut DeskSession, needle: &[u8], target: &[u8], max_work
     let (prefix, tail) = needle.split_at(prefix_len);
     let mut cursor = ByteSearchCursor::new(prefix).map_err(|_| ComparisonError::ResourceDenied)?;
     let domain = &target[..target.len() - tail.len()];
-    let mut found = None;
     while (cursor.scanned_bytes() as usize) < domain.len() {
         check(canceled)?;
-        let quantum = (max_work - work).min(QUANTUM as u64) as usize;
-        if quantum == 0 { return Ok((Passage::Limited, work)); }
+        let quantum = (max_work - page.work).min(QUANTUM as u64) as usize;
+        if quantum == 0 {
+            return Ok(page.cutoff(start + cursor.scanned_bytes().saturating_sub(prefix_len as u64 - 1)));
+        }
         let batch = cursor.step(&domain[cursor.scanned_bytes() as usize..], quantum, 1)
             .map_err(|_| ComparisonError::ResourceDenied)?;
-        work += batch.consumed as u64;
+        page.work += batch.consumed as u64;
         let Some(hit) = batch.hits.first() else { continue };
         let mut verified = 0;
         while verified < tail.len() {
             check(canceled)?;
-            let len = (tail.len() - verified).min(QUANTUM).min((max_work - work) as usize);
-            if len == 0 { return Ok((Passage::Limited, work)); }
+            let len = (tail.len() - verified).min(QUANTUM).min((max_work - page.work) as usize);
+            if len == 0 { return Ok(page.cutoff(start + hit.start)); }
             let at = hit.end as usize + verified;
-            work += len as u64;
+            page.work += len as u64;
             if target[at..at + len] != tail[verified..verified + len] { break; }
             verified += len;
         }
         if verified == tail.len() {
-            if found.is_some() { return Ok((Passage::Ambiguous, work)); }
-            let range = ByteRange::new(ByteOffset::new(hit.start), ByteOffset::new(hit.end + tail.len() as u64))
-                .map_err(|_| ComparisonError::InvalidRange)?;
-            found = Some(range);
+            page.slots[page.count] = ByteRange::new(ByteOffset::new(start + hit.start),
+                ByteOffset::new(start + hit.end + tail.len() as u64)).map_err(|_| ComparisonError::InvalidRange)?;
+            page.count += 1;
+            if page.count == limit {
+                if hit.start + (needle.len() as u64) < target.len() as u64 { page.next = Some(start + hit.start + 1); }
+                return Ok(page);
+            }
         }
     }
-    Ok((found.map_or(Passage::Missing, Passage::Unique), work))
+    Ok(page)
 }
 
 /// SourceReader supplies logical text and the original-byte-to-text map. A
@@ -385,11 +463,18 @@ fn locate_passage(desk: &mut DeskSession, needle: &[u8], target: &[u8], max_work
 fn reattachment_preview(desk: &mut DeskSession, out: &mut Output, source: &super::SourceCapture,
     selected: ByteRange, generation: QueryGeneration, canceled: &mut impl FnMut() -> bool)
     -> Result<(), DeskComparisonError> {
-    let [reader_id, window_id] = desk.ids()?;
+    let reader_id = desk.next_id()?;
     let view = BrowserSession::new(desk.model().owner()).open_capture(source.clone())
         .map_err(|_| ComparisonError::Stale)?;
     let reader = view.source_reader(super::ReaderLimits::default(), &desk.budget, reader_id)
         .map_err(DeskSessionError::from)?;
+    write_reattachment_preview(desk, out, &reader, selected, generation, canceled)
+}
+
+fn write_reattachment_preview(desk: &mut DeskSession, out: &mut Output, reader: &fcb::search::SourceReader<'_>,
+    selected: ByteRange, generation: QueryGeneration, canceled: &mut impl FnMut() -> bool)
+    -> Result<(), DeskComparisonError> {
+    let window_id = desk.next_id()?;
     let mut seek = reader.seek(super::ReadingTarget::Byte(selected.start()), generation).map_err(DeskSessionError::from)?;
     while seek.state() == super::ReadingSeekState::Pending {
         seek.step(64 * 1024, generation, &mut *canceled).map_err(DeskSessionError::from)?;
