@@ -33,6 +33,7 @@ import Foundation
         try await retainedNavigation()
         try await lineNavigation()
         try await lineEditsAndCancellation()
+        try await quickOpenLocation()
         try await positionNavigation()
         try await positionEditsAndCancellation()
         try await latestAndReopen()
@@ -592,6 +593,57 @@ import Foundation
             handle: 41, input: input, position: malformedRequest)
         check(replacement.positionNavigation?.originalOffset == 66 && replacement.positionSelection == nil,
             "Replacement decoding retains the authoritative original point without inventing native byte correspondence")
+    }
+
+    @MainActor private static func quickOpenLocation() async throws {
+        let input = try AtlasObservedReaderInput(root: "/repo", relativePath: Array("large.log".utf8))
+        let probe = ObservedReaderProbe()
+        let presentation = AtlasObservedReaderPresentation(source: source(input), transport: probe.transport,
+            initialLocation: (line: 50_001, column: 3))
+        let model = presentation.model
+        model.pageBytes = 4
+        presentation.start()
+        await wait("Quick Open did not reach its position") { !model.busy && model.page?.positionNavigation?.line == 50_001 }
+        check(probe.requestedPositions.count == 1 && probe.requestedPositions.first?.kind == .unicodeScalar
+            && model.searchSelection == NSRange(location: 2, length: 0), "Quick Open lost its scalar column")
+        model.back()
+        await wait("Quick Open lost the first observation") { !model.busy && model.page?.visibleRange.start == 0 }
+        presentation.start()
+        check(probe.windowOffsets == [0] && probe.requestedPositions.count == 1, "A repeated appearance reread the file")
+        presentation.close()
+
+        let prefixes: [(AtlasObservedReaderEncoding, [UInt8])] = [
+            (.utf16le, [0xff, 0xfe, 0x6f, 0, 0x6c, 0, 0x64, 0]),
+            (.utf16be, [0xfe, 0xff, 0, 0x6f, 0, 0x6c, 0, 0x64])
+        ]
+        for (encoding, bytes) in prefixes {
+            let encoded = ObservedReaderProbe(firstUTF8WindowBytes: bytes)
+            let reader = AtlasObservedReaderModel(transport: encoded.transport)
+            reader.pageBytes = UInt64(bytes.count)
+            reader.open(source(input), at: (line: 101, column: 3))
+            await wait("Quick Open did not seek in BOM-marked source") {
+                !reader.busy && reader.page?.positionNavigation?.line == 101
+            }
+            check(encoded.requestedPositions.first?.encoding == encoding
+                && reader.page?.positionNavigation?.originalOffset == 404
+                && reader.searchSelection == NSRange(location: 2, length: 0),
+                "Quick Open lost the UTF-16 byte order or scalar-column caret")
+            reader.close()
+            await wait("BOM reader did not retire") { encoded.closedCount == encoded.createCount }
+        }
+
+        let failed = ObservedReaderProbe()
+        failed.failPosition("OBSERVED_READER_POSITION_SCAN_BYTE_LIMIT")
+        let retry = AtlasObservedReaderModel(transport: failed.transport)
+        retry.pageBytes = 4
+        retry.open(source(input), at: (line: 50_001, column: 3))
+        await wait("Initial seek failure did not settle") { !retry.busy && !failed.requestedPositions.isEmpty }
+        check(retry.page?.visibleRange.start == 0 && retry.canReadPosition && retry.lineInput == "50001"
+            && retry.columnInput == "3" && !retry.canBack, "Failed seek lost the first page or retry target")
+        retry.observePositionInput()
+        await wait("Retry did not reach the requested location") { !retry.busy && retry.page?.positionNavigation?.column == 3 }
+        check(failed.createCount == 1 && failed.windowOffsets == [0], "Retry reopened the file")
+        retry.close()
     }
 
     @MainActor private static func positionNavigation() async throws {

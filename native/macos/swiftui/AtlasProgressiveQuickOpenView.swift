@@ -110,7 +110,7 @@ import SwiftUI
                 .font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
                 Button("Reload results", action: model.reload).disabled(!model.canReload)
                     .help("Recover the accepted result snapshot without advancing discovery")
-                Button(model.destination.position == nil ? "Read current ranges" : "Read ranges from start", action: observeSelected)
+                Button(model.destination.position == nil ? "Read current ranges" : "Read ranges at location", action: observeSelected)
                     .disabled(!model.canOpen || !canObserveCurrentProject())
                     .help("Open the selected current file in bounded ranges without requiring a complete source capture")
                 Button("Open file", action: activate).disabled(!model.canOpen)
@@ -142,7 +142,8 @@ import SwiftUI
         // authorize a new observation, never an exact old content anchor.
         closeObservedReader()
         let source = AtlasObservedReaderSource(input: input, project: project, access: accessLease)
-        observedReader = AtlasObservedReaderPresentation(source: source, transport: .native)
+        let location = model.destination.position.map { (line: $0.line, column: $0.column) }
+        observedReader = AtlasObservedReaderPresentation(source: source, transport: .native, initialLocation: location)
     }
     private func closeObservedReader() { observedReader?.close(); observedReader = nil }
 }

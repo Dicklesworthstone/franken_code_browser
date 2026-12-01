@@ -190,6 +190,11 @@ final class ObservedReaderProbe: @unchecked Sendable {
     private var failures = 0
     private var released: Set<String> = []
     private var content = "old\n"
+    private let firstUTF8WindowBytes: [UInt8]?
+
+    init(firstUTF8WindowBytes: [UInt8]? = nil) {
+        self.firstUTF8WindowBytes = firstUTF8WindowBytes
+    }
 
     var transport: AtlasObservedReaderTransport {
         AtlasObservedReaderTransport(create: { self.create() },
@@ -266,7 +271,13 @@ final class ObservedReaderProbe: @unchecked Sendable {
         gate?.wait() // Intentionally returns a valid late result even after cancellation.
         lock.lock(); defer { active -= 1; lock.unlock() }
         if let failure { return try ObservedReaderFixture.failure(owner, failure) }
-        let page = ObservedReaderFixture.page(owner, input, id, request, text: text)
+        var page = ObservedReaderFixture.page(owner, input, id, request, text: text)
+        if request.offset == 0, request.encoding == .utf8, let bytes = firstUTF8WindowBytes {
+            precondition(UInt64(bytes.count) == request.bytes)
+            page["original_hex"] = ObservedReaderFixture.hex(bytes)
+            page["text"] = String(decoding: bytes, as: UTF8.self)
+            page["has_replacements"] = String(bytes: bytes, encoding: .utf8) == nil
+        }
         pages[owner, default: [:]][id] = page
         if let keys = pages[owner]?.keys.sorted(), keys.count > 8, let first = keys.first { pages[owner]?.removeValue(forKey: first) }
         return try ObservedReaderFixture.encode(page)

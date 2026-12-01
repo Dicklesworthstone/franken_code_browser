@@ -73,14 +73,17 @@ struct AtlasObservedReaderSelectionQuery: Sendable {
     let source: AtlasObservedReaderSource
     let model: AtlasObservedReaderModel
     let id: UUID
+    private let initialLocation: (line: UInt64, column: UInt64)?
     private var started = false
     private var retired = false
-    init(source: AtlasObservedReaderSource, transport: AtlasObservedReaderTransport) {
+    init(source: AtlasObservedReaderSource, transport: AtlasObservedReaderTransport,
+         initialLocation: (line: UInt64, column: UInt64)? = nil) {
+        self.initialLocation = initialLocation
         self.source = source; id = source.id; model = AtlasObservedReaderModel(transport: transport)
     }
     func start() {
         guard !started, !retired else { return }
-        started = true; model.open(source)
+        started = true; model.open(source, at: initialLocation)
     }
     /// File intake publishes this presentation only after the first bounded
     /// observation succeeds. Ordinary view appearance must not open it again.
@@ -561,10 +564,14 @@ private final class AtlasObservedReaderSession: @unchecked Sendable {
         }
     }
 
-    func open(_ source: AtlasObservedReaderSource) {
+    func open(_ source: AtlasObservedReaderSource, at location: (line: UInt64, column: UInt64)? = nil) {
         close()
         authority = source; closed = false
-        reopenCurrentFile()
+        if let location {
+            lineInput = String(location.line); columnInput = String(location.column)
+            columnKind = .unicodeScalar
+        }
+        startOpen(seeking: location == nil ? nil : (try? positionRequest()))
     }
 
     /// Initialize a fresh file-only range reader transactionally for native
@@ -591,14 +598,30 @@ private final class AtlasObservedReaderSession: @unchecked Sendable {
 
     /// Opening a new descriptor is an explicit action. Keep the old descriptor,
     /// observation and history until the candidate's first range validates.
-    func reopenCurrentFile() {
+    func reopenCurrentFile() { startOpen(seeking: nil) }
+
+    private func startOpen(seeking position: AtlasObservedReaderPositionRequest?) {
         guard canReopen else { return }
         let opening: Opening
         do { opening = try prepareOpen() }
         catch { notice = message(error); return }
         task = Task {
-            do { try await performOpen(opening) }
-            catch {} // performOpen preserves the accepted reader and reports failure.
+            do {
+                try await performOpen(opening)
+                // Keep the first range available while resolving Quick Open's
+                // location. A failed scan can be retried on the same descriptor.
+                guard let position, session === opening.candidate,
+                      operation == opening.ticket, (try? positionRequest()) == position else { return }
+                guard supportsPosition else {
+                    notice = "Opened the first range. This reader cannot navigate to the requested location."
+                    return
+                }
+                if let page, page.visibleRange.start == 0 {
+                    if page.originalHex.hasPrefix("fffe") { encoding = .utf16le }
+                    else if page.originalHex.hasPrefix("feff") { encoding = .utf16be }
+                }
+                observePositionInput()
+            } catch {} // performOpen preserves the accepted reader and reports failure.
         }
     }
 
