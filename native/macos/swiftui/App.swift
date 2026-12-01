@@ -2205,7 +2205,10 @@ private struct AtlasPreparedProjectRefresh: Sendable {
             // A cold atlas has no source tiles until its first visible frame
             // requests them. Metadata must make Show text atlas available.
             hasAtlas: hasMetadataAtlas, progress: loadProgress,
-            build: requestAtlasPreviews, cancelPreviews: cancelAtlasLoad, refresh: requestAtlasLoad,
+            build: requestAtlasPreviews, cancelPreviews: cancelAtlasLoad, cancelOpening: loadingProject ? {
+                guard loadingProject, projectBrowser === browser, browserProject == project else { return }
+                cancelAtlasLoad()
+            } : nil, refresh: requestAtlasLoad,
             showAtlas: { showsCatalog = false }, canKeep: readingDesk.canOperate, keep: { reader in
                 // Keep the capture without replacing the file reader's sheet.
                 // The Reading Desk toolbar opens the independently kept source.

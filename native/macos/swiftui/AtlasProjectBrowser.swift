@@ -171,13 +171,25 @@ struct AtlasProjectBrowserInfo: Sendable {
     }
     fileprivate static func decode(_ data: Data, owner: UInt64) throws -> Self {
         do {
-            let w = try JSONDecoder().decode(Wire.self, from: data)
-            let scope = try JSONDecoder().decode(AtlasProjectBrowserScope.self, from: data)
-            let folders = try JSONDecoder().decode(DirectoryRows.self, from: data)
+            let info = try JSONDecoder().decode(Metadata.self, from: data).info
+            guard info.owner == owner else { throw AtlasProjectBrowserError.invalidResponse }
+            return info
+        } catch let error as AtlasProjectBrowserError { throw error }
+        catch { throw AtlasProjectBrowserError.invalidResponse }
+    }
+
+    /// Scope and directory coverage share the top-level decoder with counters.
+    /// Pages also consume this adapter while decoding rows from the same input.
+    fileprivate struct Metadata: Decodable {
+        let info: AtlasProjectBrowserInfo
+        init(from decoder: Decoder) throws {
+            let w = try Wire(from: decoder), owner = w.owner.value
+            let scope = try AtlasProjectBrowserScope(from: decoder)
+            let folders = try DirectoryRows(from: decoder)
             let latest = w.latest_page.value, first = w.first_retained_page.value
             let policy = try AtlasRepositoryPolicy.admit(name: w.policy, enabled: w.rule_files_enabled,
                 evidence: w.rule_policy, discoveryComplete: w.discovery_complete)
-            guard owner > 0, w.owner.value == owner, w.identity_scope == "retained-session",
+            guard owner > 0, w.identity_scope == "retained-session",
                   w.ordering == "provisional-discovery-order",
                   !w.native_presented, w.discovery_source_bytes_read.value == 0, w.discovery_source_read_calls.value == 0,
                   ["discovering", "paused", "complete", "partial"].contains(w.state),
@@ -200,7 +212,7 @@ struct AtlasProjectBrowserInfo: Sendable {
                   w.limits.retained_files.value == 1024, w.limits.retained_path_bytes.value == 270_336 else {
                 throw AtlasProjectBrowserError.invalidResponse
             }
-            return Self(owner: owner, latest: latest, firstRetained: first, retainedPages: w.retained_pages.value,
+            info = AtlasProjectBrowserInfo(owner: owner, latest: latest, firstRetained: first, retainedPages: w.retained_pages.value,
                 retainedFiles: w.retained_files.value, retainedPathBytes: w.retained_path_bytes.value,
                 discovered: w.catalogued_files.value, supportsDirectoryRows: folders.enabled,
                 cataloguedDirectories: folders.catalogued, retainedDirectories: folders.retained,
@@ -211,8 +223,7 @@ struct AtlasProjectBrowserInfo: Sendable {
                 cycles: w.discovery.cycles.value, pathLimited: w.discovery.path_limited.value,
                 depthLimited: w.discovery.depth_limited.value, queueRefused: w.discovery.queue_refused.value,
                 policy: policy, scope: scope)
-        } catch let error as AtlasProjectBrowserError { throw error }
-        catch { throw AtlasProjectBrowserError.invalidResponse }
+        }
     }
     private struct DirectoryRows: Decodable {
         let enabled: Bool
@@ -260,9 +271,9 @@ struct AtlasProjectBrowserPage: Sendable {
     static func decode(_ json: String?, owner: UInt64, page expected: UInt64? = nil) throws -> Self {
         let data = try AtlasProjectBrowserWire.admit(json, owner: owner, command: "page")
         do {
-            let info = try AtlasProjectBrowserInfo.decode(data, owner: owner)
             let w = try JSONDecoder().decode(Wire.self, from: data), id = w.page_id.value
-            guard info.retains(id), expected == nil || expected == id, w.after_page.value == id - 1,
+            let info = w.info
+            guard info.owner == owner, info.retains(id), expected == nil || expected == id, w.after_page.value == id - 1,
                   UInt64(w.files.count) <= info.retainedFiles,
                   info.supportsDirectoryRows == (w.directories != nil),
                   UInt64(w.directories?.count ?? 0) <= info.retainedDirectories else {
@@ -302,12 +313,14 @@ struct AtlasProjectBrowserPage: Sendable {
         catch { throw AtlasProjectBrowserError.invalidResponse }
     }
     private struct Wire: Decodable {
+        let info: AtlasProjectBrowserInfo
         let page_id, after_page: AtlasCatalogNumber
         let files: [AtlasProjectBrowserFile]
         let directories: [AtlasProjectBrowserDirectory]?
         enum CodingKeys: CodingKey { case page_id, after_page, files, directories }
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
+            info = try AtlasProjectBrowserInfo.Metadata(from: decoder).info
             page_id = try c.decode(AtlasCatalogNumber.self, forKey: .page_id)
             after_page = try c.decode(AtlasCatalogNumber.self, forKey: .after_page)
             var rows = try c.nestedUnkeyedContainer(forKey: .files)
@@ -732,6 +745,16 @@ private final class AtlasProjectBrowserSession: @unchecked Sendable {
             throw AtlasProjectBrowserError.invalidResponse
         }
     }
+    func response(to request: AtlasProjectBrowserRequest) throws -> String? {
+        if case .open(let root) = request {
+            if !directory.isProject {
+                guard let open = transport.openDirectoryWithPolicy else { throw AtlasProjectBrowserError.unavailable }
+                return open(owner, root, directory, discoveryPolicy)
+            }
+            if let open = transport.openWithPolicy { return open(owner, root, discoveryPolicy) }
+        }
+        return transport.run(owner, request)
+    }
     func cancel() { _ = transport.cancel(owner) }
     deinit {
         let owner = owner, transport = transport, access = access
@@ -843,7 +866,7 @@ struct AtlasProjectBrowserBreadcrumb: Identifiable, Sendable {
         }
         try await withTaskCancellationHandler(operation: {
             do {
-                let first = try AtlasProjectBrowserPage.decode(await run(lease, .open(root), flag: flag), owner: lease.owner, page: 1)
+                let first = try await readPage(lease, .open(root), expected: 1, flag: flag)
                 try lease.validate(first.info)
                 try Task.checkCancellation()
                 guard !closed, session === lease else { throw AtlasProjectBrowserError.canceled }
@@ -883,8 +906,7 @@ struct AtlasProjectBrowserBreadcrumb: Identifiable, Sendable {
         task = Task {
             defer { pendingSession = nil; pendingDirectory = nil; finish() }
             do {
-                let first = try AtlasProjectBrowserPage.decode(await run(candidate, .open(requestedRoot), flag: flag),
-                    owner: candidate.owner, page: 1)
+                let first = try await readPage(candidate, .open(requestedRoot), expected: 1, flag: flag)
                 try candidate.validate(first.info)
                 guard !closed, !flag.isCanceled, !Task.isCancelled, session === previous,
                       pendingSession === candidate, directory == sourceDirectory,
@@ -918,8 +940,7 @@ struct AtlasProjectBrowserBreadcrumb: Identifiable, Sendable {
         let after = info.latest
         perform { model, lease, flag in
             do {
-                let next = try AtlasProjectBrowserPage.decode(await model.run(lease, .advance(after: after), flag: flag),
-                    owner: lease.owner, page: after + 1)
+                let next = try await model.readPage(lease, .advance(after: after), expected: after + 1, flag: flag)
                 try lease.validate(next.info, expected: model.info)
                 guard !model.closed, model.session === lease else { throw AtlasProjectBrowserError.canceled }
                 model.accept(next)
@@ -933,7 +954,7 @@ struct AtlasProjectBrowserBreadcrumb: Identifiable, Sendable {
     func load(page id: UInt64) {
         guard canOperate, info?.retains(id) == true else { return }
         perform { model, lease, flag in
-            let page = try AtlasProjectBrowserPage.decode(await model.run(lease, .page(id), flag: flag), owner: lease.owner, page: id)
+            let page = try await model.readPage(lease, .page(id), expected: id, flag: flag)
             try lease.validate(page.info, expected: model.info)
             guard !model.closed, model.session === lease else { throw AtlasProjectBrowserError.canceled }
             model.accept(page)
@@ -960,7 +981,9 @@ struct AtlasProjectBrowserBreadcrumb: Identifiable, Sendable {
         guard info?.more == true else { return }
         perform { model, lease, flag in
             do {
-                let info = try AtlasProjectBrowserInfo.decode(await model.run(lease, .stop, flag: flag), owner: lease.owner, command: "stop")
+                let info = try await model.run(lease, .stop, flag: flag) {
+                    try AtlasProjectBrowserInfo.decode($0, owner: lease.owner, command: "stop")
+                }
                 try lease.validate(info, expected: model.info)
                 guard !model.closed, model.session === lease else { throw AtlasProjectBrowserError.canceled }
                 model.info = info
@@ -1139,9 +1162,11 @@ struct AtlasProjectBrowserBreadcrumb: Identifiable, Sendable {
         guard !closed, session === lease else { return false }
         let recovery = AtlasSearchCancellation()
         do {
-            let info = try AtlasProjectBrowserInfo.decode(await run(lease, .info, flag: recovery), owner: lease.owner)
+            let info = try await run(lease, .info, flag: recovery) {
+                try AtlasProjectBrowserInfo.decode($0, owner: lease.owner)
+            }
             try lease.validate(info, expected: self.info)
-            let page = try AtlasProjectBrowserPage.decode(await run(lease, .page(info.latest), flag: recovery), owner: lease.owner, page: info.latest)
+            let page = try await readPage(lease, .page(info.latest), expected: info.latest, flag: recovery)
             try lease.validate(page.info, expected: info)
             guard !closed, session === lease else { return false }
             accept(page); return true
@@ -1150,17 +1175,20 @@ struct AtlasProjectBrowserBreadcrumb: Identifiable, Sendable {
             return false
         }
     }
-    private func run(_ lease: AtlasProjectBrowserSession, _ request: AtlasProjectBrowserRequest,
-        flag: AtlasSearchCancellation) async throws -> String? {
+    private func readPage(_ lease: AtlasProjectBrowserSession, _ request: AtlasProjectBrowserRequest,
+        expected: UInt64, flag: AtlasSearchCancellation) async throws -> AtlasProjectBrowserPage {
+        try await run(lease, request, flag: flag) {
+            try AtlasProjectBrowserPage.decode($0, owner: lease.owner, page: expected)
+        }
+    }
+    /// Retire the wire response on the same bounded worker as the native call.
+    /// The interaction thread only receives a validated page or status.
+    private func run<Value: Sendable>(_ lease: AtlasProjectBrowserSession, _ request: AtlasProjectBrowserRequest,
+        flag: AtlasSearchCancellation, decode: @escaping @Sendable (String?) throws -> Value) async throws -> Value {
         try await io.perform(cancellation: flag, keepingAlive: [lease]) {
-            if case .open(let root) = request {
-                if !lease.directory.isProject {
-                    guard let open = lease.transport.openDirectoryWithPolicy else { throw AtlasProjectBrowserError.unavailable }
-                    return open(lease.owner, root, lease.directory, lease.discoveryPolicy)
-                }
-                if let open = lease.transport.openWithPolicy { return open(lease.owner, root, lease.discoveryPolicy) }
-            }
-            return lease.transport.run(lease.owner, request)
+            let response = try lease.response(to: request)
+            guard !flag.isCanceled else { throw AtlasProjectBrowserError.canceled }
+            return try decode(response)
         }
     }
     private func perform(_ work: @escaping @MainActor (AtlasProjectBrowserModel, AtlasProjectBrowserSession, AtlasSearchCancellation) async throws -> Void) {

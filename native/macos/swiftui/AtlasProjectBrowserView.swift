@@ -9,7 +9,9 @@ import SwiftUI
     let scopeLabel: String
     let preparing, canPrepare, hasAtlas: Bool
     let progress: String
-    let build, cancelPreviews, refresh, showAtlas: () -> Void
+    let build, cancelPreviews: () -> Void
+    let cancelOpening: (() -> Void)?
+    let refresh, showAtlas: () -> Void
     let canKeep: Bool
     let keep: (AtlasPagedReaderModel) -> Void
     let canReadRanges: Bool
@@ -137,7 +139,8 @@ import SwiftUI
                 VStack(spacing: 12) {
                     if model.busy {
                         ProgressView("Discovering the first project page…")
-                        Button("Stop discovery", action: model.stop)
+                        if let cancelOpening { Button("Cancel opening", action: cancelOpening) }
+                        else { Button("Stop discovery", action: model.stop) }
                     } else {
                         Text("The first project page is unavailable.").font(.headline)
                         Button("Reload accepted page", action: model.reload).disabled(model.closed)
