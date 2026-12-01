@@ -103,7 +103,9 @@ impl<'source> CapturedDocumentLinks<'source> {
                 .and_then(|n| n.checked_add(size_of::<CaptureEncodingMap>() + 4096))
                 .ok_or(DocumentLinkError::ResourceDenied)?
         } else { 0 };
-        let output_charge = max_links.checked_mul(size_of::<DocumentLink>() + MAX_DOCUMENT_LINK_DESTINATION_BYTES)
+        // Destinations already live in the admitted parser AST. Transfer them
+        // into retained rows rather than reserving another 4 KiB per possible link.
+        let output_charge = max_links.checked_mul(size_of::<DocumentLink>())
             .and_then(|n| n.checked_add(256 * 1024 + size_of::<Self>()))
             .ok_or(DocumentLinkError::ResourceDenied)?;
         // Preserve pre-allocation reference-amplification refusal for UTF-8.
@@ -140,7 +142,7 @@ impl<'source> CapturedDocumentLinks<'source> {
             lease.reconcile(ByteLength::new(total as u64)).map_err(|_| DocumentLinkError::ResourceDenied)?;
         }
         check(&mut canceled)?;
-        let parsed = franken_markdown::parse::parse_document_spanned(text);
+        let mut parsed = franken_markdown::parse::parse_document_spanned(text);
         check(&mut canceled)?;
         if parsed.source_len != text.len() { return Err(DocumentLinkError::InvalidEvidence); }
         let evidence = ByteRange::new(ByteOffset::new(0), ByteOffset::new(source.len() as u64))
@@ -149,17 +151,28 @@ impl<'source> CapturedDocumentLinks<'source> {
         links.try_reserve_exact(max_links).map_err(|_| DocumentLinkError::ResourceDenied)?;
         if links.capacity() > max_links { return Err(DocumentLinkError::ResourceDenied); }
         let mut walk = Walk { links, max_links, seen: 0, nodes: 0, truncated: false };
-        for (index, block) in parsed.blocks.iter().enumerate() {
+        for (index, block) in parsed.blocks.iter_mut().enumerate() {
             check(&mut canceled)?;
             // The upstream AST is useful, but its independently collected
             // block spans can be misaligned by frontmatter, lazy continuations,
             // definitions and math. Do not read or interpret block.span.
             // Every occurrence instead keeps exact complete source evidence.
-            walk.block(&block.node, index, evidence, 0, &mut canceled)?;
+            walk.block(&mut block.node, index, evidence, 0, &mut canceled)?;
         }
         check(&mut canceled)?;
+        let diagnostics = parsed.diagnostics.len();
+        drop(parsed);
+        drop(decoded);
+        // The parse tree and decoder are gone. Keep charging the actual row
+        // and string capacities for as long as this inventory remains live.
+        let rows = walk.links.capacity().checked_mul(size_of::<DocumentLink>())
+            .and_then(|n| n.checked_add(size_of::<Self>())).ok_or(DocumentLinkError::ResourceDenied)?;
+        let retained = walk.links.iter().try_fold(rows, |n, link| n.checked_add(link.destination.capacity()))
+            .ok_or(DocumentLinkError::ResourceDenied)?;
+        lease.reconcile(ByteLength::new(retained as u64)).map_err(|_| DocumentLinkError::ResourceDenied)?;
+        check(&mut canceled)?;
         Ok(Self { source, request, generation, links: walk.links, links_seen: walk.seen,
-            diagnostics: parsed.diagnostics.len(), truncated: walk.truncated, _lease: lease })
+            diagnostics, truncated: walk.truncated, _lease: lease })
     }
     pub const fn file(&self) -> FileId { self.request.file() }
     pub const fn revision(&self) -> SourceRevision { self.request.revision() }
@@ -194,7 +207,7 @@ impl Walk {
         self.nodes += 1;
         Ok(())
     }
-    fn block(&mut self, block: &Block, index: usize, evidence: ByteRange, depth: usize,
+    fn block(&mut self, block: &mut Block, index: usize, evidence: ByteRange, depth: usize,
         canceled: &mut impl FnMut() -> bool) -> Result<(), DocumentLinkError> {
         self.node(depth, canceled)?;
         match block {
@@ -202,15 +215,15 @@ impl Walk {
                 self.inlines(inlines, index, evidence, depth + 1, canceled)?,
             Block::BlockQuote(blocks) | Block::FootnoteDefinition { blocks, .. } =>
                 for child in blocks { self.block(child, index, evidence, depth + 1, canceled)?; },
-            Block::List(list) => for item in &list.items {
-                for child in &item.blocks { self.block(child, index, evidence, depth + 1, canceled)?; }
+            Block::List(list) => for item in &mut list.items {
+                for child in &mut item.blocks { self.block(child, index, evidence, depth + 1, canceled)?; }
             },
             Block::Table(table) => {
-                for cell in &table.head { self.inlines(cell, index, evidence, depth + 1, canceled)?; }
-                for row in &table.rows { for cell in row { self.inlines(cell, index, evidence, depth + 1, canceled)?; } }
+                for cell in &mut table.head { self.inlines(cell, index, evidence, depth + 1, canceled)?; }
+                for row in &mut table.rows { for cell in row { self.inlines(cell, index, evidence, depth + 1, canceled)?; } }
             }
             Block::DefinitionList(items) => for item in items {
-                for line in item.terms.iter().chain(item.definitions.iter()) {
+                for line in item.terms.iter_mut().chain(item.definitions.iter_mut()) {
                     self.inlines(line, index, evidence, depth + 1, canceled)?;
                 }
             },
@@ -219,7 +232,7 @@ impl Walk {
         }
         Ok(())
     }
-    fn inlines(&mut self, inlines: &[Inline], index: usize, evidence: ByteRange, depth: usize,
+    fn inlines(&mut self, inlines: &mut [Inline], index: usize, evidence: ByteRange, depth: usize,
         canceled: &mut impl FnMut() -> bool) -> Result<(), DocumentLinkError> {
         for inline in inlines {
             self.node(depth, canceled)?;
@@ -227,10 +240,7 @@ impl Walk {
                 Inline::Link { dest, content, .. } => {
                     self.seen += 1; // Bounded by MAX_NODES.
                     if self.links.len() < self.max_links && dest.len() <= MAX_DOCUMENT_LINK_DESTINATION_BYTES {
-                        let mut destination = String::new();
-                        destination.try_reserve_exact(dest.len()).map_err(|_| DocumentLinkError::ResourceDenied)?;
-                        if destination.capacity() > dest.len() { return Err(DocumentLinkError::ResourceDenied); }
-                        destination.push_str(dest);
+                        let destination = std::mem::take(dest);
                         self.links.push(DocumentLink { id: self.seen, block_index: index, evidence, destination });
                     } else { self.truncated = true; }
                     self.inlines(content, index, evidence, depth + 1, canceled)?;

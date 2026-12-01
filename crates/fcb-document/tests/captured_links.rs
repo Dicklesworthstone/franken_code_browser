@@ -281,3 +281,24 @@ fn utf16_bom_only_zero_output_and_cancellation_keep_truthful_counts() {
         counted.validate_delivery(&source, request(), generation(2)).unwrap();
     }
 }
+
+#[test]
+fn sparse_document_catalogs_share_the_budget_after_parser_scratch_retires() {
+    let bytes = b"[one](one.md) and [two](two.md)";
+    // Applications can request the full row limit for sparse documents. The
+    // parser already owns both destinations and no longer needs its temporary
+    // workspace while another capture's links are being prepared.
+    let budget = ResourceBudget::new(owner(), ByteLength::new(2 * 1024 * 1024)).unwrap();
+    let build = |generation_id| CapturedDocumentLinks::build(bytes, request(), generation(generation_id),
+        4096, &budget, id(generation_id), || false).unwrap();
+    let first = build(1);
+    let retained = budget.accounting().reserved().get();
+    assert!(retained < 512 * 1024);
+    let second = build(2);
+    assert_eq!(first.links()[0].destination(), "one.md");
+    assert_eq!(second.links()[1].destination(), "two.md");
+    assert_eq!(budget.accounting().reserved().get(), 2 * retained);
+    drop(first);
+    drop(second);
+    assert_eq!(budget.accounting().reserved().get(), 0);
+}
