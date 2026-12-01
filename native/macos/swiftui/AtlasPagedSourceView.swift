@@ -93,6 +93,7 @@ import AppKit
     @State private var model: AtlasPagedReaderModel
     @State private var didConsumeInitialLine = false
     @State private var readerCommands = AtlasReaderCommands()
+    @State private var matchNumber = ""
     @State private var copyNotice = ""
     @State private var exporter = AtlasReaderExportModel(transport: .native)
     @State private var showsExport = false
@@ -791,6 +792,15 @@ import AppKit
                 .help("Read source and Markdown side by side; Follow source tracks page, line and search navigation through enclosing Markdown blocks")
                 Button("Previous hit") { model.moveHit(backwards: true) }.disabled(!model.canMoveHit)
                 Button("Next hit") { model.moveHit(backwards: false) }.disabled(!model.canMoveHit)
+                if model.findIsCurrent {
+                    TextField("Match number", text: $matchNumber)
+                        .frame(width: 90).disabled(model.busy)
+                        .accessibilityLabel("One-based match number")
+                        .onSubmit { model.goToFindOccurrence(matchNumber) }
+                    Button("Go to match") { model.goToFindOccurrence(matchNumber) }
+                        .disabled(!model.canGoToFindOccurrence(matchNumber))
+                        .help("Open this occurrence in the retained file. A distant match uses one bounded rescan.")
+                }
                 if let position = model.findPositionLabel {
                     Text(position).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                         .accessibilityLabel(position)

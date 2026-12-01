@@ -306,6 +306,51 @@ private final class Transport: @unchecked Sendable {
             let driver = Transport()
             let model = AtlasPagedReaderModel(transport: driver.source, search: driver.pagingSearch)
             model.open(root: "/project", path: "unicode", accessLease: nil)
+            wait("direct match reader open") { !model.busy && model.page != nil }
+            model.fileQuery = "😀"; model.find()
+            wait("direct match initial find") { !model.busy && model.selectedHitIndex == 0 }
+            let original = model.source
+            let calls = driver.log
+            for text in ["", "-1", "0", "02", " 1", "+1", "18446744073709551616", "21"] {
+                check(!model.canGoToFindOccurrence(text), "Invalid or impossible ordinal was admitted")
+                model.goToFindOccurrence(text)
+            }
+            check(driver.log == calls, "Rejected ordinals issued reader work")
+            check(model.canGoToFindOccurrence("9"), "An incomplete count prevented a direct jump")
+            model.goToFindOccurrence("9")
+            wait("distant missing occurrence receipt") { !model.busy && model.findReport?.generation == 2 }
+            check(model.findReport?.hits.isEmpty == true && model.selectedHitIndex == nil && model.source === original
+                && model.notice.contains("did not return match 9") && !model.canGoToFindOccurrence("9"),
+                "An empty jump must preserve the source and the newly known exact total")
+            check(model.canGoToFindOccurrence("2"), "An empty result page stranded the reader")
+            model.goToFindOccurrence("2")
+            wait("jump back from empty window") { !model.busy && model.selectedHitIndex == 0 }
+            check(model.findPositionLabel == "Match 2 of 2" && model.nativeSelectionRange == NSRange(location: 7, length: 2)
+                && model.matchHex == "3dd800de", "Direct jump did not verify original UTF-16 bytes")
+            check(driver.log.filter { $0.hasPrefix("page:") } == ["page:1:0", "page:2:8", "page:3:1"]
+                && !driver.log.contains("hit:2:0") && driver.log.contains("global-hit:3:1"),
+                "A distant jump must scan its one window and select only the requested ordinal")
+            model.close()
+        }
+        do {
+            let driver = Transport()
+            let model = AtlasPagedReaderModel(transport: driver.source, search: driver.search)
+            model.open(root: "/project", path: "unicode", accessLease: nil)
+            wait("legacy direct match reader open") { !model.busy && model.page != nil }
+            model.fileQuery = "😀"; model.find()
+            wait("legacy direct match initial find") { !model.busy && model.selectedHitIndex == 0 }
+            let scans = driver.log.filter { $0.hasPrefix("find:") }
+            model.goToFindOccurrence("2")
+            wait("legacy direct verified hit") { !model.busy && model.selectedHitIndex == 1 }
+            check(model.nativeSelectionRange == NSRange(location: 7, length: 2)
+                && driver.log.filter { $0.hasPrefix("find:") } == scans && !model.canGoToFindOccurrence("3"),
+                "A direct jump within the accepted table must reuse its generation and witness")
+            model.close()
+        }
+        do {
+            let driver = Transport()
+            let model = AtlasPagedReaderModel(transport: driver.source, search: driver.pagingSearch)
+            model.open(root: "/project", path: "unicode", accessLease: nil)
             wait("paged model open") { !model.busy && model.page != nil }
             check(model.canConfigureFind, "paging-only transport lost Find options")
             model.fileQuery = "😀"; model.find()
@@ -373,7 +418,7 @@ private final class Transport: @unchecked Sendable {
             model.fileQuery = "😀"; model.find()
             wait("rejected page initial find") { !model.busy && model.selectedHitIndex == 0 }
             let retained = model.source
-            driver.rejectNextPage(); model.moveHit(backwards: false)
+            driver.rejectNextPage(); model.goToFindOccurrence("2")
             check(model.findReport == nil && model.matchHex == nil && model.nativeSelectionRange == nil
                 && model.source === retained, "page attempt kept old hit authority or evicted readable source")
             wait("bad page receipt did not fail") { !model.busy }

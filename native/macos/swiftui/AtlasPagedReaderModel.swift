@@ -1282,6 +1282,37 @@ import Observation
         if page?.selection != nil { selectedRange = nil }
         coordinator.clearFind()
     }
+    private enum FindDestination {
+        case hit(Int)
+        case page(startAfter: UInt64, occurrence: UInt64)
+    }
+
+    private func findDestination(_ text: String) -> FindDestination? {
+        guard !busy, findIsCurrent, let report = findReport,
+              page?.identity.matches(report.identity) == true, text.utf8.prefix(21).count <= 20,
+              let number = UInt64(text), number > 0, String(number) == text,
+              number <= report.identity.capturedBytes,
+              knownFindMatchCount.map({ number <= $0 }) != false else { return nil }
+        if let index = report.hits.firstIndex(where: { $0.occurrence == number }) { return .hit(index) }
+        guard let current = report.pageStartAfter, report.retainedLimit > 0,
+              coordinator.supportsFindPages(for: report.options.mode) else { return nil }
+        let start = ((number - 1) / report.retainedLimit) * report.retainedLimit
+        guard start != current else { return nil }
+        return .page(startAfter: start, occurrence: number)
+    }
+
+    func canGoToFindOccurrence(_ text: String) -> Bool { findDestination(text) != nil }
+
+    func goToFindOccurrence(_ text: String) {
+        guard let destination = findDestination(text), let report = findReport else { return }
+        switch destination {
+        case .hit(let index):
+            selectHit(at: index, in: report)
+        case .page(let start, let number):
+            loadFindPage(startAfter: start, select: .occurrence(number))
+        }
+    }
+
     func moveHit(backwards: Bool) {
         guard canMoveHit, let report = findReport else { return }
         let count = report.hits.count
@@ -1291,12 +1322,12 @@ import Observation
                 if backwards && selected == 0 {
                     if start > 0 {
                         loadFindPage(startAfter: start > report.retainedLimit ? start - report.retainedLimit : 0,
-                                     backwards: true)
+                                     select: .last)
                         return
                     }
                     if let total = knownFindMatchCount, total > UInt64(count) {
                         let lastPage = ((total - 1) / report.retainedLimit) * report.retainedLimit
-                        loadFindPage(startAfter: lastPage, backwards: true)
+                        loadFindPage(startAfter: lastPage, select: .last)
                         return
                     }
                     // Until EOF establishes the total, wrapping would silently
@@ -1307,7 +1338,7 @@ import Observation
                     }
                 } else if !backwards && selected == count - 1 {
                     if report.hasMoreMatches, let last = report.hits.last {
-                        loadFindPage(startAfter: last.occurrence, backwards: false)
+                        loadFindPage(startAfter: last.occurrence, select: .first)
                         return
                     }
                     guard report.complete else {
@@ -1315,21 +1346,27 @@ import Observation
                         return
                     }
                     if start > 0 {
-                        loadFindPage(startAfter: 0, backwards: false)
+                        loadFindPage(startAfter: 0, select: .first)
                         return
                     }
                 }
             }
             index = backwards ? (selected == 0 ? count - 1 : selected - 1) : (selected == count - 1 ? 0 : selected + 1)
         } else { index = backwards ? count - 1 : 0 }
+        selectHit(at: index, in: report)
+    }
+
+    private func selectHit(at index: Int, in report: AtlasReaderFindReport) {
         guard let target = report.target(at: index) else { return }
         navigate(.hit(target), hitIndex: index)
     }
 
+    private enum FindPageSelection { case first, last, occurrence(UInt64) }
+
     /// One retained result page at a time. Replaying the prefix spends the
     /// normal scan budget and uses a fresh generation; source bytes stay fixed.
-    private func loadFindPage(startAfter: UInt64, backwards: Bool) {
-        guard canMoveHit, coordinator.supportsFindPages(for: findOptions.mode) else { return }
+    private func loadFindPage(startAfter: UInt64, select: FindPageSelection) {
+        guard !busy, findIsCurrent, coordinator.supportsFindPages(for: findOptions.mode) else { return }
         let needle = fileQuery
         let options = findOptions
         // A host may accept a new generation before Swift rejects its receipt.
@@ -1343,11 +1380,23 @@ import Observation
                 let report = try await coordinator.find(needle, options: options, startAfter: startAfter)
                 guard operation == ticket, !Task.isCancelled, fileQuery.utf8.elementsEqual(needle.utf8),
                       findOptions == options else { return }
+                if let known = knownFindMatchCount,
+                   report.matchesSeen > known || (report.complete && report.matchesSeen != known) {
+                    throw AtlasReaderError.invalidResponse
+                }
                 findReport = report
                 if report.complete { knownFindMatchCount = report.matchesSeen }
                 finish(ticket)
                 notice = report.summary
-                if !report.hits.isEmpty { moveHit(backwards: backwards) }
+                let index: Int?
+                switch select {
+                case .first: index = report.hits.indices.first
+                case .last: index = report.hits.indices.last
+                case .occurrence(let number):
+                    index = report.hits.firstIndex(where: { $0.occurrence == number })
+                    if index == nil { notice = "The scan did not return match \(number). " + report.summary }
+                }
+                if let index { selectHit(at: index, in: report) }
             } catch { fail(error, ticket: ticket) }
         }
     }

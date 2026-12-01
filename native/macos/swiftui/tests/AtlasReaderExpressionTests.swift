@@ -286,7 +286,12 @@ private final class ExpressionTransport: @unchecked Sendable {
             wait("first expression hit not selected") { !model.busy && model.findReport?.generation == 1 && model.selectedHitIndex == 0 }
             check(model.findPositionLabel == "Match 1 of 2" && model.matchHex == "3dd800de"
                 && model.nativeSelectionRange == NSRange(location: 0, length: 2), "first expression hit selection or count")
-            model.moveHit(backwards: false)
+            if literalPages { model.moveHit(backwards: false) }
+            else {
+                check(model.canGoToFindOccurrence("2") && !model.canGoToFindOccurrence("3"),
+                      "Direct expression matches must respect their own count and paging capability")
+                model.goToFindOccurrence("2")
+            }
             wait("later expression page not selected") { !model.busy && model.findReport?.generation == 2 && model.selectedHitIndex == 0 }
             check(model.findPositionLabel == "Match 2 of 2" && model.findReport?.pageStartAfter == 1
                 && model.nativeSelectionRange == NSRange(location: 7, length: 2), "later expression page used literal transport or coordinates")
@@ -320,7 +325,7 @@ private final class ExpressionTransport: @unchecked Sendable {
         model.findOptions = expressionOptions; model.fileQuery = expressionQuery; model.find()
         wait("malformed expression first search") { !model.busy && model.selectedHitIndex == 0 }
         let retained = model.source
-        driver.reject(); model.moveHit(backwards: false)
+        driver.reject(); model.goToFindOccurrence("2")
         check(model.findReport == nil && model.matchHex == nil && model.source === retained, "new page retained old hit authority")
         wait("malformed expression page did not drain") { !model.busy }
         check(model.findReport == nil && !model.canMoveHit && !driver.log.contains("hit:2:0")
