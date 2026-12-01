@@ -110,6 +110,21 @@ fn match_segments(pattern: &[SegPat], path: &[&[u8]], remaining: &mut u64) -> Re
 }
 
 fn match_atoms(atoms: &[SegAtom], bytes: &[u8], remaining: &mut u64) -> Result<bool, IgnoreWorkError> {
+    // An anchored literal on either side of a single '*' fixes the comparison
+    // positions. Generated extension rules dominate the product defaults.
+    let ends: Option<(&[u8], &[u8])> = match atoms {
+        [SegAtom::Star] => Some((&[], &[])),
+        [SegAtom::Star, SegAtom::Lit(end)] => Some((&[], end)),
+        [SegAtom::Lit(start), SegAtom::Star] => Some((start, &[])),
+        [SegAtom::Lit(start), SegAtom::Star, SegAtom::Lit(end)] => Some((start, end)),
+        _ => None,
+    };
+    if let Some((start, end)) = ends {
+        spend(remaining, 1)?;
+        if start.len() + end.len() > bytes.len() { return Ok(false); }
+        spend(remaining, start.len() + end.len())?;
+        return Ok(bytes.starts_with(start) && bytes.ends_with(end));
+    }
     let (mut a, mut s) = (0usize, 0usize);
     let mut star: Option<(usize, usize)> = None;
     loop {

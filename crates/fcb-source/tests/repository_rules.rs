@@ -267,3 +267,26 @@ fn named_classes_in_root_rules_preserve_reinclusions_and_complete_discovery() {
     }
     assert!(walker.is_complete());
 }
+
+#[test]
+fn extension_rules_leave_long_source_names_discoverable_with_a_bounded_work_budget() {
+    let tree = Tree::new();
+    tree.file(".gitignore", b"*.tmp\nbundle-*.min.js\n!keep-*.tmp\n");
+    let mut expected = Vec::new();
+    for i in 0..32 {
+        let stem = format!("{i:02}{}", "a".repeat(150));
+        for name in [format!("source-{stem}.rs"), format!("keep-{stem}.tmp")] {
+            tree.file(&name, b"visible"); expected.push(name.into_bytes());
+        }
+        tree.file(format!("bundle-{stem}.min.js"), b"excluded");
+        tree.file(format!("drop-{stem}.tmp"), b"excluded");
+    }
+    let b = budget();
+    let mut walker = discovery(&tree, RuleLimits { max_match_steps: 256,
+        max_total_match_steps: 32_768, ..Default::default() }, &b, 1);
+    let mut kept = included(&drain(&mut walker));
+    kept.retain(|p| p.as_slice() != b".gitignore");
+    expected.sort();
+    assert_eq!(kept, expected);
+    assert!(walker.is_complete());
+}
