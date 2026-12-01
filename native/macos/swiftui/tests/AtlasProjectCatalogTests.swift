@@ -251,10 +251,31 @@ import Foundation
         check(interrupted == nil && polls == 3, "A canceled layout cannot publish a partial scene")
     }
 
+    @MainActor private static func visibleDirectoryOutlines() {
+        var rects: [String: CGRect] = [:]
+        for i in 0..<4095 {
+            rects["folder-\(i)"] = CGRect(x: (i % 65) * 128, y: (i / 65) * 128, width: 40, height: 24)
+        }
+        rects["all"] = CGRect(x: 0, y: 0, width: 8192, height: 8192)
+        let index = AtlasDirectoryVisibility(rects)
+        let views = [CGRect(x: 0, y: 0, width: 80, height: 80), CGRect(x: 2000, y: 2000, width: 1000, height: 700),
+                     CGRect(x: 25000, y: 0, width: 800, height: 1000), CGRect(x: -20, y: -10, width: 9000, height: 9000)]
+        for scale: CGFloat in [0.001, 0.499, 0.5, 1, 8] {
+            for view in views {
+                let expected = Set(rects.filter { $0.value.intersects(view) && min($0.value.width, $0.value.height) * scale >= 12 }.keys)
+                let actual = index.visible(in: view, scale: scale)
+                check(Set(actual.map(\.path)) == expected && actual.count == expected.count
+                      && actual.allSatisfy { rects[$0.path] == $0.rect },
+                      "Directory culling agrees with exact geometry through pan, overview and the 12-point threshold")
+            }
+        }
+    }
+
     @MainActor static func main() throws {
         try exactFileScope()
         try atlasFileNavigation()
         parcelDisplayGeometry()
+        visibleDirectoryOutlines()
         let r = try decode(wire())
         check(r.entries.count == 1 && r.entries[0].sourcePath == "a.rs", "Native path comes from reversible bytes, not label")
         check(r.entries[0].displayPath == "label only" && r.entries[0].observedBytes == 17, "Metadata labels and exact sizes retained")

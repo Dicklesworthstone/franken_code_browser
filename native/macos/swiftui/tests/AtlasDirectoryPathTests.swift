@@ -65,7 +65,7 @@ import QuartzCore
         }
         func boundaries() -> [CAShapeLayer] {
             guard let layer = surface.layer else { preconditionFailure("retained root layer") }
-            return shapes(layer).filter { $0.zPosition == 2.2 }
+            return shapes(layer).filter { $0.superlayer?.zPosition == 2.2 }
         }
         var checks = 0
         func verify(_ scale: Double) {
@@ -111,8 +111,37 @@ import QuartzCore
         precondition(surface.retainedDirectoryColors == colors, "selection and camera preserve colors")
         surface.stopClock()
         metadataResidency()
+        visibleDirectoryLayers()
         appearanceRetainsSceneIdentity()
         print("Directory path regression passed: \(checks) exact visible states, pure-pan re-entry, threshold, resize and selection")
+    }
+
+    @MainActor static func visibleDirectoryLayers() {
+        let layout = UUID(), content = UUID()
+        let rows = (0..<1024).map { i in
+            let path = "folder-\(i)/source.rs"
+            return AtlasProjectCatalog.Entry(id: UInt64(i + 1), rawPath: Array(path.utf8), displayPath: path,
+                sourcePath: path, observedBytes: 1, x: Double(i * 200), y: 0, width: 100, height: 80)
+        }
+        let geometry = AtlasParcelDisplayGeometry(entries: rows, revision: layout)!
+        let surface = AtlasRetainedSurface(metalEnabled: false)
+        surface.frame = CGRect(x: 0, y: 0, width: 90, height: 60)
+        func show(_ x: Double, scale: Double = 1) {
+            surface.update(tiles: [], revision: layout, scale: scale, offset: CGPoint(x: -x * scale, y: 0),
+                selectedPath: nil, hitPaths: [], preparedMetadata: geometry, contentRevision: content)
+        }
+        show(0)
+        precondition(surface.retainedDirectoryRects.count == rows.count && surface.attachedDirectoryCount == 1
+            && surface.retainedDirectoryDrawnPaths == ["folder-0"] && surface.metrics.directoryLayersCreated == 1)
+        show(200_000)
+        precondition(surface.attachedDirectoryCount == 1 && surface.retainedDirectoryDrawnPaths == ["folder-1000"]
+            && surface.metrics.directoryLayersCreated == 2, "A pan replaces only the onscreen directory layer")
+        show(200_000, scale: 0.1)
+        precondition(surface.attachedDirectoryCount == 0 && surface.retainedDirectoryDrawnPaths.isEmpty
+            && surface.metrics.directoryLayersCreated == 2, "Sub-threshold outlines consume no layers")
+        show(0)
+        precondition(surface.retainedDirectoryDrawnPaths == ["folder-0"] && surface.attachedDirectoryCount == 1)
+        surface.stopClock()
     }
 
     @MainActor static func metadataResidency() {

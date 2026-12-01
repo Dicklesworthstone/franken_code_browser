@@ -191,6 +191,7 @@ final class AtlasRetainedSurface: NSView {
     private var metadataMarkerRevision: UUID?
     private var metadataSelectionGutter = 0.0, metadataHitsGutter = 0.0
     private var metadataDirectoryRects: [String: CGRect] = [:]
+    private var directoryVisibility: AtlasDirectoryVisibility?
     private var metadataDirectoryGutters: [String: Double] = [:]
     private var requestedScene: SceneSnapshot?
     private var presentedScene: SceneSnapshot?
@@ -286,7 +287,11 @@ final class AtlasRetainedSurface: NSView {
         captions.map { (path: $0.key.path, backing: $0.key.backing, frame: $0.value.layer.frame,
                         image: $0.value.image, visible: !$0.value.layer.isHidden) }
     }
-    var retainedDirectoryRects: [(path: String, rect: CGRect)] { directories.map { ($0.key, $0.value.frame) } }
+    var retainedDirectoryRects: [(path: String, rect: CGRect)] {
+        if directoryVisibility != nil { return metadataDirectoryRects.map { ($0.key, $0.value) } }
+        return directories.map { ($0.key, $0.value.frame) }
+    }
+    var attachedDirectoryCount: Int { directories.count }
     var retainedDirectoryColors: [String: CGColor] { directories.compactMapValues(\.strokeColor) }
     var retainedDirectoryDrawnPaths: Set<String> {
         Set(directories.filter { !$0.value.isHidden && $0.value.path != nil &&
@@ -599,9 +604,12 @@ final class AtlasRetainedSurface: NSView {
         // The Rust treemap packs each directory contiguously. The union of
         // its descendant leaf parcels recovers its exact directory rectangle;
         // this is a projection of that layout, not a second layout algorithm.
-        var directoryRects = metadataDirectoryRects
         directoryGutters = metadataDirectoryGutters
-        for tile in tiles where metadataParcels.isEmpty && tile.parcelFirst {
+        // The metadata layout owns an index for every directory. Its layers
+        // are attached only when an eligible outline actually reaches a frame.
+        guard directoryVisibility == nil else { return }
+        var directoryRects: [String: CGRect] = [:]
+        for tile in tiles where tile.parcelFirst {
             guard let parcel = tile.parcelRect else { continue }
             let gutter = outlineGutters[tile.path] ?? 0
             var directory = (tile.path as NSString).deletingLastPathComponent
@@ -611,16 +619,22 @@ final class AtlasRetainedSurface: NSView {
                 directory = (directory as NSString).deletingLastPathComponent
             }
         }
-        for (path, rect) in directoryRects {
-            let boundary = CAShapeLayer()
-            boundary.anchorPoint = .zero
-            boundary.frame = rect
-            boundary.strokeColor = Self.directoryColor(path, palette: palette)
-            boundary.fillColor = nil
-            boundary.lineJoin = .round
-            directoryLayer.addSublayer(boundary); directories[path] = boundary
-            metrics.directoryLayersCreated += 1
-        }
+        for (path, rect) in directoryRects { addDirectory(path, rect: rect) }
+    }
+
+    private func addDirectory(_ path: String, rect: CGRect, order: Int = 0) {
+        let boundary = CAShapeLayer()
+        boundary.anchorPoint = .zero
+        boundary.frame = rect
+        boundary.strokeColor = Self.directoryColor(path, palette: palette)
+        boundary.fillColor = nil
+        boundary.lineJoin = .round
+        // Preserve the prepared paint order for overlapping ancestor outlines,
+        // independent of which camera movement first brought each one onscreen.
+        boundary.zPosition = CGFloat(order) / 4096
+        boundary.isHidden = true
+        directoryLayer.addSublayer(boundary); directories[path] = boundary
+        metrics.directoryLayersCreated += 1
     }
 
     /// SwiftUI's updateNSView can synchronously take the CPU acceptance path.
@@ -660,6 +674,7 @@ final class AtlasRetainedSurface: NSView {
         largeMetadata = geometry?.largeMetadata ?? []
         metadataCaptionOrder = geometry?.metadataCaptionOrder ?? []
         metadataDirectoryRects = geometry?.metadataDirectoryRects ?? [:]
+        directoryVisibility = metadataParcels.isEmpty ? nil : geometry?.directoryVisibility
         metadataDirectoryGutters = geometry?.metadataDirectoryGutters ?? [:]
         metadataBackground.path = geometry?.background.path
         metadataBackground.frame = geometry?.frame ?? .zero
@@ -873,6 +888,16 @@ final class AtlasRetainedSurface: NSView {
         let strokesChanged = directoryViewport.isNull || scale != directoryScale
         directoryViewport = viewport
         directoryScale = scale
+        if let directoryVisibility {
+            let visible = directoryVisibility.visible(in: viewport, scale: scale)
+            let paths = Set(visible.map(\.path))
+            for path in directories.keys where !paths.contains(path) {
+                directories.removeValue(forKey: path)?.removeFromSuperlayer()
+            }
+            for member in visible where directories[member.path] == nil {
+                addDirectory(member.path, rect: member.rect, order: member.order)
+            }
+        }
         for (path, boundary) in directories {
             let hidden = !boundary.frame.intersects(viewport) ||
                 min(boundary.frame.width, boundary.frame.height) * scale < 12

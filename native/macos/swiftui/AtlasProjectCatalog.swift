@@ -578,6 +578,64 @@ struct AtlasCatalogNavigation {
     }
 }
 
+/// Directory outlines are sized in screen points. The largest eligible
+/// outline in each subtree lets an overview skip whole neighborhoods even
+/// when every parcel intersects the viewport.
+struct AtlasDirectoryVisibility: Sendable {
+    struct Member: Sendable {
+        let path: String
+        let rect: CGRect
+        let order: Int
+        var extent: CGFloat { min(rect.width, rect.height) }
+    }
+    private struct Node: Sendable {
+        let bounds: CGRect
+        let largestExtent: CGFloat
+        let children: [Node]
+        let members: [Member]
+
+        init(_ members: [Member]) {
+            let bounds = members.reduce(CGRect.null) { $0.union($1.rect) }
+            self.bounds = bounds
+            largestExtent = members.reduce(0) { max($0, $1.extent) }
+            if members.count <= 8 {
+                self.members = members; children = []
+            } else {
+                let horizontal = bounds.width >= bounds.height
+                let sorted = members.sorted {
+                    let x = horizontal ? $0.rect.midX : $0.rect.midY
+                    let y = horizontal ? $1.rect.midX : $1.rect.midY
+                    return x == y ? $0.order < $1.order : x < y
+                }
+                let split = sorted.count / 2
+                children = [Node(Array(sorted[..<split])), Node(Array(sorted[split...]))]
+                self.members = []
+            }
+        }
+
+        func collect(in viewport: CGRect, scale: CGFloat, into result: inout [Member]) {
+            guard bounds.intersects(viewport), largestExtent * scale >= 12 else { return }
+            for member in members where member.extent * scale >= 12 && member.rect.intersects(viewport) {
+                result.append(member)
+            }
+            for child in children { child.collect(in: viewport, scale: scale, into: &result) }
+        }
+    }
+    private let root: Node?
+
+    init(_ rects: [String: CGRect]) {
+        root = rects.isEmpty ? nil : Node(rects.enumerated().map {
+            Member(path: $0.element.key, rect: $0.element.value, order: $0.offset)
+        })
+    }
+    func visible(in viewport: CGRect, scale: CGFloat) -> [Member] {
+        guard scale.isFinite, scale > 0, !viewport.isEmpty else { return [] }
+        var result: [Member] = []
+        root?.collect(in: viewport, scale: scale, into: &result)
+        return result
+    }
+}
+
 /// Renderer input for one accepted atlas layout. All parcel, caption and directory
 /// indexes are built together by the project layout worker. The final path is
 /// immutable and no layer or window crosses the worker boundary.
@@ -591,6 +649,7 @@ struct AtlasParcelDisplayGeometry: Sendable {
     let largeMetadata: [String]
     let metadataCaptionOrder: [String]
     let metadataDirectoryRects: [String: CGRect]
+    let directoryVisibility: AtlasDirectoryVisibility
     let metadataDirectoryGutters: [String: Double]
     let frame: CGRect
 #if canImport(CoreGraphics)
@@ -685,6 +744,8 @@ struct AtlasParcelDisplayGeometry: Sendable {
         self.metadataSpatial = metadataSpatial
         self.largeMetadata = largeMetadata
         self.metadataCaptionOrder = metadataCaptionOrder
+        self.directoryVisibility = AtlasDirectoryVisibility(metadataDirectoryRects)
+        guard !canceled() else { return nil }
         self.metadataDirectoryRects = metadataDirectoryRects
         self.metadataDirectoryGutters = metadataDirectoryGutters
     }
