@@ -289,6 +289,21 @@ impl<'text> Tokens<'text> {
         }
         let keyword = self.prefix(scope.cursor, scope.end, canceled)?;
         let word = self.word(keyword);
+        if word == "macro_rules" && self.word(keyword + 1) == "!" {
+            if let Some(name) = self.name(keyword + 2) {
+                let body = name.next;
+                if body < scope.end && matches!(self.word(body), "(" | "[" | "{") {
+                    let mut end = self.closes[body];
+                    let mut next = end + 1;
+                    if self.word(next) == ";" { end = next; next += 1; }
+                    if self.word(body) == "{" || self.word(end) == ";" {
+                        return Ok(Item { declaration: Some(Declaration {
+                            keyword, name: Some(name), kind: OutlineItemKind::Macro, end,
+                        }), next, body: None });
+                    }
+                }
+            }
+        }
         if word == "extern" {
             let mut body = keyword + 1;
             if self.spans.get(body).is_some_and(|span| span.kind == Tok::Str) { body += 1; }

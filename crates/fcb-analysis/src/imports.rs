@@ -253,8 +253,26 @@ impl<'source> CapturedImports<'source> {
 }
 /// The pinned Rust lexer clamps nested block comments and lacks raw C strings.
 pub(crate) fn qualified_rust_span(kind: Tok, word: &str, following: Option<u8>) -> bool {
-    !(kind == Tok::Comment && word.starts_with("/*") && word.match_indices("/*").nth(63).is_some()
-        || !matches!(kind, Tok::Comment | Tok::Str) && word == "cr" && matches!(following, Some(b'#' | b'"')))
+    if kind == Tok::Comment && word.starts_with("/*") {
+        // Validate nesting in one upstream-classified opaque comment. Counting
+        // substrings would also count overlapping markers in repeated closers
+        // and mistake many shallow sibling comments for deep nesting.
+        let bytes = word.as_bytes();
+        let mut cursor = 0;
+        let mut depth = 0usize;
+        while cursor + 1 < bytes.len() {
+            match &bytes[cursor..cursor + 2] {
+                b"/*" => {
+                    depth += 1;
+                    if depth >= 64 { return false; }
+                    cursor += 2;
+                }
+                b"*/" => { depth = depth.saturating_sub(1); cursor += 2; }
+                _ => cursor += 1,
+            }
+        }
+    }
+    !(!matches!(kind, Tok::Comment | Tok::Str) && word == "cr" && matches!(following, Some(b'#' | b'"')))
 }
 /// Shared source-specific guard for consumers of the pinned JS-family lexer.
 /// Terminal normalization and regex/control/ASI policy stay identical to the

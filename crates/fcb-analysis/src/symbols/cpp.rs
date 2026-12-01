@@ -5,8 +5,9 @@
 //! FMD owns token, comment, string and raw-string boundaries. This adapter
 //! recognizes declaration shapes without preprocessing or compiler name binding.
 //! Namespaces, named aggregates, aliases and ordinary callable declarations keep
-//! exact source/name spans. Bodies, initializers, enum contents and macro lines
-//! remain opaque; function-pointer declarators and operator/requires forms are
+//! exact source/name spans. Macro definitions retain their directive and name
+//! with opaque replacement text. Bodies, initializers and enum contents remain
+//! opaque; function-pointer declarators and operator/requires forms are
 //! outside this conservative subset. Conditional branches are lexical candidates,
 //! never claims about the active compiler configuration.
 //!
@@ -92,14 +93,18 @@ struct QualifiedName {
     destructor: bool,
 }
 
+#[derive(Clone, Copy)]
+struct MacroDefinition { start: usize, end: usize, name: Name }
+
 struct Tokens<'text> {
     text: &'text str,
     spans: Vec<Span>,
     closes: Vec<usize>,
+    macros: Vec<MacroDefinition>,
 }
 
 impl<'text> Tokens<'text> {
-    fn new(text: &'text str, line_starts: &[usize], canceled: &mut impl FnMut() -> bool)
+    fn new(text: &'text str, line_starts: &[usize], limit: usize, canceled: &mut impl FnMut() -> bool)
         -> Result<Self, SymbolError> {
         check_source(text, canceled)?;
         let mut spans = reserved(text.len().max(1))?;
@@ -128,9 +133,12 @@ impl<'text> Tokens<'text> {
             }
         }
         let mut significant = reserved(spans.len())?;
+        // One lookahead establishes omission without retaining all directives.
+        // The shared build charge includes 32 scratch bytes per output item.
+        let mut macros = reserved(limit + 1)?;
         let mut directive_end = 0;
         let mut last_significant_end = 0;
-        for span in spans {
+        for (span_index, span) in spans.iter().copied().enumerate() {
             check(canceled)?;
             if span.start < directive_end {
                 // A multiline raw literal is one preprocessing token. The
@@ -156,6 +164,11 @@ impl<'text> Tokens<'text> {
                 if span.end > directive_end {
                     return Err(SymbolError::UnsupportedLexicalContext);
                 }
+                if macros.len() <= limit {
+                    if let Some(definition) = macro_definition(text, &spans[span_index..], directive_end, canceled)? {
+                        macros.push(definition);
+                    }
+                }
                 continue;
             }
             if span.kind != Tok::Str {
@@ -168,6 +181,7 @@ impl<'text> Tokens<'text> {
             last_significant_end = span.end;
             significant.push(span);
         }
+        drop(spans);
         let spans = significant;
         let mut closes = reserved(spans.len())?;
         closes.resize(spans.len(), UNPAIRED);
@@ -192,7 +206,7 @@ impl<'text> Tokens<'text> {
             }
         }
         if !stack.is_empty() { return Err(SymbolError::InvalidEvidence); }
-        Ok(Self { text, spans, closes })
+        Ok(Self { text, spans, closes, macros })
     }
 
     fn word(&self, i: usize) -> &'text str {
@@ -572,9 +586,86 @@ impl<'text> Tokens<'text> {
     }
 }
 
+
+/// The shared lexer owns every token boundary. Only the directive name and one
+/// identifier are inspected; replacement tokens never become declarations.
+fn macro_definition(text: &str, spans: &[Span], line_end: usize,
+    canceled: &mut impl FnMut() -> bool) -> Result<Option<MacroDefinition>, SymbolError> {
+    let directive = spans[0];
+    let mut header = text[directive.start..directive.end].strip_prefix('#').unwrap_or("")
+        .trim_matches([' ', '\t']);
+    let mut following = &spans[1..];
+    // The pinned directive token can end one letter early after "# ".
+    // Qualify only adjacent terminals spelling exactly this known keyword.
+    if !header.is_empty() && header != "define" {
+        let Some(suffix) = "define".strip_prefix(header) else { return Ok(None); };
+        let Some(next) = following.first() else { return Ok(None); };
+        if next.start != directive.end || &text[next.start..next.end] != suffix { return Ok(None); }
+        following = &following[1..];
+        header = "define";
+    }
+    let mut needs_directive = header.is_empty();
+    if !needs_directive && header != "define" { return Ok(None); }
+    let mut name = None;
+    for span in following {
+        check(canceled)?;
+        if span.start >= line_end { break; }
+        let word = &text[span.start..span.end];
+        if span.end > line_end && !word.chars().all(char::is_whitespace) {
+            // A multi-line preprocessing token needs a qualified logical-line
+            // scanner before its full directive extent can be offered.
+            return Ok(None);
+        }
+        if span.kind == Tok::Comment || word.chars().all(char::is_whitespace) { continue; }
+        if needs_directive {
+            if word != "define" { return Ok(None); }
+            needs_directive = false;
+            continue;
+        }
+        if name.is_none() {
+            if !matches!(span.kind, Tok::Plain | Tok::Type | Tok::Func | Tok::Keyword) {
+                return Ok(None);
+            }
+            let mut chars = word.chars();
+            if !chars.next().is_some_and(|c| c.is_alphabetic() || c == '_')
+                || !chars.all(|c| c.is_alphanumeric() || c == '_') {
+                return Ok(None);
+            }
+            // Never shorten an identifier split by this lexer pin.
+            if text[span.end..].chars().next().is_some_and(|c| c == '\\' || !c.is_ascii()) {
+                return Ok(None);
+            }
+            name = Some(Name { start: span.start, end: span.end });
+        }
+    }
+    let end = line_end - usize::from(text.as_bytes().get(line_end.saturating_sub(1)) == Some(&b'\r'));
+    Ok(name.map(|name| MacroDefinition { start: directive.start, end, name }))
+}
+
+/// Merge macros in source order, including directives in otherwise opaque
+/// function bodies. Preprocessor names have no C++ namespace parent.
+fn append_macros(tokens: &Tokens<'_>, map: &SourceMap<'_>, line_starts: &[usize],
+    cursor: &mut usize, before: usize, limit: usize, candidates: &mut Vec<SymbolCandidate>,
+    canceled: &mut impl FnMut() -> bool) -> Result<bool, SymbolError> {
+    while let Some(definition) = tokens.macros.get(*cursor).filter(|definition| definition.start <= before) {
+        check(canceled)?;
+        if candidates.len() == limit { return Ok(true); }
+        let name = definition.name;
+        if name.end - name.start > 4096 { return Err(SymbolError::ComplexityLimit); }
+        candidates.push(SymbolCandidate { id: candidates.len() as u64 + 1, parent: None, depth: 0,
+            name: map.copy_name(&tokens.text[name.start..name.end])?, kind: OutlineItemKind::Macro,
+            range: mapped(map, definition.start as u64, definition.end as u64)?,
+            name_range: Some(mapped(map, name.start as u64, name.end as u64)?),
+            line: line_starts.partition_point(|&line| line <= definition.start) as u64 });
+        *cursor += 1;
+    }
+    Ok(false)
+}
+
 pub(super) fn extract(map: &SourceMap<'_>, line_starts: &[usize], limit: usize,
     canceled: &mut impl FnMut() -> bool) -> Result<(Vec<SymbolCandidate>, bool), SymbolError> {
-    let tokens = Tokens::new(map.decoded_text(), line_starts, canceled)?;
+    let tokens = Tokens::new(map.decoded_text(), line_starts, limit, canceled)?;
+    let mut macro_cursor = 0;
     let mut candidates = reserved(limit)?;
     let mut scopes = reserved(MAX_RECURSIVE_SCOPES + 1)?;
     scopes.push(Scope { cursor: 0, end: tokens.spans.len(), parent: None, depth: 0, type_name: None });
@@ -582,6 +673,8 @@ pub(super) fn extract(map: &SourceMap<'_>, line_starts: &[usize], limit: usize,
         check(canceled)?;
         let start = scope.cursor;
         if start >= scope.end { scopes.pop(); continue; }
+        if append_macros(&tokens, map, line_starts, &mut macro_cursor, tokens.spans[start].start,
+            limit, &mut candidates, canceled)? { return Ok((candidates, true)); }
         if matches!(tokens.word(start), "public" | "private" | "protected") && tokens.word(start + 1) == ":" {
             scopes.last_mut().ok_or(SymbolError::InvalidEvidence)?.cursor = start + 2;
             continue;
@@ -630,5 +723,7 @@ pub(super) fn extract(map: &SourceMap<'_>, line_starts: &[usize], limit: usize,
         if next <= start { return Err(SymbolError::InvalidEvidence); }
         scopes.last_mut().ok_or(SymbolError::InvalidEvidence)?.cursor = next;
     }
-    Ok((candidates, false))
+    let limited = append_macros(&tokens, map, line_starts, &mut macro_cursor, usize::MAX,
+        limit, &mut candidates, canceled)?;
+    Ok((candidates, limited))
 }

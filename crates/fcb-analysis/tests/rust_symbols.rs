@@ -252,6 +252,7 @@ fn data_members_retain_parents_and_do_not_surface_types_or_initializers_as_names
     named(11, 10, OutlineItemKind::Property);
     assert_eq!(outline.source_bytes(candidates[11].id()).unwrap(), b"payload: Pair<A, Pair<B, C>>");
     assert!(!outline.output_limited());
+    drop(outline);
     let limited = build(src, 11, &budget);
     assert!(limited.output_limited());
 }
@@ -262,4 +263,31 @@ fn discriminants_handle_grouped_commas_and_stop_at_ambiguous_boundaries() {
     let outline = build(b"enum Tag { First, Generic = value::<A, B>(), Next = CONST, \
         Opaque = x as Type<A, B>, Last } fn after() {}", 64, &budget);
     assert_eq!(names(&outline), ["Tag", "First", "Generic", "Next", "after"]);
+}
+
+#[test]
+fn macro_rules_definitions_navigate_exact_names_without_expanding_their_bodies() {
+    let source = br#"mod outer {
+        #[macro_export]
+        macro_rules! make { ($name:ident) => { fn $name() {} }; }
+        macro_rules! r#type ( () => { struct Hidden; } );
+        macro_rules! slice [ () => { enum Secret { A } } ];
+        make! { invoked }
+        fn after() { macro_rules! local { () => {} } }
+    }"#;
+    let budget = budget();
+    let outline = build(source, 32, &budget);
+    assert_eq!(names(&outline), ["outer", "make", "r#type", "slice", "after"]);
+    for item in &outline.candidates()[1..4] {
+        assert_eq!(item.kind(), &OutlineItemKind::Macro);
+        assert_eq!(item.parent_id(), Some(1));
+        assert_eq!(outline.name_bytes(item.id()).unwrap().unwrap(), item.name().as_bytes());
+        assert!(outline.source_bytes(item.id()).unwrap().starts_with(b"macro_rules!"));
+    }
+    assert!(outline.source_bytes(3).unwrap().ends_with(b");"));
+    assert!(outline.source_bytes(4).unwrap().ends_with(b"];"));
+    drop(outline);
+    let limited = build(source, 2, &budget);
+    assert_eq!(names(&limited), ["outer", "make"]);
+    assert!(limited.output_limited());
 }

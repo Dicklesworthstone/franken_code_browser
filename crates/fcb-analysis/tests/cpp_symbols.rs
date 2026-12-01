@@ -180,7 +180,7 @@ int real() { struct Local {}; auto local = [] { return 1; }; return local(); }
 "####;
     let budget = budget();
     let outline = build(source, 128, &budget);
-    assert_eq!(names(&outline), ["inactive_branch", "active_branch", "real"]);
+    assert_eq!(names(&outline), ["MAKE", "STILL_FAKE", "inactive_branch", "active_branch", "real"]);
     assert!(outline.candidates().iter().all(|c| c.evidence_level() == "heuristic-outline-candidate"));
 }
 
@@ -327,6 +327,57 @@ fn every_observed_cancellation_checkpoint_releases_reserved_inventory() {
                 visited += 1; visited == stop
             });
         assert!(matches!(result, Err(SymbolError::Canceled)), "checkpoint {stop}");
+        assert_eq!(budget.accounting().reserved().get(), 0);
+    }
+}
+
+#[test]
+fn macro_definitions_keep_source_order_and_global_names_inside_opaque_functions() {
+    let source = b"#define LIMIT 4\nnamespace kit {\nint open() {\n#define NEXT(x) ((x) + LIMIT)\n return NEXT(1);\n}\n#define SPLIT int fake(); }\nint close();\n}\n#undef LIMIT\n#define LIMIT 8\n";
+    let budget = budget();
+    let outline = build(source, 32, &budget);
+    assert_eq!(names(&outline), ["LIMIT", "kit", "open", "NEXT", "SPLIT", "close", "LIMIT"]);
+    for item in outline.candidates().iter().filter(|item| item.kind() == &OutlineItemKind::Macro) {
+        assert_eq!(item.parent_id(), None);
+        assert_eq!(item.depth(), 0);
+        assert_eq!(outline.name_bytes(item.id()).unwrap().unwrap(), item.name().as_bytes());
+        assert!(outline.source_bytes(item.id()).unwrap().starts_with(b"#define "));
+    }
+    assert_eq!(outline.source_bytes(4).unwrap(), b"#define NEXT(x) ((x) + LIMIT)");
+    assert_eq!(outline.candidates()[5].parent_id(), Some(2));
+    drop(outline);
+    let limited = build(source, 4, &budget);
+    assert_eq!(names(&limited), ["LIMIT", "kit", "open", "NEXT"]);
+    assert!(limited.output_limited());
+}
+
+#[test]
+fn macro_only_files_count_exact_limits_and_keep_original_utf16_ranges() {
+    let text = "# define café(value) value\r\n#define EMPTY\r\n";
+    for little in [true, false] {
+        let raw: Vec<_> = std::iter::once(0xfeff).chain(text.encode_utf16())
+            .flat_map(|unit| if little { unit.to_le_bytes() } else { unit.to_be_bytes() }).collect();
+        let budget = budget();
+        let outline = build(&raw, 2, &budget);
+        assert_eq!(names(&outline), ["café", "EMPTY"]);
+        assert!(!outline.output_limited());
+        assert_eq!(outline.candidates()[0].line(), 1);
+        assert_eq!(outline.candidates()[1].line(), 2);
+        let expected: Vec<_> = "café".encode_utf16()
+            .flat_map(|unit| if little { unit.to_le_bytes() } else { unit.to_be_bytes() }).collect();
+        assert_eq!(outline.name_bytes(1).unwrap().unwrap(), expected);
+    }
+    let budget = budget();
+    let source = b"#define FIRST(x) ((x) + 1)\n#define SECOND 2\n";
+    let mut visited = 0;
+    let complete = CapturedSymbols::build(source, request(), generation(), SymbolLanguage::Cpp, None,
+        8, &budget, ResourceAllocationId::new(1).unwrap(), || { visited += 1; false }).unwrap();
+    drop(complete);
+    for checkpoint in 1..=visited {
+        let mut calls = 0;
+        let result = CapturedSymbols::build(source, request(), generation(), SymbolLanguage::Cpp, None,
+            8, &budget, ResourceAllocationId::new(1).unwrap(), || { calls += 1; calls == checkpoint });
+        assert!(matches!(result, Err(SymbolError::Canceled)));
         assert_eq!(budget.accounting().reserved().get(), 0);
     }
 }

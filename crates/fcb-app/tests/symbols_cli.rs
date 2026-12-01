@@ -630,3 +630,28 @@ fn rust_named_data_members_are_navigable_in_files_live_roots_and_saved_captures(
             &utf16("payload", false)[2..]);
     }
 }
+
+#[test]
+fn macro_definitions_are_searchable_through_file_live_and_saved_symbol_routes() {
+    for (path, text, query) in [
+        ("macros.rs", "mod tools { macro_rules! emit { () => { fn hidden() {} }; } }", "tools::emit"),
+        ("macros.hpp", "#define emit(value) do { value; } while (0)\n", "emit"),
+    ] {
+        let fixture = Fixture::new();
+        let source = utf16(text, false);
+        fixture.file(path, &source);
+        fixture.save();
+        for mut args in [fixture.file_args(path), fixture.workspace_args(), fixture.saved_args()] {
+            values(&mut args, &["--name", query]);
+            let (exit, page) = invoke(&args, || false);
+            assert_eq!(exit, EXIT_OK);
+            let rows = page.get("candidates").array();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].get("name").text(), "emit");
+            assert_eq!(rows[0].get("kind").text(), "macro");
+            let range = rows[0].get("name_range");
+            assert_eq!(&source[range.get("start").number() as usize..range.get("end").number() as usize],
+                &utf16("emit", false)[2..]);
+        }
+    }
+}

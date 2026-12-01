@@ -75,6 +75,8 @@ pub enum OutlineItemKind {
     Enum,
     /// Enum variant.
     Variant,
+    /// A lexical macro definition, with no expansion or active-configuration claim.
+    Macro,
     /// Top-level function.
     Function,
     /// Method within a class, struct, or impl block.
@@ -115,6 +117,7 @@ impl OutlineItemKind {
             Self::Impl => "impl",
             Self::Enum => "enum",
             Self::Variant => "variant",
+            Self::Macro => "macro",
             Self::Function => "function",
             Self::Method => "method",
             Self::Initializer => "initializer",
