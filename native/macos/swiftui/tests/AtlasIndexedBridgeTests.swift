@@ -169,15 +169,19 @@ import Foundation
             .workspace, false, true, 1000) != nil)
         check(try t.structureWindowQueryBegin!(h, 84, 1, .occurrences, .prefix, "SomeName", .all,
             .workspace, false, 0) != nil)
-        check(live() == 0 && calls() == beforeMatchingStructure + 4)
-        do { _ = try t.matchingStructureQueryBegin!(h, 73, 1, .symbols, .prefix, "SomeName", .all, .workspace, false)
-            preconditionFailure("Unsupported lowercase declaration mode crossed the captured structural ABI") }
+        check(try t.matchingStructureQueryBegin!(h, 74, 1, .symbols, .prefix, "SomeName", .all,
+            .workspace, false) != nil)
+        check(try t.matchingStructureWindowQueryBegin!(h, 85, 1, .headings, .contains, "SomeName", .all,
+            .workspace, false, true, 1000) != nil)
+        check(live() == 0 && calls() == beforeMatchingStructure + 6)
+        do { _ = try t.matchingStructureQueryBegin!(h, 74, 1, .text, .prefix, "SomeName", .all, .workspace, false)
+            preconditionFailure("Text mode crossed the captured structural matching ABI") }
         catch AtlasSearchError.invalidRequest { checks += 1 }
         do { _ = try t.matchingStructureWindowQueryBegin!(h, 83, 1, .occurrences, .exact, "SomeName", .all,
                 .workspace, false, true, UInt64.max)
             preconditionFailure("Unbounded occurrence window crossed the ABI") }
         catch AtlasSearchError.invalidRequest { checks += 1 }
-        check(calls() == beforeMatchingStructure + 4)
+        check(calls() == beforeMatchingStructure + 6)
         let beforeWindows = calls()
         check(try t.windowQueryBegin!(h, 80, 1, "exact text", .all, .workspace, true, false, true, 1000) != nil)
         check(try t.windowQueryBegin!(h, 81, 1, expression, AtlasSearchFileScope(extensions: ["rs"]),

@@ -128,7 +128,8 @@ import Dispatch
                 let fixture = IndexedFixture()
                 fixture.configure { $0.files = 1 }
                 fixture.patch { phase, original in
-                    guard phase == "query-step" || phase == "page" else { return original }
+                    guard original["mode"] as? String == mode.wireMode,
+                        phase == "query-step" || phase == "page" else { return original }
                     var value = original
                     if var rows = value["hits"] as? [[String: Any]] {
                         for index in rows.indices {
