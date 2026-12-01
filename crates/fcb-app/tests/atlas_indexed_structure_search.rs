@@ -339,17 +339,16 @@ fn failed_captures_and_build_omissions_remain_separate_from_structural_negatives
 }
 
 #[test]
-fn extractor_caps_bad_encoding_and_work_budget_produce_truthful_partial_coverage() {
+fn capture_caps_bad_encoding_and_work_budget_produce_truthful_partial_symbol_coverage() {
     let oversized = vec![b' '; fcb::search::MAX_SYMBOL_SOURCE_BYTES + 1];
     let bad = b"fn needle() {}\xff";
     let good = b"fn needle() {}\n";
     let fixture = Fixture::new(&[("a.kt", b"fun needle() {}\n"), ("b.rs", &oversized),
         ("c.rs", bad), ("d.rs", good)]);
     let atlas = fixture.open(); let mut search = RetainedAtlasSearch::new(&atlas).unwrap();
-    // Capture the oversized source so this exercises the extractor's ceiling,
-    // independently of the archive/index capture admission limit.
-    let mut capture = index_options(); capture.max_file_bytes = 2 * 1024 * 1024;
-    search.prepare_index(&atlas, 1, capture, || false).unwrap();
+    // Symbols and native capture share a 1 MiB ceiling. An oversized member
+    // is already unavailable before the first indexed extraction step.
+    search.prepare_index(&atlas, 1, index_options(), || false).unwrap();
     let mut settings = options(AtlasStructureMode::Symbols); settings.max_scan_bytes = 0;
     search.begin_indexed_structure(&atlas, 2, 1, "needle", AtlasSearchScope::all(), settings, || false).unwrap();
     let zero = finish(&mut search, &atlas, 2);
@@ -363,7 +362,8 @@ fn extractor_caps_bad_encoding_and_work_budget_produce_truthful_partial_coverage
     count(&page, "unavailable_files", 3); count(&page, "unsupported_structure_files", 1);
     count(&page, "retained_hits", 1); count(&page, "pending_files", 0);
     count(&page, "verification_source_bytes", (bad.len() + good.len()) as u64);
-    for refusal in ["STRUCTURE_UNSUPPORTED_LANGUAGE", "STRUCTURE_FILE_BYTE_LIMIT", "SYMBOL_UNSUPPORTED_ENCODING"] {
+    count(&page, "scoped_capture_unavailable_files", 1);
+    for refusal in ["STRUCTURE_UNSUPPORTED_LANGUAGE", "SOURCE_PAYLOAD_TOO_LARGE", "SYMBOL_UNSUPPORTED_ENCODING"] {
         assert!(page.contains(refusal), "{refusal}: {page}");
     }
     assert!(page.contains("\"search_complete\":false"));
@@ -374,6 +374,26 @@ fn extractor_caps_bad_encoding_and_work_budget_produce_truthful_partial_coverage
     count(&counted, "matches_seen", 1); count(&counted, "unavailable_files", 3);
     assert!(counted.contains("\"count_all_matches\":true"));
     assert!(counted.contains("\"match_count_complete\":false"));
+}
+
+#[test]
+fn a_captured_markdown_file_beyond_the_heading_limit_costs_no_verification_bytes() {
+    let mode = AtlasStructureMode::Headings;
+    let oversized = vec![b' '; mode.source_limit() + 1];
+    let valid = b"# needle\n";
+    let fixture = Fixture::new(&[("a.md", &oversized), ("b.md", valid)]);
+    let atlas = fixture.open(); let mut search = RetainedAtlasSearch::new(&atlas).unwrap();
+    search.prepare_index(&atlas, 1, index_options(), || false).unwrap();
+    let mut settings = options(mode);
+    settings.max_scan_bytes = valid.len() as u64;
+    search.begin_indexed_structure(&atlas, 2, 1, "needle", AtlasSearchScope::all(), settings, || false).unwrap();
+    let page = finish(&mut search, &atlas, 2);
+    count(&page, "scoped_capture_unavailable_files", 0);
+    count(&page, "unavailable_files", 1); count(&page, "pending_files", 0);
+    count(&page, "verification_source_bytes", valid.len() as u64);
+    count(&page, "retained_hits", 1);
+    assert!(page.contains("STRUCTURE_FILE_BYTE_LIMIT"));
+    assert!(!search.progress(&atlas, 2).unwrap().complete);
 }
 
 #[test]
