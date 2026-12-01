@@ -96,6 +96,16 @@ impl std::error::Error for SymbolError {}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SymbolNameMode { Exact, Prefix, Contains }
+/// A source-written scope name inside a synthesized display label. Keeping
+/// offsets into the existing label avoids a second retained name allocation.
+/// This is lexical evidence, never a resolved type or compiler binding.
+#[derive(Clone, Copy, Debug)]
+struct SymbolScopeName {
+    label_start: usize,
+    label_end: usize,
+    original_range: ByteRange,
+}
+
 #[derive(Clone, Debug)]
 pub struct SymbolCandidate {
     id: u64,
@@ -105,6 +115,7 @@ pub struct SymbolCandidate {
     kind: OutlineItemKind,
     range: ByteRange,
     name_range: Option<ByteRange>,
+    scope_name: Option<SymbolScopeName>,
     line: u64,
 }
 impl SymbolCandidate {
@@ -115,6 +126,23 @@ impl SymbolCandidate {
     pub fn kind(&self) -> &OutlineItemKind { &self.kind }
     pub const fn original_range(&self) -> ByteRange { self.range }
     pub const fn name_range(&self) -> Option<ByteRange> { self.name_range }
+    /// The written lexical name that can qualify this candidate's children.
+    /// Usually this is the declaration name. A supported Rust inherent impl
+    /// instead contributes its explicit target token while retaining its
+    /// synthesized display label and absent declaration-name range.
+    pub fn lexical_scope_name(&self) -> Option<&str> {
+        if self.name_range.is_some() { return Some(&self.name); }
+        let scope = self.scope_name?;
+        self.name.get(scope.label_start..scope.label_end)
+    }
+    /// Exact original bytes for `lexical_scope_name`, distinct from the
+    /// synthesized declaration label. Generic arguments are not part of it.
+    pub const fn lexical_scope_name_range(&self) -> Option<ByteRange> {
+        match self.name_range {
+            Some(range) => Some(range),
+            None => match self.scope_name { Some(scope) => Some(scope.original_range), None => None },
+        }
+    }
     pub const fn line(&self) -> u64 { self.line }
     pub const fn evidence_level(&self) -> &'static str { "heuristic-outline-candidate" }
     pub fn matches_name(&self, needle: &str, mode: SymbolNameMode) -> bool {

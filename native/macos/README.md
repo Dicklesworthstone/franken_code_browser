@@ -862,10 +862,18 @@ languages use `.` where the extractor has named lexical parents.
 | `Service.ru`, Prefix | Match the complete parent and a leaf beginning with `ru`. |
 | `Service.unn`, Contains | Match the complete parent and a leaf containing `unn`. |
 
-Every written ancestor must match a complete component. An unknown or synthetic
-parent stops qualification; the browser does not infer Go package ownership or
-the target type from a Rust `impl` display label. These remain lexical
-declaration candidates.
+Every written ancestor must match a complete component. Go struct fields,
+embedded field names and explicit interface methods have their named type as a
+parent, so `Server.Port` and `Service.Read` find those members. Promoted members,
+package ownership and out-of-line receiver types are not inferred.
+
+Rust supports `Service::run` and `api::Service::run` for an explicit unqualified
+inherent target, including `impl<T> Service<T> where T: Clone`. The extractor
+records the actual target token separately from the synthesized impl label;
+the label and exact method-name selection stay unchanged. Trait implementations
+and qualified/projected or compound targets remain boundaries. An unknown scope
+is never skipped. These remain lexical declaration candidates, not compiler
+bindings.
 
 Live atlas search, **Search project structure…**, and Saved Repository share
 this behavior. **Match case** now controls live Symbols and Headings as well as

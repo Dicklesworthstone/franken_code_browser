@@ -532,7 +532,7 @@ pub(super) fn extract(map: &SourceMap<'_>, language: SymbolLanguage, line_starts
             candidates.push(SymbolCandidate { id, parent: scope.parent, depth: scopes.len() - 1,
                 name: map.copy_name(&tokens.text[name.start..name.end])?, kind: declaration.kind,
                 range: mapped(map, start as u64, declaration.end as u64)?,
-                name_range: Some(mapped(map, name.start as u64, name.end as u64)?),
+                name_range: Some(mapped(map, name.start as u64, name.end as u64)?), scope_name: None,
                 line: line_starts.partition_point(|&line| line <= start) as u64 });
             if let Some((cursor, end, context)) = declaration.body {
                 if scopes.len() == MAX_RECURSIVE_SCOPES + 1 { return Err(SymbolError::ComplexityLimit); }

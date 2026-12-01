@@ -11,8 +11,9 @@ pub const MAX_SYMBOL_QUERY_BYTES: usize = 1024;
 pub const SYMBOL_QUALIFICATION_BASIS: &str = "lexical-named-ancestors-v1";
 
 /// An allocation-free view of named lexical ancestors, nearest first internally.
-/// It borrows one captured outline. At least two names are present; an unknown
-/// or synthetic parent terminates the view, never disappearing from its middle.
+/// It borrows one captured outline. At least two names are present; a parent
+/// without a proved lexical scope name terminates the view. A synthesized
+/// Rust impl label contributes only its separately qualified target token.
 pub struct QualifiedSymbolName<'symbols> {
     names: [&'symbols str; MAX_RECURSIVE_SCOPES + 1],
     count: usize,
@@ -58,8 +59,8 @@ impl QualifiedSymbolName<'_> {
 
 impl CapturedSymbols<'_> {
     /// Recover only ancestry proved by this exact outline's parent IDs and
-    /// exact name evidence. Rust/C++ use `::`; other supported languages use `.`.
-    /// A leaf or a child immediately below a synthetic parent returns None.
+    /// exact lexical scope-name evidence. Rust/C++ use `::`; other supported
+    /// languages use `.`. A leaf or a child below an unnamed scope returns None.
     pub fn qualified_name(&self, id: u64, mut canceled: impl FnMut() -> bool)
         -> Result<Option<QualifiedSymbolName<'_>>, SymbolError> {
         check(&mut canceled)?;
@@ -79,11 +80,11 @@ impl CapturedSymbols<'_> {
                 return Err(SymbolError::InvalidEvidence);
             }
             candidate = self.candidate(parent).ok_or(SymbolError::InvalidEvidence)?;
-            if candidate.name_range().is_none() { break; }
+            let Some(name) = candidate.lexical_scope_name() else { break; };
             result.bytes = result.bytes.checked_add(separator.len())
-                .and_then(|bytes| bytes.checked_add(candidate.name().len()))
+                .and_then(|bytes| bytes.checked_add(name.len()))
                 .ok_or(SymbolError::ResourceDenied)?;
-            result.names[result.count] = candidate.name();
+            result.names[result.count] = name;
             result.count += 1;
         }
         Ok((result.count > 1).then_some(result))
@@ -93,7 +94,8 @@ impl CapturedSymbols<'_> {
     /// named lexical ancestry. Ancestors match complete components; the chosen
     /// exact/prefix/contains mode applies only to the final leaf. For example,
     /// `Service.ru` with Prefix can select `pkg.Service.run`, but `vice.run`
-    /// cannot infer the parent `Service`. Synthetic parents are hard boundaries.
+    /// cannot infer the parent `Service`. Parents without explicit lexical
+    /// scope evidence remain hard boundaries; no synthetic label is parsed.
     /// Callers reserve `symbol_name_match_scratch_bytes` before matching.
     pub fn matches_qualified_name(&self, id: u64, needle: &str, mode: SymbolNameMode,
         case_sensitive: bool, mut canceled: impl FnMut() -> bool) -> Result<bool, SymbolError> {

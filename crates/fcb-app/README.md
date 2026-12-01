@@ -2101,10 +2101,24 @@ bytes. Unavailable and ambiguous targets retain their explicit outcomes.
 ## Qualified declaration names
 
 Symbol queries can use captured named lexical ancestors to distinguish repeated
-leaf names. Rust and C++ use `::`; Python, JavaScript/JSX, TypeScript/TSX, Swift,
-Java and C# use `.`. The recognizers must supply both a parent relationship and
-exact name evidence. This does not infer compiler bindings, Go package ownership,
-or the target type of a synthetic Rust `impl` label.
+leaf names. Rust and C++ use `::`; Python, JavaScript/JSX, TypeScript/TSX, Go,
+Swift, Java and C# use `.`. The recognizers must supply both a parent relationship
+and exact lexical scope-name evidence. This does not infer compiler bindings or
+Go package ownership.
+
+Go named struct fields, explicit embedded fields and interface methods now retain
+their enclosing named type. Queries such as `Server.Port`, `Server.Reader` and
+`Service.Read` select the original field or method name. Direct local aliases
+with a struct/interface body work too. Promoted members, referenced aliases,
+anonymous nested types and out-of-line method receivers are not resolved.
+
+Rust inherent implementations with an explicit unqualified target support
+queries such as `Service::run` and `api::Service::run`, including
+`impl<T> Service<T> where T: Clone`. The exact written `Service` token supplies
+scope evidence separately from the unchanged synthesized impl label. This
+does not require finding a type declaration or resolving a type alias. Trait
+implementations, qualified/projected targets and compound targets remain
+qualification boundaries; their methods are still available by bare name.
 
 ```sh
 fcb symbols src --workspace --name 'api::run' --json
@@ -2115,8 +2129,9 @@ fcb symbols saved.fcbs --snapshot --name 'api::run' --json
 A query can match a suffix of known ancestry: `Service.run` can select
 `package.Service.run`. Every written ancestor component must match completely;
 Exact, Prefix or Contains applies to the final leaf. Bare-name queries retain
-their existing behavior. An unknown or synthetic parent stops the ancestry walk,
-so the resolver never skips a missing ownership relationship.
+their existing behavior. A parent without explicit lexical scope evidence stops
+the ancestry walk, so the resolver never skips a missing ownership relationship
+or parses a synthesized display label to invent one.
 
 The shared matcher serves direct CLI lookup, live atlas captures, progressive
 catalog search, and saved structural search. Live Symbols and Headings now honor

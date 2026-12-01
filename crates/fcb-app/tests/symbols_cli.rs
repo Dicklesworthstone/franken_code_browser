@@ -655,3 +655,50 @@ fn macro_definitions_are_searchable_through_file_live_and_saved_symbol_routes() 
         }
     }
 }
+
+#[test]
+fn go_qualified_members_share_original_evidence_in_files_workspaces_and_offline_snapshots() {
+    let text = "// 😀\r\npackage model\r\ntype Server struct { Port int; *io.Reader }\r\ntype Other struct { Port string }\r\ntype Service interface { Read(p []byte) (n int, err error) }\r\n";
+    for (encoding, source) in [text.as_bytes().to_vec(), utf16(text, true), utf16(text, false)]
+        .into_iter().enumerate() {
+        let fixture = Fixture::new();
+        fixture.file("model.go", &source);
+        fixture.save();
+        for (query, name, kind) in [("Server.Port", "Port", "property"),
+            ("Server.Reader", "Reader", "property"), ("Service.Read", "Read", "method")] {
+            for mut args in [fixture.file_args("model.go"), fixture.workspace_args()] {
+                values(&mut args, &["--name", query]);
+                let (exit, page) = invoke(&args, || false);
+                assert_eq!(exit, EXIT_OK);
+                assert!(page.get("processing_complete").flag());
+                assert!(!page.get("compiler_resolved").flag());
+                let rows = page.get("candidates").array();
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].get("name").text(), name);
+                assert_eq!(rows[0].get("kind").text(), kind);
+                assert_eq!(rows[0].get("qualified_name").text(), query);
+                assert_eq!(rows[0].get("depth").number(), 1);
+                let range = rows[0].get("name_range");
+                let expected = if encoding == 0 { name.as_bytes().to_vec() }
+                    else { utf16(name, encoding == 1)[2..].to_vec() };
+                assert_eq!(&source[range.get("start").number() as usize..range.get("end").number() as usize], expected);
+            }
+        }
+        fs::rename(fixture.root(), fixture.0.join("moved-root")).unwrap();
+        for (query, name) in [("Server.Port", "Port"), ("Server.Reader", "Reader"), ("Service.Read", "Read")] {
+            let mut args = fixture.saved_args();
+            values(&mut args, &["--name", query]);
+            let (exit, page) = invoke(&args, || false);
+            assert_eq!(exit, EXIT_OK);
+            assert!(!page.get("live_roots_accessed").flag());
+            assert!(!page.get("compiler_resolved").flag());
+            let rows = page.get("candidates").array();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].get("qualified_name").text(), query);
+            let range = rows[0].get("name_range");
+            let expected = if encoding == 0 { name.as_bytes().to_vec() }
+                else { utf16(name, encoding == 1)[2..].to_vec() };
+            assert_eq!(&source[range.get("start").number() as usize..range.get("end").number() as usize], expected);
+        }
+    }
+}

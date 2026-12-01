@@ -4,9 +4,11 @@
 //!
 //! Upstream owns comments, raw/interpreted strings, runes and identifiers. This
 //! adapter recognizes package-level functions/methods, type declarations and
-//! const/var bindings, including grouped declarations. Function bodies, type
-//! members and initializer expressions remain opaque. Receiver names are not
-//! resolved to types, and candidates never claim compiler binding/completeness.
+//! const/var bindings, including grouped declarations. Explicit struct fields
+//! and interface methods retain their named type as a lexical parent. Anonymous
+//! nested types, interface type sets, function bodies and initializers remain
+//! opaque. Receiver names and promoted members are not resolved to types, and
+//! candidates never claim compiler binding/completeness.
 //! Delimiter traversal and declaration walking are iterative and bounded.
 
 use super::source_map::SourceMap;
@@ -207,6 +209,124 @@ impl<'text> Tokens<'text> {
             && self.text[self.spans[previous].end..self.spans[next].start].contains('\n')
     }
 
+    fn group_end(&self, start: usize, end: usize) -> Option<usize> {
+        self.closes
+            .get(start)
+            .copied()
+            .filter(|&close| close != UNPAIRED && close < end)
+            .map(|close| close + 1)
+    }
+
+    /// Recognize an outer type shape from the owner's terminals. Type arguments,
+    /// array lengths, parameters and anonymous bodies stay opaque; this is not a
+    /// type checker. Prefix traversal is iterative and cancellation-bounded.
+    fn type_end(
+        &self,
+        mut start: usize,
+        end: usize,
+        canceled: &mut impl FnMut() -> bool,
+    ) -> Result<Option<usize>, SymbolError> {
+        while start < end {
+            checkpoint(canceled)?;
+            if self.identifier(start) {
+                let mut next = start + 1;
+                if next < end && self.word(next) == "." {
+                    if next + 1 >= end || !self.identifier(next + 1) {
+                        return Ok(None);
+                    }
+                    next += 2;
+                }
+                if next < end && self.word(next) == "[" {
+                    let Some(after) = self.group_end(next, end) else {
+                        return Ok(None);
+                    };
+                    if after == next + 2 {
+                        return Ok(None);
+                    }
+                    next = after;
+                }
+                return Ok(Some(next));
+            }
+            match self.word(start) {
+                "*" => start += 1,
+                "[" => {
+                    let Some(next) = self.group_end(start, end) else {
+                        return Ok(None);
+                    };
+                    start = next;
+                }
+                "map" if self.word(start + 1) == "[" => {
+                    let Some(next) = self.group_end(start + 1, end) else {
+                        return Ok(None);
+                    };
+                    if next == start + 3 {
+                        return Ok(None);
+                    }
+                    start = next;
+                }
+                "chan" => {
+                    start += 1;
+                    if start < end && self.word(start) == "<-" {
+                        start += 1;
+                    }
+                }
+                "<-" if start + 1 < end && self.word(start + 1) == "chan" => {
+                    start += 2;
+                }
+                "struct" | "interface" if self.word(start + 1) == "{" => {
+                    return Ok(self.group_end(start + 1, end));
+                }
+                "(" => {
+                    return Ok(self.group_end(start, end).filter(|&next| next > start + 2));
+                }
+                "func" if self.word(start + 1) == "(" => {
+                    let Some(next) = self.group_end(start + 1, end) else {
+                        return Ok(None);
+                    };
+                    if next == end {
+                        return Ok(Some(next));
+                    }
+                    // A parenthesized result list contains no member names.
+                    if self.word(next) == "(" {
+                        return Ok(self.group_end(next, end));
+                    }
+                    start = next;
+                }
+                _ => return Ok(None),
+            }
+        }
+        Ok(None)
+    }
+
+    /// The name of an embedded field is the explicit terminal type name, not
+    /// its package qualifier, pointer prefix or type arguments. No member set
+    /// or imported type is resolved here.
+    fn embedded_name(&self, start: usize, end: usize) -> Option<usize> {
+        let mut name = start;
+        if self.word(name) == "*" {
+            name += 1;
+        }
+        if name >= end || !self.identifier(name) {
+            return None;
+        }
+        let mut next = name + 1;
+        if next < end && self.word(next) == "." {
+            name = next + 1;
+            if name >= end || !self.identifier(name) {
+                return None;
+            }
+            next = name + 1;
+        }
+        if next < end && self.word(next) == "[" {
+            let after = self.group_end(next, end)?;
+            if after == next + 2 {
+                return None;
+            }
+            next = after;
+        }
+        (next == end).then_some(name)
+    }
+
     fn end(
         &self,
         start: usize,
@@ -350,26 +470,114 @@ impl Output<'_, '_> {
         kind: OutlineItemKind,
         start: usize,
         end: usize,
-    ) -> Result<(), SymbolError> {
+        parent: Option<u64>,
+    ) -> Result<Option<u64>, SymbolError> {
         if tokens.word(name) == "_" {
-            return Ok(());
+            return Ok(None);
         }
         if self.candidates.len() == self.limit {
             self.limited = true;
-            return Ok(());
+            return Ok(None);
         }
         let span = tokens.spans[name];
         let spelling = self.map.copy_name(tokens.word(name))?;
+        let id = self.candidates.len() as u64 + 1;
         self.candidates.push(SymbolCandidate {
-            id: self.candidates.len() as u64 + 1,
-            parent: None,
-            depth: 0,
+            id,
+            parent,
+            depth: usize::from(parent.is_some()),
             name: spelling,
             kind,
             range: mapped(self.map, start as u64, end as u64)?,
             name_range: Some(mapped(self.map, span.start as u64, span.end as u64)?),
+            scope_name: None,
             line: self.line_starts.partition_point(|&line| line <= start) as u64,
         });
+        Ok(Some(id))
+    }
+
+    fn field(
+        &mut self,
+        tokens: &Tokens<'_>,
+        start: usize,
+        end: End,
+        parent: u64,
+        canceled: &mut impl FnMut() -> bool,
+    ) -> Result<(), SymbolError> {
+        let mut type_limit = end.tokens;
+        // Only interpreted/raw strings are field tags. Rune literals are not.
+        if type_limit > start
+            && tokens.spans[type_limit - 1].kind == Tok::Str
+            && matches!(tokens.word(type_limit - 1).as_bytes().first(), Some(b'"' | b'`'))
+        {
+            type_limit -= 1;
+        }
+        if let Some(name) = tokens.embedded_name(start, type_limit) {
+            self.add(tokens, name, OutlineItemKind::Property, tokens.spans[start].start,
+                end.byte, Some(parent))?;
+            return Ok(());
+        }
+        if start >= type_limit || !tokens.identifier(start) {
+            return Ok(());
+        }
+        let mut after_names = start + 1;
+        while after_names < type_limit && tokens.word(after_names) == "," {
+            checkpoint(canceled)?;
+            if after_names + 1 >= type_limit || !tokens.identifier(after_names + 1) {
+                return Ok(());
+            }
+            after_names += 2;
+        }
+        if tokens.type_end(after_names, type_limit, canceled)? != Some(type_limit) {
+            return Ok(());
+        }
+        let mut name = start;
+        while name < after_names {
+            checkpoint(canceled)?;
+            self.add(tokens, name, OutlineItemKind::Property, tokens.spans[start].start,
+                end.byte, Some(parent))?;
+            name += 2;
+        }
+        Ok(())
+    }
+
+    fn members(
+        &mut self,
+        tokens: &Tokens<'_>,
+        body: usize,
+        interface: bool,
+        parent: u64,
+        canceled: &mut impl FnMut() -> bool,
+    ) -> Result<(), SymbolError> {
+        let close = tokens.closes[body];
+        let mut start = body + 1;
+        while start < close {
+            checkpoint(canceled)?;
+            if tokens.word(start) == ";" {
+                start += 1;
+                continue;
+            }
+            let end = tokens.end(start, close, canceled)?;
+            if interface {
+                // Explicit method names precede a parameter list. Embedded
+                // interfaces, type sets and their nested methods stay opaque.
+                if tokens.identifier(start) && tokens.word(start + 1) == "(" {
+                    if let Some(after) = tokens.group_end(start + 1, end.tokens) {
+                        let complete = after == end.tokens
+                            || (tokens.word(after) == "("
+                                && tokens.group_end(after, end.tokens) == Some(end.tokens))
+                            || tokens.type_end(after, end.tokens, canceled)? == Some(end.tokens);
+                        if complete {
+                            self.add(tokens, start, OutlineItemKind::Method, tokens.spans[start].start,
+                                end.byte, Some(parent))?;
+                        }
+                    }
+                }
+            } else {
+                self.field(tokens, start, end, parent, canceled)?;
+            }
+            start = end.next;
+        }
         Ok(())
     }
 
@@ -400,7 +608,21 @@ impl Output<'_, '_> {
                 "=" if body + 1 == end.tokens => return Ok(false),
                 _ => OutlineItemKind::TypeAlias,
             };
-            self.add(tokens, start, kind, evidence_start, end.byte)?;
+            let parent = self.add(tokens, start, kind, evidence_start, end.byte, None)?;
+            // Direct aliases also have an explicit local body; referenced
+            // aliases and receiver target types require resolution and are not
+            // followed. A suppressed/truncated parent cannot orphan children.
+            if tokens.word(body) == "=" {
+                body += 1;
+            }
+            if let Some(parent) = parent {
+                if matches!(tokens.word(body), "struct" | "interface")
+                    && tokens.word(body + 1) == "{"
+                    && tokens.group_end(body + 1, end.tokens) == Some(end.tokens)
+                {
+                    self.members(tokens, body + 1, tokens.word(body) == "interface", parent, canceled)?;
+                }
+            }
             return Ok(false);
         }
         let mut after_names = start + 1;
@@ -442,6 +664,7 @@ impl Output<'_, '_> {
                 },
                 evidence_start,
                 end.byte,
+                None,
             )?;
             name += 2;
         }
@@ -473,7 +696,7 @@ pub(super) fn extract(
         let keyword = tokens.word(i);
         if tokens.spans[i].kind == Tok::Keyword && keyword == "func" {
             if let Some((name, kind, end)) = tokens.function(i, tokens.spans.len(), canceled)? {
-                output.add(&tokens, name, kind, tokens.spans[i].start, end.byte)?;
+                output.add(&tokens, name, kind, tokens.spans[i].start, end.byte, None)?;
                 i = end.next;
                 continue;
             }
@@ -619,14 +842,17 @@ func Real() { type Nested struct{}; const hidden = 1 }
         assert_eq!(
             names(&outline),
             [
-                "Box", "Reader", "Alias", "Buffer", "First", "Second", "Third", "Fourth", "Left",
-                "Right", "Value", "Map", "Read"
+                "Box", "Value", "Reader", "Read", "Alias", "Buffer", "First", "Second", "Third",
+                "Fourth", "Left", "Right", "Value", "Map", "Read"
             ]
         );
         assert_eq!(outline.candidates()[0].kind(), &OutlineItemKind::Struct);
-        assert_eq!(outline.candidates()[1].kind(), &OutlineItemKind::Interface);
-        assert_eq!(outline.candidates()[11].kind(), &OutlineItemKind::Function);
-        assert_eq!(outline.candidates()[12].kind(), &OutlineItemKind::Method);
+        assert_eq!(outline.candidates()[1].kind(), &OutlineItemKind::Property);
+        assert_eq!(outline.candidates()[1].parent_id(), Some(1));
+        assert_eq!(outline.candidates()[2].kind(), &OutlineItemKind::Interface);
+        assert_eq!(outline.candidates()[3].parent_id(), Some(3));
+        assert_eq!(outline.candidates()[13].kind(), &OutlineItemKind::Function);
+        assert_eq!(outline.candidates()[14].kind(), &OutlineItemKind::Method);
         for item in outline.candidates() {
             assert_eq!(
                 outline.name_bytes(item.id()).unwrap().unwrap(),
@@ -635,17 +861,17 @@ func Real() { type Nested struct{}; const hidden = 1 }
         }
         assert!(
             outline
-                .source_bytes(12)
+                .source_bytes(14)
                 .unwrap()
                 .starts_with(b"func Map[T any]")
         );
         assert!(
             outline
-                .source_bytes(13)
+                .source_bytes(15)
                 .unwrap()
                 .ends_with(b"return b.Value }")
         );
-        assert_eq!(outline.candidates()[1].line(), 4);
+        assert_eq!(outline.candidates()[2].line(), 4);
     }
 
     #[test]

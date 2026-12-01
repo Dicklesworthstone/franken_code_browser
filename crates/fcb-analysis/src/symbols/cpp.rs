@@ -655,7 +655,7 @@ fn append_macros(tokens: &Tokens<'_>, map: &SourceMap<'_>, line_starts: &[usize]
         candidates.push(SymbolCandidate { id: candidates.len() as u64 + 1, parent: None, depth: 0,
             name: map.copy_name(&tokens.text[name.start..name.end])?, kind: OutlineItemKind::Macro,
             range: mapped(map, definition.start as u64, definition.end as u64)?,
-            name_range: Some(mapped(map, name.start as u64, name.end as u64)?),
+            name_range: Some(mapped(map, name.start as u64, name.end as u64)?), scope_name: None,
             line: line_starts.partition_point(|&line| line <= definition.start) as u64 });
         *cursor += 1;
     }
@@ -710,7 +710,7 @@ pub(super) fn extract(map: &SourceMap<'_>, line_starts: &[usize], limit: usize,
             candidates.push(SymbolCandidate { id, parent: scope.parent, depth: scope.depth,
                 name: map.copy_name(&tokens.text[name.start..name.end])?, kind: declaration.kind,
                 range: mapped(map, begin as u64, declaration.end as u64)?,
-                name_range: Some(mapped(map, name.start as u64, name.end as u64)?),
+                name_range: Some(mapped(map, name.start as u64, name.end as u64)?), scope_name: None,
                 line: line_starts.partition_point(|&line| line <= begin) as u64 });
             if let Some(body) = declaration.body {
                 scopes.last_mut().ok_or(SymbolError::InvalidEvidence)?.cursor = declaration.next;

@@ -428,3 +428,62 @@ fn maximum_outline_source_is_admitted_and_one_more_byte_keeps_plain_reading_avai
     assert_eq!(refused.outline_generation(), None);
     assert!(refused.read_window(0, 128, || false).is_ok());
 }
+
+#[test]
+fn go_field_and_interface_navigation_keep_parent_ids_and_retained_original_bytes() {
+    let text = "// 😀\r\npackage model\r\ntype Server struct {\r\n Port int `json:\"port\"`\r\n *io.Reader\r\n}\r\ntype Service interface {\r\n Read(p []byte) (n int, err error)\r\n}\r\n";
+    for encoding in 0..3 {
+        let encode = |text: &str| -> Vec<u8> { match encoding {
+            0 => text.as_bytes().to_vec(),
+            1 => text.encode_utf16().flat_map(u16::to_le_bytes).collect(),
+            _ => text.encode_utf16().flat_map(u16::to_be_bytes).collect(),
+        }};
+        let source = encode(&format!("\u{feff}{text}"));
+        let root = fixture(); let path = root.join("model.go");
+        fs::write(&path, &source).unwrap();
+        let mut r = ReaderSession::open(ArenaOwnerId::new(9360 + encoding).unwrap(),
+            &path, 4096, || false).unwrap();
+        let address = r.capture().bytes().as_ptr();
+        fs::write(&path, b"package changed\ntype Replacement struct{}\n").unwrap();
+        fs::rename(&path, root.join("moved.go")).unwrap();
+        let outline = r.prepare_outline(1, Default::default(), || false).unwrap();
+        assert_eq!(outline.exit_code(), EXIT_OK);
+        assert!(outline.as_str().contains("\"language\":\"go\""));
+        assert!(outline.as_str().contains("\"retained_symbols\":\"5\""));
+        let server = id(&mut r, 1, "Server");
+        let service = id(&mut r, 1, "Service");
+        for (name, declaration, parent, line, kind) in [
+            ("Port", "Port int `json:\"port\"`", server, 4, "property"),
+            ("Reader", "*io.Reader", server, 5, "property"),
+            ("Read", "Read(p []byte) (n int, err error)", service, 8, "method"),
+        ] {
+            let symbol = id(&mut r, 1, name);
+            let page = r.symbol_page(1, name, SymbolNameMode::Exact, 0, 16, || false).unwrap();
+            assert!(page.as_str().contains(&format!("\"parent_id\":\"{parent}\"")));
+            assert!(page.as_str().contains("\"depth\":\"1\""));
+            assert!(page.as_str().contains(&format!("\"kind\":\"{kind}\"")));
+            let selected = r.symbol_range(1, symbol, false).unwrap();
+            assert_eq!(bytes(&r, selected), encode(name));
+            let decoded_start = text.find(declaration).unwrap() + declaration.find(name).unwrap();
+            let expected_start = encode(&format!("\u{feff}{}", &text[..decoded_start])).len();
+            assert_eq!(selected.start().get(), expected_start as u64);
+            let evidence = r.symbol_range(1, symbol, true).unwrap();
+            assert_eq!(bytes(&r, evidence), encode(declaration));
+            let window = r.symbol_window(1, symbol, 64, || false).unwrap();
+            assert!(window.as_str().contains("\"selection_namespace\":\"outline\""));
+            assert!(window.as_str().contains(&format!("\"declaration_line\":\"{line}\"")));
+            assert!(window.as_str().contains("\"window_utf8_range\":"));
+            let copied = r.copy_symbol(1, symbol, false, || false).unwrap();
+            assert!(copied.as_str().contains(&format!("\"original_hex\":\"{}\"", hex(&encode(name)))));
+            assert!(copied.as_str().contains("\"additional_source_bytes_read\":\"0\""));
+            let whole = r.copy_symbol(1, symbol, true, || false).unwrap();
+            assert!(whole.as_str().contains(&format!("\"original_hex\":\"{}\"", hex(&encode(declaration)))));
+        }
+        assert_eq!(r.capture().bytes().as_ptr(), address);
+        assert_eq!(r.capture().bytes(), source);
+        assert!(r.prepare_outline(2, Default::default(), || true).is_err());
+        assert_eq!(r.outline_generation(), Some(1));
+        let absent = r.symbol_page(1, "Replacement", SymbolNameMode::Exact, 0, 16, || false).unwrap();
+        assert!(absent.as_str().contains("\"matched_symbols\":\"0\""));
+    }
+}

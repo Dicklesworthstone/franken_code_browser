@@ -90,3 +90,28 @@ fn oversized_ancestry_keeps_bare_leaf_rows_but_withholds_qualified_rows_without_
         assert_eq!(&text.as_bytes()[range.get("start").number() as usize..range.get("end").number() as usize], b"run");
     }
 }
+
+#[test]
+fn saved_inherent_method_windows_retain_original_leaf_bytes_after_search_and_archive_close() {
+    for little in [true, false] {
+        let text = "// 🦀\r\nmod api { impl<T> Service<T> where T: Clone { fn Run(&self) {} fn Runner(&self) {} } impl Other { fn Run(&self) {} } }\r\n";
+        let source = utf16(text, little);
+        let fixture = Fixture::new(&[entry(b"src/\xff.rs", &source)], true);
+        let mut saved = fixture.open(88562);
+        let reply = json(&saved.structure_search_scoped_page(1, StructureMode::Symbols,
+            SymbolNameMode::Prefix, "Service::ru", 1, source.len() as u64, false, true, 1,
+            StructureScope::Directory(b"src"), || false).unwrap());
+        assert!(reply.get("complete").flag());
+        assert_eq!(reply.get("matches_seen").number(), 2);
+        assert_eq!(reply.get("retained_hits").number(), 1);
+        let row = &reply.get("hits").array()[0];
+        assert_eq!(row.get("structure").get("qualified_name").text(), "api::Service::Runner");
+        assert_eq!(row.get("path").get("hex").text(), hex(b"src/\xff.rs"));
+        let (reader, receipt) = saved.open_structure_hit_reader(owner(88563), 1, 1, || false).unwrap();
+        assert_eq!(json(&receipt).get("selection").get("original_hex").text(), hex(&utf16("Runner", little)[2..]));
+        assert!(!json(&receipt).get("live_source_reopened").flag());
+        saved.clear_structure(2, || false).unwrap(); drop(saved);
+        fs::rename(&fixture.path, fixture.root.join("moved.fcbs")).unwrap();
+        assert_eq!(reader.capture().bytes(), source);
+    }
+}

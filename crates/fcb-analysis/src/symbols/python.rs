@@ -395,6 +395,7 @@ pub(super) fn extract(
                     kind,
                     range: mapped(map, start as u64, end as u64)?,
                     name_range: Some(mapped(map, name.start as u64, name.end as u64)?),
+                    scope_name: None,
                     line: line_starts.partition_point(|&line| line <= start) as u64,
                 });
                 Some(index)

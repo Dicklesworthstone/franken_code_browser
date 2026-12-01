@@ -11,7 +11,7 @@
 use franken_markdown::highlight::{Span, Tok, highlight_into};
 use super::source_map::SourceMap;
 
-use super::{MAX_RECURSIVE_SCOPES, SymbolCandidate, SymbolError, mapped};
+use super::{MAX_RECURSIVE_SCOPES, SymbolCandidate, SymbolError, SymbolScopeName, mapped};
 use crate::OutlineItemKind;
 
 const UNPAIRED: usize = usize::MAX;
@@ -358,22 +358,46 @@ impl<'text> Tokens<'text> {
         Ok(Item { declaration: None, next: self.skip_item(scope.cursor, scope.end, canceled)?, body: None })
     }
 
-    fn display_name(&self, declaration: &Declaration, map: &SourceMap<'_>, canceled: &mut impl FnMut() -> bool)
-        -> Result<String, SymbolError> {
-        if let Some(name) = declaration.name {
-            return map.copy_name(&self.text[name.start..name.end]);
+    /// Admit only an explicit, unqualified inherent target. Trait impls,
+    /// qualified/projected targets and other complex type syntax remain
+    /// unnamed boundaries rather than lending a guessed scope to methods.
+    fn inherent_target(&self, declaration: &Declaration, canceled: &mut impl FnMut() -> bool)
+        -> Result<Option<Name>, SymbolError> {
+        if self.word(declaration.keyword) != "impl" || self.word(declaration.end) != "{" {
+            return Ok(None);
         }
-        // Impl blocks have a synthesized label, so deliberately no exact name
-        // evidence. Their whole declaration still has an exact original range.
+        let Some(first) = self.generic_end(declaration.keyword + 1, declaration.end, canceled)? else {
+            return Ok(None);
+        };
+        let Some(name) = self.name(first) else { return Ok(None); };
+        let Some(tail) = self.generic_end(name.next, declaration.end, canceled)? else { return Ok(None); };
+        Ok((tail == declaration.end || self.word(tail) == "where").then_some(name))
+    }
+
+    fn display_name(&self, declaration: &Declaration, map: &SourceMap<'_>, canceled: &mut impl FnMut() -> bool)
+        -> Result<(String, Option<SymbolScopeName>), SymbolError> {
+        if let Some(name) = declaration.name {
+            return Ok((map.copy_name(&self.text[name.start..name.end])?, None));
+        }
+        // The complete impl label remains synthesized and has no declaration
+        // name range. Its admitted target token is separate scope evidence.
+        let target = self.inherent_target(declaration, canceled)?;
         let capacity = (declaration.keyword..declaration.end).try_fold(0usize, |size, i|
             size.checked_add(self.word(i).len() + 1).ok_or(SymbolError::ResourceDenied))?;
         let mut value = map.name_buffer(capacity)?;
+        let mut scope_name = None;
         for i in declaration.keyword..declaration.end {
             checkpoint(canceled)?;
             if !value.is_empty() { value.push(' '); }
+            let label_start = value.len();
             value.push_str(self.word(i));
+            if let Some(target) = target.filter(|name| name.start == self.spans[i].start
+                && name.end == self.spans[i].end) {
+                scope_name = Some(SymbolScopeName { label_start, label_end: value.len(),
+                    original_range: mapped(map, target.start as u64, target.end as u64)? });
+            }
         }
-        Ok(value)
+        Ok((value, scope_name))
     }
 }
 
@@ -397,10 +421,10 @@ pub(super) fn extract(map: &SourceMap<'_>, line_starts: &[usize], max_items: usi
             let start = tokens.spans[declaration.keyword].start;
             let end = tokens.spans[tokens.after_group(declaration.end) - 1].end;
             let name_range = declaration.name.map(|name| mapped(map, name.start as u64, name.end as u64)).transpose()?;
-            let name = tokens.display_name(&declaration, map, canceled)?;
+            let (name, scope_name) = tokens.display_name(&declaration, map, canceled)?;
             let id = out.len() as u64 + 1;
             out.push(SymbolCandidate { id, parent: scope.parent, depth: scope.depth, name,
-                kind: declaration.kind, range: mapped(map, start as u64, end as u64)?, name_range,
+                kind: declaration.kind, range: mapped(map, start as u64, end as u64)?, name_range, scope_name,
                 line: line_starts.partition_point(|&offset| offset <= start) as u64 });
             parent = Some(id);
             depth += 1;

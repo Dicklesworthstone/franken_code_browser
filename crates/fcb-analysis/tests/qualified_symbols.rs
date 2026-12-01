@@ -48,6 +48,7 @@ fn real_languages_disambiguate_repeated_leaf_names_without_changing_source_evide
         (SymbolLanguage::Cpp, "namespace api { void run() {} }\nvoid run() {}\n", "api::run", "run"),
         (SymbolLanguage::Java, "class Service { void run() {} }\nclass Other { void run() {} }\n", "Service.run", "run"),
         (SymbolLanguage::CSharp, "class Service { void Run() {} }\nclass Other { void Run() {} }\n", "Service.Run", "Run"),
+        (SymbolLanguage::Go, "type Service interface { run() }\ntype Other interface { run() }\n", "Service.run", "run"),
     ] {
         let budget = budget();
         let symbols = build(source.as_bytes(), language, &budget);
@@ -104,15 +105,15 @@ fn utf16_qualified_names_keep_leaf_byte_ranges_after_non_bmp_prefixes() {
 }
 
 #[test]
-fn synthetic_impl_parent_is_a_boundary_and_go_packages_are_not_inferred() {
-    let source = b"mod outer { struct Service; impl Service { fn run(&self) {} } fn run() {} }";
+fn unnamed_trait_impl_parent_is_a_boundary_and_go_packages_are_not_inferred() {
+    let source = b"mod outer { struct Service; impl Trait for Service { fn run(&self) {} } fn run() {} }";
     let budget = budget();
     let symbols = build(source, SymbolLanguage::Rust, &budget);
     let bare = matches(&symbols, "run", SymbolNameMode::Exact, true);
     assert_eq!(bare.len(), 2);
     let method = symbols.candidates().iter().find(|item| item.kind().label() == "method").unwrap();
     assert_eq!(label(&symbols, method.id()), None);
-    for query in ["Service::run", "impl Service::run", "outer::Service::run"] {
+    for query in ["Service::run", "Trait::run", "impl Trait for Service::run", "outer::Service::run"] {
         assert!(matches(&symbols, query, SymbolNameMode::Exact, true).is_empty(), "{query}");
     }
     let outer = matches(&symbols, "outer::run", SymbolNameMode::Exact, true);
@@ -165,4 +166,34 @@ fn shared_name_matching_preserves_lowercase_expansions_and_query_bounds() {
         Err(SymbolError::InvalidLimits)));
     assert_eq!(symbol_name_match_scratch_bytes("Service.run", SymbolNameMode::Exact, false).unwrap(), 0);
     assert!(symbol_name_match_scratch_bytes("Service.run", SymbolNameMode::Contains, false).unwrap() > 0);
+}
+
+#[test]
+fn go_member_qualification_uses_declared_type_and_exact_embedded_leaf_without_package_inference() {
+    let text = "// 😀\r\npackage model\r\ntype Server[T any] struct { Port int; *io.Reader; Box[T] }\r\ntype Other struct { Port string }\r\ntype Service interface { Read() error; io.Closer }\r\n";
+    for source in [text.as_bytes().to_vec(), utf16(text, true), utf16(text, false)] {
+        let budget = budget();
+        let symbols = build(&source, SymbolLanguage::Go, &budget);
+        for (query, leaf) in [("Server.Port", "Port"), ("Server.Reader", "Reader"),
+            ("Server.Box", "Box"), ("Service.Read", "Read")] {
+            let found = matches(&symbols, query, SymbolNameMode::Exact, true);
+            assert_eq!(found.len(), 1, "{query}");
+            let item = symbols.candidate(found[0]).unwrap();
+            assert_eq!(item.name(), leaf);
+            assert_eq!(item.depth(), 1);
+            assert_eq!(label(&symbols, item.id()).as_deref(), Some(query));
+            let expected = if source.starts_with(&[0xff, 0xfe]) {
+                utf16(leaf, true)[2..].to_vec()
+            } else if source.starts_with(&[0xfe, 0xff]) {
+                utf16(leaf, false)[2..].to_vec()
+            } else { leaf.as_bytes().to_vec() };
+            assert_eq!(symbols.name_bytes(item.id()).unwrap().unwrap(), expected);
+            assert!(!item.matches_name(query, SymbolNameMode::Exact));
+        }
+        assert_eq!(matches(&symbols, "Port", SymbolNameMode::Exact, true).len(), 2);
+        assert_eq!(matches(&symbols, "server.po", SymbolNameMode::Prefix, false).len(), 1);
+        for absent in ["model.Server.Port", "Server.io.Reader", "Server[T].Box", "Service.Closer", "io.Reader"] {
+            assert!(matches(&symbols, absent, SymbolNameMode::Exact, true).is_empty(), "{absent}");
+        }
+    }
 }
