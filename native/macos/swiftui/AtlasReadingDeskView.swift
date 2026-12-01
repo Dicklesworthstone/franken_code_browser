@@ -526,7 +526,7 @@ private struct AtlasDeskComparisonReview: Identifiable {
             HStack {
                 Button("Compare captured sources") { compare(expanded: false) }
                     .disabled(!model.canOperate || target?.isCurrent(in: model.state) != true || task != nil)
-                if let proposal, !proposal.complete, proposal.target.maxWork < 64 * 1024 * 1024 {
+                if let proposal, proposal.canExpandBudget {
                     Button("Compare with larger budget") { compare(expanded: true) }
                         .disabled(!model.canOperate || target?.isCurrent(in: model.state) != true || task != nil)
                 }

@@ -1116,6 +1116,9 @@ struct AtlasDeskReattachmentProposal: Sendable {
     let target: AtlasDeskComparisonTarget
     let outcome: Outcome
     let passageSearchLimited: Bool
+    var canExpandBudget: Bool {
+        (!complete || passageSearchLimited) && target.maxWork < 64 * 1024 * 1024
+    }
     let targetRange: AtlasDeskRange?
     let complete: Bool
     let quality: String

@@ -717,6 +717,11 @@ extension AtlasDeskNoteTests {
         let edited = try AtlasDeskReattachmentProposal.decode(encoded(changed), target: target)
         precondition(edited.outcome == .changed && AtlasDeskReattachment(proposal: edited) == nil)
 
+        changed["passage_search"] = "work-limit"; changed["passage_work_units"] = "0"
+        let searchLimited = try AtlasDeskReattachmentProposal.decode(encoded(changed), target: target)
+        precondition(searchLimited.complete && searchLimited.canExpandBudget)
+        precondition(!edited.canExpandBudget)
+
         changed = base; changed["outcome"] = "relocated"; rejects(changed)
         changed["passage_search"] = "unique"; changed["passage_work_units"] = "256"
         let relocated = try AtlasDeskReattachmentProposal.decode(encoded(changed), target: target)

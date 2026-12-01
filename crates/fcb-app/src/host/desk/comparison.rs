@@ -323,7 +323,8 @@ impl DeskSession {
         if let Some(range) = mapped { reattachment_preview(self, &mut out, &new, range, generation, &mut canceled)?; }
         else { out.literal("null")?; }
         out.literal("}\n")?;
-        Ok(self.finish(out, if quality == ComparisonQuality::Exact { EXIT_OK } else { EXIT_PARTIAL }, &mut canceled)?)
+        let complete = quality == ComparisonQuality::Exact && passage != "work-limit";
+        Ok(self.finish(out, if complete { EXIT_OK } else { EXIT_PARTIAL }, &mut canceled)?)
     }
 }
 

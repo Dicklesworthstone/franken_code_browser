@@ -22,7 +22,7 @@ mod reading;
 use reading::ReadingCommands;
 
 use std::{ffi::OsString, io::{self, BufReader, Read, Write}, path::{Path, PathBuf}};
-use fcb::{ByteLength, ByteOffset, ByteRange};
+use fcb::{ByteLength, ByteOffset, ByteRange, FileId, SourceRevision};
 use fcb::search::{LineNumber, ReadingTarget, ReadingWindowOptions, ResourceBudget};
 use fcb::ui::reading_panes::desk::{MAX_ANNOTATION_BODY_BYTES, MAX_BOOKMARK_LABEL_BYTES};
 use crate::{EXIT_OK, EXIT_ERROR, EXIT_PARTIAL, EXIT_CANCELED, owner, allocation};
@@ -30,6 +30,7 @@ use crate::host::{HostResponse, desk::{DeskSession, DeskSessionError, DeskLimits
     DeskFindMode, DeskFindOptions}};
 use crate::host::desk::persistence::{CheckpointIoError, CheckpointSaveEffect};
 use crate::host::desk::export::DeskSourcePackLimits;
+use crate::host::desk::comparison::DeskComparisonLimits;
 use crate::output::Output;
 
 const MAX_FRAME_BYTES: usize = 64 * 1024;
@@ -56,6 +57,8 @@ Commands (arguments separated by literal TABs, not spaces):\n\
   bookmark PANE LABEL | recall BOOKMARK | forget BOOKMARK\n\
   annotate PANE LABEL BODY | annotate-hex PANE LABEL_UTF8_HEX BODY_UTF8_HEX\n\
   edit-bookmark BOOKMARK LABEL BODY | edit-bookmark-hex BOOKMARK LABEL_UTF8_HEX BODY_UTF8_HEX\n\
+  suggest-reattachment BOOKMARK UPDATE_SEQUENCE TARGET_PANE [MAX_WORK MAX_EDITS]\n\
+  reattach-range BOOKMARK UPDATE_SEQUENCE TARGET_PANE FILE_ID SOURCE_REVISION START END\n\
   observed-passage PASSAGE | forget-observed-passage PASSAGE UPDATE_SEQUENCE\n\
   edit-observed-passage PASSAGE UPDATE_SEQUENCE LABEL BODY\n\
   edit-observed-passage-hex PASSAGE UPDATE_SEQUENCE LABEL_UTF8_HEX BODY_UTF8_HEX\n\
@@ -93,6 +96,9 @@ Failed/canceled replacements preserve old rows. Find preserves notes and selecti
 Notes use the same exact anchors as bookmarks: 256-byte labels and 16 KiB UTF-8\n\
 bodies. Empty bodies are allowed; hex accepts multiline text, tabs and NUL.\n\
 Editing changes personal text only, preserving the capture and original range.\n\
+Suggestion compares two retained captures and returns previews for review.\n\
+Confirm using its after_source identity and half-open target_range. Confirmation\n\
+checks the bookmark sequence, active target capture and exact selected bytes.\n\
 Save includes ALL retained sources, labels and notes, unencrypted, up to the\n\
 explicit source-byte disclosure cap. Existing files are NEVER overwritten.\n\
 Export writes a JSON source pack with every saved note and only explicitly\n\
@@ -484,6 +490,31 @@ fn execute(session: &mut DeskSession, attempt: u64, frame: &str,
             label: personal_text(label, MAX_BOOKMARK_LABEL_BYTES, command == "edit-bookmark-hex", DeskError::InvalidLabel)?,
             body: personal_text(body, MAX_ANNOTATION_BODY_BYTES, command == "edit-bookmark-hex", DeskError::InvalidBody)?,
         }),
+        ("suggest-reattachment", [id, sequence, target] | [id, sequence, target, _, _]) => {
+            let mut limits = DeskComparisonLimits {
+                max_source_bytes: usize::try_from(session.model().limits().source_bytes)
+                    .map_err(|_| Failure::Protocol("COMPARISON_LIMIT"))?,
+                ..Default::default()
+            };
+            if let [_, _, _, work, edits] = args {
+                limits.max_work = number(work)?;
+                limits.max_edit_distance = count(edits)?;
+            }
+            let target = pane(session, target)?;
+            return Ok((session.suggest_bookmark_reattachment(expected, number(id)?, number(sequence)?,
+                target, limits, &mut *canceled)?, false));
+        }
+        ("reattach-range", [id, sequence, target, file, revision, start, end]) => {
+            let owner = session.model().owner();
+            let selection = ByteRange::new(ByteOffset::new(number(start)?), ByteOffset::new(number(end)?))
+                .map_err(|_| Failure::Protocol("DESK_INVALID_RANGE"))?;
+            Some(DeskCommand::ReattachBookmarkRange {
+                bookmark: number(id)?, expected_update_sequence: number(sequence)?, pane: pane(session, target)?,
+                file: FileId::new(owner, number(file)?).map_err(|_| DeskError::InvalidLocation)?,
+                revision: SourceRevision::new(owner, number(revision)?).map_err(|_| DeskError::InvalidLocation)?,
+                selection,
+            })
+        }
         ("recall", [id]) => Some(DeskCommand::RecallBookmark(number(id)?)),
         ("forget", [id]) => Some(DeskCommand::ForgetBookmark(number(id)?)),
         ("back", []) => Some(DeskCommand::Back), ("forward", []) => Some(DeskCommand::Forward),

@@ -1168,6 +1168,32 @@ Rust hosts can select the same behavior through
 `DeskRepository::open_with_policy`, `open_directory_with_policy` and
 `open_file_with_policy`.
 
+## Move a bookmark to a newer capture
+
+In `fcb desk --stdio`, open the newer source in a pane. The bookmark keeps its
+original capture even if you close the original pane. Send the following
+commands with tabs between fields, using the current `accepted_revision` for
+each request.
+
+```text
+EXPECTED_REV  suggest-reattachment  BOOKMARK  UPDATE_SEQUENCE  TARGET_PANE  [MAX_WORK MAX_EDITS]
+EXPECTED_REV  reattach-range  BOOKMARK  UPDATE_SEQUENCE  TARGET_PANE  FILE_ID  SOURCE_REVISION  START  END
+```
+
+The first command examines both retained captures without changing the desk.
+Review `before_preview` and `after_preview`. A proposed `target_range` can come
+from an aligned span or a uniquely relocated passage. A null range means the
+command has no verified candidate. The optional limits bound comparison and
+passage-search work and the comparison's byte edit distance.
+
+To accept a candidate, pass its `after_source.file_id`,
+`after_source.source_revision`, and `target_range.start` and `.end` to
+`reattach-range`. These offsets count original bytes and the end is exclusive.
+Confirmation compares the selected bytes again, updates the bookmark's anchor
+and increments its update sequence. Its label and note stay attached. A stale
+desk revision, changed bookmark sequence, replaced pane capture, or byte
+mismatch leaves the accepted bookmark intact.
+
 ## Find within a retained Reading Desk pane
 
 `DeskSession::search_with_options` adds literal, expression and whole-token

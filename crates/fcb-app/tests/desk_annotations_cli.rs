@@ -92,3 +92,78 @@ fn malformed_or_oversized_note_text_never_replaces_accepted_personal_state() {
     assert_eq!(mark.get("label").text(), "Original");
     assert_eq!(mark.get("update_sequence").number(), 1);
 }
+
+#[test]
+fn review_and_confirm_moved_note_against_two_retained_captures() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+
+    let path = fixture().join("source.rs");
+    fs::write(&path, b"old SMALL preserved region much longer than the note").unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_fcb")).args(["desk", "--stdio"])
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut replies = BufReader::new(child.stdout.take().unwrap());
+    let mut accepted = 0;
+    let mut send = |command: &str| -> Json {
+        writeln!(input, "{accepted}\t{command}").unwrap();
+        input.flush().unwrap();
+        let mut line = Vec::new();
+        assert!(replies.read_until(b'\n', &mut line).unwrap() > 0);
+        let reply = parse(&line).unwrap();
+        accepted = reply.get("accepted_revision").number();
+        reply
+    };
+    send(&format!("open\t{}", path.display()));
+    send("select\t1\t4\t9"); send("annotate\t1\tLandmark\tKeep this note"); send("pin\t1");
+    let moved = b"new preserved region much longer than the note SMALL!";
+    fs::write(&path, moved).unwrap();
+    send(&format!("open\t{}", path.display()));
+    let before = send("close\t1");
+    let original = &before.get("result").get("bookmarks").array()[0];
+    let revision = before.get("accepted_revision").number();
+    let default_proposal = send("suggest-reattachment\t1\t1\t2");
+    assert_eq!(default_proposal.get("accepted_revision").number(), revision);
+    assert_eq!(default_proposal.get("result").get("command").text(), "suggest-reattachment");
+    let proposal = send("suggest-reattachment\t1\t1\t2\t2048\t0");
+    assert_eq!(proposal.get("accepted_revision").number(), revision);
+    let proposal = proposal.get("result");
+    assert_eq!(proposal.get("outcome").text(), "relocated");
+    assert_eq!(proposal.get("passage_search").text(), "unique");
+    assert_eq!(proposal.get("additional_source_bytes_read").number(), 0);
+    let start = proposal.get("target_range").get("start").number();
+    let end = proposal.get("target_range").get("end").number();
+    assert_eq!(&moved[start as usize..end as usize], b"SMALL");
+    let target = proposal.get("after_source");
+    let file = target.get("file_id").number();
+    let source_rev = target.get("source_revision").number();
+    let confirmation = |seq, file, source_rev, start, end|
+        format!("reattach-range\t1\t{seq}\t2\t{file}\t{source_rev}\t{start}\t{end}");
+    for (command, code) in [
+        (String::from("suggest-reattachment\t1\t2\t2"), "DESK_STALE_BOOKMARK"),
+        (confirmation(2, file, source_rev, start, end), "DESK_STALE_BOOKMARK"),
+        (confirmation(1, file + 1, source_rev, start, end), "DESK_STALE_REVISION"),
+        (confirmation(1, file, source_rev + 1, start, end), "DESK_STALE_REVISION"),
+        (confirmation(1, file, source_rev, 0, end - start), "DESK_SELECTION_MISMATCH"),
+    ] {
+        let refusal = send(&command);
+        assert_eq!(refusal.get("error").get("code").text(), code);
+        assert_eq!(refusal.get("accepted_revision").number(), revision);
+    }
+    assert_eq!(&send("state").get("result").get("bookmarks").array()[0], original);
+    fs::write(&path, b"unrelated live bytes").unwrap();
+    let changed = send(&confirmation(1, file, source_rev, start, end));
+    let mark = &changed.get("result").get("bookmarks").array()[0];
+    assert_eq!(mark.get("update_sequence").number(), 2);
+    assert_eq!(mark.get("label").text(), "Landmark");
+    assert_eq!(mark.get("body").text(), "Keep this note");
+    assert_eq!(mark.get("file_id").number(), file);
+    assert_eq!(mark.get("source_revision").number(), source_rev);
+    assert_eq!(mark.get("selection"), proposal.get("target_range"));
+    assert_eq!(send(&confirmation(1, file, source_rev, start, end)).get("error").get("code").text(), "DESK_STALE_BOOKMARK");
+    send("recall\t1");
+    assert_eq!(send("copy\t2").get("result").get("original_hex").text(), hex("SMALL"));
+    send("quit");
+    assert_eq!(child.wait().unwrap().code(), Some(i32::from(EXIT_ERROR)));
+    assert_eq!(fs::read(&path).unwrap(), b"unrelated live bytes");
+}

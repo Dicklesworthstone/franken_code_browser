@@ -359,3 +359,21 @@ fn moved_passage_verifies_the_tail_beyond_the_matcher_prefix() {
     assert_eq!(p.get("outcome").text(), "relocated");
     assert_eq!(p.get("target_range").get("start").number(), at as u64);
 }
+
+#[test]
+fn completed_alignment_with_an_unfinished_passage_search_reports_partial() {
+    let (mut desk, pane, bookmark) = anchored(b"@aba~", b"xxxxabb!", 1, 4);
+    let mut limits = DeskComparisonLimits::default();
+    let full = desk.suggest_bookmark_reattachment(6, bookmark, 1, pane, limits, || false).unwrap();
+    assert_eq!(full.exit_code(), EXIT_OK);
+    let page = json(&full);
+    assert_eq!(page.get("passage_search").text(), "absent");
+    limits.max_work = page.get("work_units").number();
+    let limited = desk.suggest_bookmark_reattachment(6, bookmark, 1, pane, limits, || false).unwrap();
+    assert_eq!(limited.exit_code(), EXIT_PARTIAL);
+    let page = json(&limited);
+    assert!(page.get("comparison_complete").flag());
+    assert_eq!(page.get("passage_search").text(), "work-limit");
+    assert_eq!(page.get("target_range"), &Json::Null);
+    assert_eq!(desk.model().revision(), 6);
+}
