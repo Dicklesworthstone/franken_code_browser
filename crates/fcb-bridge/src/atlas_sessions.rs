@@ -90,6 +90,7 @@ pub(super) enum Command<'a> {
         options: AtlasSearchOptions, max_scan_bytes: u64 },
     SearchBeginCountedExpression { generation: u64, expression: &'a str, scope: &'a AtlasSearchScope,
         options: AtlasSearchOptions, max_scan_bytes: u64 },
+    SearchLiveWindow { generation: u64, source_generation: u64, accepted_generation: u64, result_offset: u64, max_matches: usize },
     StructureBegin { generation: u64, needle: &'a str, scope: &'a AtlasSearchScope, options: AtlasStructureOptions },
     SearchStep { generation: u64 },
     SearchPage { generation: u64, start: usize, limit: usize },
@@ -264,6 +265,9 @@ impl AtlasSessions {
             Command::SearchBeginCountedExpression { generation, expression, scope, options, max_scan_bytes } =>
                 session.search.begin_expression_counted_scoped(&session.atlas, generation, expression,
                     scope.clone(), options, max_scan_bytes, &mut stop).map_err(AccessError::from),
+            Command::SearchLiveWindow { generation, source_generation, accepted_generation, result_offset, max_matches } =>
+                session.search.begin_live_result_window(&session.atlas, generation, source_generation,
+                    accepted_generation, result_offset, max_matches, &mut stop).map_err(AccessError::from),
             Command::StructureBegin { generation, needle, scope, options } => session.search.begin_structure(&session.atlas, generation, needle, scope.clone(), options, &mut stop).map_err(AccessError::from),
             Command::SearchStep { generation } => session.search.step(&session.atlas, generation, &mut stop).map_err(AccessError::from),
             Command::SearchPage { generation, start, limit } => session.search.page(&session.atlas, generation, start, limit, &mut stop).map_err(AccessError::from),

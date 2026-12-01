@@ -56,7 +56,9 @@ import Foundation
         } else {
             let live = self.live
             scopedWork = { input, flag, access, publish in
-                guard input.resultWindow == nil else { throw AtlasSearchError.unavailable }
+                guard input.resultWindow == nil || input.resultWindow?.source.isLive == true else {
+                    throw AtlasSearchError.unavailable
+                }
                 return try live(input, flag, access, publish)
             }
         }

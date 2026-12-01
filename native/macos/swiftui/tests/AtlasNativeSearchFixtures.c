@@ -5,10 +5,13 @@
 #include <assert.h>
 #include <stdatomic.h>
 
-static char *responses[5][8]; // open, begin, step, page, captured reader import
+static char *responses[5][24]; // open, begin, step, page, captured reader import
 static unsigned cursors[5];
-static _Atomic unsigned counts[19]; // create/open/begin/step/page/close/alloc/free/import/scoped-begin/path-begin/structure-begin/matching-begin/expression-begin/counted-begin/counted-expression/directory-open/file-open/matching-structure-begin
+static _Atomic unsigned counts[20]; // create/open/begin/step/page/close/alloc/free/import/scoped-begin/path-begin/structure-begin/matching-begin/expression-begin/counted-begin/counted-expression/directory-open/file-open/matching-structure-begin/live-window-begin
 static int cancel_step, refuse_create;
+static uint64_t active_generation = 1;
+static uint64_t expected_window_generation, expected_window_source, expected_window_accepted, expected_window_offset;
+static uint64_t expected_import_generation, expected_import_hit = 1;
 static char expected_extensions[1025], expected_filenames[1025];
 static int expected_all;
 static uint64_t expected_path_kind;
@@ -22,21 +25,24 @@ extern void fixture_mark_canceled(void *);
 
 void fixture_reset(void) {
     for (unsigned i = 0; i < 5; ++i) {
-        for (unsigned j = 0; j < 8; ++j) { free(responses[i][j]); responses[i][j] = NULL; }
+        for (unsigned j = 0; j < 24; ++j) { free(responses[i][j]); responses[i][j] = NULL; }
         cursors[i] = 0;
     }
-    for (unsigned i = 0; i < 19; ++i) atomic_store(&counts[i], 0);
+    for (unsigned i = 0; i < 20; ++i) atomic_store(&counts[i], 0);
     expected_extensions[0] = expected_filenames[0] = 0;
     expected_all = 1; expected_path_kind = 0; expected_path[0] = 0; expected_directory_length = expected_file_length = 0;
     cancel_step = refuse_create = 0;
+    active_generation = 1;
+    expected_window_generation = expected_window_source = expected_window_accepted = expected_window_offset = 0;
+    expected_import_generation = 0; expected_import_hit = 1;
     expected_mode = expected_name_mode = 0;
     expected_expression[0] = 0; expected_expression_case = expected_counted_case = 1; expected_policy = 0;
 }
 void fixture_set(unsigned kind, unsigned index, const char *text) {
-    assert(kind < 5 && index < 8);
+    assert(kind < 5 && index < 24);
     free(responses[kind][index]); responses[kind][index] = strdup(text);
 }
-unsigned fixture_count(unsigned key) { assert(key < 19); return atomic_load(&counts[key]); }
+unsigned fixture_count(unsigned key) { assert(key < 20); return atomic_load(&counts[key]); }
 void fixture_expect_policy(uint64_t policy) { assert(policy <= 1); expected_policy = policy; }
 void fixture_expect_directory(const uint8_t *directory, uint64_t length) {
     assert(directory && length > 0 && length <= sizeof(expected_directory));
@@ -74,10 +80,22 @@ static void check_scope(const char *extensions, const char *filenames) {
     else { assert(extensions && filenames && !strcmp(extensions, expected_extensions) && !strcmp(filenames, expected_filenames)); }
 }
 void fixture_cancel_step(void) { cancel_step = 1; }
+void fixture_resume_step(void) { cancel_step = 0; }
+void fixture_expect_live_window(uint64_t generation, uint64_t source_generation,
+                                uint64_t accepted_generation, uint64_t offset) {
+    assert(generation > 1 && source_generation > 0 && accepted_generation > 0
+        && generation > source_generation && generation > accepted_generation);
+    expected_window_generation = generation; expected_window_source = source_generation;
+    expected_window_accepted = accepted_generation; expected_window_offset = offset;
+}
+void fixture_expect_import(uint64_t generation, uint64_t hit) {
+    assert(generation > 0 && hit > 0);
+    expected_import_generation = generation; expected_import_hit = hit;
+}
 void fixture_refuse_create(void) { refuse_create = 1; }
 static char *next(unsigned kind) {
     unsigned index = cursors[kind]++;
-    assert(index < 8);
+    assert(index < 24);
     if (!responses[kind][index]) return NULL;
     ++counts[6]; return strdup(responses[kind][index]);
 }
@@ -203,20 +221,32 @@ char *fcb_atlas_search_begin_counted_expression(uint64_t handle, uint64_t genera
     return fcb_atlas_search_begin_expression(handle, generation, expression, extensions, filenames,
         path_kind, path, case_sensitive, matches, files, file_bytes, source_bytes, scan_bytes);
 }
+char *fcb_atlas_search_begin_live_window(uint64_t handle, uint64_t generation,
+                                       uint64_t source_generation, uint64_t accepted_generation,
+                                       uint64_t offset, uint64_t matches) {
+    assert(handle == 11 && generation == expected_window_generation
+        && source_generation == expected_window_source && accepted_generation == expected_window_accepted
+        && offset == expected_window_offset
+        && matches == 1000);
+    active_generation = generation;
+    ++counts[19]; return next(1);
+}
 char *fcb_atlas_search_step_cancelable(uint64_t handle, uint64_t generation,
                                      int32_t (*poll)(void *), void *context) {
-    assert(handle == 11 && generation == 1 && poll && context); ++counts[3];
+    assert(handle == 11 && generation == active_generation && poll && context); ++counts[3];
     if (cancel_step) fixture_mark_canceled(context);
     // Return an allocated response even on cancellation to test the release race.
     int canceled = poll(context); assert(canceled == (cancel_step != 0));
     return next(2);
 }
 char *fcb_atlas_search_page(uint64_t handle, uint64_t generation, uint64_t start, uint64_t limit) {
-    assert(handle == 11 && generation == 1 && start >= 64 && start <= 1000 && limit == 128);
+    assert(handle == 11 && generation == active_generation && start >= 64 && start <= 1000 && limit == 128);
     ++counts[4]; return next(3);
 }
 char *fcb_atlas_search_open_reader(uint64_t handle, uint64_t reader, uint64_t generation, uint64_t hit) {
-    assert(handle == 11 && reader == 100 && generation == 1 && hit == 1);
+    assert(handle == 11 && reader == 100
+        && generation == (expected_import_generation ? expected_import_generation : active_generation)
+        && hit == expected_import_hit);
     assert(counts[5] == 0); ++counts[8]; return next(4);
 }
 uint8_t fcb_atlas_close(uint64_t handle) { assert(handle == 11); ++counts[5]; return 1; }

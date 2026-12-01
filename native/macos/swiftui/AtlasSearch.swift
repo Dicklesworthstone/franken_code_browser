@@ -494,7 +494,7 @@ struct AtlasSearchReport: Sendable {
     var discoveryPolicy: AtlasDiscoveryPolicy = .repositoryRules
     var catalogScope: AtlasSearchCatalogScope = .workspace
     var discoveryCoverage: AtlasSearchDiscoveryCoverage? = nil
-    /// One bounded result window over the same explicitly retained index.
+    /// One bounded result window over the same explicitly retained sources.
     var resultWindow: AtlasSearchResultWindow? = nil
     var isInProgress: Bool { progress?.isRunning == true }
     var isWorkspaceScope: Bool { fileScope.isAll && pathScope.isWorkspace }
@@ -868,13 +868,20 @@ struct AtlasSearchCatalogReceipt: Equatable, Sendable {
     }
 }
 
-/// Validated, immutable input to the admitted search mode. Admission does
-/// not trim whitespace or normalize Unicode: those bytes are the query.
-/// A native capability for one immutable captured-index session and its exact
-/// query policy. It grants no filesystem access and cannot prepare a replacement
-/// index. UUID is private session identity, not a substitute for wire validation.
+/// Opaque worker-owned source for completed live queries. The wire decoder
+/// and native worker validate its identity; the UI can only carry its capability.
+protocol AtlasSearchLiveWindowSource: AnyObject, Sendable {
+    var id: UUID { get }
+}
+
+/// One immutable retained source session and its exact query policy. This
+/// capability grants no filesystem access and cannot prepare replacement bytes.
+/// UUID identifies the native owner; every response still receives wire checks.
 struct AtlasSearchResultWindowSource: Sendable {
     let index: UUID
+    /// Opaque ownership of the original live query; it cannot start a new scan.
+    let live: (any AtlasSearchLiveWindowSource)?
+    var isLive: Bool { live != nil }
     let root, query: String
     let fileScope: AtlasSearchFileScope
     let pathScope: AtlasSearchPathScope
@@ -884,8 +891,9 @@ struct AtlasSearchResultWindowSource: Sendable {
     let discoveryPolicy: AtlasDiscoveryPolicy
     let catalogScope: AtlasSearchCatalogScope
 
-    init(index: UUID, input: AtlasSearchInput, countAllMatches: Bool) {
-        self.index = index; root = input.root; query = input.query
+    init(index: UUID, input: AtlasSearchInput, countAllMatches: Bool,
+         live: (any AtlasSearchLiveWindowSource)? = nil) {
+        self.index = index; self.live = live; root = input.root; query = input.query
         fileScope = input.fileScope; pathScope = input.pathScope; mode = input.mode
         nameMode = input.nameMode
         caseSensitive = input.caseSensitive; self.countAllMatches = countAllMatches
@@ -904,6 +912,13 @@ struct AtlasSearchResultWindowSource: Sendable {
 struct AtlasSearchResultWindowRequest: Sendable {
     let source: AtlasSearchResultWindowSource
     let offset: UInt64
+    /// The displayed report that issued this request, independent of attempts
+    /// canceled after Rust finished materializing another result window.
+    let acceptedGeneration: UInt64?
+
+    init(source: AtlasSearchResultWindowSource, offset: UInt64, acceptedGeneration: UInt64? = nil) {
+        self.source = source; self.offset = offset; self.acceptedGeneration = acceptedGeneration
+    }
 }
 
 struct AtlasSearchResultWindow: Sendable {
@@ -916,16 +931,19 @@ struct AtlasSearchResultWindow: Sendable {
     /// Structural metadata limits can omit rows inside a covered window. The
     /// following request advances by match ordinals, not by displayed rows.
     var covered: UInt64? = nil
+    var acceptedGeneration: UInt64? = nil
     var coveredMatches: UInt64 { covered ?? UInt64(retained) }
 
     var previous: AtlasSearchResultWindowRequest? {
         guard offset > 0 else { return nil }
         return AtlasSearchResultWindowRequest(source: source,
-            offset: offset > Self.capacity ? offset - Self.capacity : 0)
+            offset: offset > Self.capacity ? offset - Self.capacity : 0,
+            acceptedGeneration: acceptedGeneration)
     }
     var next: AtlasSearchResultWindowRequest? {
         guard hasMore, let nextOffset, coveredMatches > 0, nextOffset > offset else { return nil }
-        return AtlasSearchResultWindowRequest(source: source, offset: nextOffset)
+        return AtlasSearchResultWindowRequest(source: source, offset: nextOffset,
+            acceptedGeneration: acceptedGeneration)
     }
     var rangeLabel: String {
         if coveredMatches > UInt64(retained) {
@@ -936,6 +954,7 @@ struct AtlasSearchResultWindow: Sendable {
     }
 }
 
+/// Validated immutable input; query bytes are neither trimmed nor normalized.
 struct AtlasSearchInput: Sendable {
     let root: String
     let query: String

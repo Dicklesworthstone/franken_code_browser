@@ -70,7 +70,8 @@ pub(super) struct SearchWork {
     pub(super) execution: SearchExecution,
 }
 pub(super) enum SearchExecution {
-    Live(LiveWork), Indexed(IndexedWork), Structure(super::structure::StructureWork),
+    Live(LiveWork), LiveWindow(super::live_windows::LiveWindowWork),
+    Indexed(IndexedWork), Structure(super::structure::StructureWork),
     Expression(super::expression::ExpressionWork),
 }
 /// Raw source bytes offered to the shared verifier by one host step. File
@@ -112,7 +113,7 @@ impl RetainedAtlasSearch {
             scope_region_missing_files: q.scope_region.map(|region| region.missing),
             scanned_files: q.scanned, unavailable_files: q.unavailable, pending_files: q.pending,
             retained_hits: q.hits.len(), matches_seen: q.matches_seen,
-            matching_files: q.matching_files, retained_matching_files: q.files.len(),
+            matching_files: q.matching_files, retained_matching_files: q.retained_matching_files(),
             retained_source_bytes: q.retained_bytes,
             source_bytes_read: q.source_bytes_read, read_calls: q.read_calls,
             step_count: q.step_count, last_step_files: q.last_step_files,
@@ -167,7 +168,7 @@ impl RetainedAtlasSearch {
         let mut work = self.pending.take().ok_or(AtlasSearchError::MissingQuery)?;
         self.advance_work(atlas, &mut work, &mut canceled)?;
         let response = self.work_response(atlas, &work, "step", &mut canceled)?;
-        if work.snapshot.stop_reason.is_some() { self.accepted = Some(work.snapshot); }
+        if work.snapshot.stop_reason.is_some() { self.accept_snapshot(work.snapshot); }
         else { self.pending = Some(work); }
         Ok(response)
     }
@@ -198,7 +199,9 @@ impl RetainedAtlasSearch {
             eligible_files.checked_mul(size_of::<FileId>()).ok_or(AppError::Admission)?
         };
         let [state_id, scan_id] = [self.next_id()?, self.next_id()?];
-        let capacity = options.max_matches.min(options.max_files);
+        let keep_all_captures = count_all_matches && options.max_matches != 0;
+        let capacity = if keep_all_captures { options.max_files }
+            else { options.max_matches.min(options.max_files) };
         let text_capacity = matched_text_capacity(needle, &scope)?;
         let charge = 2 * options.max_source_bytes + capacity * (size_of::<RetainedFile>() + 64)
             + options.max_matches * size_of::<AtlasSearchHit>()
@@ -219,7 +222,8 @@ impl RetainedAtlasSearch {
             examined: 0, scanned: 0, unavailable: 0, pending: eligible_files,
             matches_seen: 0, matching_files: 0, source_bytes_read: 0, read_calls: 0, retained_bytes: 0,
             count_all_matches, truncated: false, complete: false, stop_reason: None, step_count: 0,
-            last_step_files: 0, last_step_bytes: 0, last_step_calls: 0, index_usage: None, _lease: lease };
+            last_step_files: 0, last_step_bytes: 0, last_step_calls: 0, index_usage: None,
+            live_window: keep_all_captures.then(LiveResultWindow::initial), _lease: lease };
         self.validate(atlas)?; check(canceled)?;
         Ok(SearchWork { snapshot, execution: SearchExecution::Live(LiveWork {
             options, scan_id, io: workspace::IoCounts::default(), current: None }) })
@@ -248,6 +252,7 @@ impl RetainedAtlasSearch {
                 if snapshot.stop_reason.is_none() { self.scan_one_file(atlas, snapshot, live, canceled)?; }
                 update_coverage(atlas, snapshot, live);
             }
+            SearchExecution::LiveWindow(window) => self.advance_live_window(atlas, snapshot, window, canceled)?,
             SearchExecution::Indexed(indexed) => self.advance_indexed_work(atlas, snapshot, indexed, canceled)?,
             SearchExecution::Structure(structure) => self.advance_structure_work(atlas, snapshot, structure, canceled)?,
             SearchExecution::Expression(expression) => self.advance_expression_work(atlas, snapshot, expression, canceled)?,
@@ -312,7 +317,7 @@ impl RetainedAtlasSearch {
             // No path predicates occur in this literal AST; membership was
             // already frozen by the atlas scope at query admission.
             work.current = Some(self.prepare_capture_scan(capture, node, "", &query, &options,
-                candidate.count_all_matches, text_capacity, work.scan_id)?);
+                candidate.count_all_matches, 0, text_capacity, work.scan_id)?);
         }
         let current = work.current.as_mut().ok_or(AtlasSearchError::WrongAtlas)?;
         current.scan.step(MAX_ATLAS_VERIFICATION_STEP_BYTES,
@@ -326,7 +331,7 @@ impl RetainedAtlasSearch {
     }
 
     pub(super) fn prepare_capture_scan(&self, capture: CompleteCapture, node: AtlasNodeId,
-        path: &str, query: &ParsedQuery, options: &QueryOptions, count_all: bool,
+        path: &str, query: &ParsedQuery, options: &QueryOptions, count_all: bool, result_offset: u64,
         text_capacity: usize, allocation: ResourceAllocationId) -> Result<PendingCaptureScan, AtlasSearchError> {
         let result_scratch = text_matching::scan_scratch_bytes(options.max_matches, text_capacity)?
             .checked_sub(text_matching::LOWERCASE_SCAN_SCRATCH_BYTES).ok_or(AppError::Admission)?;
@@ -336,7 +341,7 @@ impl RetainedAtlasSearch {
         let lease = self.budget.try_reserve_managed(self.manifest.owner(), allocation,
             ByteLength::new(scratch as u64)).map_err(|_| AppError::Admission)?;
         let document = SearchDocument::new(capture.request().file(), path, &capture);
-        let scan = CaptureQueryScan::new(&document, query, options, 0, count_all).map_err(IndexError::from)?;
+        let scan = CaptureQueryScan::new(&document, query, options, result_offset, count_all).map_err(IndexError::from)?;
         Ok(PendingCaptureScan { capture, node, scan, _lease: lease })
     }
 
@@ -383,11 +388,17 @@ impl RetainedAtlasSearch {
                 file, revision, node, original_range: hit.original_byte_range, source_slot: candidate.files.len() });
         }
         let hits = candidate.hits.len() - before_hits;
-        if hits != 0 {
-            candidate.retained_bytes += capture.bytes().len();
+        if hits != 0 || (candidate.live_window.is_some() && counted != 0) {
+            if candidate.files.len() == candidate.files.capacity()
+                || report.scanned_bytes > capture.bytes().len() as u64 {
+                return Err(AtlasSearchError::WrongAtlas);
+            }
+            candidate.retained_bytes = candidate.retained_bytes.checked_add(capture.bytes().len())
+                .ok_or(AppError::Admission)?;
             let witness = CaptureWitness::new(capture.bytes(),
                 &mut || canceled() || atlas.validate_active().is_err())?;
-            candidate.files.push(RetainedFile { capture, node, hits, witness });
+            candidate.files.push(RetainedFile { capture, node, hits, witness,
+                matches_seen: counted as u64, verification_bytes: report.scanned_bytes });
         }
         Ok((report.scanned_bytes, work_limited))
     }

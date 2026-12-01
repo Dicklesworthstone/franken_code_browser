@@ -415,3 +415,62 @@ fn c_counted_exact_search_scans_later_files_after_row_limit() {
     assert_eq!(fcb_atlas_close(atlas), 1);
     let _ = fs::remove_dir_all(root);
 }
+
+#[test]
+fn c_live_result_windows_keep_omitted_captures_and_transfer_utf16_after_live_edits() {
+    let _guard = FFI_TEST_LOCK.lock().unwrap();
+    let signature: extern "C" fn(u64, u64, u64, u64, u64, u64) -> *mut c_char = fcb_atlas_search_begin_live_window;
+    let _ = signature;
+    assert_eq!(include_str!("../include/fcb_atlas_search.h").matches("fcb_atlas_search_begin_live_window(").count(), 1);
+    let root = std::env::temp_dir().join(format!("fcb-live-window-ffi-{}-{}", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("a.rs"), b"banana banana").unwrap();
+    let original: Vec<u8> = "\u{feff}banana".encode_utf16().flat_map(u16::to_be_bytes).collect();
+    fs::write(root.join("b.rs"), &original).unwrap();
+    let root_c = CString::new(root.to_str().unwrap()).unwrap();
+    let needle = CString::new("ana").unwrap();
+    let atlas = fcb_atlas_create(); assert_ne!(atlas, 0);
+    assert!(take(unsafe { fcb_atlas_open(atlas, root_c.as_ptr(), 10) }).contains("\"status\":\"ok\""));
+    take(unsafe { fcb_atlas_search_begin_counted_matching(atlas, 1, needle.as_ptr(),
+        std::ptr::null(), std::ptr::null(), 0, std::ptr::null(), 1, 1, 10, 1024, 4096) });
+    fn finish(atlas: u64, generation: u64) -> String {
+        for _ in 0..32 {
+            let page = take(fcb_atlas_search_step(atlas, generation));
+            assert!(page.contains("\"status\":\"ok\""), "{page}");
+            if page.contains("\"search_in_progress\":false") { return page; }
+        }
+        panic!("small retained window did not finish");
+    }
+    let initial = finish(atlas, 1);
+    for field in ["\"matches_seen\":\"6\"", "\"retained_hits\":\"1\"",
+        "\"result_captured_matches\":\"6\"", "\"result_source_generation\":\"1\""] {
+        assert!(initial.contains(field), "missing {field}: {initial}");
+    }
+    assert!(take(fcb_atlas_search_begin_live_window(atlas, 2, 99, 1, 4, 2)).contains("STALE_QUERY"));
+    assert!(take(fcb_atlas_search_page(atlas, 1, 0, 64)).contains("\"retained_hits\":\"1\""));
+    fs::write(root.join("b.rs"), b"different current source").unwrap();
+    let begin = take(fcb_atlas_search_begin_live_window(atlas, 2, 1, 1, 4, 2));
+    assert!(begin.contains("\"command\":\"begin-live-window\""), "{begin}");
+    let later = finish(atlas, 2);
+    for field in ["\"matches_seen\":\"6\"", "\"retained_hits\":\"2\"", "\"result_offset\":\"4\"",
+        "\"source_bytes_read\":\"0\"", "\"read_calls\":\"0\"", "\"has_more_matches\":false",
+        "\"source_revision\":\"1\"", "\"search_complete\":true"] {
+        assert!(later.contains(field), "missing {field}: {later}");
+    }
+    // Simulate two terminal backend windows whose native promotion was
+    // canceled: the still-displayed second generation must remain actionable.
+    for (generation, offset) in [(3, 0), (4, 1)] {
+        let begin = take(fcb_atlas_search_begin_live_window(atlas, generation, 1, 2, offset, 1));
+        assert!(begin.contains("\"status\":\"ok\""), "{begin}");
+        finish(atlas, generation);
+    }
+    let reader = fcb_reader_create(); assert_ne!(reader, 0);
+    let receipt = fcb_atlas_search_open_reader(atlas, reader, 2, 1);
+    assert_eq!(fcb_atlas_close(atlas), 1);
+    assert!(take(receipt).contains("\"source_reopened\":false"));
+    let copy = take(fcb_reader_copy_range(reader, 0, original.len() as u64));
+    let expected = original.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+    assert!(copy.contains(&format!("\"original_hex\":\"{expected}\"")), "{copy}");
+    assert_eq!(fcb_reader_close(reader), 1);
+}

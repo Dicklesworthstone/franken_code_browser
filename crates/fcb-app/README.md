@@ -708,6 +708,41 @@ Portable Rust compilation and focused search regressions pass on nightly-2026-09
 The pinned-nightly, independent strict-RCH and native macOS qualification lanes
 remain outstanding.
 
+## Later windows from a counted live atlas query
+
+A completed counted Text or Expression query with a nonzero row limit retains
+every matching capture admitted by its existing file and source budgets,
+including files whose matches did not fit in the first result window.
+`RetainedAtlasSearch::begin_live_result_window` materializes another bounded
+occurrence window from those exact captures. It accepts a fresh query generation,
+the initial `source_generation`, the currently displayed `accepted_generation`,
+an occurrence offset, and a row limit from 1 through 4,096. Continue through the
+normal `step` and `page` operations; it is not a new live search or index build.
+
+The original query, scope, matching options, captured bytes, and observed
+coverage remain fixed. Replay uses the shared capture verifier and the original
+per-file verification prefixes, so a source or work limit remains partial.
+Earlier files can be skipped using their exact counted occurrence totals.
+Paging copies no source payload and performs no additional live-source reads.
+
+Responses identify the initial query with `result_source_generation` and report
+`result_capture_policy=all-counted-matching-captures`, `result_captured_matches`,
+`result_capture_bytes`, `result_offset`, and `next_match_offset`.
+The navigable count must equal the original observed count before a window
+is admitted. Count-only requests retain no source and offer no continuation.
+
+The displayed generation is explicitly pinned while its replacement runs.
+That bounded pin also covers a replacement that finishes in the host but is
+canceled before native presentation, including repeated retries. It keeps the
+displayed rows actionable without retaining an unbounded history of windows.
+Independently imported readers keep their own capture lifetime. Invalid or
+canceled admission preserves the accepted window, display pin, and pending work.
+
+Host, C-boundary, and native regression sources cover omitted-file captures,
+UTF-16 byte ranges, scope and expression predicates, partial coverage, canceled
+promotion, and reader ownership. These additions are code-first; executable
+and native qualification remain pending.
+
 ## Workspace inspection and indexed-capture search
 
 `inspect ROOT --workspace` publishes a sorted catalog of regular files and

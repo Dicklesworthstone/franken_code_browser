@@ -1302,7 +1302,7 @@ private struct AtlasPreparedProjectRefresh: Sendable {
                     .toggleStyle(.checkbox)
                     .font(.caption)
                     .disabled(loadingProject || root.isEmpty)
-                    .help("Continue counting after the first 1,000 results. Source and scan limits still apply; incomplete totals are labeled partial.")
+                    .help("Continue counting after the first 1,000 results and retain matching files for later result windows. Source and scan limits still apply; incomplete totals are labeled partial.")
                     .padding(.horizontal, 10).padding(.top, 4)
             }
             if searchMode.supportsNameMatching {
@@ -1340,6 +1340,11 @@ private struct AtlasPreparedProjectRefresh: Sendable {
                     .help("Capture the current file and location scope into a new index. Opened readers keep their original bytes.")
             }
             .font(.caption).padding(.horizontal, 10).padding(.top, 6)
+            if !wantsCapturedIndex && searchMode.isTextual && searchCountAllMatches {
+                Text("Later results use this search’s captured files. Search again to include file edits.")
+                    .font(.caption2).foregroundStyle(.secondary)
+                    .padding(.horizontal, 10).padding(.top, 4)
+            }
             Button(action: openWorkspaceStreamSearch) {
                 Label(searchMode == .symbols || searchMode == .headings
                     ? "Search project structure…" : "Search large project files…", systemImage: "doc.text.magnifyingglass")
@@ -1413,16 +1418,18 @@ private struct AtlasPreparedProjectRefresh: Sendable {
                             if let request = window.previous { runSearch(debounce: false, window: request) }
                         }
                         .disabled(searchPending || window.previous == nil)
-                        .accessibilityLabel("Previous captured search result window")
+                        .accessibilityLabel("Previous search result window")
                         Spacer()
                         Button("Next results") {
                             if let request = window.next { runSearch(debounce: false, window: request) }
                         }
                         .disabled(searchPending || window.next == nil)
-                        .accessibilityLabel("Next captured search result window")
+                        .accessibilityLabel("Next search result window")
                     }
                     .controlSize(.small)
-                    .help("Verify another bounded result window in the same captured files. Refresh starts a new capture.")
+                    .help(window.source.isLive
+                        ? "Show another bounded result window from the same captured files. Search again to observe current files."
+                        : "Show another bounded result window from the same captured files. Refresh captures current files.")
                 }
                 .padding(.horizontal, 10).padding(.bottom, 8)
             }
@@ -3682,9 +3689,10 @@ private struct AtlasPreparedProjectRefresh: Sendable {
 
     private func runSearch(debounce: Bool, window: AtlasSearchResultWindowRequest? = nil) {
         if let window {
-            guard wantsCapturedIndex, searchIsCurrent, !searchPending,
+            guard window.source.isLive != wantsCapturedIndex, searchIsCurrent, !searchPending,
                   let accepted = searchReport?.resultWindow,
                   accepted.source.index == window.source.index,
+                  accepted.acceptedGeneration == window.acceptedGeneration,
                   accepted.previous?.offset == window.offset || accepted.next?.offset == window.offset else { return }
         }
         let requestedText = query

@@ -314,7 +314,12 @@ fn counted_queries_publish_one_matching_file_once_across_many_slices() {
         );
         assert_eq!(done.retained_hits, retained_limit);
         assert_eq!(done.retained_matching_files, retained_limit);
-        assert_eq!(done.retained_source_bytes, 6 * retained_limit);
+        // Count-only retains no source; navigable counted queries also keep
+        // matching files whose rows did not fit in the initial window.
+        assert_eq!(
+            done.retained_source_bytes,
+            if retained_limit == 0 { 0 } else { 6 + large.len() }
+        );
         assert_eq!(done.source_bytes_read, (6 + large.len()) as u64);
         assert_eq!(done.last_step_source_bytes, 0);
         assert_eq!(done.last_step_read_calls, 0);

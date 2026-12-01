@@ -17,4 +17,9 @@ swiftc -swift-version 6 -warnings-as-errors \
     "$src/AtlasSearchCoordinator.swift" "$src/AtlasSearchWorker.swift" \
     "$src/tests/AtlasNativeSearchTests.swift" "$tmp/fixture.o" -o "$tmp/worker"
 "$tmp/worker"
+swiftc -swift-version 6 -warnings-as-errors \
+    "$src/AtlasSearch.swift" "$src/AtlasSearchExpression.swift" "$src/AtlasSearchCapture.swift" \
+    "$src/AtlasSearchCoordinator.swift" "$src/AtlasSearchWorker.swift" \
+    "$src/tests/AtlasLiveSearchWindowTests.swift" "$tmp/fixture.o" -o "$tmp/live-windows"
+"$tmp/live-windows"
 printf 'Retained test artifacts: %s\n' "$tmp"

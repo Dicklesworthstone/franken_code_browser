@@ -11,6 +11,8 @@
 
 mod capture_witness;
 use capture_witness::CaptureWitness;
+mod live_windows;
+use live_windows::LiveResultWindow;
 mod progressive;
 pub use progressive::{AtlasSearchProgress, AtlasSearchStop, MAX_ATLAS_VERIFICATION_STEP_BYTES};
 use progressive::SearchWork;
@@ -39,7 +41,7 @@ mod excerpt;
 use excerpt::Excerpts;
 pub use excerpt::{MAX_ATLAS_EXCERPT_SOURCE_BYTES, MAX_ATLAS_EXCERPT_TEXT_BYTES};
 
-use std::{mem::size_of, path::Path};
+use std::{mem::size_of, path::Path, sync::Arc};
 use fcb::{ArenaOwnerId, ByteLength, ByteRange, FileId, SourceRevision};
 use fcb::map::{AtlasNodeId, LayoutRevision};
 use fcb::search::{CompleteCapture, IndexError, ResourceAllocationId, ResourceBudget, SearchManifestId};
@@ -154,12 +156,22 @@ pub struct AtlasSearchHit {
     pub original_range: ByteRange,
     source_slot: usize,
 }
-struct RetainedFile { capture: CompleteCapture, node: AtlasNodeId, hits: usize, witness: CaptureWitness }
+struct RetainedFile {
+    capture: CompleteCapture,
+    node: AtlasNodeId,
+    hits: usize,
+    witness: CaptureWitness,
+    /// All observed occurrences, even when this file has no retained rows.
+    matches_seen: u64,
+    /// Exact verifier prefix whose counted occurrences may be replayed.
+    verification_bytes: u64,
+}
+#[derive(Clone, Copy)]
 struct Unavailable { file: FileId, reason: &'static str }
 struct Snapshot {
     generation: u64,
     needle: String,
-    expression: Option<ExpressionSummary>,
+    expression: Option<Arc<ExpressionSummary>>,
     structure: Option<StructureQuery>,
     structure_rows: Vec<StructureRow>,
     scope: AtlasSearchScope,
@@ -194,9 +206,11 @@ struct Snapshot {
     last_step_bytes: u64,
     last_step_calls: u64,
     index_usage: Option<IndexQueryUsage>,
+    live_window: Option<LiveResultWindow>,
     _lease: ResourceLease,
 }
 impl Snapshot {
+    fn retained_matching_files(&self) -> usize { self.files.iter().filter(|file| file.hits != 0).count() }
     fn unavailable(&mut self, file: FileId, reason: &'static str) {
         self.unavailable += 1;
         if self.diagnostics.len() < MAX_DIAGNOSTICS {
@@ -219,7 +233,9 @@ pub struct RetainedAtlasSearch {
     layout: LayoutRevision,
     last_attempt: u64,
     next_allocation: u64,
-    accepted: Option<Snapshot>,
+    accepted: Option<Arc<Snapshot>>,
+    // One caller-acknowledged displayed window; no retained history chain.
+    live_window_display: Option<Arc<Snapshot>>,
     pending: Option<SearchWork>,
     index: Option<RetainedIndex>,
     building: Option<IndexBuildWork>,
@@ -246,7 +262,7 @@ impl RetainedAtlasSearch {
             ByteLength::new((2 * grant.root_path().len() + size_of::<Self>()) as u64))
             .map_err(|_| AppError::Admission)?;
         Ok(Self { manifest, grant: grant.clone(), layout: atlas.atlas().layout().revision(), last_attempt: 0,
-            next_allocation: 100, accepted: None, pending: None, index: None, building: None,
+            next_allocation: 100, accepted: None, live_window_display: None, pending: None, index: None, building: None,
             relationships: None, relationships_pending: None, last_relationship_attempt: 0,
             imports: None, imports_pending: None, last_import_attempt: 0,
             budget, _metadata_lease: metadata_lease })
@@ -282,8 +298,22 @@ impl RetainedAtlasSearch {
         let query = self.accepted.as_ref().ok_or(if self.pending.is_some() {
             AtlasSearchError::StaleQuery
         } else { AtlasSearchError::MissingQuery })?;
-        if query.generation != generation { return Err(AtlasSearchError::StaleQuery); }
-        Ok(query)
+        if query.generation == generation { return Ok(query); }
+        if let Some(display) = &self.live_window_display {
+            if display.generation == generation { return Ok(display); }
+        }
+        if let Some(origin) = query.live_window.as_ref().and_then(LiveResultWindow::source) {
+            if origin.generation == generation { return Ok(origin); }
+        }
+        Err(AtlasSearchError::StaleQuery)
+    }
+    fn accept_snapshot(&mut self, snapshot: Snapshot) {
+        // Only a replay carries a display pin forward. A new successful query
+        // replaces that result family; failed replacements never reach here.
+        if !snapshot.live_window.as_ref().is_some_and(LiveResultWindow::is_replay) {
+            self.live_window_display = None;
+        }
+        self.accepted = Some(Arc::new(snapshot));
     }
     pub fn hit(&self, atlas: &AtlasSession, generation: u64, id: u64) -> Result<AtlasSearchHit, AtlasSearchError> {
         self.validate(atlas)?;
@@ -310,7 +340,7 @@ impl RetainedAtlasSearch {
             self.advance_work(atlas, &mut work, &mut canceled)?;
         }
         let response = self.work_response(atlas, &work, "search", &mut canceled)?;
-        self.accepted = Some(work.snapshot);
+        self.accept_snapshot(work.snapshot);
         Ok(response)
     }
 
@@ -323,7 +353,7 @@ impl RetainedAtlasSearch {
             self.advance_work(atlas, &mut work, &mut canceled)?;
         }
         let response = self.work_response(atlas, &work, "search", &mut canceled)?;
-        self.accepted = Some(work.snapshot);
+        self.accept_snapshot(work.snapshot);
         Ok(response)
     }
 
@@ -362,7 +392,7 @@ impl RetainedAtlasSearch {
         let mut displayed_files = 0usize;
         for file in snapshot.files.iter() {
             check(&mut canceled)?;
-            if !atlas.scope_matches_file(file.capture.request().file()) { continue; }
+            if file.hits == 0 || !atlas.scope_matches_file(file.capture.request().file()) { continue; }
             if displayed_files != 0 { out.literal(",")?; }
             out.literal("{\"node\":")?; out.integer(file.node.ordinal() as u64)?;
             out.literal(",\"file_id\":")?; out.integer(file.capture.request().file().get())?;
@@ -385,6 +415,7 @@ impl RetainedAtlasSearch {
         out.literal(",\"retained_hits\":\"0\"}\n")?;
         let response = self.finish(atlas, out, false, &mut canceled)?;
         self.accepted = None; // Worker-side destruction, never the input callback.
+        self.live_window_display = None;
         Ok(response)
     }
 
@@ -490,7 +521,8 @@ fn summary(out: &mut Output, atlas: &AtlasSession, snapshot: &Snapshot) -> Resul
     snapshot.scope.encode(out)?;
     if let Some(region) = snapshot.scope_region { region.encode(out, "")?; }
     out.literal(",\"search_strategy\":")?;
-    out.quoted(if snapshot.structure.is_some() && snapshot.index_usage.is_some() { "retained-capture-structure" }
+    out.quoted(if snapshot.live_window.as_ref().is_some_and(LiveResultWindow::is_replay) { "retained-live-result-window" }
+        else if snapshot.structure.is_some() && snapshot.index_usage.is_some() { "retained-capture-structure" }
         else if snapshot.structure.is_some() { "live-structure-scan" }
         else if snapshot.index_usage.is_some() { "retained-ephemeral-index" } else { "live-capture-scan" })?;
     if let Some(usage) = &snapshot.index_usage {
@@ -498,6 +530,7 @@ fn summary(out: &mut Output, atlas: &AtlasSession, snapshot: &Snapshot) -> Resul
         if let Some(structure) = &snapshot.structure { structure.encode_window(out, snapshot.matches_seen)?; }
         else { usage.encode_window(out, snapshot.matches_seen, snapshot.hits.len())?; }
     }
+    if let Some(window) = &snapshot.live_window { window.encode(out, snapshot)?; }
     if let Some(expression) = &snapshot.expression { expression.encode(out, &snapshot.needle)?; }
     else if let Some(structure) = &snapshot.structure { structure.encode(out)?; }
     else {
@@ -520,7 +553,7 @@ fn summary(out: &mut Output, atlas: &AtlasSession, snapshot: &Snapshot) -> Resul
         ("unavailable_files", snapshot.unavailable as u64), ("pending_files", snapshot.pending as u64),
         ("matches_seen", snapshot.matches_seen), ("retained_hits", snapshot.hits.len() as u64),
         ("matching_files", snapshot.matching_files as u64),
-        ("retained_matching_files", snapshot.files.len() as u64), ("source_bytes_read", snapshot.source_bytes_read),
+        ("retained_matching_files", snapshot.retained_matching_files() as u64), ("source_bytes_read", snapshot.source_bytes_read),
         ("read_calls", snapshot.read_calls), ("retained_source_bytes", snapshot.retained_bytes as u64),
         ("step_count", snapshot.step_count), ("last_step_files", snapshot.last_step_files as u64),
         ("last_step_source_bytes", snapshot.last_step_bytes), ("last_step_read_calls", snapshot.last_step_calls)] {

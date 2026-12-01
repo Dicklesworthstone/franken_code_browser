@@ -17,7 +17,7 @@ use super::progressive::{PendingCaptureScan, SearchExecution, MAX_ATLAS_VERIFICA
 pub const MAX_ATLAS_EXPRESSION_SCAN_BYTES: u64 = 256 * 1024 * 1024;
 
 pub(super) struct ExpressionSummary {
-    raw: String,
+    pub(super) raw: String,
     pub(super) max_scan_bytes: u64,
     pub(super) scanned_input_bytes: u64,
     pub(super) excluded: usize,
@@ -87,7 +87,9 @@ impl RetainedAtlasSearch {
         check(&mut canceled)?;
         let admitted = self.admit_expression(atlas, expression, &scope, max_scan_bytes, &mut canceled)?;
         let [state_id, scan_id] = [self.next_id()?, self.next_id()?];
-        let capacity = options.max_matches.min(options.max_files);
+        let keep_all_captures = count_all_matches && options.max_matches != 0;
+        let capacity = if keep_all_captures { options.max_files }
+            else { options.max_matches.min(options.max_files) };
         let text_capacity = matched_text_capacity(&admitted.parsed.primary_needle, &scope)?;
         let retained_text = retained_text_bytes(options.max_matches, text_capacity)?;
         let charge = (2 * options.max_source_bytes)
@@ -102,7 +104,7 @@ impl RetainedAtlasSearch {
         let excluded = admitted.summary.excluded;
         let case_sensitive = scope.case_sensitive();
         let snapshot = Snapshot { generation, needle: copy_text(&admitted.parsed.primary_needle)?,
-            expression: Some(admitted.summary), structure: None, structure_rows: Vec::new(),
+            expression: Some(Arc::new(admitted.summary)), structure: None, structure_rows: Vec::new(),
             scope, scope_files: Some(admitted.files), scope_region: admitted.region,
             eligible_files: admitted.eligible, files: reserve(capacity)?,
             hits: reserve(options.max_matches)?, diagnostics: reserve(MAX_DIAGNOSTICS)?,
@@ -111,7 +113,7 @@ impl RetainedAtlasSearch {
             pending: admitted.eligible - excluded, matches_seen: 0, matching_files: 0, source_bytes_read: 0,
             read_calls: 0, retained_bytes: 0, count_all_matches, truncated: false, complete: false, stop_reason: None,
             step_count: 0, last_step_files: 0, last_step_bytes: 0, last_step_calls: 0,
-            index_usage: None, _lease: lease };
+            index_usage: None, live_window: keep_all_captures.then(LiveResultWindow::initial), _lease: lease };
         let work = SearchWork { snapshot, execution: SearchExecution::Expression(ExpressionWork {
             parsed: admitted.parsed, options, scan_id, io: workspace::IoCounts::default(), current: None }) };
         let response = self.work_response(atlas, &work, "begin-expression", &mut canceled)?;
@@ -243,7 +245,7 @@ impl RetainedAtlasSearch {
             options.max_bytes_scanned = Some(remaining_work);
             let text_capacity = candidate.matched_text_capacity.max(candidate.needle.len());
             work.current = Some(self.prepare_capture_scan(capture, node, &key, &work.parsed, &options,
-                candidate.count_all_matches, text_capacity, work.scan_id)?);
+                candidate.count_all_matches, 0, text_capacity, work.scan_id)?);
         }
         let current = work.current.as_mut().ok_or(AtlasSearchError::WrongAtlas)?;
         let before = current.scan.scanned_bytes();
@@ -254,14 +256,14 @@ impl RetainedAtlasSearch {
         let terminal = current.scan.is_terminal();
         // Work is observable after every slice, while provisional matches stay
         // private until all same-capture inclusion/exclusion predicates resolve.
-        let expression = candidate.expression.as_mut().ok_or(AtlasSearchError::WrongAtlas)?;
+        let expression = candidate.expression.as_mut().and_then(Arc::get_mut).ok_or(AtlasSearchError::WrongAtlas)?;
         expression.scanned_input_bytes = expression.scanned_input_bytes.checked_add(consumed)
             .filter(|&bytes| bytes <= expression.max_scan_bytes).ok_or(AtlasSearchError::WrongAtlas)?;
         if terminal {
             let current = work.current.take().ok_or(AtlasSearchError::WrongAtlas)?;
             let (_, work_limited) = self.publish_capture_scan(atlas, candidate, current,
                 work.options.max_matches, canceled)?;
-            candidate.expression.as_mut().ok_or(AtlasSearchError::WrongAtlas)?.work_limited = work_limited;
+            candidate.expression.as_mut().and_then(Arc::get_mut).ok_or(AtlasSearchError::WrongAtlas)?.work_limited = work_limited;
         }
         Ok(())
     }

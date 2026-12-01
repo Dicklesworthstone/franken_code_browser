@@ -273,7 +273,7 @@ impl RetainedAtlasSearch {
             scope, max_matches, max_scan_bytes, false, false, &mut canceled)?;
         while work.snapshot.stop_reason.is_none() { self.advance_work(atlas, &mut work, &mut canceled)?; }
         let response = self.work_response(atlas, &work, "search-indexed", &mut canceled)?;
-        self.accepted = Some(work.snapshot);
+        self.accept_snapshot(work.snapshot);
         Ok(response)
     }
 
@@ -288,7 +288,7 @@ impl RetainedAtlasSearch {
             scope, max_matches, max_scan_bytes, &mut canceled)?;
         while work.snapshot.stop_reason.is_none() { self.advance_work(atlas, &mut work, &mut canceled)?; }
         let response = self.work_response(atlas, &work, "search-indexed", &mut canceled)?;
-        self.accepted = Some(work.snapshot);
+        self.accept_snapshot(work.snapshot);
         Ok(response)
     }
 
@@ -420,7 +420,7 @@ impl RetainedAtlasSearch {
         let lease = self.budget.try_reserve_managed(owner, state_id, ByteLength::new(charge))
             .map_err(|_| AppError::Admission)?;
         let (mut parsed, expression, scope_files) = match admitted {
-            Some(admitted) => (admitted.parsed, Some(admitted.summary), Some(admitted.files)),
+            Some(admitted) => (admitted.parsed, Some(Arc::new(admitted.summary)), Some(admitted.files)),
             None => (ParsedQuery { primary_needle: copy_text(text)?, raw_query: copy_text(text)?,
                 is_phrase: true, conjunction_terms: Vec::new(), exclusion_terms: Vec::new(),
                 path_filters: Vec::new(), lang_filters: Vec::new() }, None,
@@ -466,7 +466,7 @@ impl RetainedAtlasSearch {
             unavailable, pending, matches_seen: 0, matching_files: 0,
             source_bytes_read: 0, read_calls: 0, retained_bytes: 0, count_all_matches,
             truncated: false, complete: false, stop_reason: None, step_count: 0,
-            last_step_files: 0, last_step_bytes: 0, last_step_calls: 0,
+            last_step_files: 0, last_step_bytes: 0, last_step_calls: 0, live_window: None,
             index_usage: Some(IndexQueryUsage { generation: index_generation, manifest: retained.engine.id().revision(),
                 capture_scope: retained.capture_scope.clone(), result_offset,
                 skipped: 0, verified: 0, fallback: 0, scanned_bytes: 0,
@@ -526,6 +526,7 @@ impl RetainedAtlasSearch {
         usage.fallback = report.fallback_attempts();
         usage.scanned_bytes = results.scanned_bytes;
         if let Some(expression) = candidate.expression.as_mut() {
+            let expression = Arc::get_mut(expression).ok_or(AtlasSearchError::WrongAtlas)?;
             if results.scanned_bytes > expression.max_scan_bytes { return Err(AtlasSearchError::WrongAtlas); }
             expression.scanned_input_bytes = results.scanned_bytes;
         }
@@ -559,7 +560,8 @@ impl RetainedAtlasSearch {
                 candidate.retained_bytes += source.bytes().len();
                 let witness = CaptureWitness::new(source.bytes(),
                     &mut || canceled() || atlas.validate_active().is_err())?;
-                candidate.files.push(RetainedFile { capture: source.clone(), node, hits: 0, witness });
+                candidate.files.push(RetainedFile { capture: source.clone(), node, hits: 0, witness,
+                    matches_seen: 0, verification_bytes: 0 });
             }
             let source_slot = candidate.files.len() - 1;
             if !candidate.scope.case_sensitive() {

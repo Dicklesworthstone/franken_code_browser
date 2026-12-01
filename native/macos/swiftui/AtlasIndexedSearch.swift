@@ -186,7 +186,8 @@ final class AtlasIndexedSearch: @unchecked Sendable {
         let countAllMatches = input.countsIndexedMatches(
             supportsCounting: transport.countedQueryBegin != nil || usesWindows)
         if let requested = input.resultWindow {
-            guard usesWindows, requested.source.matches(input, countAllMatches: countAllMatches) else {
+            guard usesWindows, !requested.source.isLive,
+                  requested.source.matches(input, countAllMatches: countAllMatches) else {
                 throw AtlasSearchError.invalidRequest
             }
         }

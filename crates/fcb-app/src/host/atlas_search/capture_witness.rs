@@ -9,6 +9,7 @@ use fcb::store::{Sha256, Sha256Digest};
 use crate::output::Output;
 use super::{AtlasSearchError, check};
 
+#[derive(Clone, Copy)]
 pub(super) struct CaptureWitness {
     digest: Sha256Digest,
     byte_length: u64,

@@ -57,6 +57,10 @@ private func beginMatchingStructureSearch(_ handle: UInt64, _ generation: UInt64
     _ query: UnsafePointer<CChar>?, _ extensions: UnsafePointer<CChar>?, _ filenames: UnsafePointer<CChar>?,
     _ pathKind: UInt64, _ path: UnsafePointer<CChar>?, _ caseSensitive: UInt64,
     _ maxMatches: UInt64, _ maxFiles: UInt64, _ maxFileBytes: UInt64, _ maxSourceBytes: UInt64) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("fcb_atlas_search_begin_live_window")
+private func beginLiveResultWindow(_ handle: UInt64, _ generation: UInt64,
+    _ sourceGeneration: UInt64, _ acceptedGeneration: UInt64, _ offset: UInt64,
+    _ maxMatches: UInt64) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("fcb_atlas_search_step_cancelable")
 private func stepSearch(_ handle: UInt64, _ generation: UInt64,
     _ poll: SearchPoll?, _ context: UnsafeMutableRawPointer?) -> UnsafeMutablePointer<CChar>?
@@ -70,8 +74,9 @@ private func importSearchReader(_ atlas: UInt64, _ reader: UInt64, _ generation:
 /// Scheduling/marshaling only. The existing Rust atlas engine discovers once
 /// per query, captures/verifies at most one file per step, and retains matching
 /// captures for all pages. No native directory walk, matcher or source decoder.
-/// A fresh handle preserves explicit-search freshness; this is NOT a persistent
-/// index or an atomic workspace observation. Close/destruction stays on worker.
+/// A fresh search uses a fresh handle; later result windows reuse only that
+/// search's retained captures. Close/destruction stays on a worker. Neither
+/// progressive discovery nor a retained window is an atomic workspace snapshot.
 enum AtlasNativeSearch {
     static func run(root: String, query: String,
                     cancellation: AtlasSearchCancellation) throws -> AtlasSearchReport {
@@ -96,7 +101,14 @@ enum AtlasNativeSearch {
         access: AtlasSearchAccessLease, progress: @Sendable (AtlasSearchReport) -> Void) throws -> AtlasSearchReport {
         let root = input.root, query = input.query, scope = input.fileScope, pathScope = input.pathScope
         if cancellation.isCanceled { throw AtlasSearchError.canceled }
-        guard input.resultWindow == nil else { throw AtlasSearchError.unavailable }
+        if let request = input.resultWindow {
+            guard let source = request.source.live as? AtlasNativeLiveWindow,
+                  request.source.index == source.id,
+                  request.source.matches(input, countAllMatches: input.countsLiveMatches) else {
+                throw AtlasSearchError.invalidRequest
+            }
+            return try source.run(request: request, input: input, cancellation: cancellation, access: access)
+        }
         let owner = try AtlasSearchCaptureOwner(create: { createSearchAtlas() },
             close: { closeSearchAtlas($0) != 0 }, retirementFailed: {
                 FileHandle.standardError.write(Data("ATLAS_SEARCH_RETIREMENT_FAILED\n".utf8))
@@ -194,7 +206,7 @@ enum AtlasNativeSearch {
                     let tail: SearchPage = try read(owner.call { pageSearch($0, 1, UInt64(offset), 128) }, cancellation)
                     try stream.append(tail, start: offset, limit: 128)
                 }
-                let report = try stream.report(owner: owner, root: root)
+                let report = try stream.report(owner: owner, root: root, input: input, access: access)
                 if cancellation.isCanceled { throw AtlasSearchError.canceled }
                 if !report.isInProgress { return report }
                 let now = ProcessInfo.processInfo.systemUptime
@@ -224,7 +236,7 @@ enum AtlasNativeSearch {
         return json
     }
 
-    private static func read<T: Decodable>(_ pointer: UnsafeMutablePointer<CChar>?,
+    fileprivate static func read<T: Decodable>(_ pointer: UnsafeMutablePointer<CChar>?,
         _ cancellation: AtlasSearchCancellation) throws -> T {
         defer { releaseSearchString(pointer) }
         if cancellation.isCanceled { throw AtlasSearchError.canceled }
@@ -243,6 +255,87 @@ enum AtlasNativeSearch {
             return result
         } catch let error as AtlasSearchError { throw error }
         catch { throw AtlasSearchError.invalidResponse }
+    }
+}
+
+/// A capability over one completed live query. Every later window pins the
+/// original captured source set and the displayed generation issuing it. Failed
+/// attempts cannot reroute discovery, replace bytes or retire displayed rows.
+private final class AtlasNativeLiveWindow: AtlasSearchLiveWindowSource, @unchecked Sendable {
+    let id = UUID()
+    private let serial = NSLock()
+    private var nextGeneration: UInt64 = 2
+    private let owner: AtlasSearchCaptureOwner
+    private let originalInput: AtlasSearchInput
+    private let baseline: SearchState
+    private let identity: [String]
+    private let policyReceipt: String
+    private let catalogReceipt: AtlasSearchCatalogReceipt
+    private let grant: ObjectIdentifier?
+
+    init(owner: AtlasSearchCaptureOwner, input: AtlasSearchInput, baseline: SearchState,
+         identity: [String], policyReceipt: String, catalogReceipt: AtlasSearchCatalogReceipt,
+         access: AtlasSearchAccessLease) {
+        self.owner = owner; originalInput = input; self.baseline = baseline
+        self.identity = identity; self.policyReceipt = policyReceipt; self.catalogReceipt = catalogReceipt
+        grant = access.reference.map(ObjectIdentifier.init)
+    }
+
+    func run(request: AtlasSearchResultWindowRequest, input: AtlasSearchInput,
+             cancellation: AtlasSearchCancellation, access: AtlasSearchAccessLease) throws -> AtlasSearchReport {
+        guard input.mode.isTextual, input.countsLiveMatches,
+              request.source.index == id,
+              request.source.matches(originalInput, countAllMatches: true),
+              grant == access.reference.map(ObjectIdentifier.init),
+              let acceptedGeneration = request.acceptedGeneration, acceptedGeneration > 0,
+              let original = baseline.liveWindow else { throw AtlasSearchError.invalidRequest }
+        if cancellation.isCanceled { throw AtlasSearchError.canceled }
+        guard serial.try() else { throw AtlasSearchError.unavailable }
+        defer { serial.unlock() }
+        guard acceptedGeneration < nextGeneration else { throw AtlasSearchError.invalidRequest }
+        let generation = nextGeneration
+        let (next, overflow) = generation.addingReportingOverflow(1)
+        guard !overflow else { throw AtlasSearchError.unavailable }
+        nextGeneration = next
+        let poll: SearchPoll = { context in
+            guard let context else { return 1 }
+            return Unmanaged<AtlasSearchCancellation>.fromOpaque(context).takeUnretainedValue().isCanceled ? 1 : 0
+        }
+        return try withExtendedLifetime(cancellation) {
+            let context = Unmanaged.passUnretained(cancellation).toOpaque()
+            var page: SearchPage = try AtlasNativeSearch.read(owner.call {
+                beginLiveResultWindow($0, generation, original.sourceGeneration, acceptedGeneration,
+                    request.offset, AtlasSearchResultWindow.capacity)
+            }, cancellation)
+            var stream = SearchStream(query: input.query, scope: input.fileScope, pathScope: input.pathScope,
+                mode: input.mode, nameMode: input.nameMode, caseSensitive: input.caseSensitive,
+                countAllMatches: true, ownerIdentity: identity[0], discoveryPolicy: input.discoveryPolicy,
+                policyReceipt: policyReceipt, catalogReceipt: catalogReceipt, generation: generation,
+                windowBaseline: baseline, requestedOffset: request.offset, expectedIdentity: Array(identity.prefix(3)))
+            while true {
+                try stream.advance(page)
+                try stream.append(page, start: 0, limit: 64)
+                while stream.count < stream.retained {
+                    let offset = stream.count
+                    let tail: SearchPage = try AtlasNativeSearch.read(owner.call {
+                        pageSearch($0, generation, UInt64(offset), 128)
+                    }, cancellation)
+                    try stream.append(tail, start: offset, limit: 128)
+                }
+                if !stream.isRunning {
+                    let report = try stream.report(owner: owner, root: input.root, input: input,
+                        access: access, liveSource: self)
+                    if cancellation.isCanceled { throw AtlasSearchError.canceled }
+                    return report
+                }
+                // Keep the displayed window intact until the complete new
+                // bounded window is accepted; progress cannot replace its rows.
+                if cancellation.isCanceled { throw AtlasSearchError.canceled }
+                page = try AtlasNativeSearch.read(owner.call {
+                    stepSearch($0, generation, poll, context)
+                }, cancellation)
+            }
+        }
     }
 }
 
@@ -289,6 +382,10 @@ private struct SearchPageBody: Decodable {
     let scope_region_sha256, scope_region_files, scope_region_path_bytes: String?
     let scope_region_catalogued_files, scope_region_missing_files: String?
     let matches_seen, retained_hits, displayed_hits, step_count: String
+    let result_source_generation, result_capture_policy, result_captured_matches, result_capture_bytes: String?
+    let result_offset, skipped_matches, next_match_offset, window_verification_bytes: String?
+    let has_more_matches: Bool?
+    let source_bytes_read, read_calls: String?
     let hits: [SearchWireHit]
     let next_offset: String?
     let expression, primary_needle, query_syntax, predicate_scope, path_filter_domain: String?
@@ -376,6 +473,10 @@ private struct SearchStream {
     let discoveryPolicy: AtlasDiscoveryPolicy
     let policyReceipt: String
     let catalogReceipt: AtlasSearchCatalogReceipt
+    let generation: UInt64
+    let windowBaseline: SearchState?
+    let requestedOffset: UInt64
+    let expectedIdentity: [String]?
     let id = UUID()
     private var identity: [String]?
     private var state: SearchState?
@@ -388,18 +489,24 @@ private struct SearchStream {
     init(query: String, scope: AtlasSearchFileScope, pathScope: AtlasSearchPathScope,
          mode: AtlasSearchMode, nameMode: AtlasSearchNameMode, caseSensitive: Bool = true,
          countAllMatches: Bool, ownerIdentity: String,
-         discoveryPolicy: AtlasDiscoveryPolicy, policyReceipt: String, catalogReceipt: AtlasSearchCatalogReceipt) {
+         discoveryPolicy: AtlasDiscoveryPolicy, policyReceipt: String, catalogReceipt: AtlasSearchCatalogReceipt,
+         generation: UInt64 = 1, windowBaseline: SearchState? = nil,
+         requestedOffset: UInt64 = 0, expectedIdentity: [String]? = nil) {
         self.query = query; self.scope = scope; self.pathScope = pathScope
         self.mode = mode; self.nameMode = nameMode
         self.caseSensitive = caseSensitive
         self.countAllMatches = countAllMatches
         self.ownerIdentity = ownerIdentity; self.discoveryPolicy = discoveryPolicy; self.policyReceipt = policyReceipt
         self.catalogReceipt = catalogReceipt
+        self.generation = generation; self.windowBaseline = windowBaseline
+        self.requestedOffset = requestedOffset; self.expectedIdentity = expectedIdentity
     }
+    var isRunning: Bool { state?.running ?? true }
     var count: Int { hits.count }
     var retained: Int { state?.retained ?? 0 }
     private var beginCommand: String {
-        mode == .expression ? "begin-expression" : (mode.isTextual ? "begin" : "begin-structure")
+        if windowBaseline != nil { return "begin-live-window" }
+        return mode == .expression ? "begin-expression" : (mode.isTextual ? "begin" : "begin-structure")
     }
 
     mutating func advance(_ page: SearchPage) throws {
@@ -413,6 +520,13 @@ private struct SearchStream {
                   next.examined >= previous.examined, next.examined <= previous.examined + 1,
                   next.scanned >= previous.scanned, next.unavailable >= previous.unavailable,
                   next.retained >= previous.retained, next.matches >= previous.matches else { throw invalid() }
+            if let window = next.liveWindow, let old = previous.liveWindow {
+                guard window.sourceGeneration == old.sourceGeneration,
+                      window.offset == old.offset,
+                      window.capturedMatches >= old.capturedMatches,
+                      window.captureBytes >= old.captureBytes,
+                      window.verificationBytes >= old.verificationBytes else { throw invalid() }
+            } else if next.liveWindow != nil || previous.liveWindow != nil { throw invalid() }
             if let coverage = next.structureCoverage, let old = previous.structureCoverage {
                 guard coverage.advances(old) else { throw invalid() }
             } else if next.structureCoverage != nil || previous.structureCoverage != nil { throw invalid() }
@@ -420,12 +534,18 @@ private struct SearchStream {
                 guard expression.advances(old) else { throw invalid() }
             } else if next.expression != nil || previous.expression != nil { throw invalid() }
         } else {
-            guard page.command == beginCommand,
-                  next.steps == 0, next.examined == (next.expression?.excludedFiles ?? 0),
-                  next.scanned == 0, next.unavailable == 0,
-                  next.retained == 0, next.matches == 0, next.running else { throw invalid() }
-            if let expression = next.expression {
-                guard expression.scannedInputBytes == 0 else { throw invalid() }
+            guard page.command == beginCommand, next.steps == 0,
+                  next.retained == 0, next.running else { throw invalid() }
+            if let baseline = windowBaseline {
+                guard next.examined == baseline.examined, next.scanned == baseline.scanned,
+                      next.unavailable == baseline.unavailable, next.matches == baseline.matches,
+                      next.liveWindow?.verificationBytes == 0 else { throw invalid() }
+            } else {
+                guard next.examined == (next.expression?.excludedFiles ?? 0),
+                      next.scanned == 0, next.unavailable == 0, next.matches == 0 else { throw invalid() }
+                if let expression = next.expression {
+                    guard expression.scannedInputBytes == 0 else { throw invalid() }
+                }
             }
             if let coverage = next.structureCoverage {
                 guard coverage.unsupportedFiles == 0, coverage.extractionLimitedFiles == 0,
@@ -487,7 +607,8 @@ private struct SearchStream {
         }
     }
 
-    func report(owner: AtlasSearchCaptureOwner, root: String) throws -> AtlasSearchReport {
+    func report(owner: AtlasSearchCaptureOwner, root: String, input: AtlasSearchInput,
+                access: AtlasSearchAccessLease, liveSource: AtlasNativeLiveWindow? = nil) throws -> AtlasSearchReport {
         guard let state, let identity, hits.count == state.retained, hits.count == wireHits.count else { throw invalid() }
         let source = try AtlasSearchCaptureIdentity(owner: number(identity[0]), manifest: number(identity[1]),
             layout: number(identity[2]), generation: number(identity[3]), catalogReceipt: catalogReceipt)
@@ -498,6 +619,23 @@ private struct SearchStream {
         let capture = hits.isEmpty ? nil : AtlasSearchCaptureFactory.make(owner: owner,
             identity: source, root: root, needle: state.expression?.primaryNeedle ?? query, witnesses: witnesses,
             caseSensitive: caseSensitive, mode: mode, importReader: AtlasNativeSearch.importReader)
+        var resultWindow: AtlasSearchResultWindow?
+        if let window = state.liveWindow {
+            let visibleCaptureBytes = try files.values.reduce(UInt64(0)) { total, file in
+                total + (try number(file.capture_byte_length))
+            }
+            guard visibleCaptureBytes <= window.captureBytes else { throw invalid() }
+            if !state.running {
+                let retained = liveSource ?? AtlasNativeLiveWindow(owner: owner, input: input,
+                    baseline: state, identity: identity, policyReceipt: policyReceipt,
+                    catalogReceipt: catalogReceipt, access: access)
+                let windowSource = AtlasSearchResultWindowSource(index: retained.id, input: input,
+                    countAllMatches: true, live: retained)
+                resultWindow = AtlasSearchResultWindow(source: windowSource, offset: window.offset,
+                    skipped: window.skipped, retained: hits.count, hasMore: window.hasMore,
+                    nextOffset: window.nextOffset, acceptedGeneration: generation)
+            }
+        }
         return AtlasSearchReport(hits: hits, complete: state.complete, truncated: state.truncated,
             unavailableFiles: state.unavailable, unsupportedFiles: state.structureCoverage?.unsupportedFiles ?? 0, matchesSeen: state.matches,
             countAllMatches: countAllMatches,
@@ -508,7 +646,7 @@ private struct SearchStream {
             mode: mode, nameMode: nameMode, structureCoverage: state.structureCoverage,
             caseSensitive: caseSensitive, visibleMissingFiles: state.visibleMissing, expression: state.expression,
             discoveryPolicy: discoveryPolicy, catalogScope: catalogReceipt.scope,
-            discoveryCoverage: catalogReceipt.discoveryCoverage)
+            discoveryCoverage: catalogReceipt.discoveryCoverage, resultWindow: resultWindow)
     }
 
     private func validated(_ page: SearchPage) throws -> SearchState {
@@ -521,11 +659,15 @@ private struct SearchStream {
               page.mode == (mode == .text ? AtlasSearchText.wireMode(caseSensitive: caseSensitive) : mode.wireMode),
               (page.case_sensitive ?? true) == caseSensitive,
               mode != .expression || page.case_sensitive != nil,
-              page.search_strategy == (mode.isTextual ? "live-capture-scan" : "live-structure-scan"),
+              page.search_strategy == (windowBaseline != nil ? "retained-live-result-window"
+                    : (mode.isTextual ? "live-capture-scan" : "live-structure-scan")),
               mode == .expression || page.needle.utf8.elementsEqual(query.utf8),
-              try number(page.query_generation) == 1 else { throw invalid() }
+              try number(page.query_generation) == generation else { throw invalid() }
         for key in [page.owner, page.source_manifest, page.layout_revision] {
             guard try number(key) > 0 else { throw invalid() }
+        }
+        if let expectedIdentity {
+            guard expectedIdentity == [page.owner, page.source_manifest, page.layout_revision] else { throw invalid() }
         }
         if let identity {
             guard identity == [page.owner, page.source_manifest, page.layout_revision, page.query_generation] else { throw invalid() }
@@ -624,12 +766,63 @@ private struct SearchStream {
                       coverage.metadataOmitted == 0 else { throw invalid() }
             }
         }
+        let liveWindow = try validatedWindow(page, retained: retained, matches: matches, expression: expression)
+        if let baseline = windowBaseline {
+            guard let original = baseline.liveWindow, let liveWindow,
+                  liveWindow.sourceGeneration == original.sourceGeneration,
+                  liveWindow.capturedMatches == original.capturedMatches,
+                  liveWindow.captureBytes == original.captureBytes,
+                  page.source_bytes_read == "0", page.read_calls == "0",
+                  catalogued == baseline.catalogued, eligible == baseline.eligible,
+                  visibleMissing == baseline.visibleMissing,
+                  examined == baseline.examined, scanned == baseline.scanned,
+                  unavailable == baseline.unavailable, matches == baseline.matches,
+                  page.discovery_complete == baseline.discovery, expression == baseline.expression,
+                  page.search_in_progress || (page.search_complete == baseline.complete
+                    && page.stop_reason == baseline.stop) else { throw invalid() }
+        }
         return SearchState(catalogued: catalogued, eligible: eligible, visibleMissing: visibleMissing,
             examined: examined, scanned: scanned,
             unavailable: unavailable, retained: retained, matches: matches, steps: steps,
             running: page.search_in_progress, complete: page.search_complete,
             discovery: page.discovery_complete, truncated: page.truncated, stop: page.stop_reason,
-            structureCoverage: structureCoverage, expression: expression)
+            structureCoverage: structureCoverage, expression: expression, liveWindow: liveWindow)
+    }
+
+    private func validatedWindow(_ page: SearchPage, retained: Int, matches: UInt64,
+                                 expression: AtlasSearchExpression?) throws -> SearchLiveWindowState? {
+        let fields = [page.result_source_generation, page.result_capture_policy,
+            page.result_captured_matches, page.result_capture_bytes, page.result_offset,
+            page.skipped_matches, page.window_verification_bytes]
+        if fields.allSatisfy({ $0 == nil }) && page.has_more_matches == nil && page.next_match_offset == nil {
+            guard windowBaseline == nil else { throw invalid() }
+            return nil
+        }
+        guard mode.isTextual, countAllMatches,
+              fields.allSatisfy({ $0 != nil }),
+              page.result_capture_policy == "all-counted-matching-captures",
+              let sourceText = page.result_source_generation, let matchText = page.result_captured_matches,
+              let byteText = page.result_capture_bytes, let offsetText = page.result_offset,
+              let skippedText = page.skipped_matches, let verificationText = page.window_verification_bytes,
+              let hasMore = page.has_more_matches else { throw invalid() }
+        let sourceGeneration = try number(sourceText), capturedMatches = try number(matchText)
+        let captureBytes = try number(byteText), offset = try number(offsetText)
+        let skipped = try number(skippedText), verification = try number(verificationText)
+        let (end, overflow) = offset.addingReportingOverflow(UInt64(retained))
+        guard sourceGeneration > 0, sourceGeneration <= generation,
+              windowBaseline != nil || sourceGeneration == generation,
+              capturedMatches == matches, captureBytes <= 32 * 1024 * 1024,
+              matches == 0 || captureBytes > 0,
+              offset == requestedOffset, skipped == min(offset, matches),
+              !overflow, hasMore == (end < matches),
+              verification <= (expression?.scannedInputBytes ?? 32 * 1024 * 1024),
+              windowBaseline != nil || verification == 0 else { throw invalid() }
+        let nextOffset = try page.next_match_offset.map(number)
+        guard nextOffset == (hasMore && retained > 0 ? end : nil) else { throw invalid() }
+        return SearchLiveWindowState(sourceGeneration: sourceGeneration,
+            capturedMatches: capturedMatches, captureBytes: captureBytes,
+            offset: offset, skipped: skipped, verificationBytes: verification,
+            hasMore: hasMore, nextOffset: nextOffset)
     }
 
     private func decode(_ wire: SearchWireHit, position: Int) throws -> SearchHit {
@@ -724,4 +917,10 @@ private struct SearchState: Equatable {
     let stop: String?
     let structureCoverage: AtlasSearchStructureCoverage?
     let expression: AtlasSearchExpression?
+    let liveWindow: SearchLiveWindowState?
+}
+private struct SearchLiveWindowState: Equatable {
+    let sourceGeneration, capturedMatches, captureBytes, offset, skipped, verificationBytes: UInt64
+    let hasMore: Bool
+    let nextOffset: UInt64?
 }

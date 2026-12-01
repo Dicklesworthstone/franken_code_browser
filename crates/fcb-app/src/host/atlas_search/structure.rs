@@ -344,7 +344,7 @@ impl RetainedAtlasSearch {
             examined: unavailable, scanned: 0, unavailable, pending,
             matches_seen: 0, matching_files: 0, source_bytes_read: 0, read_calls: 0, retained_bytes: 0, count_all_matches,
             truncated: false, complete: false, stop_reason: None, step_count: 0,
-            last_step_files: 0, last_step_bytes: 0, last_step_calls: 0, index_usage, _lease: lease };
+            last_step_files: 0, last_step_bytes: 0, last_step_calls: 0, index_usage, live_window: None, _lease: lease };
         let command = if indexed.is_some() { "begin-indexed-structure" } else { "begin-structure" };
         let work = SearchWork { snapshot, execution: SearchExecution::Structure(StructureWork {
             options, extract_id, qualification_id, io: workspace::IoCounts::default(), indexed }) };
@@ -571,7 +571,7 @@ impl RetainedAtlasSearch {
             candidate.retained_bytes += capture.bytes().len();
             let witness = CaptureWitness::new(capture.bytes(),
                 &mut || canceled() || atlas.validate_active().is_err())?;
-            candidate.files.push(RetainedFile { capture, node, hits, witness });
+            candidate.files.push(RetainedFile { capture, node, hits, witness, matches_seen: 0, verification_bytes: 0 });
         }
         Ok(())
     }

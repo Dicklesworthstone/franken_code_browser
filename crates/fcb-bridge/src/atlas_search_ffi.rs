@@ -134,6 +134,24 @@ fn parse_case_sensitive(value: u64) -> Result<bool, AccessError> {
     }
 }
 
+/// Another bounded result window from the exact matching captures of a
+/// finished counted live literal/expression query. No source is reopened.
+/// A fresh generation names this window; source_generation is the initial
+/// query echoed as result_source_generation. Pin the displayed accepted_generation
+/// for activation across canceled replacements. Resume with ordinary step/page.
+#[unsafe(no_mangle)]
+pub extern "C" fn fcb_atlas_search_begin_live_window(handle: u64, generation: u64,
+    source_generation: u64, accepted_generation: u64, result_offset: u64, max_matches: u64) -> *mut c_char {
+    reply(|| answer(handle, |atlases| {
+        if generation == 0 || source_generation == 0 || accepted_generation == 0
+            || !(1..=4096).contains(&max_matches) {
+            return Err(AccessError::InvalidArgument);
+        }
+        atlases.execute(handle, Command::SearchLiveWindow { generation, source_generation, accepted_generation,
+            result_offset, max_matches: number(max_matches)? }, || false)
+    }))
+}
+
 unsafe fn parse_scope(extensions: *const c_char, filenames: *const c_char) -> Result<AtlasSearchScope, AccessError> {
     let extensions = if extensions.is_null() { None }
         else { Some(unsafe { cstr(extensions) }.ok_or(AccessError::InvalidArgument)?) };

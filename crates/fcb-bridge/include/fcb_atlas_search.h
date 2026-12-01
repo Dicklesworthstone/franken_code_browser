@@ -134,18 +134,40 @@ char *fcb_atlas_search_begin_matching(uint64_t handle, uint64_t generation, cons
     uint64_t max_file_bytes, uint64_t max_source_bytes);
 
 /* Counted variant with the same 0/1 case choice as begin_matching.
- * max_matches (0..4096, including count-only) bounds retained rows/captures only;
+ * max_matches (0..4096, including count-only) bounds retained rows;
  * scanning continues through the frozen scope until ordinary source/file limits.
  * search_complete/match_count_complete may be true with truncated=true:
  * matches_seen is then complete for the admitted observation while only
  * retained_hits rows are actionable. matching_files includes every observed
  * matching file; retained_matching_files includes only files backing rows.
+ * With a nonzero row limit, all counted matching captures remain retained
+ * within the original source budget, permitting exact later result windows.
+ * Count-only requests retain no source and do not offer windows.
  */
 char *fcb_atlas_search_begin_counted_matching(uint64_t handle, uint64_t generation, const char *needle,
     const char *extensions, const char *filenames, uint64_t path_kind, const char *path,
     uint64_t case_sensitive, uint64_t max_matches, uint64_t max_files,
     uint64_t max_file_bytes, uint64_t max_source_bytes);
 char *fcb_atlas_search_step(uint64_t handle, uint64_t generation);
+
+/* Revisit a finished counted live literal/expression query without source I/O.
+ * source_generation is its original result_source_generation, even after later
+ * windows. generation is fresh and greater than every accepted attempt.
+ * accepted_generation names the displayed report creating this request. Its
+ * rows stay pinned for activation even if multiple completed replacements are
+ * canceled before native presentation. Only one displayed snapshot is pinned.
+ * result_offset skips matching occurrences (not files); max_matches is 1..4096.
+ * Scope/options, source membership, original bytes and coverage remain pinned.
+ * No new query text is accepted. Each source uses the shared capture matcher.
+ * Counted matches include only admitted verification; unavailable/unexamined
+ * source never becomes complete merely by paging. result_captured_matches
+ * states the exact navigable count; result_capture_policy is
+ * "all-counted-matching-captures". Call step until search_in_progress is false.
+ * Failed/canceled windows preserve the previous accepted rows and independently
+ * opened readers. This is neither an index build nor a fresh live observation.
+ */
+char *fcb_atlas_search_begin_live_window(uint64_t handle, uint64_t generation,
+    uint64_t source_generation, uint64_t accepted_generation, uint64_t result_offset, uint64_t max_matches);
 
 /* Pages contain <=limit (1..128) rows. next_offset is a zero-based continuation,
  * not coverage. null means end of CURRENT rows: a running query can append more.

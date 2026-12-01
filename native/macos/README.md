@@ -1834,12 +1834,12 @@ Widening a query beyond that captured scope can therefore leave files
 uncaptured until Refresh. Indexed queries and result activation do no live
 source reads.
 
-Each live query or captured-index result window retains at most 1,000 primary matches. **Count all matches** starts
+Each live or captured-index result window retains at most 1,000 primary matches. **Count all matches** starts
 enabled for Text and Expression searches, with either case choice, across live
 captures and the retained workspace index. Counting continues through the
 admitted scope after navigation rows fill; expressions count primary occurrences
 only after their same-capture predicates succeed. A complete scan can report an
-exhaustive total while retaining only the first 1,000 selectable matches.
+exhaustive total while displaying a window of at most 1,000 selectable matches.
 Eligible files outside the captured scope, unavailable captures and verification
 limits still leave the count explicitly partial. Turn counting off to stop when
 an additional match proves the navigation-row limit was exceeded. Changing the
@@ -1866,6 +1866,30 @@ Host, C-boundary and native decoder/transport regressions accompany this
 integration. They have not been executed in this code-first session; Rust and
 Swift compilation, executable qualification and physical-Mac interaction
 verification remain pending.
+
+### Later results from a live query
+
+With **Captured index** off and **Count all matches** on, completed Text and
+Expression searches also offer **Previous results** and **Next results** beyond
+the first 1,000 matches. Matching files stay captured within the same 4,096-file,
+1 MiB-per-file, and 32 MiB aggregate source limits, including files that supplied
+no visible row in the first window. Count-only host requests do not offer windows.
+
+Each window uses the original query, case choice, frozen file/location scope,
+and retained bytes. It performs no live-source reads. Search again to capture
+current files; paging never silently substitutes a changed file. Coverage and
+counts stay tied to the original observation, so paging a partial search cannot
+turn unexamined source into a complete result.
+
+The accepted rows and current reader remain available while another window is
+prepared. The request pins the generation that is actually displayed, including
+when a replacement finishes in the host just before native cancellation hides
+it. Repeated canceled replacements preserve that same displayed generation.
+Successful presentation gives the new rows fresh identities; independent
+readers retain their original bytes throughout.
+
+Native transport and host regression sources accompany this workflow.
+Compilation, executable tests, and physical-Mac qualification remain pending.
 
 ### Later result windows in a captured index
 
