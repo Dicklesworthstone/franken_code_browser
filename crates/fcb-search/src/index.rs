@@ -190,6 +190,8 @@ struct Segment {
     len: usize,
     utf8: bool,
     ascii: bool,
+    // Every ASCII unit in the scalar-lowercased stream came from ASCII source.
+    lowercase_ascii_from_ascii: bool,
     valid_utf16: Option<DetectedEncoding>,
     coverage: SegmentCoverage,
 }
@@ -269,7 +271,7 @@ impl<'a> EphemeralIndex<'a> {
                 refusal = Some(UncoveredReason::BuildByteLimit);
             }
             let mut segment = Segment {
-                start: grams.len(), len: 0, utf8: false, ascii: false, valid_utf16: None,
+                start: grams.len(), len: 0, utf8: false, ascii: false, lowercase_ascii_from_ascii: false, valid_utf16: None,
                 coverage: SegmentCoverage::Indexed,
             };
             if refusal.is_none() {
@@ -292,7 +294,13 @@ impl<'a> EphemeralIndex<'a> {
                     // sampled query grams. Unicode elsewhere can contribute
                     // normalized matches whose raw grams are different.
                     segment.ascii = bytes.is_ascii();
-                    segment.utf8 = segment.ascii || std::str::from_utf8(bytes).is_ok();
+                    if segment.ascii {
+                        segment.utf8 = true;
+                        segment.lowercase_ascii_from_ascii = true;
+                    } else if let Ok(text) = std::str::from_utf8(bytes) {
+                        segment.utf8 = true;
+                        segment.lowercase_ascii_from_ascii = lowercase_ascii_from_ascii(text, &mut canceled)?;
+                    }
                     segment.valid_utf16 = validated_utf16(bytes, &mut canceled)?;
                     segment.len = scratch.len();
                     grams.extend_from_slice(&scratch);
@@ -421,12 +429,29 @@ fn utf16_prefix_present(keys: &[u32], needle: &str, encoding: DetectedEncoding) 
     prefix[..len].windows(3).all(|triple| keys.binary_search(&gram(triple)).is_ok())
 }
 
+// Scalar lowercase never deletes a scalar. If every non-ASCII scalar emits
+// only non-ASCII units, each contiguous lowercased ASCII trigram must have a
+// contiguous raw ASCII spelling. Discover this from the same Unicode tables
+// as the verifier, including every unit of expansions such as İ -> i + dot.
+// This proof applies only to scalar lowercase, not folding or decomposition.
+fn lowercase_ascii_from_ascii(text: &str, canceled: &mut impl FnMut() -> bool) -> Result<bool, IndexError> {
+    for (i, ch) in text.chars().enumerate() {
+        if i % 8192 == 0 && canceled() { return Err(IndexError::Canceled); }
+        if !ch.is_ascii() && ch.to_lowercase().any(|unit| unit.is_ascii()) { return Ok(false); }
+    }
+    Ok(true)
+}
+
 fn compatible_segment(segment: &Segment, options: &QueryOptions) -> bool {
     if segment.coverage != SegmentCoverage::Indexed { return false; }
     match options.mode {
         SearchMode::RawBytes => true,
         SearchMode::DecodedText { case_sensitive: true, normalization: UnicodeNormalization::Exact } => {
             segment.utf8 && matches!(options.declared_encoding, None | Some(DetectedEncoding::Utf8 { .. }))
+        }
+        SearchMode::DecodedText { case_sensitive: false, normalization: UnicodeNormalization::Exact } => {
+            segment.lowercase_ascii_from_ascii
+                && matches!(options.declared_encoding, None | Some(DetectedEncoding::Utf8 { .. }))
         }
         SearchMode::DecodedText { .. } => {
             segment.ascii && matches!(options.declared_encoding, None | Some(DetectedEncoding::Utf8 { .. }))
@@ -558,7 +583,11 @@ mod tests {
         let docs = [SearchDocument::new(c.request().file(), "file.rs", &c)];
         let index = EphemeralIndex::build(manifest(&docs), IndexLimits::default(), &budget(), allocation(1), || false).unwrap();
         let query = ParsedQuery::parse("STRASSE").unwrap();
-        for normalization in [UnicodeNormalization::Exact, UnicodeNormalization::CaseFold, UnicodeNormalization::Canonical] {
+        // Lowercase preserves ß, so the raw capture can reject "ss".
+        let lower = options().with_mode(SearchMode::DecodedText {
+            case_sensitive: false, normalization: UnicodeNormalization::Exact });
+        assert!(!index.may_match(0, &query, &lower).unwrap());
+        for normalization in [UnicodeNormalization::CaseFold, UnicodeNormalization::Canonical] {
             let opts = options().with_mode(SearchMode::DecodedText { case_sensitive: false, normalization });
             assert!(index.may_match(0, &query, &opts).unwrap());
         }

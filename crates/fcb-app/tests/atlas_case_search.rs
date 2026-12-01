@@ -201,13 +201,14 @@ fn malformed_sources_after_a_full_hit_buffer_remain_unavailable() {
 fn captured_index_bypasses_incompatible_negative_certificates_and_obeys_scan_budget() {
     for (a, b, fallback, skipped, verified, verification_bytes) in [
         (b"NEEDLE".as_slice(), b"quiet".as_slice(), 0, 1, 1, 6),
+        ("NEEDLE é".as_bytes(), "quiet 日本語".as_bytes(), 0, 1, 1, 9),
         ("NEEDLE K".as_bytes(), "quiet K".as_bytes(), 2, 0, 2, 19),
     ] {
         let mut f = Fixture::new(&[("a.rs", a), ("b.rs", b)]);
         f.build(1);
         // Exact UTF-8 grams prove both negatives without verification. For
-        // lowercase mode, ASCII captures admit case-variant gram probes; a
-        // non-ASCII capture must retain direct verification of both files.
+        // lowercase mode, ordinary Unicode comments still allow case-variant
+        // ASCII probes. The Kelvin sign can supply ASCII and requires a scan.
         let exact = f.search.search_indexed(&f.atlas, 2, 1, "needle", 100, 0, || false).unwrap();
         assert_eq!(exact.exit_code(), EXIT_OK);
         let exact = json(&exact);

@@ -132,8 +132,8 @@ fn positive_terms_exclusions_short_needles_and_hit_limits_match_the_direct_oracl
 
 #[test]
 fn normalized_candidates_reach_late_hits_with_only_the_matching_files_byte_budget() {
-    let noise = b"common symbols without queried identifiers ".repeat(64);
-    let target = b"RaRe_NeEdLe rare_needLE";
+    let noise = "common symbols and café 日本語 🦀 without queried identifiers ".repeat(64).into_bytes();
+    let target = "\u{feff}café RaRe_NeEdLe rare_needLE".as_bytes();
     let mut captures: Vec<_> = (1..=32).map(|id| capture(id, &noise)).collect();
     captures.push(capture(33, target));
     let documents: Vec<_> = captures.iter().map(document).collect();
@@ -204,14 +204,12 @@ fn unicode_terms_sources_and_incompatible_decoders_keep_exact_fallback() {
         (b"KELVIN".to_vec(), "KELVIN", insensitive, None, Some(1), true),
         // A late Unicode scalar prevents any whole-capture ASCII certificate.
         (format!("{}Kelvin", "x".repeat(8192)).into_bytes(), "kelvin", insensitive, None, Some(1), true),
-        (format!("NEEDLE {}é", "x".repeat(8192)).into_bytes(), "needle", insensitive, None, Some(1), true),
-        (format!("{}é", "x".repeat(8192)).into_bytes(), "absent", insensitive, None, Some(0), true),
+        ("abİ".as_bytes().to_vec(), "abi", insensitive, None, Some(1), true),
         ("Straße".as_bytes().to_vec(), "STRASSE", folded, None, Some(1), true),
         ("ßß".as_bytes().to_vec(), "sss", folded, None, None, true),
         ("ßß".as_bytes().to_vec(), "ss", folded, None, None, true),
         ("cafe\u{301}".as_bytes().to_vec(), "café", canonical, None, Some(1), true),
-        // BOMs are part of captured bytes, not a reason to bless a raw ASCII prefix.
-        (b"\xef\xbb\xbfNEEDLE".to_vec(), "needle", insensitive, None, Some(1), true),
+        // Valid UTF-16 needs its own encoded probes.
         (utf16("NEEDLE", true, true), "needle", insensitive, None, Some(1), true),
         (utf16("NEEDLE", false, true), "needle", insensitive, None, Some(1), true),
         // BOMless ASCII UTF-16 byte pairs pass bytes.is_ascii(): the declared
