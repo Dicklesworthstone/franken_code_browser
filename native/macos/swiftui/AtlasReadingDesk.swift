@@ -1225,7 +1225,8 @@ struct AtlasDeskBookmarkCopies: Sendable {
     let start: UInt64
     let next: UInt64?
     let limited: Bool
-    let afterSource: AtlasDeskComparisonSource
+    let beforeSource, afterSource: AtlasDeskComparisonSource
+    let beforePreview: AtlasDeskReattachmentPreview
     let copies: [Copy]
 
     static func decode(_ json: String?, target: AtlasDeskComparisonTarget, start: UInt64) throws -> Self {
@@ -1241,6 +1242,7 @@ struct AtlasDeskBookmarkCopies: Sendable {
                   w.start_byte.value == start, start <= w.after_source.bytes.value, w.copies.count <= 4,
                   w.max_work.value == target.maxWork, w.work_units.value <= target.maxWork,
                   !w.native_presented, w.additional_source_bytes_read.value == 0 else { throw AtlasReadingDeskError.invalidResponse }
+            try w.before_preview.validate(selected: w.original_range, sourceBytes: w.before_source.bytes.value)
             let length = w.original_range.end - w.original_range.start
             var floor = start
             for copy in w.copies {
@@ -1257,7 +1259,7 @@ struct AtlasDeskBookmarkCopies: Sendable {
                       w.work_limited || (w.copies.count == 4 && next == floor) else { throw AtlasReadingDeskError.invalidResponse }
             } else if w.work_limited { throw AtlasReadingDeskError.invalidResponse }
             return Self(target: target, start: start, next: next, limited: w.work_limited,
-                afterSource: w.after_source, copies: w.copies)
+                beforeSource: w.before_source, afterSource: w.after_source, beforePreview: w.before_preview, copies: w.copies)
         } catch { throw AtlasReadingDeskError.invalidResponse }
     }
 
@@ -1265,6 +1267,7 @@ struct AtlasDeskBookmarkCopies: Sendable {
         let model_revision, last_attempt, bookmark, update_sequence, target_pane: AtlasDeskNumber
         let original_range: AtlasDeskRange
         let before_source, after_source: AtlasDeskComparisonSource
+        let before_preview: AtlasDeskReattachmentPreview
         let start_byte, work_units, max_work, additional_source_bytes_read: AtlasDeskNumber
         let next_start_byte: AtlasDeskPresentOptional<AtlasDeskNumber>
         let work_limited, native_presented: Bool

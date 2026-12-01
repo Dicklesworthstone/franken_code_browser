@@ -323,6 +323,8 @@ impl DeskSession {
         out.literal(",\"target_pane\":")?; out.integer(target.get())?;
         out.literal(",\"original_range\":")?; out.range(selected)?;
         bookmark_source_fields(&mut out, &old, &new)?;
+        out.literal(",\"before_preview\":")?;
+        reattachment_preview(self, &mut out, &old, selected, generation, &mut canceled)?;
         out.literal(",\"start_byte\":")?; out.integer(start)?;
         out.literal(",\"next_start_byte\":")?;
         if let Some(next) = page.next { out.integer(next)?; } else { out.literal("null")?; }
@@ -343,7 +345,12 @@ impl DeskSession {
                     }
                 }
                 out.literal("{\"range\":")?; out.range(range)?;
-                out.literal(",\"preview\":")?; write_reattachment_preview(self, &mut out, &reader, range, generation, &mut canceled)?;
+                // Show preceding context for repeated calls on the same line. At
+                // most 32 earlier bytes also fit within the 64-line window.
+                let spare = (REATTACHMENT_PREVIEW_BYTES as u64).saturating_sub(range.len().get());
+                let start = ByteOffset::new(range.start().get().saturating_sub(spare.min(32)));
+                out.literal(",\"preview\":")?;
+                write_reattachment_preview(self, &mut out, &reader, range, start, generation, &mut canceled)?;
                 out.literal("}")?;
             }
         }
@@ -468,14 +475,14 @@ fn reattachment_preview(desk: &mut DeskSession, out: &mut Output, source: &super
         .map_err(|_| ComparisonError::Stale)?;
     let reader = view.source_reader(super::ReaderLimits::default(), &desk.budget, reader_id)
         .map_err(DeskSessionError::from)?;
-    write_reattachment_preview(desk, out, &reader, selected, generation, canceled)
+    write_reattachment_preview(desk, out, &reader, selected, selected.start(), generation, canceled)
 }
 
 fn write_reattachment_preview(desk: &mut DeskSession, out: &mut Output, reader: &fcb::search::SourceReader<'_>,
-    selected: ByteRange, generation: QueryGeneration, canceled: &mut impl FnMut() -> bool)
+    selected: ByteRange, start: ByteOffset, generation: QueryGeneration, canceled: &mut impl FnMut() -> bool)
     -> Result<(), DeskComparisonError> {
     let window_id = desk.next_id()?;
-    let mut seek = reader.seek(super::ReadingTarget::Byte(selected.start()), generation).map_err(DeskSessionError::from)?;
+    let mut seek = reader.seek(super::ReadingTarget::Byte(start), generation).map_err(DeskSessionError::from)?;
     while seek.state() == super::ReadingSeekState::Pending {
         seek.step(64 * 1024, generation, &mut *canceled).map_err(DeskSessionError::from)?;
     }

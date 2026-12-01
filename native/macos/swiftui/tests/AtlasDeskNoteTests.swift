@@ -692,6 +692,7 @@ extension AtlasDeskNoteTests {
         }
         let page = try await model.bookmarkCopies(target, start: 0)
         precondition(page.copies.count == 2 && page.copies.last?.range.start == 10 && page.next == nil)
+        precondition(page.beforePreview.text.contains("hello") && fixture.comparisonCount == 0)
         precondition(fixture.reattachmentCount == 0 && model.state?.revision == state.revision)
         let last = try await model.bookmarkCopies(target, start: 8)
         precondition(last.copies.count == 1 && AtlasDeskReattachment(page: last, range: page.copies[0].range) == nil)

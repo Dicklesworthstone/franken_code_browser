@@ -505,11 +505,12 @@ private struct AtlasDeskComparisonReview: Identifiable {
         return AtlasDeskComparisonTarget(state: review.state, bookmark: review.bookmark, pane: pane)
     }
     private var confirmation: AtlasDeskReattachment? {
-        guard let proposal, proposal.target.pane.id == paneID, proposal.target.isCurrent(in: model.state) else { return nil }
         if let page = copyPage {
-            guard let copy = page.copies.first(where: { $0.range.start == pickedCopy }) else { return nil }
+            guard page.target.pane.id == paneID, page.target.isCurrent(in: model.state),
+                  let copy = page.copies.first(where: { $0.range.start == pickedCopy }) else { return nil }
             return AtlasDeskReattachment(page: page, range: copy.range)
         }
+        guard let proposal, proposal.target.pane.id == paneID, proposal.target.isCurrent(in: model.state) else { return nil }
         return AtlasDeskReattachment(proposal: proposal)
     }
     var body: some View {
@@ -537,24 +538,25 @@ private struct AtlasDeskComparisonReview: Identifiable {
                     Button("Compare with larger budget") { compare(expanded: true) }
                         .disabled(!model.canOperate || target?.isCurrent(in: model.state) != true || task != nil)
                 }
-                if let proposal, copyPage == nil {
-                    Button("Browse exact copies") { loadCopies(proposal.target, start: 0) }
-                        .disabled(!model.canOperate || !proposal.target.isCurrent(in: model.state) || task != nil)
+                if let target, copyPage == nil {
+                    Button("Browse exact copies") { loadCopies(target, start: 0) }
+                        .disabled(!model.canOperate || !target.isCurrent(in: model.state) || task != nil)
                 }
-                if task != nil { ProgressView().controlSize(.small); Button("Cancel comparison") { task?.cancel() } }
+                if task != nil { ProgressView().controlSize(.small); Button("Cancel") { task?.cancel() } }
             }
             if target?.isCurrent(in: model.state) != true {
                 Text("The desk or saved note changed. Close this review and open it again from the current note.")
                     .foregroundStyle(.orange)
             }
-            if let proposal, proposal.target.pane.id == paneID {
-                if let page = copyPage { copies(page, proposal: proposal) }
-                else { result(proposal) }
-                if !notice.isEmpty { Text(notice).font(.caption).foregroundStyle(.secondary) }
-            } else {
-                Text(notice.isEmpty ? "Comparison uses exact saved bytes, including the original capture if its pane has been closed." : notice)
+            if let page = copyPage, page.target.pane.id == paneID {
+                copies(page)
+            } else if let proposal, proposal.target.pane.id == paneID {
+                result(proposal)
+            } else if notice.isEmpty {
+                Text("Compare the captures or browse exact copies of the saved passage.")
                     .foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             }
+            if !notice.isEmpty { Text(notice).font(.caption).foregroundStyle(.secondary) }
             HStack {
                 Text("The note’s label and text are preserved. Save a new checkpoint after reattaching.")
                     .font(.caption).foregroundStyle(.secondary)
@@ -621,7 +623,7 @@ private struct AtlasDeskComparisonReview: Identifiable {
             Text("Capture \(source.file_id.value), revision \(source.source_revision.value) · bytes \(selected.start)..<\(selected.end)")
                 .font(.caption2).foregroundStyle(.secondary)
             ScrollView([.horizontal, .vertical]) {
-                Text(value.text).font(.system(size: 12, design: .monospaced)).textSelection(.enabled)
+                Text(markedPreview(value)).font(.system(size: 12, design: .monospaced)).textSelection(.enabled)
                     .fixedSize(horizontal: true, vertical: true).frame(maxWidth: .infinity, alignment: .topLeading).padding(8)
             }.background(Color(nsColor: .textBackgroundColor))
             Text("Preview bytes \(value.original_range.start)..<\(value.original_range.end)\(value.has_replacements ? " · decoding replacements" : "")")
@@ -632,7 +634,18 @@ private struct AtlasDeskComparisonReview: Identifiable {
             }
         }.frame(maxWidth: .infinity, maxHeight: .infinity)
     }
-    @ViewBuilder private func copies(_ page: AtlasDeskBookmarkCopies, proposal: AtlasDeskReattachmentProposal) -> some View {
+    private func markedPreview(_ value: AtlasDeskReattachmentPreview) -> AttributedString {
+        guard let range = value.selectionRange, range.start < range.end else { return AttributedString(value.text) }
+        // The wire decoder verified both offsets as UTF-8 scalar boundaries.
+        let bytes = Array(value.text.utf8), start = Int(range.start), end = Int(range.end)
+        var result = AttributedString(String(decoding: bytes[..<start], as: UTF8.self))
+        var selected = AttributedString(String(decoding: bytes[start..<end], as: UTF8.self))
+        selected.backgroundColor = Color.accentColor.opacity(0.3)
+        result.append(selected)
+        result.append(AttributedString(String(decoding: bytes[end...], as: UTF8.self)))
+        return result
+    }
+    @ViewBuilder private func copies(_ page: AtlasDeskBookmarkCopies) -> some View {
         Text("Exact copies in \(page.afterSource.label)").font(.headline)
         Text("Choose a byte range to review before reattaching the note.").font(.caption).foregroundStyle(.secondary)
         ForEach(page.copies, id: \.range.start) { copy in
@@ -662,11 +675,13 @@ private struct AtlasDeskComparisonReview: Identifiable {
                     loadCopies(page.target, start: next, expanded: page.limited, history: history)
                 }
             }
-            Button("Back to comparison") { pickedCopy = nil; copyPage = nil; notice = "" }
+            if proposal != nil {
+                Button("Back to comparison") { pickedCopy = nil; copyPage = nil; notice = "" }
+            }
         }.disabled(task != nil)
         HStack(alignment: .top, spacing: 12) {
-            preview(proposal.beforePreview, source: proposal.beforeSource,
-                selected: proposal.target.bookmark.location.selection!, title: "Saved source")
+            preview(page.beforePreview, source: page.beforeSource,
+                selected: page.target.bookmark.location.selection!, title: "Saved source")
             if let copy = page.copies.first(where: { $0.range.start == pickedCopy }) {
                 preview(copy.preview, source: page.afterSource, selected: copy.range, title: "Selected destination")
             }

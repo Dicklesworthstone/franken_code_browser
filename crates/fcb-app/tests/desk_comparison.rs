@@ -388,11 +388,13 @@ fn copy_pages_enumerate_overlaps_and_preserve_notes_after_pane_closure() {
         let r = desk.bookmark_copies(6, bookmark, 1, pane, cursor, 1024, || false).unwrap();
         let page = json(&r);
         assert_eq!(page.get("start_byte").number(), cursor);
+        assert!(page.get("before_preview").get("text").text().contains("aaa"));
         assert_eq!(page.get("additional_source_bytes_read").number(), 0);
         for row in page.get("copies").array() {
             let at = row.get("range").get("start").number();
             assert_eq!(row.get("range").get("end").number(), at + 3);
             assert!(row.get("preview").get("text").text().contains("aaa"));
+            assert_eq!(row.get("preview").get("selection_window_utf8_range").get("start").number(), at);
             starts.push(at);
         }
         if page.get("next_start_byte") == &Json::Null { assert_eq!(r.exit_code(), EXIT_OK); break; }
