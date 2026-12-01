@@ -12,12 +12,13 @@ const PROJECT_MARKER: &str = "Contents/Resources/fcb-launch-project-v1";
 const FILE_MARKER: &str = "Contents/Resources/fcb-launch-file-v1";
 const LINE_MARKER: &str = "Contents/Resources/fcb-launch-line-v1";
 const PICKER_MARKER: &str = "Contents/Resources/fcb-launch-picker-v1";
+const DOCUMENT_MARKER: &str = "Contents/Resources/fcb-launch-document-v1";
 const NATIVE_EXECUTABLE: &str = "Contents/MacOS/FrankenCodeBrowser";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Failure {
     Options, Path, Source, File, Line, Special, Symlink, Bundle, MissingBundle,
-    RootGrant, Canceled, Spawn,
+    RootGrant, DocumentPath, Canceled, Spawn,
 }
 impl Failure {
     fn code(self) -> &'static str {
@@ -32,6 +33,7 @@ impl Failure {
             Self::Bundle => "CLI_NATIVE_APP_INVALID",
             Self::MissingBundle => "CLI_NATIVE_APP_NOT_FOUND",
             Self::RootGrant => "CLI_NATIVE_ROOT_GRANT_REQUIRED",
+            Self::DocumentPath => "CLI_NATIVE_DOCUMENT_PATH",
             Self::Canceled => "CLI_CANCELED",
             Self::Spawn => "CLI_NATIVE_LAUNCH_IO",
         }
@@ -47,6 +49,7 @@ impl Failure {
             Self::Symlink => "The selected final source or project component is a symbolic link.",
             Self::Bundle => "The selected app lacks a valid launcher contract or executable. Rebuild it with scripts/build_macos_app.sh.",
             Self::MissingBundle => "Install a current FrankenCodeBrowser.app, or set FCB_APP_BUNDLE to its absolute .app path.",
+            Self::DocumentPath => "Native document opening needs a local UTF-8 path without control characters.",
             Self::RootGrant => "This sandboxed build needs its native folder picker. Launch without a project argument and grant access there.",
             Self::Canceled => "Canceled before launch; no native launch was submitted.",
             Self::Spawn => "The fixed macOS launch helper could not be started; no launch was submitted.",
@@ -55,7 +58,7 @@ impl Failure {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum BundleMode { ProjectArgument, ProjectAndFileArgument, ProjectFileAndLineArgument, NativePicker }
+enum BundleMode { ProjectArgument, ProjectAndFileArgument, ProjectFileAndLineArgument, NativePicker, NativeDocuments }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct LaunchRequest { path: Option<PathBuf>, line: Option<u64> }
@@ -155,14 +158,42 @@ fn choose_bundle(
     inspect(&path).map(|mode| (path, mode))
 }
 
-fn marker_mode(project: bool, picker: bool, file: bool, line: bool) -> Result<BundleMode, Failure> {
-    match (project, picker, file, line) {
-        (true, false, false, false) => Ok(BundleMode::ProjectArgument),
-        (true, false, true, false) => Ok(BundleMode::ProjectAndFileArgument),
-        (true, false, true, true) => Ok(BundleMode::ProjectFileAndLineArgument),
-        (false, true, false, false) => Ok(BundleMode::NativePicker),
+fn marker_mode(project: bool, picker: bool, file: bool, line: bool, document: bool) -> Result<BundleMode, Failure> {
+    match (project, picker, file, line, document) {
+        (true, false, false, false, false) => Ok(BundleMode::ProjectArgument),
+        (true, false, true, false, false) => Ok(BundleMode::ProjectAndFileArgument),
+        (true, false, true, true, false) => Ok(BundleMode::ProjectFileAndLineArgument),
+        (false, true, false, false, false) => Ok(BundleMode::NativePicker),
+        (false, true, false, false, true) => Ok(BundleMode::NativeDocuments),
         _ => Err(Failure::Bundle),
     }
+}
+
+/// Give Launch Services one document URL. A sandboxed receiver obtains only
+/// the selected item through application(_:open:), never a plaintext root
+/// override. Reusing the active window is safe because this is an open event.
+fn document_arguments(bundle: &Path, path: &Path) -> Result<Vec<OsString>, Failure> {
+    if !bundle_path(bundle) { return Err(Failure::Path); }
+    let text = path.to_str().ok_or(Failure::DocumentPath)?;
+    if !path.is_absolute() || !bounded_path(path) || text.bytes().any(|b| b < 32 || b == 127) {
+        return Err(Failure::DocumentPath);
+    }
+    // The native URL boundary rejects dot components. Resolve '..' through
+    // the filesystem (which may include symlink ancestors), never by popping
+    // a lexical component. Preserve the inspected final filename.
+    let path = if path.components().any(|part| part == std::path::Component::ParentDir) {
+        match (path.parent(), path.file_name()) {
+            (Some(parent), Some(name)) => std::fs::canonicalize(parent).map_err(|_| Failure::Source)?.join(name),
+            _ => std::fs::canonicalize(path).map_err(|_| Failure::Source)?,
+        }
+    } else {
+        path.components().collect::<PathBuf>()
+    };
+    let text = path.to_str().ok_or(Failure::DocumentPath)?;
+    if !bounded_path(&path) || text.bytes().any(|b| b < 32 || b == 127) {
+        return Err(Failure::DocumentPath);
+    }
+    Ok(vec!["-a".into(), bundle.as_os_str().to_owned(), path.into_os_string()])
 }
 
 fn open_arguments(bundle: &Path, mode: BundleMode, root: Option<&Path>)
@@ -171,6 +202,7 @@ fn open_arguments(bundle: &Path, mode: BundleMode, root: Option<&Path>)
     if !bundle_path(bundle) { return Err(Failure::Path); }
     let mut arguments = Vec::with_capacity(6);
     if let Some(root) = root {
+        if mode == BundleMode::NativeDocuments { return document_arguments(bundle, root); }
         if mode == BundleMode::NativePicker { return Err(Failure::RootGrant); }
         if !root.is_absolute() || !bounded_path(root) || root.to_str().is_none() { return Err(Failure::Path); }
         // Existing instances do not receive argv again. Each explicit project
@@ -221,6 +253,11 @@ fn filename_hex(name: &OsStr) -> Result<String, Failure> {
 fn open_file_arguments(bundle: &Path, mode: BundleMode, root: &Path, name: &OsStr, line: Option<u64>)
     -> Result<Vec<OsString>, Failure>
 {
+    if mode == BundleMode::NativeDocuments {
+        if line.is_some() { return Err(Failure::Line); }
+        if Path::new(name).file_name() != Some(name) { return Err(Failure::Path); }
+        return document_arguments(bundle, &root.join(name));
+    }
     let mut arguments = open_arguments(bundle, mode, Some(root))?;
     // Project-only older bundles must not silently discard the filename.
     if !matches!(mode, BundleMode::ProjectAndFileArgument | BundleMode::ProjectFileAndLineArgument) {
@@ -278,7 +315,7 @@ mod native {
         // source-sized file. This is a compatibility contract, not code signing.
         let marker = |name: &str| fs::symlink_metadata(path.join(name))
             .is_ok_and(|entry| entry.is_file() && entry.len() == 0);
-        marker_mode(marker(PROJECT_MARKER), marker(PICKER_MARKER), marker(FILE_MARKER), marker(LINE_MARKER))
+        marker_mode(marker(PROJECT_MARKER), marker(PICKER_MARKER), marker(FILE_MARKER), marker(LINE_MARKER), marker(DOCUMENT_MARKER))
     }
 
     fn prepare(path: Option<&Path>, line: Option<u64>) -> Result<Vec<OsString>, Failure> {
@@ -468,10 +505,10 @@ mod tests {
     }
     #[test]
     fn bundle_markers_distinguish_direct_access_from_sandbox_grants() {
-        assert_eq!(marker_mode(true, false, false, false), Ok(BundleMode::ProjectArgument));
-        assert_eq!(marker_mode(false, true, false, false), Ok(BundleMode::NativePicker));
-        assert_eq!(marker_mode(false, false, false, false), Err(Failure::Bundle));
-        assert_eq!(marker_mode(true, true, false, false), Err(Failure::Bundle));
+        assert_eq!(marker_mode(true, false, false, false, false), Ok(BundleMode::ProjectArgument));
+        assert_eq!(marker_mode(false, true, false, false, false), Ok(BundleMode::NativePicker));
+        assert_eq!(marker_mode(false, false, false, false, false), Err(Failure::Bundle));
+        assert_eq!(marker_mode(true, true, false, false, false), Err(Failure::Bundle));
         assert_eq!(open_arguments(Path::new("/App.app"), BundleMode::NativePicker, Some(Path::new("/repo"))),
             Err(Failure::RootGrant));
         assert!(open_arguments(Path::new("/App.app"), BundleMode::NativePicker, None).is_ok());
@@ -530,18 +567,37 @@ mod tests {
     }
     #[test]
     fn file_markers_are_additive_but_cannot_cross_the_sandbox_boundary() {
-        for project in [false, true] { for picker in [false, true] { for file in [false, true] { for line in [false, true] {
-            let expected = match (project, picker, file, line) {
+        // A document marker is valid only alongside the sandbox picker marker.
+        for mask in 0u8..16 {
+            let [project, picker, file, line] = [1u8, 2, 4, 8].map(|bit| mask & bit != 0);
+            let legacy = match (project, picker, file, line) {
                 (true, false, false, false) => Ok(BundleMode::ProjectArgument),
                 (true, false, true, false) => Ok(BundleMode::ProjectAndFileArgument),
                 (true, false, true, true) => Ok(BundleMode::ProjectFileAndLineArgument),
                 (false, true, false, false) => Ok(BundleMode::NativePicker),
                 _ => Err(Failure::Bundle),
             };
-            assert_eq!(marker_mode(project, picker, file, line), expected);
-        } } } }
+            assert_eq!(marker_mode(project, picker, file, line, false), legacy);
+            let with_document = if legacy == Ok(BundleMode::NativePicker) { Ok(BundleMode::NativeDocuments) }
+                else { Err(Failure::Bundle) };
+            assert_eq!(marker_mode(project, picker, file, line, true), with_document);
+        }
         assert!(open_arguments(Path::new("/App.app"), BundleMode::ProjectAndFileArgument, None).is_ok());
         assert!(open_arguments(Path::new("/App.app"), BundleMode::ProjectAndFileArgument, Some(Path::new("/repo"))).is_ok());
+    }
+    #[test]
+    fn sandbox_document_events_send_only_the_chosen_item() {
+        let app = Path::new("/My Browser.app");
+        let mode = BundleMode::NativeDocuments;
+        assert_eq!(open_arguments(app, mode, None).unwrap(), args(&["-a", "/My Browser.app"]));
+        assert_eq!(open_arguments(app, mode, Some(Path::new("/My Project/."))).unwrap(),
+            args(&["-a", "/My Browser.app", "/My Project"]));
+        let folder = Path::new("/My Project");
+        assert_eq!(open_file_arguments(app, mode, folder, OsStr::new("-notes 資料.rs"), None).unwrap(),
+            args(&["-a", "/My Browser.app", "/My Project/-notes 資料.rs"]));
+        assert_eq!(open_file_arguments(app, mode, folder, OsStr::new("notes.rs"), Some(7)), Err(Failure::Line));
+        assert_eq!(open_file_arguments(app, mode, folder, OsStr::new("../sibling"), None), Err(Failure::Path));
+        assert_eq!(open_file_arguments(app, mode, folder, OsStr::new("a\nb"), None), Err(Failure::DocumentPath));
     }
     #[test]
     fn old_bundles_and_sandboxed_bundles_do_not_silently_drop_file_selection() {

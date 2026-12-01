@@ -225,7 +225,7 @@ uses the existing headless line reader and does not launch a window. Native
 `--line` applies to a regular file; other reader options require `read` or
 `open --json`.
 
-The native project is the file's immediate parent. Once that root is admitted,
+In the direct-download app, the native project is the file's immediate parent. Once that root is admitted,
 the explicit filename opens independently of catalog page limits, ignores and
 display filters. The reader captures at most 32 MiB, resolves the line in those
 same immutable bytes, and presents bounded pages. An absent/unmappable line
@@ -235,9 +235,14 @@ over-limit source is refused. Source contents are never executed.
 Rebuild the app with `scripts/build_macos_app.sh` to include the versioned
 `fcb-launch-file-v1` and `fcb-launch-line-v1` markers. A bundle without line
 support is refused before launch instead of opening at the wrong position.
-App Store builds require their native picker and do not advertise command-line
-file/line access. The launch receipt confirms submission only; native builds,
-physical-Mac activation and independent RCH verification remain pending.
+With a sandboxed bundle advertising `fcb-launch-document-v1`, `fcb open FILE`
+and `fcb DIRECTORY` send the selected item through macOS Launch Services, just
+like Finder’s Open With. Selecting a file opens its independent reader and
+grants access only to that file. Selecting a folder opens the project. Paths
+containing control characters and requests for a specific line are refused on
+this route. Older sandboxed builds require the in-app picker. The launch
+receipt confirms submission only. Physical-Mac activation of this CLI route
+remains pending.
 
 ## Typed line and column navigation
 

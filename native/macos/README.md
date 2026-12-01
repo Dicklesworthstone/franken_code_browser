@@ -300,8 +300,8 @@ APP="$(./scripts/build_macos_app.sh)"
 "$APP/Contents/MacOS/fcb" read README.md --json
 ```
 
-On macOS, bare `fcb` launches/activates a compatible app. `fcb ROOT` and
-`fcb open ROOT` start a new native instance with that explicit project directory.
+On macOS, bare `fcb` launches/activates a compatible app. With a direct-download build,
+`fcb ROOT` and `fcb open ROOT` start a new native instance with that explicit project directory.
 Relative roots are resolved against the invoking directory. The existing native
 `ContentView` consumes the per-launch `fcb.root` argument-domain override; the
 launcher does not rewrite the preferences database or execute anything from the
@@ -318,10 +318,12 @@ FCB_APP_BUNDLE="$APP" fcb open /absolute/path/to/project
 ```
 
 The launcher requires a versioned marker created by the current bundler. Older
-bundles must be rebuilt. App Store builds advertise native-picker access, not
-command-line root access, and omit the unsandboxed CLI from the app. Supplying a
-root to that mode is refused: launch the app without a root and use its folder
-picker/security-scoped access flow.
+bundles support the capabilities declared by their markers. App Store builds
+omit the unsandboxed CLI. A separately installed CLI can send one selected file
+or directory to a sandboxed bundle advertising `fcb-launch-document-v1` through
+Launch Services. The app receives the same open event as a Finder selection
+and acquires access to the selected item. Older picker-only bundles still need
+the in-app folder picker.
 
 `--json`, `read`, `search`, `desk` and other machine commands retain their headless
 routes. The reusable `fcb_app::run` service does not start native applications;
@@ -578,8 +580,9 @@ older bundles; the launcher refuses a file request instead of silently dropping
 its selection. Line requests additionally require `fcb-launch-line-v1`, so an
 older file-capable bundle cannot silently open at line one. Project-only older
 bundles retain their directory-launch behavior.
-App Store builds do not advertise these markers and independently refuse argv file
-activation: use the native folder picker and catalog there.
+Sandboxed bundles advertising `fcb-launch-document-v1` can receive a single
+file as a macOS open event. This opens the independent native file reader. The
+event carries no initial line, so the CLI refuses `--line` on that route.
 
 The Foundation-only endpoint regressions are in
 `tests/AtlasStartupFileRegressionTests.swift`, compiled together with

@@ -127,6 +127,7 @@ class NativeLaunchPackaging(unittest.TestCase):
         self.assertEqual((self.app / "Contents/Resources/fcb-launch-file-v1").read_bytes(), b"")
         self.assertEqual((self.app / "Contents/Resources/fcb-launch-line-v1").read_bytes(), b"")
         self.assertFalse((self.app / "Contents/Resources/fcb-launch-picker-v1").exists())
+        self.assertFalse((self.app / "Contents/Resources/fcb-launch-document-v1").exists())
         signs = [args for name, args in self.calls() if name == "codesign"]
         self.assertEqual(signs, [["--force", "--sign", "-", str(copied)],
                                  ["--force", "--sign", "-", str(self.app)],
@@ -164,6 +165,7 @@ class NativeLaunchPackaging(unittest.TestCase):
         self.assertIn("FCB_APP_STORE_BUILD_NUMBER", result.stderr)
         resources = self.app / "Contents/Resources"
         self.assertEqual((resources / "fcb-launch-picker-v1").read_bytes(), b"")
+        self.assertEqual((resources / "fcb-launch-document-v1").read_bytes(), b"")
         self.assertFalse((resources / "fcb-launch-project-v1").exists())
         self.assertFalse((resources / "fcb-launch-file-v1").exists())
         self.assertFalse((resources / "fcb-launch-line-v1").exists())

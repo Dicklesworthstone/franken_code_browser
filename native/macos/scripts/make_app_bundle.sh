@@ -80,6 +80,7 @@ fi
 # in the resource seal, and consumed by the binary-only native launcher.
 if [ "${FCB_APP_STORE:-0}" = 1 ]; then
     : > "$APP/Contents/Resources/fcb-launch-picker-v1"
+    : > "$APP/Contents/Resources/fcb-launch-document-v1"
 else
     : > "$APP/Contents/Resources/fcb-launch-project-v1"
     : > "$APP/Contents/Resources/fcb-launch-file-v1"
