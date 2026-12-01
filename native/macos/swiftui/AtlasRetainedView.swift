@@ -46,6 +46,7 @@ struct AtlasRetainedView: NSViewRepresentable {
     let selectedPath: String?
     let hitPaths: Set<String>
     var matchRows: [CGRect] = []
+    var keyboardParcel: CGRect? = nil
     var onPresentedFrame: ((UUID, Double, CGPoint) -> Void)? = nil
     var preparedMetadata: AtlasParcelDisplayGeometry? = nil
     var contentRevision: UUID? = nil
@@ -106,6 +107,7 @@ struct AtlasRetainedView: NSViewRepresentable {
     func updateNSView(_ view: AtlasRetainedSurface, context: Context) {
         view.onPresentedFrame = onPresentedFrame
         view.onPresentedContent = onPresentedContent
+        view.setKeyboardParcel(keyboardParcel, layout: revision, content: contentRevision)
         if context.coordinator.matches(self, view: view) { return }
         context.coordinator.record(self, view: view)
         view.update(tiles: tiles, revision: revision, scale: scale, offset: offset,
@@ -173,6 +175,9 @@ final class AtlasRetainedSurface: NSView {
     private var captions: [CaptionKey: Caption] = [:]
     private var captionFrames: [CaptionKey: CGRect] = [:]
     private var pendingCaptions: [CaptionKey] = []
+    private let keyboardRing = CALayer()
+    private var keyboardParcel: CGRect?
+    private var keyboardScene: SceneIdentity?
     private let world = CALayer()
     // Metadata is below the transparent GPU surface; placing its fills above
     // Metal would obscure correctly accepted glyphs. Source overlays stay in
@@ -391,6 +396,28 @@ final class AtlasRetainedSurface: NSView {
         super.viewDidChangeBackingProperties()
         setBackingScale(Double(window?.backingScaleFactor ?? 1))
     }
+    func setKeyboardParcel(_ rect: CGRect?, layout: UUID, content: UUID?) {
+        let identity = rect == nil ? nil : SceneIdentity(layout: layout, content: content)
+        guard keyboardScene != identity || keyboardParcel != rect else { return }
+        keyboardScene = identity; keyboardParcel = rect
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        updateKeyboardRing(in: presentedScene?.identity)
+        CATransaction.commit()
+    }
+
+    private func updateKeyboardRing(in scene: SceneIdentity?) {
+        guard let rect = keyboardParcel, keyboardScene == scene, scale > 0 else {
+            if keyboardRing.superlayer != nil { keyboardRing.removeFromSuperlayer() }
+            return
+        }
+        let width = max(rect.width, 12 / scale), height = max(rect.height, 12 / scale)
+        keyboardRing.frame = CGRect(x: rect.midX - width / 2, y: rect.midY - height / 2, width: width, height: height)
+        keyboardRing.borderWidth = 2 / scale
+        keyboardRing.borderColor = palette.selection.cgColor
+        keyboardRing.zPosition = 12
+        if keyboardRing.superlayer == nil { world.addSublayer(keyboardRing) }
+    }
+
     func setBackingScale(_ value: Double) {
         guard value.isFinite, value > 0, value <= 8 else { return }
         backingScale = value; lastLevel = Int.min
@@ -591,6 +618,7 @@ final class AtlasRetainedSurface: NSView {
         }
         refreshMetadataMarkers(changed: markersChanged)
         presentedScene = scene
+        updateKeyboardRing(in: scene.identity)
         CATransaction.commit()
         refreshDetail()
         onPresentedFrame?(scene.identity.layout, scale, offset)

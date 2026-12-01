@@ -516,6 +516,10 @@ struct AtlasCatalogNavigation {
         pageOffset = identity.ordinal / Self.pageSize * Self.pageSize
         return true
     }
+    @discardableResult mutating func focusParcel(at ordinal: Int, expected: Frame) -> Bool {
+        guard accepts(expected), let row = row(at: ordinal), row.canReveal else { return false }
+        return focus(row.id, expected: expected)
+    }
     @discardableResult mutating func moveFocus(_ direction: Int, expected: Frame) -> Bool {
         guard accepts(expected), direction == -1 || direction == 1, !entries.isEmpty else { return false }
         let ordinal: Int
@@ -632,6 +636,164 @@ struct AtlasDirectoryVisibility: Sendable {
         guard scale.isFinite, scale > 0, !viewport.isEmpty else { return [] }
         var result: [Member] = []
         root?.collect(in: viewport, scale: scale, into: &result)
+        return result
+    }
+}
+
+/// A hierarchy over immutable metadata. Exact viewport culling happens before
+/// leaf candidates consume the bounded query allowance, so a late small parcel
+/// in a dense region remains reachable when the camera zooms into that region.
+struct AtlasViewportIndex: Sendable {
+    private struct Leaf: Sendable {
+        let id: UInt64
+        let ordinal: Int  // Paint order is independent of response-local file IDs.
+        let rect: CGRect
+    }
+    private struct Node: Sendable {
+        let bounds: CGRect
+        let first, last: Int
+        let children: [Int]
+        let leaves: [Leaf]
+    }
+    private let nodes: [Node]
+    private let previewRoot, readerOnlyRoot: Int?
+
+    init(entries: [AtlasProjectCatalog.Entry], readerOnly: Set<UInt64> = []) {
+        var result: [Node] = []
+        result.reserveCapacity(entries.count * 2)
+        func build(_ members: [Leaf]) -> Int {
+            // Roots are nonempty; internal nodes split at least nine leaves.
+            let first = members[0]
+            var bounds = first.rect, lowest = first.ordinal, highest = first.ordinal
+            for leaf in members.dropFirst() {
+                bounds = bounds.union(leaf.rect)
+                lowest = min(lowest, leaf.ordinal); highest = max(highest, leaf.ordinal)
+            }
+            let children: [Int], leaves: [Leaf]
+            if members.count <= 8 {
+                children = []; leaves = members
+            } else {
+                let horizontal = bounds.width >= bounds.height
+                let ordered = members.sorted {
+                    let left = horizontal ? $0.rect.midX : $0.rect.midY
+                    let right = horizontal ? $1.rect.midX : $1.rect.midY
+                    return left == right ? $0.id < $1.id : left < right
+                }
+                let middle = ordered.count / 2
+                children = [build(Array(ordered[..<middle])), build(Array(ordered[middle...]))]
+                leaves = []
+            }
+            result.append(Node(bounds: bounds, first: lowest, last: highest, children: children, leaves: leaves))
+            return result.count - 1
+        }
+        var preview: [Leaf] = [], metadataOnly: [Leaf] = []
+        for (ordinal, entry) in entries.enumerated() {
+            let leaf = Leaf(id: entry.id, ordinal: ordinal, rect: Self.rect(entry))
+            if readerOnly.contains(entry.id) { metadataOnly.append(leaf) }
+            else { preview.append(leaf) }
+        }
+        previewRoot = preview.isEmpty ? nil : build(preview)
+        readerOnlyRoot = metadataOnly.isEmpty ? nil : build(metadataOnly)
+        nodes = result
+    }
+    static func rect(_ entry: AtlasProjectCatalog.Entry) -> CGRect {
+        CGRect(x: entry.x, y: entry.y, width: entry.width, height: entry.height)
+    }
+    /// Both queries use metadata even before source previews load. Taps select
+    /// the last painted parcel containing the point. A bookmark in a gutter
+    /// chooses the nearest closed rectangle, with the first ordinal breaking ties.
+    enum Direction { case left, right, up, down }
+    enum PointQuery { case hit, nearest, neighbor(Direction) }
+    func file(at point: CGPoint, query: PointQuery) -> UInt64? {
+        leaf(at: point, query: query)?.id
+    }
+
+    func ordinal(at point: CGPoint, direction: Direction?) -> Int? {
+        leaf(at: point, query: direction.map(PointQuery.neighbor) ?? .nearest)?.ordinal
+    }
+
+    private func leaf(at point: CGPoint, query: PointQuery) -> Leaf? {
+        guard point.x.isFinite, point.y.isFinite else { return nil }
+        typealias Score = (CGFloat, Int)
+        var best: Score = (.infinity, .max)
+        var file: Leaf?
+        let topmost: Bool
+        if case .hit = query { topmost = true } else { topmost = false }
+        func distance(to rect: CGRect, leaf: Bool) -> CGFloat {
+            switch query {
+            case .hit: return rect.contains(point) ? 0 : .infinity
+            case .nearest: break
+            case let .neighbor(direction):
+                // Only centers strictly ahead are reachable. Weight sideways
+                // displacement to prefer the natural row/column on a keypress.
+                // A node's rectangle contains all of its parcel centers, so its
+                // nearest admissible distance is a safe pruning bound.
+                let x1 = (leaf ? rect.midX : rect.minX) - point.x
+                let x2 = (leaf ? rect.midX : rect.maxX) - point.x
+                let y1 = (leaf ? rect.midY : rect.minY) - point.y
+                let y2 = (leaf ? rect.midY : rect.maxY) - point.y
+                let dx = max(0, max(x1, -x2)), dy = max(0, max(y1, -y2))
+                switch direction {
+                case .left: return x1 < 0 ? hypot(dx, 2 * dy) : .infinity
+                case .right: return x2 > 0 ? hypot(dx, 2 * dy) : .infinity
+                case .up: return y1 < 0 ? hypot(2 * dx, dy) : .infinity
+                case .down: return y2 > 0 ? hypot(2 * dx, dy) : .infinity
+                }
+            }
+            let dx = max(0, max(rect.minX - point.x, point.x - rect.maxX))
+            let dy = max(0, max(rect.minY - point.y, point.y - rect.maxY))
+            return hypot(dx, dy)
+        }
+        func lowerBound(_ node: Node) -> Score {
+            (distance(to: node.bounds, leaf: false), topmost ? -node.last : node.first)
+        }
+        func visit(_ index: Int) {
+            let node = nodes[index], bound = lowerBound(node)
+            guard bound.0.isFinite, bound < best else { return }
+            if node.children.isEmpty {
+                for leaf in node.leaves {
+                    let score = (distance(to: leaf.rect, leaf: true), topmost ? -leaf.ordinal : leaf.ordinal)
+                    if score.0.isFinite, score < best { best = score; file = leaf }
+                }
+            } else {
+                let a = node.children[0], b = node.children[1]
+                if lowerBound(nodes[a]) < lowerBound(nodes[b]) { visit(a); visit(b) }
+                else { visit(b); visit(a) }
+            }
+        }
+        if let previewRoot { visit(previewRoot) }
+        if let readerOnlyRoot { visit(readerOnlyRoot) }
+        return file
+    }
+    func candidates(in viewport: CGRect, scale: Double, eligible: (UInt64) -> Bool) -> [UInt64] {
+        guard let previewRoot else { return [] }
+        var stack = [previewRoot], result: [UInt64] = [], visits = 0
+        while let index = stack.popLast(), visits < 16_384, result.count < 4096 {
+            visits += 1
+            let node = nodes[index], bounds = node.bounds
+            guard bounds.intersects(viewport), bounds.width * scale >= 48, bounds.height * scale >= 32,
+                  bounds.width * scale * bounds.height * scale >= 4096 else { continue }
+            if node.children.isEmpty {
+                for leaf in node.leaves {
+                    guard result.count < 4096 else { break }
+                    let rect = leaf.rect
+                    guard rect.intersects(viewport), rect.width * scale >= 48, rect.height * scale >= 32,
+                          rect.width * scale * rect.height * scale >= 4096 else { continue }
+                    if eligible(leaf.id) { result.append(leaf.id) }
+                }
+            }
+            else {
+                // Nearby branches reach admission first in a broad view; at
+                // close zoom unrelated branches are rejected geometrically.
+                let ordered = node.children.sorted {
+                    let a = nodes[$0].bounds, b = nodes[$1].bounds
+                    let left = pow(a.midX - viewport.midX, 2) + pow(a.midY - viewport.midY, 2)
+                    let right = pow(b.midX - viewport.midX, 2) + pow(b.midY - viewport.midY, 2)
+                    return left > right
+                }
+                stack.append(contentsOf: ordered)
+            }
+        }
         return result
     }
 }

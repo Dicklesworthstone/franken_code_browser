@@ -271,10 +271,51 @@ import Foundation
         }
     }
 
+    @MainActor private static func spatialNeighbors() {
+        typealias Direction = AtlasViewportIndex.Direction
+        func entry(_ id: Int, _ x: Int, _ y: Int) -> AtlasProjectCatalog.Entry {
+            .init(id: UInt64(id + 7), rawPath: Array("f\(id)".utf8), displayPath: "f", sourcePath: "f\(id)",
+                  observedBytes: 0, x: Double(x), y: Double(y), width: Double(id % 7 + 1), height: Double(id % 9 + 1))
+        }
+        let entries = (0..<20000).map { entry($0, ($0 % 200) * 20, ($0 / 200) * 20) }
+        let index = AtlasViewportIndex(entries: entries, readerOnly: Set(entries.prefix(2500).map(\.id)))
+        for i in [0, 105, 1896, 2520, 8715, 19299, 19999] {
+            let rect = AtlasViewportIndex.rect(entries[i])
+            let center = CGPoint(x: rect.midX, y: rect.midY)
+            check(index.ordinal(at: center, direction: nil) == i, "Initial focus uses actual geometry")
+            for dir: Direction in [.left, .right, .up, .down] {
+                var best = (Double.infinity, Int.max)
+                for (j, candidate) in entries.enumerated() {
+                    let other = AtlasViewportIndex.rect(candidate)
+                    let dx = other.midX - center.x, dy = other.midY - center.y
+                    let distance: Double
+                    switch dir {
+                    case .left where dx < 0, .right where dx > 0: distance = hypot(dx, dy * 2)
+                    case .up where dy < 0, .down where dy > 0: distance = hypot(2 * dx, dy)
+                    default: continue
+                    }
+                    if (distance, j) < best { best = (distance, j) }
+                }
+                check(index.ordinal(at: center, direction: dir) == (best.0.isFinite ? best.1 : nil),
+                      "Indexed neighbor agrees with exhaustive geometry through gaps, edges, and reader-only parcels")
+            }
+        }
+        let tied = AtlasViewportIndex(entries: [entry(0, 0, 0), entry(63, 10, 0), entry(126, 10, 0)])
+        check(tied.ordinal(at: CGPoint(x: 1, y: 1), direction: .right) == 1, "Equal distance uses paint ordinal")
+        let navigationFrame = AtlasCatalogNavigation.Frame(layout: UUID(), content: UUID())
+        var nav = AtlasCatalogNavigation()
+        nav.install(entries, frame: navigationFrame); nav.setActive(true)
+        check(!nav.focusParcel(at: 19999, expected: navigationFrame), "Spatial selection needs a presented frame")
+        _ = nav.acknowledge(navigationFrame)
+        check(nav.focusParcel(at: 19999, expected: navigationFrame) && nav.focusedOrdinal == 19999,
+              "An off-page spatial destination becomes the focused list row")
+    }
+
     @MainActor static func main() throws {
         try exactFileScope()
         try atlasFileNavigation()
         parcelDisplayGeometry()
+        spatialNeighbors()
         visibleDirectoryOutlines()
         let r = try decode(wire())
         check(r.entries.count == 1 && r.entries[0].sourcePath == "a.rs", "Native path comes from reversible bytes, not label")

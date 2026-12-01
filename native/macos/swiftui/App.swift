@@ -4246,6 +4246,8 @@ struct AtlasCanvas: View {
     @State private var presentedFrame = AtlasPresentedFrame()
     @State private var fileNavigation = AtlasCatalogNavigation()
     @State private var showsFileNavigation = false
+    @FocusState private var mapFocused: Bool
+    @AccessibilityFocusState private var mapAccessibilityFocused: Bool
     @FocusState private var fileNavigationListFocused: Bool
     @FocusState private var fileNavigationButtonFocused: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -4257,7 +4259,7 @@ struct AtlasCanvas: View {
                 AtlasRetainedView(tiles: tiles, revision: revision, scale: camera.scale,
                     offset: CGPoint(x: camera.offsetX, y: camera.offsetY),
                     selectedPath: selectedPath, hitPaths: hitPaths, matchRows: searchRows.isEmpty ? (selectedMatch?.rowRects ?? []) : searchRows,
-                    preparedMetadata: residency.displayGeometry, contentRevision: contentRevision,
+                    keyboardParcel: keyboardParcel, preparedMetadata: residency.displayGeometry, contentRevision: contentRevision,
                     onPresentedContent: { acceptedLayout, acceptedContent, scale, offset in
                         guard active, acceptedLayout == revision, acceptedContent == contentRevision,
                               camera.acceptsNavigation(revision: revision) else { return }
@@ -4328,6 +4330,37 @@ struct AtlasCanvas: View {
                     camera.steerWheelZoom(delta: delta, precise: precise, at: point)
                 })
                 }
+            }
+            .focusable(active && !showsFileNavigation)
+            .focused($mapFocused)
+            .onKeyPress(keys: [.leftArrow, .rightArrow, .upArrow, .downArrow], phases: [.down, .repeat]) { press in
+                guard mapFocused, press.modifiers.intersection([.command, .control, .option, .shift]).isEmpty else { return .ignored }
+                let direction: AtlasViewportIndex.Direction
+                switch press.key {
+                case .leftArrow: direction = .left
+                case .rightArrow: direction = .right
+                case .upArrow: direction = .up
+                case .downArrow: direction = .down
+                default: return .ignored
+                }
+                return moveMapFocus(direction) ? .handled : .ignored
+            }
+            .onKeyPress(.return) {
+                guard mapFocused, readMapFocus() else { return .ignored }
+                return .handled
+            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("2D source atlas")
+            .accessibilityValue(fileNavigation.focusedRow?.label ?? "No focused file")
+            .accessibilityHint("Use arrow keys to explore nearby files. Press Return to read the focused file.")
+            .accessibilityFocused($mapAccessibilityFocused)
+            .accessibilityAction { _ = readMapFocus() }
+            .accessibilityAction(named: Text("Move left")) { _ = moveMapFocus(.left) }
+            .accessibilityAction(named: Text("Move right")) { _ = moveMapFocus(.right) }
+            .accessibilityAction(named: Text("Move up")) { _ = moveMapFocus(.up) }
+            .accessibilityAction(named: Text("Move down")) { _ = moveMapFocus(.down) }
+            .onChange(of: mapFocused || mapAccessibilityFocused) { _, focused in
+                if focused { seedMapFocus() }
             }
             .onAppear {
                 camera.reducedMotion = reduceMotion
@@ -4571,6 +4604,50 @@ struct AtlasCanvas: View {
     private var navigationFrame: AtlasCatalogNavigation.Frame {
         AtlasCatalogNavigation.Frame(layout: revision, content: contentRevision)
     }
+    private var exploringMap: Bool {
+        active && !showsFileNavigation && (mapFocused || mapAccessibilityFocused)
+    }
+
+    private var keyboardParcel: CGRect? {
+        guard exploringMap, let row = fileNavigation.focusedRow,
+              let entry = fileNavigation.entry(for: row.id, expected: navigationFrame, action: .reveal) else { return nil }
+        return AtlasViewportIndex.rect(entry)
+    }
+
+    private func seedMapFocus() {
+        guard exploringMap, fileNavigation.focusedRow == nil else { return }
+        _ = moveMapFocus(nil)
+    }
+
+    /// The spatial index and list share layout ordinals. Resolving the
+    /// focused row again binds Return to the accepted layout and raw path.
+    @discardableResult private func moveMapFocus(_ direction: AtlasViewportIndex.Direction?) -> Bool {
+        let frame = navigationFrame
+        guard active, !showsFileNavigation, fileNavigationReady(frame),
+              viewport.width > 1, viewport.height > 1,
+              let topLeft = presentedFrame.worldPoint(at: .zero, revision: revision, contentRevision: contentRevision),
+              let bottomRight = presentedFrame.worldPoint(at: CGPoint(x: viewport.width, y: viewport.height),
+                  revision: revision, contentRevision: contentRevision) else { return false }
+        let visible = CGRect(x: topLeft.x, y: topLeft.y, width: bottomRight.x - topLeft.x, height: bottomRight.y - topLeft.y)
+        let current = keyboardParcel
+        let origin = current ?? visible
+        guard let ordinal = residency.navigationOrdinal(at: CGPoint(x: origin.midX, y: origin.midY),
+                  direction: current == nil ? nil : direction, revision: revision),
+              fileNavigation.focusParcel(at: ordinal, expected: frame) else { return false }
+        if let rect = keyboardParcel, !visible.contains(CGPoint(x: rect.midX, y: rect.midY)) {
+            camera.navigateCenter(CGPoint(x: rect.midX, y: rect.midY), viewport: viewport, revision: revision)
+        }
+        return true
+    }
+
+    private func readMapFocus() -> Bool {
+        let frame = navigationFrame
+        guard active, !showsFileNavigation, fileNavigationReady(frame), let row = fileNavigation.focusedRow,
+              row.canRead else { return false }
+        readNavigationFile(row.id, expected: frame)
+        return true
+    }
+
     private func prepareFileNavigation() {
         if fileNavigation.frame?.layout != revision {
             fileNavigation.install(metadata, frame: navigationFrame)
@@ -4585,6 +4662,7 @@ struct AtlasCanvas: View {
         // Camera-only receipts do not mutate observable navigation state or
         // schedule an additional SwiftUI render on every presented frame.
         fileNavigation.acknowledge(navigationFrame)
+        seedMapFocus()
     }
     private func fileNavigationReady(_ expected: AtlasCatalogNavigation.Frame) -> Bool {
         active && expected == navigationFrame && camera.acceptsNavigation(revision: revision)

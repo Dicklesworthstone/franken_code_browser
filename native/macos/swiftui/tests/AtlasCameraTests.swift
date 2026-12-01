@@ -1,5 +1,4 @@
 import Foundation
-import CoreGraphics
 
 @main struct AtlasCameraTests {
     static var count = 0
@@ -393,6 +392,17 @@ import CoreGraphics
         precondition(resizedFlight.offsetX + project.width * resizedFlight.scale >= enlarged.width &&
                      resizedFlight.offsetY + project.height * resizedFlight.scale >= enlarged.height)
         precondition(resizedFlight.contentBounds == project)
+        let map = AtlasCamera(), layout = UUID()
+        map.bindNavigation(to: layout); map.reducedMotion = true
+        let window = CGSize(width: 640, height: 480)
+        _ = map.fit(bounds: CGRect(x: 0, y: 0, width: 320, height: 320), viewport: window)
+        let zoom = map.scale, seed = map.presentationCenter(revision: layout)!
+        precondition(!map.navigateCenter(CGPoint(x: 900, y: 1500), viewport: window, revision: UUID()))
+        precondition(map.navigateCenter(CGPoint(x: 900, y: 1500), viewport: window, revision: layout))
+        near(map.scale, zoom, "keyboard parcel navigation preserves zoom")
+        near(map.presentationCenter(revision: layout)!.y, 1500, "keyboard destination")
+        precondition(map.goBack(viewport: window, revision: layout))
+        near(map.presentationCenter(revision: layout)!.x, seed.x, "keyboard Back restores camera")
         navigationHistory()
         print("AtlasCamera: \(count) numeric assertions plus lifecycle checks passed")
     }

@@ -1,5 +1,4 @@
 import Foundation
-import CoreGraphics
 import Observation
 
 /// A camera location relative to one accepted file parcel. The owner keeps the
@@ -307,11 +306,34 @@ final class AtlasPresentedFrame {
         guard navigationRevision == revision,
               let origin = navigationLocation(viewport: viewport),
               let proposal = back ? navigationHistory.back() : navigationHistory.forward() else { return false }
-        var destination = proposal.target
+        guard let destination = resolvedLocation(proposal.target, viewport: viewport) else { return false }
+        // Refreshing current preserves the latest manually explored view for
+        // the return journey without creating a history entry for every pan.
+        navigationHistory.replaceCurrent(origin)
+        guard let move = back ? navigationHistory.back() : navigationHistory.forward(),
+              navigationHistory.commit(move, resolved: destination) else { return false }
+        travel(to: destination, viewport: viewport, revision: revision)
+        return true
+    }
+
+    /// Keyboard exploration preserves the atlas zoom as the next parcel moves
+    /// offscreen. Only an actual camera move creates a navigation endpoint.
+    @discardableResult
+    func navigateCenter(_ point: CGPoint, viewport: CGSize, revision: UUID) -> Bool {
+        guard navigationRevision == revision, point.x.isFinite, point.y.isFinite,
+              let origin = navigationLocation(viewport: viewport),
+              let destination = resolvedLocation(Location(center: point, scale: origin.scale), viewport: viewport) else { return false }
+        recordNavigation(from: origin, to: destination)
+        travel(to: destination, viewport: viewport, revision: revision)
+        return true
+    }
+
+    private func resolvedLocation(_ location: Location, viewport: CGSize) -> Location? {
+        var destination = location
         if fillsViewport {
-            guard contentBounds.width > 0, contentBounds.height > 0 else { return false }
+            guard contentBounds.width > 0, contentBounds.height > 0 else { return nil }
             let scale = max(destination.scale, max(viewport.width / contentBounds.width, viewport.height / contentBounds.height))
-            guard scale.isFinite, scale > 0 else { return false }
+            guard scale.isFinite, scale > 0 else { return nil }
             let halfWidth = viewport.width / (2 * scale), halfHeight = viewport.height / (2 * scale)
             destination = Location(center: CGPoint(
                 x: min(contentBounds.maxX - halfWidth, max(contentBounds.minX + halfWidth, destination.center.x)),
@@ -319,12 +341,11 @@ final class AtlasPresentedFrame {
         }
         guard destination.center.x.isFinite, destination.center.y.isFinite,
               (viewport.width / 2 - destination.center.x * destination.scale).isFinite,
-              (viewport.height / 2 - destination.center.y * destination.scale).isFinite else { return false }
-        // Refreshing current preserves the latest manually explored view for
-        // the return journey without creating a history entry for every pan.
-        navigationHistory.replaceCurrent(origin)
-        guard let move = back ? navigationHistory.back() : navigationHistory.forward(),
-              navigationHistory.commit(move, resolved: destination) else { return false }
+              (viewport.height / 2 - destination.center.y * destination.scale).isFinite else { return nil }
+        return destination
+    }
+
+    private func travel(to destination: Location, viewport: CGSize, revision: UUID) {
         pendingPresentationRestore = nil
         stopMotion()
         viewportSize = viewport
@@ -338,7 +359,6 @@ final class AtlasPresentedFrame {
             focusCenter = nil
             constrainToContent()
         }
-        return true
     }
 
     func stopMotion() {
