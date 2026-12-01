@@ -192,4 +192,31 @@ final class AtlasProjectLinkReaderReceiptBox: @unchecked Sendable {
             : (link.projection == .imports ? "\(link.label) · " : "Exact captured target document · ") + navigationDescription
     }
     var file: AtlasProjectLinkFile { side == .evidence ? link.source : link.target! }
+
+    var canReadInWorkspace: Bool { reader.canPin && retainsFileIdentity(reader) }
+
+    /// Give workspace history independent ownership of this exact capture and
+    /// position. Closing the relationship surface must not close its new reader,
+    /// and a refreshed inventory must not silently replace the selected bytes.
+    func forkForWorkspace() async throws -> AtlasProjectLinkReaderCapture {
+        guard canReadInWorkspace else { throw AtlasReaderError.unavailable }
+        let copy = try await reader.fork()
+        do {
+            try Task.checkCancellation()
+            guard retainsFileIdentity(copy) else { throw AtlasReaderError.invalidResponse }
+            return AtlasProjectLinkReaderCapture(reader: copy, basis: basis, path: path,
+                link: link, side: side, fragment: fragment, navigationDescription: navigationDescription)
+        } catch {
+            copy.close()
+            if error is CancellationError { throw AtlasReaderError.canceled }
+            throw error
+        }
+    }
+
+    private func retainsFileIdentity(_ source: AtlasPagedReaderModel) -> Bool {
+        guard let page = source.page else { return false }
+        return file.path.bytes == path.bytes && page.identity.pathBytes == path.bytes
+            && page.identity.capturedBytes == file.capturedBytes
+            && source.retainedCaptureSHA256 == file.digest
+    }
 }

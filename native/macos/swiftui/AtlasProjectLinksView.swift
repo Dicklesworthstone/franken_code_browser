@@ -5,12 +5,14 @@ import SwiftUI
 @MainActor final class AtlasProjectLinksPresentation: Identifiable {
     let id = UUID()
     let root: String
+    let workspaceIdentity: AtlasSnapshotExportSourceIdentity?
     let initialPath: [UInt8]?
     let model: AtlasProjectLinksModel
     init(root: String, initialPath: [UInt8]?, direction: AtlasProjectLinkDirection,
          projection: AtlasProjectRelationshipProjection = .documentation,
-         scope: AtlasProjectLinksScope = .workspace, access: AnyObject?) {
-        self.root = root; self.initialPath = initialPath
+         scope: AtlasProjectLinksScope = .workspace, access: AnyObject?,
+         workspaceIdentity: AtlasSnapshotExportSourceIdentity? = nil) {
+        self.root = root; self.initialPath = initialPath; self.workspaceIdentity = workspaceIdentity
         model = AtlasProjectLinksModel(root: root, initialPath: initialPath,
             direction: direction, projection: projection, scope: scope, access: access, transport: .native)
     }
@@ -31,6 +33,7 @@ import SwiftUI
     }
     let presentation: AtlasProjectLinksPresentation
     let desk: AtlasReadingDeskModel
+    let openWorkspace: ((AtlasProjectLinkReaderCapture) -> Void)?
     @State private var model: AtlasProjectLinksModel
     @State private var pathInput: String
     @State private var captureLocation: CaptureLocation
@@ -44,14 +47,17 @@ import SwiftUI
         failureMessage: { ($0 as? AtlasProjectLinksError)?.message ?? ($0 as? AtlasReaderError)?.message
             ?? "The linked capture could not be opened. Your retained reading position is unchanged." })
     @State private var readerNotice = ""
+    @State private var workspaceTask: Task<Void, Never>?
     @State private var showsNeighborhood = true
     @State private var pins = AtlasPinnedReaders<AtlasPagedReaderModel>(
         canFork: { $0.canPin }, fork: { try await $0.fork() }, retire: { $0.close() },
         failureMessage: { ($0 as? AtlasReaderError)?.message ?? "The retained relationship source could not be pinned." })
     @Environment(\.dismiss) private var dismiss
 
-    init(presentation: AtlasProjectLinksPresentation, desk: AtlasReadingDeskModel) {
+    init(presentation: AtlasProjectLinksPresentation, desk: AtlasReadingDeskModel,
+         openWorkspace: ((AtlasProjectLinkReaderCapture) -> Void)? = nil) {
         self.presentation = presentation; self.desk = desk
+        self.openWorkspace = openWorkspace
         _model = State(initialValue: presentation.model)
         _pathInput = State(initialValue: presentation.initialPath.flatMap { String(bytes: $0, encoding: .utf8) } ?? "")
         let scope = presentation.model.scope
@@ -60,7 +66,7 @@ import SwiftUI
         _captureRawPath = State(initialValue: scope.catalog.rawPath)
         _includesExcluded = State(initialValue: scope.policy.includesExcluded)
     }
-    private var canOperate: Bool { model.canOperate && !history.busy }
+    private var canOperate: Bool { model.canOperate && !history.busy && workspaceTask == nil }
     private var hasCaptureDraftChanges: Bool {
         let raw = captureLocation == .workspace ? [] : (captureRawPath ?? Array(capturePathInput.utf8))
         return captureLocation.catalogKind != model.scope.catalog.kind || raw != model.scope.catalog.rawPath
@@ -103,9 +109,11 @@ import SwiftUI
             }
             Divider()
             HStack {
-                if model.busy || history.busy {
+                if model.busy || history.busy || workspaceTask != nil {
                     ProgressView().controlSize(.small)
-                    Button("Cancel") { readerNotice = ""; history.cancel(); model.cancel() }
+                    Button("Cancel") {
+                        readerNotice = ""; workspaceTask?.cancel(); history.cancel(); model.cancel()
+                    }
                 }
                 Text(readerNotice.isEmpty ? (history.notice.isEmpty ? model.notice : history.notice) : readerNotice)
                     .font(.caption).textSelection(.enabled)
@@ -420,11 +428,16 @@ import SwiftUI
             VStack(alignment: .leading, spacing: 7) {
                 HStack {
                     Button { readerNotice = ""; history.back() } label: { Label("Back", systemImage: "chevron.left") }
-                        .disabled(!history.canBack || !model.canOperate)
+                        .disabled(!history.canBack || !canOperate)
                     Button { readerNotice = ""; history.forward() } label: { Label("Forward", systemImage: "chevron.right") }
-                        .disabled(!history.canForward || !model.canOperate)
+                        .disabled(!history.canForward || !canOperate)
                     Text(verbatim: capture.path.display).font(.headline).lineLimit(2).textSelection(.enabled)
                     Spacer()
+                    if openWorkspace != nil {
+                        Button("Read in workspace") { readInWorkspace(capture) }
+                            .disabled(!canOperate || !capture.canReadInWorkspace)
+                            .help("Continue with this captured source and selection in the main reader's Source Back/Forward history.")
+                    }
                     if model.hasPreparedSources && model.availableProjections.contains(.imports) {
                         Button("Follow selected import") {
                             guard let selection = model.importSelection(from: capture) else { return }
@@ -440,7 +453,7 @@ import SwiftUI
                     Button("Close reader") {
                         readerNotice = ""; history.close()
                         history.bind(root: presentation.root, accessIdentity: ObjectIdentifier(presentation))
-                    }
+                    }.disabled(workspaceTask != nil)
                 }.controlSize(.small)
                 Text(capture.evidenceLabel).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
                 HSplitView {
@@ -553,7 +566,30 @@ import SwiftUI
         desk.keep(reader: source)
         readerNotice = "Keeping the exact selection or current source window in the Reading Desk."
     }
+    private func readInWorkspace(_ capture: AtlasProjectLinkReaderCapture) {
+        guard canOperate, reader?.id == capture.id, capture.canReadInWorkspace,
+              let deliver = openWorkspace else { return }
+        readerNotice = "Opening the retained relationship source in the workspace…"
+        // Freeze the rendered host callback before suspending; a replacement
+        // project or root grant cannot lend its authority to this old action.
+        workspaceTask = Task { @MainActor in
+            defer { workspaceTask = nil }
+            do {
+                let copy = try await capture.forkForWorkspace()
+                guard !Task.isCancelled, !model.closed, reader?.id == capture.id else {
+                    copy.reader.close()
+                    throw AtlasReaderError.canceled
+                }
+                deliver(copy)
+            } catch {
+                readerNotice = (error as? AtlasReaderError)?.message
+                    ?? "The captured relationship source could not be opened in the workspace."
+            }
+        }
+    }
+
     private func close() {
+        workspaceTask?.cancel()
         history.close(); pins.closeAll(); presentation.close()
     }
 }

@@ -262,6 +262,17 @@ final class ProjectLinksFixture: @unchecked Sendable {
             self.readerFiles.removeValue(forKey: owner); self.readerProjections.removeValue(forKey: owner)
             self.events.append("close-reader"); return true
         }, retirementFailed: { preconditionFailure("Unexpected fixture retirement failure") },
+        fork: { source, destination in
+            self.lock.lock()
+            let file = self.readerFiles[source], projection = self.readerProjections[source] ?? .documentation
+            if let file {
+                self.readerFiles[destination] = file; self.readerProjections[destination] = projection
+            }
+            self.lock.unlock()
+            guard let file else { return nil }
+            return self.call("fork", Self.readerInfo(destination, file: file, projection: projection,
+                importEncoding: self.largeImportEncoding))
+        },
         comparison: .init(domain: domain, compare: { _, _, _, _, _ in nil }),
         textSelection: .init(resolve: { owner, start, end, first, last in
             self.lock.lock()

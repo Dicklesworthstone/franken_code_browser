@@ -576,7 +576,8 @@ private struct AtlasPreparedProjectRefresh: Sendable {
                 discoveryPolicy: projectBrowser.discoveryPolicy)
             closeProjectLinks()
             projectLinks = AtlasProjectLinksPresentation(root: authority.root,
-                initialPath: path, direction: direction, projection: projection, scope: scope, access: authority.access)
+                initialPath: path, direction: direction, projection: projection, scope: scope, access: authority.access,
+                workspaceIdentity: authority.identity)
         } catch {
             status = (error as? AtlasSearchError)?.message ?? AtlasProjectLinksError.invalidInput.message
         }
@@ -817,7 +818,24 @@ private struct AtlasPreparedProjectRefresh: Sendable {
             AtlasSnapshotComparisonView(desk: readingDesk)
         }
         .sheet(item: $projectLinks, onDismiss: finishReadingDeskReview) { presentation in
-            AtlasProjectLinksView(presentation: presentation, desk: readingDesk).id(presentation.id)
+            let authority = snapshotExportSource
+            AtlasProjectLinksView(presentation: presentation, desk: readingDesk, openWorkspace: { capture in
+                guard projectViewActive, !loadingProject, projectLinks?.id == presentation.id,
+                      !presentation.model.closed, let authority,
+                      snapshotExportSource?.identity == authority.identity,
+                      presentation.workspaceIdentity == authority.identity,
+                      presentation.root.utf8.elementsEqual(authority.root.utf8) else {
+                    capture.reader.close()
+                    return
+                }
+                cancelSourceLoad()
+                selectedHit = nil
+                readerHistory.adopt(root: authority.root, relativePath: capture.path.bytes,
+                    label: capture.path.display, accessLease: authority.access, reader: capture.reader)
+                showsReader = true
+                closeProjectLinks()
+                status = "Reading the retained relationship source in source history."
+            }).id(presentation.id)
                 .onDisappear { presentation.close() }
         }
         .sheet(item: $observedReader, onDismiss: finishReadingDeskReview) { presentation in
