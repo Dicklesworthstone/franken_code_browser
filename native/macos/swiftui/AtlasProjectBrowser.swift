@@ -781,6 +781,11 @@ private final class AtlasProjectBrowserSession: @unchecked Sendable {
     }
 }
 
+enum AtlasSavedFileOpening {
+    case verifiedPage(digest: String, offset: UInt64)
+    case currentVersion
+}
+
 enum AtlasProjectFileOpening {
     case captured(AtlasProjectBrowserCapture)
     case readRanges(AtlasProjectBrowserFile)
@@ -1027,6 +1032,23 @@ struct AtlasProjectBrowserBreadcrumb: Identifiable, Sendable {
             guard let current = currentFile(accepted, from: page) else { throw AtlasProjectBrowserError.stale }
             return .readRanges(current)
         }
+    }
+
+    /// Both actions rediscover and capture the current row under this catalog's policy.
+    /// Opening a changed version uses the capture's first page and never borrows an old offset.
+    func openSavedFile(_ rawPath: [UInt8], destination: AtlasSavedFileOpening, readerTransport: AtlasReaderTransport,
+        search: AtlasReaderSearchTransport? = nil, outline: AtlasReaderOutlineTransport? = nil,
+        document: AtlasReaderDocumentTransport? = nil) async throws -> AtlasProjectBrowserCapture {
+        let (file, page) = try await locateSavedFile(rawPath)
+        let capture = try await openFile(file, from: page, readerTransport: readerTransport,
+            search: search, outline: outline, document: document)
+        do {
+            try Task.checkCancellation()
+            if case let .verifiedPage(digest, offset) = destination {
+                try await capture.reader.restoreReadingPlace(digest: digest, offset: offset)
+            }
+            return capture
+        } catch { capture.reader.close(); throw error }
     }
 
     /// A private catalog for restoring a place can discard pages as it walks.

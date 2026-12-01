@@ -89,6 +89,44 @@ import Foundation
         history.close()
     }
 
+    static func cancelSavedRestoreLeavesNewerSourceIntentAlone() async throws {
+        let fixture = AtlasReaderRefreshFixture(), history = AtlasWorkspaceReaderHistory()
+        let first = try await open(history, fixture, path: "first.rs")
+        let forward = try await open(history, fixture, path: "forward.rs")
+        history.back()
+        let raw: [UInt8] = [255, 46, 114, 115]
+        history.reopen(root: "/project", label: "saved.rs", rawPath: raw, accessLease: nil) {
+            throw AtlasReaderError.engine("SAVED_READER_CHANGED")
+        }
+        try await wait { !history.busy }
+        require(history.changedSavedPath == raw && history.current === first && history.canForward,
+                "changed capture offers the original raw file while retaining current and Forward readers")
+        var entered = false
+        history.reopen(root: "/project", label: "saved.rs", rawPath: raw, accessLease: nil) {
+            entered = true
+            try await Task.sleep(nanoseconds: 5_000_000_000)
+            throw AtlasReaderError.unavailable
+        }
+        try await wait { entered }
+        history.cancelReopen()
+        try await wait { !history.busy }
+        require(history.current === first && history.canForward && forward.reader.page != nil && history.changedSavedPath == nil,
+                "hiding a pending restore preserves the retained source and Forward branch")
+
+        let gate = AtlasReaderRefreshFixture.Gate()
+        fixture.change { $0.gate = gate }
+        history.open(root: "/project", path: "ordinary.rs", accessLease: nil) {
+            AtlasPagedReaderModel(transport: fixture.transport)
+        }
+        try await wait { gate.didEnter }
+        history.cancelReopen()
+        require(!history.canceling, "selective restore cancellation must leave an ordinary source open alone")
+        gate.release()
+        try await wait { !history.busy }
+        require(history.current?.path == "ordinary.rs", "the newer source request must be accepted")
+        history.close()
+    }
+
     static func canceledOpeningDrainsBeforeNewestRequestIsCreated() async throws {
         let fixture = AtlasReaderRefreshFixture(), history = AtlasWorkspaceReaderHistory()
         let kept = try await open(history, fixture, path: "kept.rs")
@@ -310,12 +348,13 @@ import Foundation
     static func main() async throws {
         try await backAndForwardKeepExactReaderAndFindState()
         try await failedDestinationPreservesCurrentAndForward()
+        try await cancelSavedRestoreLeavesNewerSourceIntentAlone()
         try await canceledOpeningDrainsBeforeNewestRequestIsCreated()
         try await rootAndGrantReplacementRevokeHistoryAndPendingReplies()
         try await acceptedHistoryIsBoundedAndPreparedOwnersTransferOnce()
         try await queuedPreparedSourcesRetireOnReplacementAndClose()
         try await initialLineIsPreparedOnlyOnce()
         try await rawSearchCapturesKeepIdentityWithoutLiveReopening()
-        print("8 workspace source history regression cases passed")
+        print("9 workspace source history regression cases passed")
     }
 }

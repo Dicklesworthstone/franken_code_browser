@@ -1483,6 +1483,8 @@ private struct AtlasPreparedProjectRefresh: Sendable {
             if let place = atlasFolderNavigation.readingPlace {
                 Button("Resume \(place.file.display) at byte \(place.offset)") { resumeSavedReadingPlace(place) }
                     .disabled(!canUseReadingPlace)
+                Button("Open current version from start") { resumeSavedReadingPlace(place, fromStart: true) }
+                    .disabled(!canUseReadingPlace)
                 Button("Forget saved reading place") {
                     guard canUseReadingPlace, atlasFolderPersistence.canSave else { return }
                     atlasFolderNavigation.readingPlace = nil
@@ -2495,8 +2497,14 @@ private struct AtlasPreparedProjectRefresh: Sendable {
                     .help("Keep the last three source captures and their page and Find state. Source Back and Forward never reread a file.")
             }
             if !readerHistory.notice.isEmpty {
-                Text(readerHistory.notice).font(.caption).foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 12).padding(.vertical, 3)
+                HStack {
+                    Text(readerHistory.notice).font(.caption).foregroundStyle(.secondary)
+                    if let place = atlasFolderNavigation.readingPlace, readerHistory.changedSavedPath == place.file.rawPath {
+                        Button("Open current version from start") { resumeSavedReadingPlace(place, fromStart: true) }
+                            .controlSize(.small)
+                            .disabled(!canUseReadingPlace)
+                    }
+                }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 12).padding(.vertical, 3)
             }
             ZStack(alignment: .topLeading) {
                 ForEach(readerHistory.captures) { capture in
@@ -2674,7 +2682,7 @@ private struct AtlasPreparedProjectRefresh: Sendable {
         return try? AtlasSavedReadingPlace(rawPath: captured.relativePath, captureSHA256: digest, offset: page.start)
     }
 
-    private func resumeSavedReadingPlace(_ place: AtlasSavedReadingPlace) {
+    private func resumeSavedReadingPlace(_ place: AtlasSavedReadingPlace, fromStart: Bool = false) {
         guard canUseReadingPlace, atlasFolderNavigation.readingPlace == place else { return }
         let requestedRoot = root, policy = projectBrowser.discoveryPolicy
         let lease: AnyObject?
@@ -2689,22 +2697,22 @@ private struct AtlasPreparedProjectRefresh: Sendable {
         lease = nil
 #endif
         cancelSourceLoad(); selectedHit = nil
-        readerHistory.reopen(root: requestedRoot, label: place.file.display, accessLease: lease) {
+        let destination: AtlasSavedFileOpening = fromStart ? .currentVersion
+            : .verifiedPage(digest: place.captureSHA256, offset: place.offset)
+        readerHistory.reopen(root: requestedRoot, label: place.file.display, rawPath: place.file.rawPath, accessLease: lease) {
             let browser = AtlasProjectBrowserModel(transport: .native)
             defer { browser.close() }
             try await browser.open(root: requestedRoot, accessLease: lease, discoveryPolicy: policy,
                 directory: place.file.directory)
-            let (file, page) = try await browser.locateSavedFile(place.file.rawPath)
-            let opened = try await browser.openFile(file, from: page, readerTransport: .native,
-                search: .native, outline: .native, document: .native)
+            let opened = try await browser.openSavedFile(place.file.rawPath, destination: destination,
+                readerTransport: .native, search: .native, outline: .native, document: .native)
             do {
-                try await opened.reader.restoreReadingPlace(digest: place.captureSHA256, offset: place.offset)
-                return try AtlasWorkspaceReaderCapture(root: requestedRoot, relativePath: file.rawPath,
-                    label: file.display, reader: opened.reader)
+                return try AtlasWorkspaceReaderCapture(root: requestedRoot, relativePath: opened.file.rawPath,
+                    label: opened.file.display, reader: opened.reader)
             } catch { opened.reader.close(); throw error }
         }
         showsReader = true
-        status = "Locating the saved page in \(place.file.display)…"
+        status = fromStart ? "Opening the current version of \(place.file.display)…" : "Locating the saved page in \(place.file.display)…"
     }
 
     private func presentWorkspaceReader() {

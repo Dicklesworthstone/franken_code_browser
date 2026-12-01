@@ -1515,6 +1515,23 @@ private final class ProjectBrowserDirectoryFixture: @unchecked Sendable {
         precondition(!emptyFixture.calls.contains(where: { $0.hasPrefix("reader-create:") }))
         empty.close()
 
+        let changed = ProjectBrowserFixture(emptyFirst: true)
+        let replacement = AtlasProjectBrowserModel(transport: changed.transport)
+        try await replacement.open(root: "/repo", accessLease: nil)
+        let raw = changed.raw(2)
+        do {
+            _ = try await replacement.openSavedFile(raw,
+                destination: .verifiedPage(digest: String(repeating: "0", count: 64), offset: 3),
+                readerTransport: changed.readerTransport)
+            preconditionFailure("different captured bytes accepted an old saved page")
+        } catch AtlasReaderError.engine("SAVED_READER_CHANGED") {}
+        let current = try await replacement.openSavedFile(raw, destination: .currentVersion, readerTransport: changed.readerTransport)
+        precondition(current.file.rawPath == raw && current.reader.page?.start == 0
+            && current.reader.page?.text == "captured\n" && current.reader.retainedCaptureSHA256 == changed.digest)
+        precondition(!changed.calls.contains("LABEL-OPEN") && !changed.calls.contains(where: { $0.hasSuffix(":3") && $0.hasPrefix("reader-window-offset:") }))
+        current.reader.close()
+        replacement.close()
+
         let nested = ProjectBrowserDirectoryFixture()
         let scoped = AtlasProjectBrowserModel(transport: nested.transport)
         let nestedPath = nested.base.raw(1)

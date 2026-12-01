@@ -39,20 +39,22 @@ import Observation
         })
     private var pending: Request?
     private(set) var requestedLabel: String?
-    @ObservationIgnored private var requestID = UUID()
+    private var requestID = UUID()
+    private var rejectedPlace: (id: UUID, path: [UInt8])?
+    var changedSavedPath: [UInt8]? { rejectedPlace?.id == requestID ? rejectedPlace?.path : nil }
     @ObservationIgnored private var reopening = false
 
     @MainActor private final class Request {
-        let id = UUID()
+        let id: UUID
         let label: String
         let open: @MainActor () async throws -> AtlasWorkspaceReaderCapture
         /// An ordinary request owns only input metadata. An already prepared
         /// Quick Open reader must be closed if its waiting request is replaced.
         let discard: @MainActor () -> Void
         private(set) var entered = false
-        init(label: String, open: @escaping @MainActor () async throws -> AtlasWorkspaceReaderCapture,
+        init(id: UUID = UUID(), label: String, open: @escaping @MainActor () async throws -> AtlasWorkspaceReaderCapture,
              discard: @escaping @MainActor () -> Void) {
-            self.label = label; self.open = open; self.discard = discard
+            self.id = id; self.label = label; self.open = open; self.discard = discard
         }
         func execute() async throws -> AtlasWorkspaceReaderCapture {
             entered = true
@@ -117,11 +119,18 @@ import Observation
 
     /// Rediscovery and verification stage an independent candidate. Existing
     /// source history changes only after the candidate has reached its saved page.
-    func reopen(root: String, label: String, accessLease: AnyObject?,
+    func reopen(root: String, label: String, rawPath: [UInt8], accessLease: AnyObject?,
                 load: @escaping @MainActor () async throws -> AtlasWorkspaceReaderCapture) {
         bind(root: root, accessIdentity: accessLease.map(ObjectIdentifier.init))
         guard history.bound else { return }
-        submit(Request(label: label, open: load, discard: {}), reopening: true)
+        let id = UUID()
+        submit(Request(id: id, label: label, open: { [weak self] in
+            do { return try await load() }
+            catch AtlasReaderError.engine("SAVED_READER_CHANGED") {
+                if self?.requestID == id, !Task.isCancelled { self?.rejectedPlace = (id, rawPath) }
+                throw AtlasReaderError.engine("SAVED_READER_CHANGED")
+            }
+        }, discard: {}), reopening: true)
     }
 
     /// Quick Open has already verified and opened the raw filename. Adopt that
@@ -138,8 +147,8 @@ import Observation
         } catch { reader.close() }
     }
 
-    func back() { history.back() }
-    func forward() { history.forward() }
+    func back() { rejectedPlace = nil; history.back() }
+    func forward() { rejectedPlace = nil; history.forward() }
     func cancelReopen() {
         if reopening && requestedLabel != nil { cancel() }
     }
