@@ -147,7 +147,7 @@ pub(super) fn path_page(out: &mut Output, atlas: &AtlasSession, index: &Retained
         match encoded {
             Ok(()) => emitted += 1,
             Err(AtlasSearchError::App(AppError::Output(OutputError::Limit))) if emitted != 0 => {
-                out.rollback(checkpoint); break;
+                out.restore(checkpoint)?; break;
             }
             Err(error) => return Err(error),
         }
