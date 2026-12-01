@@ -144,6 +144,28 @@ private final class TextSelectionFixture: @unchecked Sendable {
                 if locked({ let current = corrupt; corrupt = false; return current }) { value["owner"] = String(owner + 1) }
                 locked { completed += 1 }
                 return selectionJSON(value)
+            }, identifier: { [self] owner, start, end, caret in
+                precondition(!Thread.isMainThread)
+                // Fixed receipt for the named beta fixture. The Rust tests own
+                // token recognition and original-byte mapping qualification.
+                guard raw == Array("alpha beta gamma\r\n".utf8), start == 0,
+                      end == UInt64(raw.count), caret == 7 || caret == 8 else { return nil }
+                let pause = locked {
+                    selected += 1
+                    let pause = block; block = false
+                    if pause { blocked += 1 }
+                    return pause
+                }
+                if pause { precondition(gate.wait(timeout: .now() + .seconds(5)) == .success) }
+                var value = selectionHeader(owner: owner, length: UInt64(raw.count), command: "identifier-at-caret")
+                value["evidence_level"] = "whole-token-text-candidate"
+                value["window_original_range"] = ["start": String(start), "end": String(end)]
+                value["window_utf8_caret"] = String(caret); value["caret_original_offset"] = String(caret)
+                value["original_range"] = ["start": "6", "end": "10"]
+                value["text"] = "beta"; value["original_hex"] = "62657461"
+                if locked({ let current = corrupt; corrupt = false; return current }) { value["owner"] = String(owner + 1) }
+                locked { completed += 1 }
+                return selectionJSON(value)
             }))
     }
 }
@@ -179,6 +201,8 @@ private final class TextSelectionFixture: @unchecked Sendable {
         try malformedCoordinatesAndReceipts()
         try boundaryAdjustedPages()
         try exactSelectionSearchSeeds()
+        try identifierCoordinatesAndWitnesses()
+        await caretQueriesRejectMovedAndClosedReaders()
         await latestSelectionCoalesces()
         await stalePagesAndClosureRevoke()
         await failureCannotReuseSelection()
@@ -191,6 +215,102 @@ private final class TextSelectionFixture: @unchecked Sendable {
         await savedRangeReturnCommitsOnlyAfterAcceptedNavigation()
         await legacyCrossPagePinNeedsCompleteCaptureProof()
         print("AtlasReaderTextSelection: \(checks) production coordinate, receipt, coalescing and lifetime checks passed")
+    }
+
+    private static func identifierCoordinatesAndWitnesses() throws {
+        let token = "α🦀e\u{301}", text = "α🦀e\u{301} rest"
+        for encoding in ["utf8", "utf16le", "utf16be"] {
+            func bytes(_ value: String) -> [UInt8] {
+                if encoding == "utf8" { return Array(value.utf8) }
+                return Array(value.data(using: encoding == "utf16le" ? .utf16LittleEndian : .utf16BigEndian)!)
+            }
+            let page = selectionPage(text: text, raw: bytes(text), encoding: encoding)
+            let request = try AtlasReaderTextSelectionRequest(page: page,
+                nativeRange: NSRange(location: 3, length: 0), allowCaret: true)
+            check(request.utf8Start == 6, "caret used native units as UTF-8 bytes")
+            var reply = selectionHeader(length: page.identity.capturedBytes, encoding: encoding, command: "identifier-at-caret")
+            reply["evidence_level"] = "whole-token-text-candidate"
+            reply["window_original_range"] = ["start": "0", "end": String(page.end)]
+            reply["window_utf8_caret"] = "6"
+            reply["caret_original_offset"] = String(bytes("α🦀").count)
+            reply["original_range"] = ["start": "0", "end": String(bytes(token).count)]
+            reply["text"] = token; reply["original_hex"] = selectionHex(bytes(token))
+            let identifier = try AtlasReaderIdentifier.decode(selectionJSON(reply), request: request)
+            let query = try AtlasReaderSelectionQuery(identifier: identifier, mode: .symbols)
+            check(query.text.utf8.elementsEqual(token.utf8) && query.originalEnd == UInt64(bytes(token).count),
+                "identifier query changed original spelling or encoding range")
+            for field in ["owner", "window_utf8_caret", "caret_original_offset"] {
+                var forged = reply
+                forged[field] = "99"
+                rejects("forged identifier identity or caret admitted") {
+                    _ = try AtlasReaderIdentifier.decode(selectionJSON(forged), request: request)
+                }
+            }
+            reply["original_hex"] = String(repeating: "00", count: bytes(token).count)
+            rejects("identifier substituted unshown bytes") {
+                _ = try AtlasReaderIdentifier.decode(selectionJSON(reply), request: request)
+            }
+            for location in [2, 4, NSNotFound] {
+                rejects("native caret split a surrogate or composed character") {
+                    _ = try AtlasReaderTextSelectionRequest(page: page,
+                        nativeRange: NSRange(location: location, length: 0), allowCaret: true)
+                }
+            }
+        }
+        let whole = Array("one CompleteName two".utf8)
+        let identity = AtlasReaderIdentity(owner: 2, file: 1, revision: 1, capturedBytes: UInt64(whole.count),
+            pathBytes: Array("/project/source".utf8), encoding: "utf8", displayPath: "/project/source")
+        let page = AtlasReaderPage(identity: identity, start: 7, end: 11, text: "plet",
+            originalHex: selectionHex(whole[7..<11]), firstPhysicalLine: nil,
+            rangeLimited: false, boundariesAdjusted: false, hasReplacements: false,
+            highlight: nil, selection: nil, symbolSelection: nil)
+        let request = try AtlasReaderTextSelectionRequest(page: page,
+            nativeRange: NSRange(location: 1, length: 0), allowCaret: true)
+        var reply = selectionHeader(length: UInt64(whole.count), command: "identifier-at-caret")
+        reply["evidence_level"] = "whole-token-text-candidate"
+        reply["window_original_range"] = ["start": "7", "end": "11"]
+        reply["window_utf8_caret"] = "1"; reply["caret_original_offset"] = "8"
+        reply["original_range"] = ["start": "4", "end": "16"]
+        reply["text"] = "CompleteName"; reply["original_hex"] = selectionHex(whole[4..<16])
+        let identifier = try AtlasReaderIdentifier.decode(selectionJSON(reply), request: request)
+        check(identifier.start == 4 && identifier.end == 16 && identifier.text == "CompleteName",
+            "complete identifier was clipped to the visible page")
+    }
+
+    private static func caretQueriesRejectMovedAndClosedReaders() async {
+        let fixture = TextSelectionFixture(), model = await opened(fixture)
+        let source = model.source!, navigation = model.navigation
+        model.updateCaret(source: source, navigation: navigation, location: 7)
+        var accepted: AtlasReaderSelectionQuery?
+        model.queryIdentifierAtCaret(.symbols) {
+            check(!model.busy, "query callback ran before reader ownership was released")
+            accepted = $0
+        }
+        await wait("identifier query was not delivered") { accepted != nil }
+        check(accepted?.text == "beta" && accepted?.mode == .symbols
+            && accepted?.originalStart == 6 && accepted?.originalEnd == 10,
+            "cursor query lost exact source provenance")
+        check(model.source === source && model.navigation == navigation && fixture.calls.opened == 1,
+            "cursor query navigated or recaptured its source")
+
+        fixture.blockNext()
+        model.queryIdentifierAtCaret(.occurrences) { _ in preconditionFailure("old caret delivered") }
+        await wait("identifier lookup did not enter") { fixture.calls.blocked == 1 }
+        model.updateCaret(source: source, navigation: navigation, location: 8)
+        fixture.gate.signal()
+        await wait("superseded identifier work did not drain") { fixture.calls.completed == 2 }
+        accepted = nil
+        model.queryIdentifierAtCaret(.occurrences) { accepted = $0 }
+        await wait("new caret query did not finish") { accepted != nil }
+        check(accepted?.mode == .occurrences && accepted?.text == "beta", "new caret could not replace canceled work")
+        fixture.blockNext()
+        model.queryIdentifierAtCaret(.symbols) { _ in preconditionFailure("closed reader delivered a query") }
+        await wait("close fixture did not enter") { fixture.calls.blocked == 2 }
+        model.close()
+        fixture.gate.signal()
+        await wait("closed reader work did not drain") { fixture.calls.completed == 4 }
+        model.updateCaret(source: source, navigation: navigation, location: 7)
+        check(!model.canQueryIdentifierAtCaret && model.page == nil, "old presentation restored cursor authority")
     }
 
     private static func originalByteRangesAreBoundedMetadata() throws {

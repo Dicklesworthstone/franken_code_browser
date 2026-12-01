@@ -115,6 +115,12 @@ char *fcb_reader_resolve_selection(uint64_t handle, uint64_t window_start,
     assert(0 && "supplied-reader fixture must not resolve a native text selection");
     return NULL;
 }
+char *fcb_reader_identifier_at_caret(uint64_t handle, uint64_t window_start,
+    uint64_t window_end, uint64_t utf8_caret) {
+    (void)handle; (void)window_start; (void)window_end; (void)utf8_caret;
+    assert(0 && "supplied-reader fixture must not resolve an identifier");
+    return NULL;
+}
 uint8_t fcb_reader_cancel(uint64_t handle) { assert(handle == fixture_handle); return 1; }
 uint8_t fcb_reader_close(uint64_t handle) { assert(handle == fixture_handle); return 1; }
 void fcb_free_string(char *pointer) { if (pointer) { ++freed; free(pointer); } }

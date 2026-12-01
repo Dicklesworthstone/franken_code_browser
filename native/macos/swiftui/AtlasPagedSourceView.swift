@@ -212,6 +212,9 @@ import AppKit
             updateSourceFollowing()
         }
         .onDisappear {
+            if let source = model.source {
+                model.updateCaret(source: source, navigation: model.navigation, location: nil)
+            }
             model.setPreviewSourceFollowing(false)
             withdrawPreferredPreview()
             exporter.cancel()
@@ -526,6 +529,8 @@ import AppKit
                     onSelectionChange: { source, navigation, range in
                         copyNotice = ""
                         model.updateTextSelection(source: source, navigation: navigation, range: range)
+                    }, onCaretChange: { source, navigation, location in
+                        model.updateCaret(source: source, navigation: navigation, location: location)
                     }) {
                     if let page, page.text.utf8.elementsEqual(source.text.utf8),
                        let highlight = page.highlight {
@@ -746,6 +751,18 @@ import AppKit
                             showsReferences = true
                         })
                     }
+                if let searchProject {
+                    Menu("Search at cursor") {
+                        Button("Find declaration candidates in project scope") {
+                            model.queryIdentifierAtCaret(.symbols, deliver: searchProject)
+                        }
+                        Button("Find identifier occurrences in project scope") {
+                            model.queryIdentifierAtCaret(.occurrences, deliver: searchProject)
+                        }
+                    }
+                    .disabled(!model.canQueryIdentifierAtCaret)
+                    .help("Place the cursor within or immediately after an identifier. Uses its complete captured spelling, including across page edges, and keeps the search sidebar's location and file-type scope. Occurrences include comments and literals; declaration results are candidates.")
+                }
                 Button("Occurrences") { showsReferences = true }
                     .disabled(model.page == nil)
                     .help("Find whole-identifier text occurrences in the retained source, including comments and literals")

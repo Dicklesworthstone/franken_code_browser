@@ -58,3 +58,9 @@ void fcb_free_string(char *pointer) {
     free(pointer);
     pending = NULL;
 }
+
+char *fcb_reader_identifier_at_caret(uint64_t handle, uint64_t window_start,
+    uint64_t window_end, uint64_t utf8_caret) {
+    assert(utf8_caret == UINT64_MAX - 7);
+    return fcb_reader_resolve_selection(handle, window_start, window_end, utf8_caret, UINT64_MAX);
+}

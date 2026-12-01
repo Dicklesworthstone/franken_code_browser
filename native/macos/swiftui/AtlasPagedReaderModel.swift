@@ -64,6 +64,15 @@ import Observation
     @ObservationIgnored private var referenceWork = false
     @ObservationIgnored private var positionWork = false
     @ObservationIgnored private var delimiterWork = false
+    @ObservationIgnored private var identifierWork = false
+    private struct CaretIntent {
+        let id = UUID()
+        let source: AtlasSource
+        let navigation: UUID
+        let page: AtlasReaderPage
+        let location: Int
+    }
+    private var caretIntent: CaretIntent?
     private(set) var outlinePage: AtlasOutlinePage?
     private(set) var hasOutline = false
     private(set) var outlineRowsAuthorized = false
@@ -464,6 +473,47 @@ import Observation
     var canFindSelectedOccurrences: Bool {
         canFindReferences && searchableSelection?.searchText(maximumUTF8Bytes: AtlasReferencePage.nameBytes) != nil
     }
+    var canQueryIdentifierAtCaret: Bool {
+        caretIntent != nil && page != nil && !busy && !pinning && !documentPreview.busy
+            && !hasTextSelectionIntent && coordinator.supportsIdentifierAtCaret
+    }
+
+    /// Store display coordinates only. Tokenization and source mapping begin
+    /// with an explicit action on the reader's existing bounded worker lane.
+    func updateCaret(source: AtlasSource, navigation: UUID, location: Int?) {
+        guard self.source === source, self.navigation == navigation, let page else { return }
+        if let old = caretIntent, old.source === source, old.navigation == navigation,
+           old.location == location { return }
+        if identifierWork { cancel() }
+        caretIntent = location.flatMap { at in
+            guard at >= 0, at != NSNotFound else { return nil }
+            return CaretIntent(source: source, navigation: navigation, page: page, location: at)
+        }
+    }
+
+    func queryIdentifierAtCaret(_ mode: AtlasSearchMode,
+        deliver: @escaping @MainActor (AtlasReaderSelectionQuery) -> Void) {
+        guard canQueryIdentifierAtCaret, let intent = caretIntent,
+              mode == .symbols || mode == .occurrences else { return }
+        let ticket = begin()
+        identifierWork = true
+        notice = "Resolving the identifier at the cursor…"
+        task = Task {
+            do {
+                let identifier = try await coordinator.identifierAtCaret(page: intent.page, location: intent.location)
+                guard operation == ticket, !Task.isCancelled, caretIntent?.id == intent.id,
+                      source === intent.source, navigation == intent.navigation,
+                      page?.identity.matches(intent.page.identity) == true else { return }
+                let query = try AtlasReaderSelectionQuery(identifier: identifier, mode: mode)
+                finish(ticket)
+                notice = "Searching for \(String(reflecting: identifier.text))."
+                deliver(query)
+            } catch {
+                fail(error, ticket: ticket)
+            }
+        }
+    }
+
     func selectionQuery(_ mode: AtlasSearchMode, selectionID: UUID) -> AtlasReaderSelectionQuery? {
         guard let selection = searchableSelection, selection.id == selectionID else { return nil }
         return try? AtlasReaderSelectionQuery(selection: selection, mode: mode)
@@ -500,6 +550,7 @@ import Observation
     /// draining task and one newest descriptor bound work during a drag.
     func updateTextSelection(source: AtlasSource, navigation: UUID, range: NSRange?) {
         guard self.source === source, self.navigation == navigation, let page else { return }
+        if range != nil { updateCaret(source: source, navigation: navigation, location: nil) }
         byteSelection = nil
         comparisonSelection = nil
         if range != bracketSelection?.nativeRange { bracketSelection = nil }
@@ -1487,6 +1538,7 @@ import Observation
         referenceWork = false
         positionWork = false
         delimiterWork = false
+        identifierWork = false
         notice = wasRefreshing ? "Refresh canceled. The previous retained source is unchanged."
             : (page == nil ? "Source opening canceled." : "Navigation canceled. The current retained page is unchanged.")
         resumeDeferredReaderWork()
@@ -1494,6 +1546,7 @@ import Observation
     func close() {
         previewSourceFollowing = false
         clearTextSelection()
+        caretIntent = nil
         cancelPin()
         documentPreview.close()
         operation = UUID()
@@ -1504,7 +1557,7 @@ import Observation
         retainedOnly = false
         page = nil; source = nil; history.reset(); comparisonSelection = nil; bracketSelection = nil; byteSelection = nil
         findReport = nil; selectedHitIndex = nil; selectedRange = nil; knownFindMatchCount = nil
-        queryWork = false; outlineWork = false; referenceWork = false; positionWork = false; delimiterWork = false
+        queryWork = false; outlineWork = false; referenceWork = false; positionWork = false; delimiterWork = false; identifierWork = false
         fileQuery = ""
         outlinePage = nil; hasOutline = false; outlineRowsAuthorized = false
         outlineHistory = []; outlineNeedle = ""; outlineMode = .contains; outlineLanguage = .automatic
@@ -1564,6 +1617,7 @@ import Observation
         referenceWork = references
         positionWork = position
         delimiterWork = delimiter
+        identifierWork = false
         return operation
     }
     @discardableResult private func install(_ page: AtlasReaderPage, request: AtlasReaderRequest,
@@ -1584,6 +1638,7 @@ import Observation
         // Input updates below describe this accepted navigation; they must not
         // revoke it as though the user edited a still-pending location request.
         positionWork = false
+        caretIntent = nil
         clearTextSelection()
         // Plain page/line/history navigation preserves an explicit range in
         // this capture. Activating another exact hit replaces that intent;
@@ -1621,7 +1676,7 @@ import Observation
     }
     private func finish(_ ticket: UUID) {
         guard operation == ticket else { return }
-        busy = false; isRefreshing = false; task = nil; queryWork = false; outlineWork = false; referenceWork = false; positionWork = false; delimiterWork = false
+        busy = false; isRefreshing = false; task = nil; queryWork = false; outlineWork = false; referenceWork = false; positionWork = false; delimiterWork = false; identifierWork = false
         resumeDeferredReaderWork()
     }
     private func fail(_ error: Error, ticket: UUID) {

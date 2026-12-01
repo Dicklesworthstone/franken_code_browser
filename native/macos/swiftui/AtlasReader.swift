@@ -27,6 +27,10 @@ enum AtlasReaderError: Error, Sendable {
         case .canceled: return "Reader operation canceled. In-flight work may still be draining."
         case .engine(let code):
             switch code {
+            case "REFERENCE_INVALID_NAME":
+                return "Place the cursor within or immediately after one identifier of at most 1024 UTF-8 bytes, or select an exact name."
+            case "REFERENCE_UNSUPPORTED_ENCODING":
+                return "The identifier contains bytes that cannot be decoded exactly. Select valid source text or copy its original bytes."
             case "READER_SESSION_EXPRESSION_SCOPE_UNSUPPORTED":
                 return "This expression uses path, language or type filters. Use project search for those filters; retained-file expressions support required terms, quoted phrases and -excluded terms."
             case "QUERY_EMPTY": return "Enter a required term or quoted phrase for the expression."

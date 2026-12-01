@@ -53,6 +53,16 @@ import Foundation
                      "an exactly bounded response was truncated or rewritten")
         precondition(selectionFixtureCalls() == 6 && selectionFixtureAllocated() == 5
             && selectionFixtureFreed() == 5 && selectionFixtureLive() == 0)
+        resetSelectionFixture()
+        guard let identifier = AtlasReaderTextSelectionTransport.native.identifier else {
+            preconditionFailure("native identifier lookup was not installed")
+        }
+        precondition(identifier(UInt64.max - 10, UInt64.max - 9, UInt64.max - 8, UInt64.max - 7) == expected)
+        precondition(selectionFixtureCalls() == 1 && selectionFixtureAllocated() == 1
+            && selectionFixtureFreed() == 1 && selectionFixtureLive() == 0)
+        selectionFixtureMode(3)
+        precondition(identifier(UInt64.max - 10, UInt64.max - 9, UInt64.max - 8, UInt64.max - 7) == nil)
+        precondition(selectionFixtureAllocated() == 2 && selectionFixtureFreed() == 2 && selectionFixtureLive() == 0)
         print("AtlasReaderTextSelectionBridge: full-width arguments, Unicode, null/empty/invalid/oversized replies and exact frees passed")
     }
 }

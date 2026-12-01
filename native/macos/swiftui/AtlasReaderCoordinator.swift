@@ -281,6 +281,7 @@ private final class AtlasReaderSession: @unchecked Sendable {
     var supportsDocument: Bool { documentTransport != nil }
     var supportsPosition: Bool { (session?.transport ?? transport).position != nil }
     var supportsTextSelection: Bool { (session?.transport ?? transport).textSelection != nil }
+    var supportsIdentifierAtCaret: Bool { (session?.transport ?? transport).textSelection?.identifier != nil }
     var supportsMatchingDelimiter: Bool { (session?.transport ?? transport).matchingDelimiter != nil }
     var canFork: Bool { session?.transport.fork != nil && info != nil }
     var supportsComparison: Bool {
@@ -674,6 +675,36 @@ private final class AtlasReaderSession: @unchecked Sendable {
             return result
         } catch {
             if operation == ticket { activeTextSelection = nil; cancellation = nil }
+            throw Self.readerError(error)
+        }
+    }
+
+    func identifierAtCaret(page: AtlasReaderPage, location: Int) async throws -> AtlasReaderIdentifier {
+        try Task.checkCancellation()
+        guard let source = session, let original = info,
+              page.identity.matches(original.identity),
+              let identifier = source.transport.textSelection?.identifier else { throw AtlasReaderError.unavailable }
+        cancel()
+        let ticket = UUID(), flag = AtlasSearchCancellation()
+        operation = ticket; cancellation = flag
+        do {
+            let result = try await withTaskCancellationHandler(operation: {
+                try await io.perform(cancellation: flag, keepingAlive: [source]) {
+                    let request = try AtlasReaderTextSelectionRequest(page: page,
+                        nativeRange: NSRange(location: location, length: 0), allowCaret: true)
+                    guard !flag.isCanceled else { throw AtlasReaderError.canceled }
+                    let json = identifier(source.handle, page.start, page.end, request.utf8Start)
+                    guard !flag.isCanceled else { throw AtlasReaderError.canceled }
+                    return try AtlasReaderIdentifier.decode(json, request: request)
+                }
+            }, onCancel: { flag.cancel(); source.cancel() })
+            try Task.checkCancellation()
+            guard session === source, operation == ticket, !flag.isCanceled,
+                  info?.identity.matches(original.identity) == true else { throw AtlasReaderError.canceled }
+            cancellation = nil
+            return result
+        } catch {
+            if operation == ticket { cancellation = nil }
             throw Self.readerError(error)
         }
     }

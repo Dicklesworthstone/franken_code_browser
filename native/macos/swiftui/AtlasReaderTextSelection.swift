@@ -36,7 +36,7 @@ struct AtlasReaderTextSelectionRequest: Sendable {
     let text: String
 
     /// Runs on the bounded reader worker, never on the selection callback.
-    init(page: AtlasReaderPage, nativeRange: NSRange) throws {
+    init(page: AtlasReaderPage, nativeRange: NSRange, allowCaret: Bool = false) throws {
         guard page.start <= page.end, page.end <= page.identity.capturedBytes,
               page.end - page.start <= AtlasReaderLimits.maximumPageBytes + 16,
               page.text.utf8.count <= Int((AtlasReaderLimits.maximumPageBytes + 16) * 3),
@@ -45,7 +45,7 @@ struct AtlasReaderTextSelectionRequest: Sendable {
         }
         let native = page.text as NSString
         guard nativeRange.location != NSNotFound, nativeRange.location >= 0,
-              nativeRange.length > 0, nativeRange.location <= native.length,
+              (nativeRange.length > 0 || (allowCaret && nativeRange.length == 0)), nativeRange.location <= native.length,
               nativeRange.length <= native.length - nativeRange.location,
               native.rangeOfComposedCharacterSequences(for: nativeRange) == nativeRange,
               let range = Range(nativeRange, in: page.text) else {
@@ -53,7 +53,11 @@ struct AtlasReaderTextSelectionRequest: Sendable {
         }
         let start = page.text.utf8.distance(from: page.text.utf8.startIndex, to: range.lowerBound)
         let end = page.text.utf8.distance(from: page.text.utf8.startIndex, to: range.upperBound)
-        guard start >= 0, start < end else { throw AtlasReaderError.invalidInput }
+        guard start >= 0, start < end || (allowCaret && start == end) else { throw AtlasReaderError.invalidInput }
+        if nativeRange.length == 0, nativeRange.location < native.length,
+           native.rangeOfComposedCharacterSequence(at: nativeRange.location).location != nativeRange.location {
+            throw AtlasReaderError.invalidInput
+        }
         self.page = page; self.nativeRange = nativeRange
         utf8Start = UInt64(start); utf8End = UInt64(end)
         text = String(page.text[range])
@@ -263,10 +267,107 @@ struct AtlasReaderSelectionQuery: Sendable {
         originalStart = selection.originalStart; originalEnd = selection.originalEnd
         self.text = text; self.mode = mode
     }
+
+    init(identifier: AtlasReaderIdentifier, mode: AtlasSearchMode) throws {
+        guard mode == .symbols || mode == .occurrences else { throw AtlasReaderError.invalidInput }
+        selectionID = identifier.id; identity = identifier.identity
+        originalStart = identifier.start; originalEnd = identifier.end
+        text = identifier.text; self.mode = mode
+    }
 }
 
 struct AtlasReaderTextSelectionTransport: Sendable {
     let resolve: @Sendable (UInt64, UInt64, UInt64, UInt64, UInt64) -> String?
+    let identifier: (@Sendable (UInt64, UInt64, UInt64, UInt64) -> String?)?
+
+    init(resolve: @escaping @Sendable (UInt64, UInt64, UInt64, UInt64, UInt64) -> String?,
+         identifier: (@Sendable (UInt64, UInt64, UInt64, UInt64) -> String?)? = nil) {
+        self.resolve = resolve; self.identifier = identifier
+    }
+}
+
+/// The Rust token policy and captured decoder establish the complete spelling,
+/// including bytes beyond the displayed page. Native checks qualify its exact
+/// identity, caret, bounded witness and overlap with the page the user saw.
+struct AtlasReaderIdentifier: Sendable {
+    let id = UUID()
+    let identity: AtlasReaderIdentity
+    let start, end: UInt64
+    let text: String
+
+    static func decode(_ json: String?, request: AtlasReaderTextSelectionRequest) throws -> Self {
+        let page = request.page
+        let data = try AtlasReaderWire.admit(json, handle: page.identity.owner)
+        do {
+            let wire = try JSONDecoder().decode(Wire.self, from: data)
+            let identity = try wire.header.identity(handle: page.identity.owner)
+            let window = try wire.window_original_range.values(), token = try wire.original_range.values()
+            guard request.nativeRange.length == 0, request.utf8Start == request.utf8End,
+                  wire.header.command == "identifier-at-caret", identity.matches(page.identity),
+                  wire.evidence_level == "whole-token-text-candidate",
+                  window.start == page.start, window.end == page.end,
+                  AtlasReaderWire.integer(wire.window_utf8_caret) == request.utf8Start,
+                  let caret = AtlasReaderWire.integer(wire.caret_original_offset),
+                  caret >= page.start, caret <= page.end,
+                  token.start <= caret, caret <= token.end, token.start < token.end,
+                  token.end <= identity.capturedBytes, token.end - token.start <= 2048,
+                  AtlasSearchText.validActualText(wire.text), wire.text.utf8.count <= 1024,
+                  AtlasReaderWire.validHex(wire.original_hex, bytes: token.end - token.start) else {
+                throw AtlasReaderError.invalidResponse
+            }
+            let encoded: Data
+            switch identity.encoding {
+            case "utf8": encoded = Data(wire.text.utf8)
+            case "utf16le", "utf16be":
+                guard token.start.isMultiple(of: 2), token.end.isMultiple(of: 2),
+                      let bytes = wire.text.data(using: identity.encoding == "utf16le"
+                        ? .utf16LittleEndian : .utf16BigEndian) else { throw AtlasReaderError.invalidResponse }
+                encoded = bytes
+            default: throw AtlasReaderError.invalidResponse
+            }
+            guard encoded.map({ String(format: "%02x", $0) }).joined() == wire.original_hex else {
+                throw AtlasReaderError.invalidResponse
+            }
+            let first = max(page.start, token.start), last = min(page.end, token.end)
+            guard first < last else { throw AtlasReaderError.invalidResponse }
+            let raw = Array(page.originalHex.utf8), tokenRaw = Array(wire.original_hex.utf8)
+            guard raw[Int((first - page.start) * 2)..<Int((last - page.start) * 2)]
+                .elementsEqual(tokenRaw[Int((first - token.start) * 2)..<Int((last - token.start) * 2)]) else {
+                throw AtlasReaderError.invalidResponse
+            }
+            if !page.hasReplacements {
+                guard try AtlasReaderPosition.verifiesSourceOffset(text: page.text,
+                    utf8Offset: request.utf8Start, utf16Offset: request.nativeRange.location,
+                    originalHex: page.originalHex, visibleStart: page.start,
+                    originalOffset: caret, encoding: identity.encoding, hasReplacements: false) else {
+                    throw AtlasReaderError.invalidResponse
+                }
+            }
+            return Self(identity: identity, start: token.start, end: token.end, text: wire.text)
+        } catch let error as AtlasReaderError { throw error }
+        catch { throw AtlasReaderError.invalidResponse }
+    }
+
+    private struct Wire: Decodable {
+        let header: AtlasReaderWire.Header
+        let evidence_level, window_utf8_caret, caret_original_offset, text, original_hex: String
+        let window_original_range, original_range: AtlasReaderWire.Range
+        enum CodingKeys: CodingKey {
+            case evidence_level, window_utf8_caret, caret_original_offset, text, original_hex,
+                 window_original_range, original_range
+        }
+        init(from decoder: Decoder) throws {
+            header = try .init(from: decoder)
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            evidence_level = try c.decode(String.self, forKey: .evidence_level)
+            window_utf8_caret = try c.decode(String.self, forKey: .window_utf8_caret)
+            caret_original_offset = try c.decode(String.self, forKey: .caret_original_offset)
+            text = try c.decode(String.self, forKey: .text)
+            original_hex = try c.decode(String.self, forKey: .original_hex)
+            window_original_range = try c.decode(AtlasReaderWire.Range.self, forKey: .window_original_range)
+            original_range = try c.decode(AtlasReaderWire.Range.self, forKey: .original_range)
+        }
+    }
 }
 
 /// A lexical candidate bound to the selected original range of one complete

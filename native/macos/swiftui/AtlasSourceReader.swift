@@ -204,6 +204,7 @@ struct AtlasReaderSelection {
     /// Only user-driven native changes are delivered; the receiver resolves
     /// original bytes against this immutable presentation on its bounded worker.
     var onSelectionChange: ((AtlasSource, UUID, NSRange?) -> Void)? = nil
+    var onCaretChange: ((AtlasSource, UUID, Int?) -> Void)? = nil
     let styledSource: () -> NSAttributedString
 
     func makeCoordinator() -> AtlasSourceReaderController { AtlasSourceReaderController() }
@@ -216,7 +217,7 @@ struct AtlasReaderSelection {
             backgroundColor: usesSyntaxPalette ? appearance.background.nsColor : backgroundColor,
             foregroundColor: usesSyntaxPalette ? appearance.color("plain").nsColor : foregroundColor,
             palette: usesSyntaxPalette ? appearance : .canonical,
-            onSelectionChange: onSelectionChange, styledSource: styledSource)
+            onSelectionChange: onSelectionChange, onCaretChange: onCaretChange, styledSource: styledSource)
     }
     static func dismantleNSView(_ view: NSStackView, coordinator: AtlasSourceReaderController) {
         coordinator.setReaderCommands(nil)
@@ -242,6 +243,7 @@ struct AtlasReaderSelection {
     private var lastAccepted = true
     private var updatingPresentation = false
     private var selectionCallback: ((AtlasSource, UUID, NSRange?) -> Void)?
+    private var caretCallback: ((AtlasSource, UUID, Int?) -> Void)?
     private var reportedSource: AtlasSource?
     private var reportedNavigation: UUID?
     private var reportedRange: NSRange?
@@ -329,6 +331,7 @@ struct AtlasReaderSelection {
                 backgroundColor: NSColor = .textBackgroundColor, foregroundColor: NSColor = .textColor,
                 palette: AtlasAppearancePalette = .canonical,
                 onSelectionChange: ((AtlasSource, UUID, NSRange?) -> Void)? = nil,
+                onCaretChange: ((AtlasSource, UUID, Int?) -> Void)? = nil,
                 styledSource: () -> NSAttributedString) -> Bool {
         precondition(Thread.isMainThread)
         updatingPresentation = true
@@ -343,6 +346,7 @@ struct AtlasReaderSelection {
             updatingPresentation = false
         }
         selectionCallback = onSelectionChange
+        caretCallback = onCaretChange
         if textView.backgroundColor != backgroundColor { textView.backgroundColor = backgroundColor }
         if scrollView.backgroundColor != backgroundColor { scrollView.backgroundColor = backgroundColor }
         textView.insertionPointColor = foregroundColor
@@ -429,7 +433,8 @@ struct AtlasReaderSelection {
     func textViewDidChangeSelection(_ notification: Notification) {
         guard !updatingPresentation, let observed = notification.object as? NSTextView,
               observed === textView, let source = installedSource,
-              let navigation = lastNavigation, let callback = selectionCallback else { return }
+              let navigation = lastNavigation,
+              selectionCallback != nil || caretCallback != nil else { return }
         let ranges = textView.selectedRanges
         let range: NSRange?
         let caret: Int?
@@ -451,7 +456,8 @@ struct AtlasReaderSelection {
         reportedNavigation = navigation
         reportedRange = range
         reportedCaret = caret
-        callback(source, navigation, range)
+        selectionCallback?(source, navigation, range)
+        caretCallback?(source, navigation, caret)
     }
 
     /// Wrapping is presentation state of this reader, not a source/navigation
