@@ -167,7 +167,7 @@ import AppKit
         .onChange(of: model.countAllMatches) { _, _ in copyNotice = "" }
         .onChange(of: model.caseSensitive) { _, _ in copyNotice = "" }
         .onChange(of: model.mode) { _, _ in copyNotice = "" }
-        .onChange(of: model.witness?.target) { _, _ in copyNotice = "" }
+        .onChange(of: model.displayedWitness?.target) { _, _ in copyNotice = "" }
         .sheet(item: Binding(get: { model.currentContext }, set: { if $0 == nil { model.closeContext() } })) { context in
             AtlasObservedReaderView(presentation: context, desk: desk)
         }
@@ -196,7 +196,7 @@ import AppKit
                     .font(.caption).foregroundStyle(.secondary)
             }
             if let progress = model.progress {
-                Text("Preview while searching. Stop and keep matches, or wait for completion, to select a retained result.")
+                Text("Select a match to inspect its finalized file observation while the search continues.")
                     .font(.caption).foregroundStyle(.secondary)
                 if progress.page.hits.isEmpty {
                     ContentUnavailableView("No finalized-file matches yet", systemImage: "magnifyingglass",
@@ -205,11 +205,8 @@ import AppKit
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 6) {
                             ForEach(progress.page.hits) { hit in
-                                hitDescription(hit)
-                                    .frame(maxWidth: .infinity, alignment: .leading).padding(8)
-                                    .background(Color.secondary.opacity(0.06))
-                                    .clipShape(RoundedRectangle(cornerRadius: 5))
-                                    .accessibilityElement(children: .combine)
+                                resultButton(.init(identity: progress.summary.identity, hit: hit),
+                                    selected: model.previewTarget, enabled: true)
                             }
                         }
                     }
@@ -232,15 +229,8 @@ import AppKit
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 6) {
                             ForEach(report.hits) { hit in
-                                Button { model.select(report.target(for: hit)) } label: {
-                                    hitDescription(hit)
-                                    .frame(maxWidth: .infinity, alignment: .leading).padding(8)
-                                    .background(model.witness?.target == report.target(for: hit)
-                                        ? Color.accentColor.opacity(0.16) : Color.secondary.opacity(0.06))
-                                    .clipShape(RoundedRectangle(cornerRadius: 5))
-                                }
-                                .buttonStyle(.plain).disabled(!model.canSelect)
-                                .accessibilityLabel("Match \(hit.index + 1), \(hit.displayPath), original bytes \(hit.range.start) to \(hit.range.end)")
+                                resultButton(report.target(for: hit), selected: model.witness?.target,
+                                    enabled: model.canSelect)
                             }
                         }
                     }
@@ -252,6 +242,18 @@ import AppKit
             }
             Spacer(minLength: 0)
         }.padding(.trailing, 8)
+    }
+
+    private func resultButton(_ target: AtlasWorkspaceStreamTarget, selected: AtlasWorkspaceStreamTarget?,
+                              enabled: Bool) -> some View {
+        Button { model.select(target) } label: {
+            hitDescription(target.hit)
+                .frame(maxWidth: .infinity, alignment: .leading).padding(8)
+                .background(selected == target ? Color.accentColor.opacity(0.16) : Color.secondary.opacity(0.06))
+                .clipShape(RoundedRectangle(cornerRadius: 5))
+        }
+        .buttonStyle(.plain).disabled(!enabled)
+        .accessibilityLabel("Match \(target.hit.index + 1), \(target.hit.displayPath), original bytes \(target.hit.range.start) to \(target.hit.range.end)")
     }
 
     private func hitDescription(_ hit: AtlasWorkspaceStreamHit) -> some View {
@@ -273,7 +275,7 @@ import AppKit
 
     @ViewBuilder private var selectedMatch: some View {
         VStack(alignment: .leading, spacing: 10) {
-            if let witness = model.witness, let report = model.report, report.admits(witness.target) {
+            if let witness = model.displayedWitness, let summary = model.progress?.summary ?? model.report?.summary {
                 Text(witness.context == nil ? "Retained literal" : "Retained search excerpt")
                     .font(.subheadline.weight(.semibold))
                 Text(verbatim: witness.target.hit.displayPath).font(.system(.caption, design: .monospaced))
@@ -295,7 +297,7 @@ import AppKit
                     Text("Only this exact matching text and its original bytes were retained. Surrounding source and a whole-file snapshot were not captured.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
-                if let expression = report.summary.expression {
+                if let expression = summary.expression {
                     Text(verbatim: "Expression: " + expression.query).font(.caption).textSelection(.enabled)
                     Text("This is a primary-literal match from a file observation that satisfied the expression. Other predicates were checked across that same file observation.")
                         .font(.caption).foregroundStyle(.secondary)
@@ -340,10 +342,18 @@ import AppKit
                     .disabled(!model.canReadCurrentContext)
                 Text("Explicitly opens the current canonical pathname under this project's access grant. The retained literal must match the newly read original bytes before a highlight is applied.")
                     .font(.caption).foregroundStyle(.secondary)
-                if report.summary.expression != nil {
+                if summary.expression != nil {
                     Text("Current context rechecks only these primary literal bytes. It does not recheck the expression's other required or excluded terms against the current file.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
+            } else if let selected = model.previewTarget {
+                hitDescription(selected.hit).textSelection(.enabled)
+                if let context = selected.hit.context {
+                    Text(verbatim: context.originalHex).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
+                }
+                Text("The selected match will open when the scan finishes. Stop and keep matches to open it sooner.")
+                    .font(.caption).foregroundStyle(.secondary)
+                Spacer(minLength: 0)
             } else {
                 ContentUnavailableView("Select a retained match", systemImage: "text.magnifyingglass",
                     description: Text("Select a result to inspect its captured match and any retained surrounding excerpt. Current context is a separate explicit read."))
@@ -353,8 +363,7 @@ import AppKit
     }
 
     private func copy(_ witness: AtlasWorkspaceStreamWitness, hex: Bool) {
-        guard !model.closed, model.witness?.target == witness.target,
-              model.report?.admits(witness.target) == true else { return }
+        guard !model.closed, model.displayedWitness?.target == witness.target else { return }
         NSPasteboard.general.clearContents()
         if NSPasteboard.general.setString(hex ? witness.originalHex : witness.text, forType: .string) {
             copyNotice = hex ? "Copied exact retained original bytes as hex; no file was reread."
@@ -363,8 +372,7 @@ import AppKit
     }
 
     private func copyExcerpt(_ witness: AtlasWorkspaceStreamWitness, hex: Bool) {
-        guard !model.closed, model.witness?.target == witness.target,
-              model.report?.admits(witness.target) == true, let context = witness.context,
+        guard !model.closed, model.displayedWitness?.target == witness.target, let context = witness.context,
               let contents = hex ? context.originalHex : context.displayText else { return }
         NSPasteboard.general.clearContents()
         if NSPasteboard.general.setString(contents, forType: .string) {

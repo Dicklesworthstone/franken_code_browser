@@ -374,6 +374,9 @@ private final class ObservedExpressionProbe: @unchecked Sendable {
 
     @MainActor private static func modelRetainsAuthorityAcrossRescansAndCancellation() async throws {
         let probe = ObservedExpressionProbe(), model = AtlasObservedReaderModel(transport: probe.transport)
+        let initial = "start of source\n"
+        probe.lifetime.setContent(initial)
+        model.pageBytes = UInt64(initial.utf8.count)
         model.open(.init(input: try input(), project: UUID(), access: nil))
         try await wait("initial observed page") { !model.busy && model.page != nil }
         model.searchMode = .expression; model.searchText = ObservedExpressionWire.query
@@ -394,13 +397,15 @@ private final class ObservedExpressionProbe: @unchecked Sendable {
         let retainedPage = model.page!.observation
         let retainedExpression = model.page!.findHit!.expression
 
-        model.nextSearchPage()
+        model.goToSearchOccurrence("258")
         try await wait("later qualified occurrences") { !model.busy && model.searchReport?.request.pageStartAfter == 256 }
         let later = model.searchReport!
         precondition(later.request.generation > first.request.generation && later.observation > first.observation)
         precondition(later.request.needle.utf8.elementsEqual(first.request.needle.utf8))
         precondition(later.request.countAllMatches && !later.request.caseSensitive && later.hits.count == 4)
         precondition(later.hits.first?.occurrence == 257 && !later.pageHasMoreMatches && model.canPreviousSearchPage)
+        precondition(model.selectedSearchWitness?.target == later.target(for: later.hits[1]) &&
+            model.selectedSearchWitness?.expression?.qualified == true)
         precondition(model.page?.observation == retainedPage && model.page?.findHit?.expression == retainedExpression)
         let hitCalls = probe.hitCount; model.selectSearchHit(oldTarget)
         precondition(probe.hitCount == hitCalls, "A prior window cannot lend its row index to a fresh expression scan")

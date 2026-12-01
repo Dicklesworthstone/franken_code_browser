@@ -43,6 +43,13 @@ struct AtlasRetainedSearchContext: Equatable, Sendable {
         return Self.split(text, at: range)
     }
 
+    /// The decoder verifies this span against its original bytes even when
+    /// replacements elsewhere prevent displaying the whole excerpt as text.
+    var matchedSpelling: String? {
+        guard let text, let matchedTextRange else { return nil }
+        return Self.split(text, at: matchedTextRange)?.match
+    }
+
     func containsWitness(_ hex: String, at range: AtlasObservedByteRange) -> Bool {
         guard originalRange.contains(range) else { return false }
         let start = Int(range.start - originalRange.start) * 2

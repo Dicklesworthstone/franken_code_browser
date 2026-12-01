@@ -2628,10 +2628,14 @@ encoded primary witness per file with retained matches; their lowercase modes re
 hit's original spelling and bytes. Each retained hit also keeps up to 160 original
 bytes before and 160 after the match, from those same reads. Context residency
 stays bounded per match; the scan does not retain a separate whole-file capture.
-While the scan runs,
-the sheet shows cumulative byte/read progress and previews up to the first 32
-matches from finalized file observations. The unfinished file contributes I/O
-progress, but its tentative matches are withheld until its observation finishes.
+While the scan runs, select any of the first 32 matches from finalized file
+observations. You can inspect or copy the retained excerpt while the search
+continues. **Read current context** opens the working file under the project
+grant and verifies the original match bytes before highlighting. When the scan
+finishes or you stop it, the selected occurrence stays selected in the accepted
+results. A result without a usable excerpt can be selected for inspection as
+soon as the scan finishes. Matches in the unfinished file appear after that file
+observation finishes.
 
 For Text, Expression and Occurrences, **Scan later matches** and **Scan earlier matches**
 open another bounded result window when available. Each action scans current

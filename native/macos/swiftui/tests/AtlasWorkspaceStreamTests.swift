@@ -908,7 +908,8 @@ private final class StreamContextProbe: @unchecked Sendable {
             var changed = value, rows = changed["hits"] as! [[String: Any]]
             var wire = rows[0]["context"] as! [String: Any]
             wire.removeValue(forKey: "extent_sha256"); rows[0]["context"] = wire; changed["hits"] = rows
-            precondition(AtlasDeskStreamImport(witness: try witness(changed), revision: nil) == nil,
+            let legacyWitness = try witness(changed)
+            precondition(AtlasDeskStreamImport(witness: legacyWitness, revision: nil) == nil,
                 "Legacy excerpt without a digest acquired retention authority")
             wire["extent_sha256"] = String(repeating: "z", count: 64); rows[0]["context"] = wire; changed["hits"] = rows
             rejects("malformed retained excerpt digest") { _ = try witness(changed) }
@@ -917,7 +918,8 @@ private final class StreamContextProbe: @unchecked Sendable {
             rejects("missing original text mapping") { _ = try witness(changed) }
             let partial = StreamFixture.withContext(StreamFixture.report(owner, 1, request, count: 1, encoding: encoding),
                 followingBytes: 10, digest: String(repeating: "a", count: 64))
-            precondition(AtlasDeskStreamImport(witness: try witness(partial), revision: nil) == nil,
+            let partialWitness = try witness(partial)
+            precondition(AtlasDeskStreamImport(witness: partialWitness, revision: nil) == nil,
                 "Incomplete context was relabeled as an unchanged complete observation")
 
             var eof = StreamFixture.report(owner, 1, request, count: 1, encoding: encoding)
@@ -1050,6 +1052,9 @@ private final class StreamContextProbe: @unchecked Sendable {
             let witness = try AtlasWorkspaceStreamWitness.decode(StreamFixture.json(StreamFixture.witness(value, index: 0)),
                 report: report, root: catalog.root, target: report.target(for: hit))
             precondition(witness.context == context && context.containsWitness(witness.originalHex, at: hit.range))
+            let preview = AtlasWorkspaceStreamWitness.fromExcerpt(report.target(for: hit), summary: report.summary)
+            precondition(preview?.text.utf8.elementsEqual(spelling.utf8) == true
+                && preview?.originalHex == witness.originalHex)
         }
 
         let request = try AtlasWorkspaceStreamRequest(needle: "old")
@@ -1251,29 +1256,44 @@ private final class StreamContextProbe: @unchecked Sendable {
     }
     @MainActor private static func catalogModelTests() async throws {
         let probe = StreamProbe(), model = AtlasWorkspaceStreamModel(transport: probe.catalogTransport, query: "old")
+        probe.enableRetainedContext()
         model.open(.init(root: "/selected-alias/", project: UUID(), browserOwner: 1, access: nil))
         precondition(model.canSearch && !model.busy && model.catalog?.progressive == true && probe.searchCount == 0)
         let gate = ObservedReaderGate(); probe.blockProgress(gate); model.search()
         try await wait("discovery beyond atlas prefix") { gate.entered && model.progress?.summary.cataloguedFiles == 25_001 }
         precondition(model.canStopAndKeep && !model.canSelect && model.progress?.page.hits.first?.node == nil)
+        let progress = model.progress!, preview = AtlasWorkspaceStreamTarget(identity: progress.summary.identity,
+            hit: progress.page.hits[0])
+        model.select(.init(identity: progress.summary.identity, hit: progress.page.hits[1]))
+        model.select(preview)
+        precondition(model.searching && !model.stopping && probe.hitCount == 0 && probe.stopCount == 0
+            && model.displayedWitness?.target == preview && model.displayedWitness?.text == "old"
+            && model.witnessForRetention == nil && model.canReadCurrentContext)
+        let contextProbe = StreamContextProbe()
+        model.readCurrentContext(transport: contextProbe.transport)
+        let context = model.currentContext!; context.start()
+        try await wait("open a finalized result during discovery") { context.model.page != nil && !context.model.busy }
+        precondition(model.searching && context.source.input.root == StreamFixture.root
+            && context.model.searchSelection == NSRange(location: 1024, length: 3))
         model.stopAndKeep(); gate.release()
         try await wait("progressive stop retains pages") { !model.busy && model.reportAuthorized }
         let stopped = model.report!, target = stopped.target(for: stopped.hits[0])
         precondition(stopped.hits.count == 40 && stopped.summary.stop == "user-stopped"
             && stopped.summary.pendingCataloguedFiles == 1 && !stopped.summary.complete
             && model.catalog?.root == StreamFixture.root)
+        precondition(target == preview && probe.hitCount == 1 && model.witnessForRetention?.target == target
+            && model.currentContext === context && context.source.input.relativePath == target.hit.path)
         let cancellations = probe.cancelCount
-        model.select(target); try await wait("progressive retained witness") { !model.busy && model.witness != nil }
-        precondition(probe.cancelCount == cancellations, "Selecting accepted catalog evidence must not cancel its immutable handle")
-        let contextProbe = StreamContextProbe()
+        model.select(stopped.target(for: stopped.hits[1]))
+        try await wait("another retained hit") { !model.busy && model.witness?.target.hit.index == 1 }
+        precondition(probe.cancelCount == cancellations && model.currentContext == nil)
+        model.select(target); try await wait("first retained hit") { !model.busy && model.witness?.target == target }
         model.readCurrentContext(transport: contextProbe.transport)
-        let context = model.currentContext!; context.start()
-        try await wait("read a path outside the atlas prefix") { context.model.page != nil && !context.model.busy }
-        precondition(context.source.input.relativePath == target.hit.path
-            && context.model.searchSelection == NSRange(location: 1024, length: 3))
-        contextProbe.change(); context.model.reopenCurrentFile()
-        try await wait("changed progressive hit context") { !context.model.busy }
-        precondition(context.model.externalContext == .changed && context.model.searchSelection == nil)
+        let reopened = model.currentContext!; reopened.start()
+        try await wait("read the accepted hit") { reopened.model.page != nil && !reopened.model.busy }
+        contextProbe.change(); reopened.model.reopenCurrentFile()
+        try await wait("changed progressive hit context") { !reopened.model.busy }
+        precondition(reopened.model.externalContext == .changed && reopened.model.searchSelection == nil)
 
         model.search(); try await wait("fresh progressive query owner") { !model.busy && model.reportAuthorized }
         let replacement = model.report!
@@ -1283,7 +1303,13 @@ private final class StreamContextProbe: @unchecked Sendable {
         let hits = probe.hitCount; model.select(target); precondition(probe.hitCount == hits)
         let obsolete = ObservedReaderGate(); probe.blockProgress(obsolete); model.search()
         try await wait("cancel progressive search") { obsolete.entered && model.progress != nil }
+        model.select(target)
+        precondition(model.previewTarget == nil && !model.canReadCurrentContext)
+        let current = model.progress!
+        model.select(.init(identity: current.summary.identity, hit: current.page.hits[0]))
+        precondition(model.previewTarget != nil && model.canReadCurrentContext)
         model.cancel(); obsolete.release()
+        precondition(model.previewTarget == nil && !model.canReadCurrentContext)
         try await wait("canceled progressive worker drains") { probe.activeCount == 0 }
         precondition(!model.canSelect && !model.reportAuthorized && model.progress == nil)
         probe.poisonProgress(); model.search()
@@ -1708,7 +1734,7 @@ private final class StreamContextProbe: @unchecked Sendable {
             && accepted.summary.retainedMatchingFiles == 1 && accepted.hits.count == 2,
             "Later files count even when the retained result inventory is already full")
         precondition(accepted.summary.countLabel == "2000 matches in 2 observed files; first 2 retained")
-        precondition(accepted.summary.coverage.contains("counts include later matches"))
+        precondition(accepted.summary.coverage.contains("counts include omitted matches"))
         let target = accepted.target(for: accepted.hits[0]), witness = StreamFixture.witness(base, index: 0)
         _ = try AtlasWorkspaceStreamWitness.decode(StreamFixture.json(witness), report: accepted,
             root: catalog.root, target: target)
@@ -1934,6 +1960,10 @@ private final class StreamContextProbe: @unchecked Sendable {
         try await wait("typed progress before scan completes") { scan.entered && model.progress?.sequence == 2 }
         precondition(model.progress?.summary.retainedHits == 40 && model.progress?.page.hits.count == 32)
         precondition(model.report == nil && !model.canSelect && !model.canReadCurrentContext && model.canStopAndKeep)
+        let legacy = model.progress!
+        let queuedTarget = AtlasWorkspaceStreamTarget(identity: legacy.summary.identity, hit: legacy.page.hits[0])
+        model.select(queuedTarget)
+        precondition(model.previewTarget == queuedTarget && model.displayedWitness == nil && probe.hitCount == 0)
         let cancelCalls = probe.cancelCount
         model.stopAndKeep()
         precondition(model.busy && model.stopping && !model.canStopAndKeep && probe.cancelCount == cancelCalls,
@@ -1948,7 +1978,7 @@ private final class StreamContextProbe: @unchecked Sendable {
         precondition(model.report?.summary.unexaminedFiles == 1 && model.progress == nil && !model.stopping)
         precondition(probe.stopCount == 1 && !probe.stopCanceledWork && model.canSelect)
         let stopped = model.report!, target = stopped.target(for: stopped.hits[0])
-        model.select(target); try await wait("stopped retained literal selection") { !model.busy && model.witness != nil }
+        precondition(queuedTarget == target && probe.hitCount == 1)
         precondition(model.witness?.target == target && model.witness?.text == "old")
 
         // The C scan has already returned a complete result, but metadata paging
@@ -2407,7 +2437,8 @@ private extension AtlasWorkspaceStreamTests {
         model.search(); try await wait("whole identifier inventory") { !model.busy && model.reportAuthorized }
         let report = model.report!
         precondition(report.summary.request.mode == .occurrences && !report.summary.request.caseSensitive
-            && report.summary.witnessBytes == 120 && report.summary.coverage.contains("no compiler resolution"))
+            && report.summary.witnessBytes == 120
+            && report.summary.coverage.contains("no canonical normalization, full case folding or compiler resolution"))
         model.select(report.target(for: report.hits[0]))
         try await wait("whole identifier witness") { !model.busy && model.witness != nil }
         precondition(model.witness?.text == "old")

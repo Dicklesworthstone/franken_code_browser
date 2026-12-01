@@ -518,6 +518,10 @@ struct AtlasWorkspaceStreamHit: Equatable, Identifiable, Sendable {
 struct AtlasWorkspaceStreamTarget: Equatable, Sendable {
     let identity: AtlasWorkspaceStreamIdentity
     let hit: AtlasWorkspaceStreamHit
+
+    func belongs(to identity: AtlasWorkspaceStreamIdentity, rows: [AtlasWorkspaceStreamHit]) -> Bool {
+        self.identity == identity && hit.index < UInt64(rows.count) && rows[Int(hit.index)] == hit
+    }
 }
 
 struct AtlasWorkspaceStreamPage: Sendable {
@@ -708,8 +712,7 @@ struct AtlasWorkspaceStreamReport: Sendable {
     }
     func target(for hit: AtlasWorkspaceStreamHit) -> AtlasWorkspaceStreamTarget { .init(identity: summary.identity, hit: hit) }
     func admits(_ target: AtlasWorkspaceStreamTarget) -> Bool {
-        target.identity == summary.identity && target.hit.index < UInt64(hits.count)
-            && hits[Int(target.hit.index)] == target.hit
+        target.belongs(to: summary.identity, rows: hits)
     }
 }
 
@@ -717,6 +720,16 @@ struct AtlasWorkspaceStreamWitness: Sendable {
     let target: AtlasWorkspaceStreamTarget
     let text, originalHex: String
     var context: AtlasRetainedSearchContext? { target.hit.context }
+
+    static func fromExcerpt(_ target: AtlasWorkspaceStreamTarget,
+                            summary: AtlasWorkspaceStreamSummary) -> Self? {
+        let hit = target.hit
+        guard let context = hit.context,
+              let text = context.matchedSpelling ?? (summary.request.caseSensitive ? summary.primaryNeedle : nil) else { return nil }
+        let hex = AtlasObservedReaderWire.hex(AtlasObservedReaderSearchRequest.originalBytes(text, encoding: hit.encoding))
+        guard context.containsWitness(hex, at: hit.range) else { return nil }
+        return Self(target: target, text: text, originalHex: hex)
+    }
     static func decode(_ json: String?, report: AtlasWorkspaceStreamReport, root: String,
                        target: AtlasWorkspaceStreamTarget) throws -> Self {
         let w = try AtlasWorkspaceStreamWire.read(json, owner: target.identity.owner)

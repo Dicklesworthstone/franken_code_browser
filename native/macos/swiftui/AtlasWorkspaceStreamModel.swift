@@ -228,6 +228,8 @@ private final class AtlasWorkspaceStreamProgressMailbox: @unchecked Sendable {
     private(set) var catalog: AtlasWorkspaceStreamCatalog?
     private(set) var report: AtlasWorkspaceStreamReport?
     private(set) var progress: AtlasWorkspaceStreamProgress?
+    private(set) var previewTarget: AtlasWorkspaceStreamTarget?
+    private var previewWitness: AtlasWorkspaceStreamWitness?
     private(set) var searching = false
     private(set) var stopping = false
     private(set) var witness: AtlasWorkspaceStreamWitness?
@@ -344,8 +346,13 @@ private final class AtlasWorkspaceStreamProgressMailbox: @unchecked Sendable {
     }
 
     var canReadCurrentContext: Bool {
-        guard canSelect, let report, let witness else { return false }
-        return report.admits(witness.target)
+        if searching { return previewWitness != nil }
+        return canSelect && displayedWitness != nil
+    }
+    var displayedWitness: AtlasWorkspaceStreamWitness? {
+        if searching { return previewWitness }
+        guard let report, let witness, report.admits(witness.target) else { return nil }
+        return witness
     }
     var coverage: String? {
         if let progress { return progress.coverage }
@@ -508,11 +515,15 @@ private final class AtlasWorkspaceStreamProgressMailbox: @unchecked Sendable {
                     }
                     self.catalog = try .ready(owner: session.handle, root: canonicalRoot)
                 }
+                let selected = previewTarget
                 report = accepted; witness = nil; reportAuthorized = true
                 finish(ticket)
                 notice = accepted.summary.stop == "user-stopped"
                     ? "Stopped and kept \(accepted.summary.retainedHits) matches from finalized file observations."
                     : accepted.summary.countLabel
+                if let selected, accepted.admits(selected) {
+                    fetchRetainedWitness(selected, preservingContext: true)
+                }
             } catch {
                 // Project I/O correctly gives cancellation precedence. Keep an
                 // invalid callback's cause visible after using that flag to
@@ -532,8 +543,23 @@ private final class AtlasWorkspaceStreamProgressMailbox: @unchecked Sendable {
     }
 
     func select(_ target: AtlasWorkspaceStreamTarget) {
+        if searching {
+            // The worker still owns the active search. Its finalized page already
+            // carries excerpt bytes; the retained hit call waits for terminal acceptance.
+            guard !closed, let progress,
+                  target.belongs(to: progress.summary.identity, rows: progress.page.hits) else { return }
+            if previewTarget != target { closeContext() }
+            previewTarget = target
+            previewWitness = .fromExcerpt(target, summary: progress.summary)
+            return
+        }
+        fetchRetainedWitness(target, preservingContext: false)
+    }
+
+    private func fetchRetainedWitness(_ target: AtlasWorkspaceStreamTarget, preservingContext: Bool) {
         guard canSelect, let session, let report, let catalog, report.admits(target) else { return }
-        closeContext(); witness = nil
+        if !preservingContext { closeContext() }
+        witness = nil
         let (ticket, flag) = begin(target.hit.context == nil
             ? "Reading the retained literal without reopening its source file…"
             : "Reading the retained search excerpt without reopening its source file…")
@@ -561,9 +587,10 @@ private final class AtlasWorkspaceStreamProgressMailbox: @unchecked Sendable {
     /// This is an explicit new open under the current native root grant. Only
     /// matching literal bytes can earn a highlight in the new observed page.
     func readCurrentContext(transport: AtlasObservedReaderTransport) {
-        guard canReadCurrentContext, let witness, let authority, let catalog else { return }
+        guard canReadCurrentContext, let witness = displayedWitness, let authority,
+              let root = String(bytes: witness.target.identity.root, encoding: .utf8) else { return }
         do {
-            let input = try AtlasObservedReaderInput(root: catalog.root, relativePath: witness.target.hit.path)
+            let input = try AtlasObservedReaderInput(root: root, relativePath: witness.target.hit.path)
             let match = try AtlasObservedReaderExternalMatch(input: input, range: witness.target.hit.range,
                 encoding: witness.target.hit.encoding, text: witness.text, originalHex: witness.originalHex)
             closeContext()
@@ -626,6 +653,8 @@ private final class AtlasWorkspaceStreamProgressMailbox: @unchecked Sendable {
     }
     private func cancelWork() {
         let cancelCatalogSession = busy || opening
+        if previewTarget != nil { closeContext() }
+        previewTarget = nil; previewWitness = nil
         progressMailbox?.close(); progressMailbox = nil; progress = nil
         stopFlag = nil; searching = false; stopping = false
         operation = UUID(); flag?.cancel(); task?.cancel(); io.cancel()
@@ -640,12 +669,14 @@ private final class AtlasWorkspaceStreamProgressMailbox: @unchecked Sendable {
     }
     private func finish(_ ticket: UUID) {
         guard operation == ticket else { return }
+        previewTarget = nil; previewWitness = nil
         progressMailbox?.close(); progressMailbox = nil; progress = nil
         stopFlag = nil; searching = false; stopping = false
         task = nil; flag = nil; pendingSession = nil; busy = false; opening = false
     }
     private func fail(_ error: Error, ticket: UUID) {
         guard operation == ticket else { return }
+        if previewTarget != nil { closeContext() }
         finish(ticket); notice = message(error)
     }
     private func message(_ error: Error) -> String {
