@@ -1,13 +1,13 @@
 #![allow(dead_code)]
 
 //! Independent, test-only parser for the emitted schema's JSON subset.
-//! Numeric tokens are intentionally rejected: this schema's integers must be
-//! strings. This is NOT a general JSON parser or a production dependency.
+//! IDs and counters must be decimal strings. Atlas camera coordinates are
+//! finite JSON numbers. This is not a production dependency.
 
 use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum Json { Null, Bool(bool), String(String), Array(Vec<Json>), Object(BTreeMap<String, Json>) }
+pub enum Json { Null, Bool(bool), String(String), Geometry(String), Array(Vec<Json>), Object(BTreeMap<String, Json>) }
 impl Json {
     pub fn get(&self, field: &str) -> &Json {
         match self { Self::Object(fields) => fields.get(field).unwrap_or_else(|| panic!("missing {field}")),
@@ -23,7 +23,7 @@ pub fn parse(bytes: &[u8]) -> Result<Json, &'static str> {
     if bytes.len() > fcb_app::output::MAX_RESPONSE_BYTES { return Err("oversized document"); }
     let text = std::str::from_utf8(bytes).map_err(|_| "not UTF-8")?;
     let mut parser = Parser { text, cursor: 0 };
-    let value = parser.value(0)?;
+    let value = parser.value(0, false)?;
     parser.space();
     if parser.cursor != text.len() { return Err("trailing or second document"); }
     Ok(value)
@@ -41,7 +41,7 @@ impl Parser<'_> {
         if !self.text[self.cursor..].starts_with(word) { return Err("bad literal"); }
         self.cursor += word.len(); Ok(value)
     }
-    fn value(&mut self, depth: usize) -> Result<Json, &'static str> {
+    fn value(&mut self, depth: usize, camera: bool) -> Result<Json, &'static str> {
         if depth > 32 { return Err("nesting limit"); }
         self.space();
         match self.peek() {
@@ -54,7 +54,7 @@ impl Parser<'_> {
                 let mut values = Vec::new();
                 if self.peek() == Some(b']') { self.cursor += 1; return Ok(Json::Array(values)); }
                 loop {
-                    values.push(self.value(depth + 1)?); self.space();
+                    values.push(self.value(depth + 1, false)?); self.space();
                     if self.peek() == Some(b']') { self.cursor += 1; break; }
                     self.eat(b',')?;
                 }
@@ -66,16 +66,47 @@ impl Parser<'_> {
                 if self.peek() == Some(b'}') { self.cursor += 1; return Ok(Json::Object(values)); }
                 loop {
                     let key = self.string()?; self.eat(b':')?;
-                    let value = self.value(depth + 1)?;
+                    self.space();
+                    let numeric_geometry = camera && matches!(key.as_str(),
+                        "origin_x" | "origin_y" | "points_per_unit" | "width" | "height" | "scale")
+                        && matches!(self.peek(), Some(b'-' | b'0'..=b'9'));
+                    let value = if numeric_geometry { self.geometry()? }
+                        else { self.value(depth + 1, key == "camera")? };
                     if values.insert(key, value).is_some() { return Err("duplicate field"); }
                     self.space();
                     if self.peek() == Some(b'}') { self.cursor += 1; break; }
                     self.eat(b',')?;
                 }
+                // Validate the owner after all fields have arrived, independently
+                // of the order in which the camera and schema keys appear.
+                if let Some(Json::Object(camera)) = values.get("camera")
+                    && camera.values().any(|v| matches!(v, Json::Geometry(_)))
+                    && !matches!(values.get("schema"), Some(Json::String(s)) if s == "fcb.atlas-session/1") {
+                    return Err("numeric camera geometry outside atlas session");
+                }
                 Ok(Json::Object(values))
             }
             _ => Err("unsupported/malformed token, including numeric integer"),
         }
+    }
+    fn geometry(&mut self) -> Result<Json, &'static str> {
+        let start = self.cursor;
+        while matches!(self.peek(), Some(b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9')) { self.cursor += 1; }
+        let raw = &self.text[start..self.cursor];
+        let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        let unsigned = raw.strip_prefix('-').unwrap_or(raw);
+        let mantissa = if let Some((base, exponent)) = unsigned.split_once(['e', 'E']) {
+            let exponent = exponent.strip_prefix('+').or_else(|| exponent.strip_prefix('-')).unwrap_or(exponent);
+            if !digits(exponent) { return Err("invalid geometry exponent"); }
+            base
+        } else { unsigned };
+        let integer = if let Some((whole, fraction)) = mantissa.split_once('.') {
+            if !digits(fraction) { return Err("invalid geometry fraction"); }
+            whole
+        } else { mantissa };
+        if !digits(integer) || (integer.len() > 1 && integer.starts_with('0'))
+            || !raw.parse::<f64>().is_ok_and(f64::is_finite) { return Err("invalid finite JSON geometry"); }
+        Ok(Json::Geometry(raw.to_owned()))
     }
     fn string(&mut self) -> Result<String, &'static str> {
         self.eat(b'"')?;

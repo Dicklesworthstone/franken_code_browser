@@ -34,6 +34,28 @@ fn result(row: &Json) -> &Json { row.get("result") }
 fn error(row: &Json) -> &str { row.get("error").get("code").text() }
 
 #[test]
+fn atlas_camera_geometry_and_full_width_desk_counters_have_distinct_wire_types() {
+    // A complete repo-open response embeds atlas-session inside desk-stdio.
+    // The shape must work irrespective of the order of its object keys.
+    let row = parse(br#"{"schema":"fcb.desk-stdio/1","result":{"camera":{"origin_x":-1.5e+2,"width":1024,"generation":"18446744073709551615"},"schema":"fcb.atlas-session/1"}}"#).unwrap();
+    let camera = row.get("result").get("camera");
+    assert_eq!(camera.get("origin_x"), &Json::Geometry("-1.5e+2".into()));
+    assert_eq!(camera.get("width"), &Json::Geometry("1024".into()));
+    assert_eq!(camera.get("generation").number(), u64::MAX);
+
+    for bad in ["01", "1.", ".5", "1e", "-1e-9999999e2", "1e9999", "NaN", "+1"] {
+        let input = format!(r#"{{"schema":"fcb.atlas-session/1","camera":{{"width":{bad}}}}}"#);
+        assert!(parse(input.as_bytes()).is_err(), "{bad}");
+    }
+    for bad in [
+        r#"{"result":{"schema":"fcb.atlas-session/1","camera":{"generation":42}}}"#,
+        r#"{"schema":"fcb.atlas-session/1","width":1024}"#,
+        r#"{"schema":"fcb.reading-desk/1","camera":{"width":1024}}"#,
+        r#"{"schema":"fcb.desk-stdio/1","accepted_revision":1}"#,
+    ] { assert!(parse(bad.as_bytes()).is_err(), "{bad}"); }
+}
+
+#[test]
 fn compare_select_bookmark_and_restore_preserve_the_actual_source_difference() {
     let (root, a, b) = fixture(b"head tail", b"head INSERT tail"); let saved = root.join("reading.fcbk");
     let script = prefix(&a, &b) + &format!("3\tcompare-prepare\t1\t2\t1\n3\tcompare-window\t1\t1\t0\t0\t64\n3\tcompare-select\t1\t1\tafter\n6\tbookmark\t2\tinserted evidence\n7\tsave\t{}\t1024\n7\tquit\n", saved.display());

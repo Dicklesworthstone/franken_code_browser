@@ -506,9 +506,15 @@ fn execute(options: &Options, out: &mut Output, budget: &ResourceBudget,
         out.literal(",\"max_visits\":")?; out.integer(options.max_visits as u64)?;
         out.literal("}")?;
         path_overlay::json(out, overlay.as_ref(), &index, focus, camera, canceled)?;
-        if let Some(report) = stream_hits.as_ref() { stream_overlay::json(out, report, &index, focus, camera, canceled)?; }
-        else { text_overlay::json(out, text_hits.as_ref(), &io, &index, focus, camera, options, canceled)?; }
-        preview::json(out, text_preview.as_ref(), text_hits.as_ref(), &index, canceled)?;
+        if let Some(report) = stream_hits.as_ref() {
+            stream_overlay::json(out, report, &index, focus, camera, canceled)?;
+            // A whole-file scan retains hit witnesses only. Its wire contract
+            // explicitly reports the unavailable captured-text preview.
+            out.literal(",\"text_preview\":null")?;
+        } else {
+            text_overlay::json(out, text_hits.as_ref(), &io, &index, focus, camera, options, canceled)?;
+            preview::json(out, text_preview.as_ref(), text_hits.as_ref(), &index, canceled)?;
+        }
         document_entire = document::write(out, text_hits.as_ref(), &index, options, budget, canceled)?;
         out.literal("}\n")?;
     } else {
