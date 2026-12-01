@@ -967,6 +967,7 @@ private final class ObservedSearchProbe: @unchecked Sendable {
         try await retainedContextModelTests()
         try pagingWireTests()
         try await pagingModelTests()
+        try await occurrenceNumberNavigation()
         try await pagingReplacementAuthorityTests()
         try occurrenceWireTests()
         try await occurrenceModelTests()
@@ -1042,7 +1043,7 @@ private extension AtlasObservedReaderSearchTests {
                     ("whole_file_observed", true), ("observation_source_bytes_read", "1"),
                     ("observation_read_calls", "1"), ("additional_source_bytes_read", "1"),
                     ("retained_search_context", NSNull()), ("text", source.replacingOccurrences(of: "post", with: "new!")),
-                    ("original_hex", "00" + page.originalHex.dropFirst(2))]
+                    ("original_hex", (page.originalHex.hasPrefix("00") ? "ff" : "00") + page.originalHex.dropFirst(2))]
                 for (key, replacement) in changes {
                     var bad = value; bad[key] = replacement
                     rejects("captured page " + key) { _ = try decode(bad) }
@@ -1312,14 +1313,13 @@ private extension AtlasObservedReaderSearchTests {
         model.selectSearchHit(first.target(for: first.hits[255]))
         try await wait("last retained first-page hit") { !model.busy }
         let lastCalls = probe.hitCount
-        precondition(!model.canNextSearchHit)
+        precondition(model.canNextSearchHit)
         model.nextSearchHit()
-        precondition(probe.hitCount == lastCalls && !model.busy, "A match limit must not masquerade as the end of the file")
-
-        model.nextSearchPage()
         precondition(!model.searchAuthorized && model.searchReport?.request == first.request)
         try await wait("fresh later match page") { model.searchAuthorized && !model.busy }
         let later = model.searchReport!
+        precondition(model.selectedSearchWitness?.target == later.target(for: later.hits[0])
+            && probe.hitCount == lastCalls + 1 && model.notice.contains("Rescanned"))
         precondition(later.request.pageStartAfter == 256 && later.request.generation > first.request.generation
             && later.observation > first.observation && later.hits.count == 44
             && later.hits.first?.occurrence == 257 && later.hits.last?.occurrence == 300
@@ -1334,16 +1334,17 @@ private extension AtlasObservedReaderSearchTests {
         precondition(!model.canNextSearchHit, "A complete later page still omits earlier matches and cannot wrap")
         model.selectSearchHit(later.target(for: later.hits[0]))
         try await wait("first later-page witness") { !model.busy }
-        precondition(!model.canPreviousSearchHit && model.selectedSearchWitness?.target.hit.occurrence == 257)
+        precondition(model.canPreviousSearchHit && model.selectedSearchWitness?.target.hit.occurrence == 257)
         model.goToVerifiedMatch()
         try await wait("later-page verified navigation") { !model.busy }
         let verified = model.page!
         precondition(verified.findHit?.pageStartAfter == 256 && verified.findHit?.occurrence == 257
             && model.searchSelection == NSRange(location: 1024, length: 3))
-        model.previousSearchPage()
+        model.previousSearchHit()
         try await wait("fresh previous match page") { model.searchAuthorized && !model.busy }
         precondition(model.searchReport?.request.pageStartAfter == 0
-            && model.searchReport!.observation > verified.observation.id)
+            && model.searchReport!.observation > verified.observation.id
+            && model.selectedSearchWitness?.target.hit.occurrence == 256)
         let windows = probe.windowCount, jumps = probe.verifiedJumpCount
         model.back(); try await wait("back before later-page navigation") { !model.busy }
         model.forward(); try await wait("replay later-page verified history") { !model.busy }
@@ -1352,23 +1353,25 @@ private extension AtlasObservedReaderSearchTests {
             && model.verifiedPageNotice?.contains("earlier Find") == true)
 
         probe.setContent("x\n" + String(repeating: "old\n", count: 300))
-        model.nextSearchPage()
+        model.nextSearchHit()
         try await wait("rescan reflects live edits") { model.searchAuthorized && !model.busy }
         precondition(model.searchReport?.hits.first?.occurrence == 257
             && model.searchReport?.hits.first?.range.start == 1026
+            && model.selectedSearchWitness?.target.hit.range.start == 1026
             && model.page!.matches(verified), "A new result page must not merge old ranges or mutate retained history")
-        model.previousSearchPage()
+        model.previousSearchHit()
         try await wait("earlier page before live truncation") { model.searchAuthorized && !model.busy }
         probe.setContent(String(repeating: "old\n", count: 4))
-        model.nextSearchPage()
+        model.nextSearchHit()
         try await wait("later page after live truncation") { model.searchAuthorized && !model.busy }
         precondition(model.searchReport?.request.pageStartAfter == 256 && model.searchReport?.matchesSeen == 4
             && model.searchReport?.skippedMatches == 4 && model.searchReport?.hits.isEmpty == true
-            && !model.canNextSearchPage && model.canPreviousSearchPage && model.selectedSearchWitness == nil)
-        model.previousSearchPage()
+            && !model.canNextSearchPage && model.canPreviousSearchHit && model.selectedSearchWitness == nil)
+        model.previousSearchHit()
         try await wait("complete inventory after rescan") { model.searchAuthorized && !model.busy }
         let complete = model.searchReport!
-        precondition(complete.containsCompleteMatchInventory && complete.hits.count == 4)
+        precondition(complete.containsCompleteMatchInventory && complete.hits.count == 4
+            && model.selectedSearchWitness?.target.hit.occurrence == 4)
         model.selectSearchHit(complete.target(for: complete.hits[3]))
         try await wait("complete inventory last hit") { !model.busy }
         model.nextSearchHit(); try await wait("complete inventory forward wrap") { !model.busy }
@@ -1395,10 +1398,65 @@ private extension AtlasObservedReaderSearchTests {
         let queries = legacyProbe.findGenerations.count
         precondition(legacy.searchReport?.pageHasMoreMatches == true && !legacy.supportsSearchPages
             && !legacy.canNextSearchPage && !legacy.canPreviousSearchPage)
+        let legacyPage = legacy.searchReport!
+        legacy.selectSearchHit(legacyPage.target(for: legacyPage.hits[255]))
+        try await wait("last match with legacy transport") { !legacy.busy }
+        precondition(!legacy.canNextSearchHit)
+        legacy.nextSearchHit()
         legacy.nextSearchPage(); legacy.previousSearchPage()
         precondition(legacyProbe.findGenerations.count == queries && !legacy.busy)
         legacy.close()
         try await wait("legacy page owner retirement") { legacyProbe.lifetime.closedCount == legacyProbe.lifetime.createCount }
+    }
+
+    @MainActor static func occurrenceNumberNavigation() async throws {
+        let input = try AtlasObservedReaderInput(root: "/repo", relativePath: Array("large.txt".utf8))
+        let probe = ObservedSearchProbe(), model = AtlasObservedReaderModel(transport: probe.transport)
+        probe.setContent(String(repeating: "old ", count: 1_000))
+        model.open(.init(input: input, project: UUID(), access: nil))
+        try await wait("ordinal reader opens") { model.page != nil && !model.busy }
+        model.searchText = "old"; model.find()
+        try await wait("ordinal query opens") { model.searchAuthorized && !model.busy }
+        let original = model.page!, first = model.searchReport!
+        for invalid in ["", "0", "-1", "1.5", "18446744073709551616"] {
+            precondition(!model.canGoToSearchOccurrence(invalid))
+            model.goToSearchOccurrence(invalid)
+        }
+        model.goToSearchOccurrence("25")
+        try await wait("ordinal on current page") { !model.busy }
+        precondition(model.selectedSearchWitness?.target.hit.occurrence == 25 && probe.findStartAfters == [0])
+
+        // Jump over two entire result pages. Only one new scan may run.
+        model.goToSearchOccurrence("901")
+        try await wait("distant ordinal selected") { !model.busy }
+        let distant = model.searchReport!
+        precondition(probe.findStartAfters == [0, 768] && model.selectedSearchWitness?.target.hit.occurrence == 901 &&
+            model.selectedSearchWitness?.target.hit.index == 132 && distant.observation > first.observation &&
+            model.page!.matches(original) && !model.canGoToSearchOccurrence("1001"))
+        model.goToSearchOccurrence("12")
+        try await wait("direct earlier ordinal") { !model.busy }
+        precondition(model.selectedSearchWitness?.target.hit.occurrence == 12 && probe.findStartAfters == [0, 768, 0])
+
+        // The occurrence may disappear while this fresh scan is requested.
+        probe.setContent(String(repeating: "old ", count: 800))
+        model.goToSearchOccurrence("901")
+        try await wait("absent ordinal after live truncation") { !model.busy }
+        precondition(model.searchReport?.matchesSeen == 800 && model.searchReport?.hits.count == 32 &&
+            model.selectedSearchWitness == nil && model.notice.contains("800 matches"))
+        model.goToSearchOccurrence("790")
+        try await wait("select available ordinal in shortened source") { !model.busy }
+        precondition(model.selectedSearchWitness?.target.hit.occurrence == 790)
+
+        let gate = ObservedReaderGate(); probe.blockHit(gate)
+        model.goToSearchOccurrence("10")
+        try await wait("rescan accepted, selected witness pending") { gate.entered }
+        precondition(model.searchReport?.request.pageStartAfter == 0 && !model.canGoToSearchOccurrence("10"))
+        model.searchText = "changed"; gate.release()
+        try await wait("obsolete ordinal witness drained") { probe.activeCount == 0 }
+        precondition(model.selectedSearchWitness == nil && model.searchReport == nil && model.page!.matches(original))
+        precondition(probe.maximumActive == 1)
+        model.close()
+        try await wait("ordinal reader retirement") { probe.lifetime.closedCount == probe.lifetime.createCount }
     }
 
     @MainActor static func pagingReplacementAuthorityTests() async throws {
@@ -1410,10 +1468,11 @@ private extension AtlasObservedReaderSearchTests {
         try await wait("page authority opening") { model.page != nil && !model.busy }
         model.searchText = "old"; model.find()
         try await wait("page authority first query") { model.searchAuthorized && !model.busy }
-        model.nextSearchHit()
+        let first = model.searchReport!
+        model.selectSearchHit(first.target(for: first.hits[255]))
         try await wait("page authority retained witness") { model.selectedSearchWitness != nil && !model.busy }
         let accepted = model.searchReport!, witness = model.selectedSearchWitness!, page = model.page!
-        let gate = ObservedReaderGate(); probe.blockFindReply(gate); model.nextSearchPage()
+        let gate = ObservedReaderGate(); probe.blockFindReply(gate); model.nextSearchHit()
         try await wait("host replaces query before page reply") { gate.entered }
         model.cancel()
         precondition(!model.searchAuthorized && !model.canSelectSearchHit && !model.canNextSearchPage

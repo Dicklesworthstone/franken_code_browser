@@ -30,6 +30,7 @@ extension AtlasObservedReaderModel {
     @State private var showsLineNumbers = true
     @State private var showsWhitespace = false
     @State private var showsIndentGuides = false
+    @State private var matchNumber = ""
     @State private var copyNotice = ""
     @State private var showsReadingDesk = false
     @State private var keptPassageRequested = false
@@ -331,9 +332,9 @@ extension AtlasObservedReaderModel {
                 }.frame(width: 185)
                 Button(model.searching ? "Restart Find" : "Find", action: model.find).disabled(!model.canSearch)
                 Button("Previous match", action: model.previousSearchHit).disabled(!model.canPreviousSearchHit)
-                    .help("Shift-Command-G selects the previous retained match while the source or Find field has focus. It never rescans the file.")
+                    .help("Shift-Command-G selects the previous match. Crossing a result page rescans the current file and selects the last match on the preceding page.")
                 Button("Next match", action: model.nextSearchHit).disabled(!model.canNextSearchHit)
-                    .help("Command-G selects the next retained match while the source or Find field has focus. It never rescans the file.")
+                    .help("Command-G selects the next match. When more matches are known, crossing a result page rescans the current file and selects its next match.")
             }
             HStack(spacing: 7) {
                 Picker("Find mode", selection: $model.searchMode) {
@@ -366,6 +367,13 @@ extension AtlasObservedReaderModel {
                             .disabled(!model.canPreviousSearchPage)
                         Button("Rescan next matches", action: model.nextSearchPage)
                             .disabled(!model.canNextSearchPage)
+                        TextField("Match number", text: $matchNumber)
+                            .frame(width: 100).disabled(model.busy)
+                            .accessibilityLabel("One-based match number")
+                            .onSubmit { model.goToSearchOccurrence(matchNumber) }
+                        Button("Go to match") { model.goToSearchOccurrence(matchNumber) }
+                            .disabled(!model.canGoToSearchOccurrence(matchNumber))
+                            .help("Select this occurrence. A match outside this result page takes one bounded scan of the current file.")
                         Text("Each rescan reads current bytes from the beginning. Changes can shift occurrence numbers.")
                             .font(.caption2).foregroundStyle(.secondary)
                     }.controlSize(.small)

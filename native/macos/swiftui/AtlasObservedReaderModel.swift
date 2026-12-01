@@ -417,10 +417,13 @@ private final class AtlasObservedReaderSession: @unchecked Sendable {
         guard canSelectSearchHit, let report = searchReport else { return false }
         return report.containsCompleteMatchInventory
             || (selectedSearchIndex.map { $0 + 1 < UInt64(report.hits.count) } ?? true)
+            || canNextSearchPage
     }
     var canPreviousSearchHit: Bool {
-        guard canSelectSearchHit, let report = searchReport else { return false }
-        return report.containsCompleteMatchInventory || (selectedSearchIndex.map { $0 > 0 } ?? true)
+        guard let report = searchReport else { return false }
+        if canSelectSearchHit,
+           report.containsCompleteMatchInventory || (selectedSearchIndex.map { $0 > 0 } ?? true) { return true }
+        return report.matchesSeen > 0 && canPreviousSearchPage
     }
     var supportsSearchPages: Bool { transport.search?.findPage != nil }
     var canPreviousSearchPage: Bool {
@@ -843,20 +846,50 @@ private final class AtlasObservedReaderSession: @unchecked Sendable {
 
     /// Result pages are explicit fresh scans of the current opened object.
     /// Nothing from the old scan is merged or relabeled as retained continuity.
-    func nextSearchPage() {
-        guard canNextSearchPage, let report = searchReport else { return }
-        let (offset, overflow) = report.request.pageStartAfter.addingReportingOverflow(UInt64(report.hits.count))
-        guard !overflow else { return }
-        runSearch(pageStartAfter: offset, rescan: true)
+    private enum PageDirection { case previous, next }
+    private enum PageSelection { case first, last, occurrence(UInt64) }
+    func nextSearchPage() { turnSearchPage(.next, selectMatch: false) }
+    func previousSearchPage() { turnSearchPage(.previous, selectMatch: false) }
+    private func turnSearchPage(_ direction: PageDirection, selectMatch: Bool) {
+        guard let report = searchReport else { return }
+        let start = report.request.pageStartAfter, offset: UInt64
+        switch direction {
+        case .next:
+            guard canNextSearchPage else { return }
+            offset = start + UInt64(report.hits.count) // Overflow checked by canNextSearchPage.
+        case .previous:
+            guard canPreviousSearchPage else { return }
+            offset = start - min(start, report.request.maximumMatches)
+        }
+        let selection: PageSelection? = selectMatch ? (direction == .next ? .first : .last) : nil
+        runSearch(pageStartAfter: offset, rescan: true, select: selection)
     }
 
-    func previousSearchPage() {
-        guard canPreviousSearchPage, let report = searchReport else { return }
-        let offset = report.request.pageStartAfter - min(report.request.pageStartAfter, report.request.maximumMatches)
-        runSearch(pageStartAfter: offset, rescan: true)
+    private enum OccurrenceDestination { case retained(AtlasObservedReaderSearchTarget), rescan(start: UInt64, number: UInt64) }
+    private func occurrenceDestination(_ text: String) -> OccurrenceDestination? {
+        guard searchAuthorized, !busy, !closed, let report = searchReport, text.utf8.prefix(21).count <= 20,
+              let number = UInt64(text), number > 0, String(number) == text,
+              number <= report.request.maximumScanBytes,
+              !report.matchCountComplete || number <= report.matchesSeen else { return nil }
+        if let hit = report.hits.first(where: { $0.occurrence == number }) {
+            return .retained(report.target(for: hit))
+        }
+        let start = ((number - 1) / report.request.maximumMatches) * report.request.maximumMatches
+        guard supportsSearchPages, canSearch, start != report.request.pageStartAfter else { return nil }
+        return .rescan(start: start, number: number)
     }
 
-    private func runSearch(pageStartAfter: UInt64, rescan: Bool) {
+    func canGoToSearchOccurrence(_ text: String) -> Bool { occurrenceDestination(text) != nil }
+    func goToSearchOccurrence(_ text: String) {
+        guard let destination = occurrenceDestination(text) else { return }
+        switch destination {
+        case .retained(let target): selectSearchHit(target)
+        case .rescan(let start, let number):
+            runSearch(pageStartAfter: start, rescan: true, select: .occurrence(number))
+        }
+    }
+
+    private func runSearch(pageStartAfter: UInt64, rescan: Bool, select: PageSelection? = nil) {
         guard canSearch, let session, let input = authority?.input,
               let search = session.transport.search else { return }
         let execute: @Sendable (UInt64, AtlasObservedReaderSearchRequest, AtlasSearchCancellation) throws -> String?
@@ -903,13 +936,28 @@ private final class AtlasObservedReaderSession: @unchecked Sendable {
                 latestObservation = report.observation
                 searchReport = report; searchAuthorized = true; selectedSearchWitness = nil; clearSearchContext()
                 finish(ticket); notice = report.countLabel + ". " + report.coverage
+                if let select {
+                    let hit: AtlasObservedReaderSearchHit?
+                    switch select {
+                    case .first: hit = report.hits.first
+                    case .last: hit = report.hits.last
+                    case .occurrence(let number):
+                        hit = report.hits.first { $0.occurrence == number }
+                        if hit == nil {
+                            notice = (report.matchCountComplete
+                                ? "This observation contains \(report.matchesSeen) matches. "
+                                : "Occurrence \(number) was not reached within this scan. ") + report.coverage
+                        }
+                    }
+                    if let hit { selectSearchHit(report.target(for: hit), afterRescan: true) }
+                }
             } catch { fail(error, ticket: ticket) }
         }
     }
 
     /// Selection fetches the retained matching literal only, with zero source
     /// reads. It never invents the surrounding page at search time.
-    func selectSearchHit(_ target: AtlasObservedReaderSearchTarget) {
+    func selectSearchHit(_ target: AtlasObservedReaderSearchTarget, afterRescan: Bool = false) {
         guard canSelectSearchHit, let report = searchReport, report.admits(target),
               let session, let input = authority?.input, let search = session.transport.search else { return }
         let (ticket, flag) = begin("Verifying the retained literal for occurrence \(target.hit.occurrence)…")
@@ -926,18 +974,28 @@ private final class AtlasObservedReaderSession: @unchecked Sendable {
                 guard accepts(ticket, flag), self.session === session, searchAuthorized,
                       searchReport?.admits(target) == true else { return }
                 clearSearchContext(); selectedSearchWitness = witness; finish(ticket)
-                notice = "Retained literal verified for original bytes \(target.hit.range.start)..<\(target.hit.range.end). No source bytes were reread."
+                notice = afterRescan
+                    ? "Rescanned the current file. Selected occurrence \(target.hit.occurrence) from Find observation \(target.observation)."
+                    : "Retained literal verified for original bytes \(target.hit.range.start)..<\(target.hit.range.end). No source bytes were reread."
             } catch { fail(error, ticket: ticket) }
         }
     }
 
     func nextSearchHit() {
         guard canNextSearchHit, let report = searchReport else { return }
+        if let index = selectedSearchIndex, index + 1 == UInt64(report.hits.count), canNextSearchPage {
+            turnSearchPage(.next, selectMatch: true)
+            return
+        }
         let index = selectedSearchIndex.map { ($0 + 1) % UInt64(report.hits.count) } ?? 0
         selectSearchHit(report.target(for: report.hits[Int(index)]))
     }
     func previousSearchHit() {
         guard canPreviousSearchHit, let report = searchReport else { return }
+        if (selectedSearchIndex == 0 || report.hits.isEmpty) && canPreviousSearchPage {
+            turnSearchPage(.previous, selectMatch: true)
+            return
+        }
         let count = UInt64(report.hits.count)
         let index = selectedSearchIndex.map { ($0 + count - 1) % count }
             ?? (report.containsCompleteMatchInventory ? count - 1 : 0)
