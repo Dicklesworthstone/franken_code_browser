@@ -29,15 +29,17 @@ private final class CatalogProgressCopies: @unchecked Sendable {
     static func fixture(_ command: String, terminal: Bool) -> [String: Any] {
         let revision = terminal ? "2" : "1", bytes = terminal ? "64" : "0"
         let files = terminal ? "25001" : "0", matches = terminal ? "2" : "0"
-        let rows: [[String: Any]] = terminal ? [0, 1].map { index in
-            ["index": String(index), "occurrence_id": String(index + 1), "file_id": "25001",
-             "source_revision": String(generation), "path": path("outside-atlas.txt"),
-             "original_range": ["start": String(index * 20), "end": String(index * 20 + needle.utf8.count)],
-             "encoding": "utf8", "observed_length": "64", "final_observed_length": "64",
-             "consistency": "unchanged-metadata-not-atomic", "file_state": "complete-observed-input", "file_complete": true,
-             "witness_sha256": String(repeating: "b", count: 64), "text": needle,
-             "original_hex": AtlasObservedReaderWire.hex(Array(needle.utf8))]
-        } : []
+        func hit(_ index: Int) -> [String: Any] {
+            let start = index * 20
+            let range = ["start": String(start), "end": String(start + needle.utf8.count)]
+            return ["index": String(index), "occurrence_id": String(index + 1), "file_id": "25001",
+                "source_revision": String(generation), "path": path("outside-atlas.txt"), "original_range": range,
+                "encoding": "utf8", "observed_length": "64", "final_observed_length": "64",
+                "consistency": "unchanged-metadata-not-atomic", "file_state": "complete-observed-input", "file_complete": true,
+                "witness_sha256": String(repeating: "b", count: 64), "text": needle,
+                "original_hex": AtlasObservedReaderWire.hex(Array(needle.utf8))]
+        }
+        let rows = terminal ? [hit(0), hit(1)] : []
         var value: [String: Any] = ["schema": "fcb.catalog-stream/1", "status": "ok", "command": command,
             "owner": String(owner), "query_generation": String(generation), "revision": revision, "progress_sequence": revision,
             "root_path": path(root), "scope": "progressively-discovered-whole-files", "strategy": "streaming-whole-file",
@@ -172,6 +174,30 @@ private final class CatalogProgressCopies: @unchecked Sendable {
             }
         }
         configure(request)
+        // Files can finish before directory discovery. Keep a choice made from
+        // the progress callback and check it against the terminal C response.
+        var early = fixture("info", terminal: true)
+        early["revision"] = "1"; early["progress_sequence"] = "1"
+        for key in ["terminal", "selection_available", "search_complete", "match_count_complete", "discovery_complete"] {
+            early[key] = false
+        }
+        early["discovery_more"] = true; early["more"] = true
+        try json(early).withCString { receipt(0, $0) }
+        let earlyCopies = CatalogProgressCopies(), hitCalls = count(3)
+        let finished = try catalogSearch.search(owner, root, generation, request,
+            AtlasSearchCancellation(), AtlasWorkspaceStreamStop()) { earlyCopies.append($0) }
+        let inFlight = try AtlasWorkspaceStreamProgress.decode(earlyCopies.values[0], catalog: catalog, request: request)
+        precondition(!inFlight.summary.complete && inFlight.page.hits.count == 2)
+        let choice = AtlasWorkspaceStreamTarget(identity: inFlight.summary.identity, hit: inFlight.page.hits[1])
+        let accepted = try AtlasWorkspaceStreamPage.decode(finished, catalog: catalog, root: root, request: request, requireTerminal: true)
+        try inFlight.validateTerminal(accepted)
+        let acceptedReport = try AtlasWorkspaceStreamReport(summary: accepted.summary, hits: accepted.hits)
+        precondition(acceptedReport.admits(choice) && count(3) == hitCalls)
+        let selected = try AtlasWorkspaceStreamWitness.decode(catalogSearch.hit(owner, generation, 2, choice.hit.index),
+            report: acceptedReport, root: root, target: choice)
+        precondition(selected.originalHex == AtlasObservedReaderWire.hex(Array(needle.utf8)) && allocations() == frees())
+        try json(fixture("info", terminal: false)).withCString { receipt(0, $0) }
+
         let stop = AtlasWorkspaceStreamStop(), advances = count(1)
         _ = try catalogSearch.search(owner, root, generation, request, AtlasSearchCancellation(), stop) { _ in stop.requestStop() }
         precondition(count(1) == advances && count(4) == 1)
