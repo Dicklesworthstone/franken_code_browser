@@ -1117,8 +1117,9 @@ import Dispatch
             try worker.prepare(root: "/repo", scope: scope, pathScope: path,
                 cancellation: flag, access: AtlasSearchAccessLease(nil), progress: { _ in })
         }
+        let replacementFixture = IndexedFixture()
         do {
-            let f = IndexedFixture(), worker = AtlasIndexedSearch(transport: f.transport)
+            let f = replacementFixture, worker = AtlasIndexedSearch(transport: replacementFixture.transport)
             f.configure { $0.files = 3; $0.scopedEligible = 1; $0.scopedCaptured = 1; $0.scopedUnavailable = 0 }
             let initial = try run(worker), retained = initial.capture!.target(initial.hits[0])!
             let narrowed = try prepare(worker, path: file)
@@ -1144,6 +1145,10 @@ import Dispatch
             _ = try retained.openReader(100)
             check(f.count("source:") == 1, "Earlier accepted source remains readable after capture-scope replacements")
         }
+        // That scenario pinned all four native owners. Last-owner destruction
+        // schedules real retirement off-thread; the next independent scenario
+        // must start after the fixture has observed those handles closing.
+        wait { replacementFixture.count("close:") == 4 }
         do {
             let f = IndexedFixture(), worker = AtlasIndexedSearch(transport: f.transport), flag = AtlasSearchCancellation()
             f.configure { $0.files = 3; $0.scopedEligible = 1; $0.scopedCaptured = 1; $0.scopedUnavailable = 0 }

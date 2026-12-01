@@ -11,19 +11,29 @@ struct AtlasQuickOpenInput {
     let filename: String
     var position: Position?
     var invalidPosition = false
+    private(set) var hasProjectPathPrefix = false
 
     init(_ text: String, literal: Bool, root: String) {
         if literal { filename = text; return }
         // Accept diagnostics copied with the exact current project prefix. Keep
         // root matching byte-exact, including canonically distinct Unicode names.
         var bytes = text.utf8[...]
-        if root == "/", bytes.first == 47 {
+        var rootBytes = root.utf8[...]
+        while rootBytes.count > 1, rootBytes.last == 47 { rootBytes = rootBytes.dropLast() }
+        if rootBytes.elementsEqual([47]), bytes.first == 47 {
             bytes = bytes.dropFirst()
-        } else if !root.isEmpty, bytes.starts(with: root.utf8) {
-            let tail = bytes.dropFirst(root.utf8.count)
-            if tail.first == 47 { bytes = tail.dropFirst() }
+            hasProjectPathPrefix = true
+        } else if !rootBytes.isEmpty, bytes.starts(with: rootBytes) {
+            let tail = bytes.dropFirst(rootBytes.count)
+            if tail.first == 47 {
+                bytes = tail.dropFirst()
+                hasProjectPathPrefix = true
+            }
         }
-        if bytes.starts(with: [46, 47]) { bytes = bytes.dropFirst(2) }
+        if bytes.starts(with: [46, 47]) {
+            bytes = bytes.dropFirst(2)
+            hasProjectPathPrefix = true
+        }
         // Direct file discovery carries the full catalog path separately from
         // its bounded filename needle. Allow two colon-prefixed u64 components.
         guard bytes.prefix(2091).count <= 2090 else { filename = text; return }
@@ -592,7 +602,7 @@ private final class AtlasProgressiveFileSession: @unchecked Sendable {
     var targetsExactFile: Bool { targetsExactFile(destination) }
     private func targetsExactFile(_ input: AtlasQuickOpenInput) -> Bool {
         supportsScope && (area == .file ||
-            (area == .project && input.position != nil && input.filename.utf8.contains(47)))
+            (area == .project && input.position != nil && (input.hasProjectPathPrefix || input.filename.utf8.contains(47))))
     }
     private func scope(for input: AtlasQuickOpenInput) throws -> AtlasProgressiveFileScope {
         if targetsExactFile(input) { return .file(try AtlasProgressiveFileScope.validated(input.filename)) }

@@ -51,7 +51,8 @@ private final class ProgressiveFinderFixture: @unchecked Sendable {
             switch scope {
             case .directory(let raw): return raw + Array("/file.rs".utf8)
             case .file(let raw): return raw
-            case .workspace: break
+            case .workspace:
+                if sessions[owner]?.query.text == "main.rs" { return Array("nested/main.rs".utf8) }
             }
         }
         return id == 3 || id == 20_001 ? [255, 46, 114, 115] : Array("src/file-\(id).rs".utf8)
@@ -515,8 +516,21 @@ private final class ProgressiveFinderFixture: @unchecked Sendable {
             && model.selected != original && model.canOpen)
         precondition(!directory.contains(Array("src-old/file.rs".utf8)) && !directory.contains(Array("src".utf8)))
 
-        // Same basename and needle, but a different raw path creates a new session.
+        // Normalizing a diagnostic's grant prefix must retain the distinction
+        // between its root-level file and a workspace match with the same name.
         model.area = .project
+        for qualified in ["/repo/main.rs:17", "./main.rs:17"] {
+            model.text = "main.rs:17"
+            await wait("bare diagnostic did not search the workspace") { !model.busy }
+            precondition(model.report?.scope == .workspace && model.report?.rows.first?.path == "nested/main.rs")
+            let workspaceOwner = model.report?.owner
+            model.text = qualified
+            await wait("qualified diagnostic did not replace workspace scope") { !model.busy }
+            precondition(model.report?.scope == .file(Array("main.rs".utf8)) &&
+                model.report?.rows.first?.path == "main.rs" && model.report?.owner != workspaceOwner &&
+                model.destination.position == .init(line: 17, column: 1))
+        }
+        // Same basename and needle, but a different raw path creates a new session.
         let prefix = String(repeating: "folder/", count: 50)
         model.text = "/repo/" + prefix + "one/file.rs:1:3"
         await wait("long diagnostic did not open scoped discovery") { !model.busy }
