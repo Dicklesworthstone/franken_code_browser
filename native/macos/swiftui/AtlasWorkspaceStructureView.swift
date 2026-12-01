@@ -142,7 +142,10 @@ import SwiftUI
                             : "Check the coverage report before treating this as no matches in the project.")
                     }.frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
-                    if model.running { Text("Pause to open or page through accepted results.").font(.caption).foregroundStyle(.secondary) }
+                    if model.running {
+                        Text("Open a result to read its retained source while this search continues. Pause to page through results.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                     List {
                         ForEach(page.rows) { hit in
                             let target = page.target(hit)
@@ -158,7 +161,7 @@ import SwiftUI
                                     Text("Candidate \(hit.occurrence) · original bytes \(hit.range.start)..<\(hit.range.end)")
                                         .font(.caption2).foregroundStyle(.secondary)
                                 }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
-                            }.buttonStyle(.plain).disabled(!model.canSelect || target == nil)
+                            }.buttonStyle(.plain).disabled(!model.canActivate || target == nil)
                                 .accessibilityLabel("Read \(hit.displayName) in \(hit.displayPath)")
                         }
                     }.id(page.id).listStyle(.inset)

@@ -6,12 +6,14 @@ import Dispatch
 final class WorkspaceStructureFixture: @unchecked Sendable {
     let domain = UUID()
     let canonicalRoot: [UInt8]
+    private let terminalAdvance: Int
     private struct State {
         let root: [UInt8]
         let generation: UInt64
         let request: AtlasWorkspaceStructureRequest
         var revision: UInt64 = 1
         var round = 0
+        var advances = 0
         var stopped = false
     }
     private struct Reader {
@@ -29,7 +31,10 @@ final class WorkspaceStructureFixture: @unchecked Sendable {
     private var mutation: @Sendable (String, [String: Any]) -> [String: Any] = { _, value in value }
     let gate = DispatchSemaphore(value: 0)
 
-    init(canonicalRoot: [UInt8] = Array("/private/tmp/project".utf8)) { self.canonicalRoot = canonicalRoot }
+    init(canonicalRoot: [UInt8] = Array("/private/tmp/project".utf8), terminalAdvance: Int = 2) {
+        precondition((2...16).contains(terminalAdvance))
+        self.canonicalRoot = canonicalRoot; self.terminalAdvance = terminalAdvance
+    }
     var log: [String] { lock.lock(); defer { lock.unlock() }; return events }
     var isBlocked: Bool { lock.lock(); defer { lock.unlock() }; return entered }
     var liveReaders: Int { lock.lock(); defer { lock.unlock() }; return readers.count }
@@ -209,7 +214,9 @@ final class WorkspaceStructureFixture: @unchecked Sendable {
         }, advance: { owner, generation, revision, steps in
             self.lock.lock(); var state = self.states[owner]!
             precondition(generation == state.generation && revision == state.revision && steps == 4 && !state.stopped)
-            state.round += 1; state.revision += 1; self.states[owner] = state; self.lock.unlock()
+            state.advances += 1
+            state.round = state.advances >= self.terminalAdvance ? 2 : 1
+            state.revision += 1; self.states[owner] = state; self.lock.unlock()
             return self.reply("advance", Self.page(owner: owner, generation: generation, revision: state.revision,
                 root: state.root, request: state.request, command: "advance", round: state.round))
         }, page: { owner, generation, revision, offset, count in

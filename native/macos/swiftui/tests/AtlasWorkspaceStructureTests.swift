@@ -438,6 +438,7 @@ import Foundation
             "A root/sheet close must reject late receipts")
 
         await researchWorkflow()
+        await progressiveResultActivation()
         print("AtlasWorkspaceStructureTests: schema, canonical roots, retained activation and lifecycle contracts passed")
     }
 
@@ -546,6 +547,147 @@ import Foundation
         fixture.gate.signal()
         await waitFor { !pins.busy && fixture.liveReaders == 0 }
         precondition(model.currentReader == nil && pins.entries.isEmpty)
+    }
+
+    @MainActor private static func pausedProgress(_ fixture: WorkspaceStructureFixture,
+        mode: AtlasWorkspaceStructureMode = .symbols) async -> AtlasWorkspaceStructureModel {
+        let model = Self.model(fixture)
+        model.mode = mode
+        fixture.pause("advance"); model.open(source(access: NSObject()))
+        await waitFor { fixture.isBlocked }
+        model.pause(); fixture.gate.signal()
+        await waitFor { !model.busy }
+        precondition(model.canContinue && model.page?.summary.revision == 2)
+        return model
+    }
+
+    @MainActor private static func queueProgressResult(_ model: AtlasWorkspaceStructureModel,
+        fixture: WorkspaceStructureFixture, row: Int = 3) async -> AtlasWorkspaceStructureTarget {
+        let page = model.page!, target = page.target(page.rows[row])!
+        fixture.pause("advance"); model.resume()
+        await waitFor { fixture.isBlocked }
+        precondition(model.running && model.canActivate && !model.canSelect)
+        model.open(target)
+        precondition(model.busy && !model.canActivate)
+        return target
+    }
+
+    @MainActor private static func retire(_ model: AtlasWorkspaceStructureModel,
+        fixture: WorkspaceStructureFixture) async {
+        model.close()
+        await waitFor {
+            !model.busy && fixture.liveReaders == 0
+                && fixture.log.filter { $0 == "close" }.count == fixture.log.filter { $0 == "create" }.count
+        }
+    }
+
+    @MainActor private static func progressiveResultActivation() async {
+        for mode in [AtlasWorkspaceStructureMode.symbols, .headings] {
+            let fixture = WorkspaceStructureFixture(terminalAdvance: 3)
+            let model = await pausedProgress(fixture, mode: mode)
+            let first = model.page!, summary = first.summary
+            let target = await queueProgressResult(model, fixture: fixture)
+            // One pending action is admitted. A second queued callback cannot
+            // allocate a reader or silently replace the selected evidence.
+            model.open(first.target(first.rows[4])!)
+            if mode == .headings { model.pause() }
+            fixture.pause("open-reader"); fixture.gate.signal()
+            await waitFor { fixture.isBlocked }
+            precondition(fixture.log.filter { $0 == "advance" }.count == 2
+                && fixture.log.filter { $0 == "page" }.count == 1
+                && model.page?.summary.revision == 3 && model.page?.summary.more == true
+                && model.page?.rows == first.rows && model.page?.summary.request == summary.request,
+                "Activation must revalidate one hit at the latest batch without replacing the visible result page")
+            if mode == .symbols {
+                fixture.pause("advance"); fixture.gate.signal()
+                await waitFor { fixture.isBlocked }
+                guard let reading = model.currentReader else { preconditionFailure(model.notice) }
+                precondition(model.running && reading.hit == target.hit
+                    && reading.reader.page?.start == target.hit.range.start && !reading.reader.canRefresh)
+                // The query's next batch and this captured reader use distinct
+                // owners; exact reading remains usable while discovery runs.
+                reading.reader.offsetInput = "17"; reading.reader.goToByte()
+                await waitFor { !reading.reader.busy }
+                precondition(reading.reader.page?.start == 17 && model.running)
+                fixture.gate.signal()
+                await waitFor { !model.busy }
+                precondition(model.currentReader === reading && reading.reader.page?.start == 17)
+            } else {
+                fixture.gate.signal()
+                await waitFor { !model.busy }
+                precondition(model.currentReader?.hit == target.hit && model.canContinue
+                    && fixture.log.filter { $0 == "advance" }.count == 2,
+                    "An explicit Pause overrides automatic continuation without dropping the selected heading")
+                model.resume(); await waitFor { !model.busy }
+            }
+            precondition(model.page?.summary.complete == true && model.page?.summary.owner == summary.owner
+                && model.page?.summary.generation == summary.generation
+                && model.page?.summary.request == summary.request
+                && fixture.log.filter { $0 == "create" }.count == 1
+                && fixture.log.filter { $0 == "open-reader" }.count == 1
+                && !fixture.log.contains("stop"),
+                "Reading a progress result must continue the same observation without recapture or terminal stop")
+            await retire(model, fixture: fixture)
+        }
+
+        // A changed hit at the same retained index is not the selected result.
+        // Refuse it before allocating a native reader and preserve accepted UI.
+        let forgedFixture = WorkspaceStructureFixture(terminalAdvance: 3)
+        let forged = await pausedProgress(forgedFixture)
+        let first = forged.page!, existing = first.target(first.rows[0])!
+        forged.open(existing); await waitFor { !forged.busy }
+        let retained = forged.currentReader!
+        _ = await queueProgressResult(forged, fixture: forgedFixture)
+        forgedFixture.patch { phase, value in
+            guard phase == "page" else { return value }
+            var bad = value, rows = value["hits"] as! [[String: Any]]
+            rows[0]["capture_sha256"] = String(repeating: "b", count: 64); bad["hits"] = rows
+            return bad
+        }
+        forgedFixture.gate.signal(); await waitFor { !forged.busy }
+        precondition(forged.currentReader === retained && forged.canContinue
+            && forged.page?.rows == first.rows
+            && forgedFixture.log.filter { $0 == "create-reader" }.count == 1
+            && forgedFixture.log.filter { $0 == "advance" }.count == 2,
+            "A refused revalidation must preserve the previous reader and accepted results")
+        await retire(forged, fixture: forgedFixture)
+
+        // Changing the query while a batch is entered revokes the queued hit.
+        let editedFixture = WorkspaceStructureFixture(terminalAdvance: 3)
+        let edited = await pausedProgress(editedFixture)
+        _ = await queueProgressResult(edited, fixture: editedFixture)
+        edited.queryText = "different"
+        editedFixture.gate.signal()
+        await waitFor { editedFixture.log.contains("close") && !edited.busy }
+        precondition(edited.currentReader == nil && !edited.authorized
+            && !editedFixture.log.contains("create-reader"))
+        edited.search(); await waitFor { !edited.busy }
+        precondition(edited.currentReader == nil && edited.page?.summary.request.needle == "different")
+        await retire(edited, fixture: editedFixture)
+
+        for phase in ["page", "open-reader"] {
+            let fixture = WorkspaceStructureFixture(terminalAdvance: 3)
+            let model = await pausedProgress(fixture)
+            _ = await queueProgressResult(model, fixture: fixture)
+            fixture.pause(phase); fixture.gate.signal()
+            await waitFor { fixture.isBlocked }
+            if phase == "page" { model.close() } else { model.cancel() }
+            fixture.gate.signal()
+            await waitFor { !model.busy && fixture.liveReaders == 0 && fixture.log.contains("close") }
+            precondition(model.currentReader == nil && fixture.log.filter { $0 == "advance" }.count == 2,
+                "A canceled or closed activation must drain without opening late source or resuming its query")
+            await retire(model, fixture: fixture)
+        }
+
+        let stoppedFixture = WorkspaceStructureFixture(terminalAdvance: 3)
+        let stopped = await pausedProgress(stoppedFixture)
+        _ = await queueProgressResult(stopped, fixture: stoppedFixture)
+        stopped.stopAndKeep(); stoppedFixture.gate.signal()
+        await waitFor { !stopped.busy }
+        precondition(stopped.page?.summary.stopReason == "user-stopped" && stopped.currentReader == nil
+            && !stoppedFixture.log.contains("create-reader"),
+            "Stop and keep must revoke the queued reader action and preserve its terminal partial result")
+        await retire(stopped, fixture: stoppedFixture)
     }
 }
 

@@ -206,6 +206,9 @@ private final class AtlasWorkspaceStructureSession: @unchecked Sendable {
     @ObservationIgnored private var operation = UUID()
     @ObservationIgnored private var generation: UInt64 = 0
     @ObservationIgnored private var previousWindows: [UInt64] = []
+    /// One displayed hit waits for the entered batch to finish. It never
+    /// acquires the next revision by index alone or starts a parallel scan.
+    private var pendingActivation: AtlasWorkspaceStructureTarget?
     private let readerHistory = AtlasDocumentLinkHistory<AtlasWorkspaceStructureReader>(
         retire: { $0.reader.close() },
         failureMessage: { ($0 as? AtlasWorkspaceStructureError)?.message
@@ -228,6 +231,11 @@ private final class AtlasWorkspaceStructureSession: @unchecked Sendable {
         !closed && authorized && page?.summary.more == true && session != nil && (!busy || running) && !stopping
     }
     var canSelect: Bool { !closed && !busy && authorized && session != nil && page != nil }
+    var canActivate: Bool {
+        !closed && authorized && session != nil && page != nil && registryDomain != nil
+            && readerHistory.canFollow && pendingActivation == nil
+            && (!busy || (running && !pausing && !stopping))
+    }
     var canPreviousPage: Bool { canSelect && (page?.offset ?? 0) > 0 }
     var canNextPage: Bool { canSelect && page?.nextOffset != nil }
     var canLaterWindow: Bool {
@@ -235,8 +243,8 @@ private final class AtlasWorkspaceStructureSession: @unchecked Sendable {
             && (page?.summary.retainedHits ?? 0) > 0 && generation < UInt64.max
     }
     var canEarlierWindow: Bool { canSelect && !previousWindows.isEmpty && generation < UInt64.max }
-    var canPreviousReader: Bool { !closed && readerHistory.canBack }
-    var canNextReader: Bool { !closed && readerHistory.canForward }
+    var canPreviousReader: Bool { !closed && pendingActivation == nil && readerHistory.canBack }
+    var canNextReader: Bool { !closed && pendingActivation == nil && readerHistory.canForward }
     var readerHistorySummary: String {
         "Source \(readerHistory.position + 1) of \(readerHistory.captures.count) retained visits"
     }
@@ -304,8 +312,16 @@ private final class AtlasWorkspaceStructureSession: @unchecked Sendable {
     private func scan(_ session: AtlasWorkspaceStructureSession, starting: AtlasWorkspaceStructurePage,
         root: [UInt8], ticket: UUID, flag: AtlasSearchCancellation) async throws {
         var accepted = starting
-        while accepted.summary.more {
+        while true {
             guard accepts(ticket, flag, session: session) else { throw AtlasWorkspaceStructureError.canceled }
+            if let target = pendingActivation {
+                pendingActivation = nil
+                let continueAfterOpening = accepted.summary.more && !pausing && !stopping
+                finish(ticket)
+                open(target, from: accepted, revalidating: true, resumeScan: continueAfterOpening)
+                return
+            }
+            if !accepted.summary.more { break }
             if pausing && !stopping {
                 finish(ticket)
                 notice = "Paused between completed file batches. Open retained results or Continue this observation."
@@ -349,6 +365,7 @@ private final class AtlasWorkspaceStructureSession: @unchecked Sendable {
     }
     func stopAndKeep() {
         guard canStopAndKeep else { return }
+        pendingActivation = nil
         if busy {
             stopping = true; pausing = false; notice = "Stopping after the current bounded batch and keeping accepted results…"
         } else {
@@ -428,26 +445,65 @@ private final class AtlasWorkspaceStructureSession: @unchecked Sendable {
     }
 
     func open(_ target: AtlasWorkspaceStructureTarget) {
-        guard canSelect, readerHistory.canFollow, let session, let page, page.admits(target), let registryDomain else { return }
+        guard canActivate, let page, page.admits(target) else { return }
+        if running {
+            pendingActivation = target
+            notice = "Opening the selected capture after the current file batch; this search will continue automatically."
+            return
+        }
+        open(target, from: page)
+    }
+
+    private func open(_ target: AtlasWorkspaceStructureTarget, from page: AtlasWorkspaceStructurePage,
+        revalidating: Bool = false, resumeScan: Bool = false) {
+        guard canSelect, readerHistory.canFollow, let session, let registryDomain,
+              self.page?.id == page.id, target.owner == page.summary.owner,
+              target.generation == page.summary.generation, target.revision <= page.summary.revision,
+              target.hit.index < page.summary.retainedHits,
+              revalidating || page.admits(target) else { return }
         let summary = page.summary, root = page.summary.root
+        let displayedPage = page.id
         let next = makeReader()
         let (ticket, flag) = begin("Opening the exact retained source at original byte \(target.hit.range.start)…")
         pendingReader = next
         readerHistory.follow(didFinish: { [weak self] in
             guard let self, self.operation == ticket else { return }
+            let continueSearch = resumeScan && self.currentReader?.reader === next
+                && self.page?.summary == summary
             self.pendingReader = nil; self.finish(ticket)
+            // The shared history has committed the independent reader and
+            // released its admission before the next file batch can begin.
+            if continueSearch { self.resume() }
         }) { [self] in
             do {
+                let admitted: AtlasWorkspaceStructureTarget
+                if revalidating {
+                    admitted = try await io.perform(cancellation: flag, keepingAlive: [session]) {
+                        let current = try AtlasWorkspaceStructurePage.decode(
+                            session.transport.page(session.handle, summary.generation, summary.revision, target.hit.index, 1),
+                            command: "page", owner: session.handle, generation: summary.generation, root: root,
+                            request: summary.request, offset: target.hit.index, count: 1)
+                        guard current.summary == summary, current.rows.first == target.hit,
+                              let rebound = current.target(target.hit) else {
+                            throw AtlasWorkspaceStructureError.invalidResponse
+                        }
+                        return rebound
+                    }
+                } else { admitted = target }
+                guard accepts(ticket, flag, session: session), pendingReader === next,
+                      authorized, self.page?.id == displayedPage else {
+                    throw AtlasWorkspaceStructureError.canceled
+                }
                 try await next.openRetained(registryDomain: registryDomain) { destination in
                     guard !flag.isCanceled else { throw AtlasWorkspaceStructureError.canceled }
                     let receipt = try AtlasWorkspaceStructureReaderReceipt.decode(
-                        session.transport.openReader(session.handle, destination, summary.generation, summary.revision, target.hit.index),
-                        target: target, summary: summary, root: root, destination: destination)
+                        session.transport.openReader(session.handle, destination, summary.generation, summary.revision, admitted.hit.index),
+                        target: admitted, summary: summary, root: root, destination: destination)
                     guard !flag.isCanceled else { throw AtlasWorkspaceStructureError.canceled }
                     return AtlasReaderRetainedInitialization(info: receipt.info, initialOriginalOffset: receipt.initialOffset)
                 }
                 guard accepts(ticket, flag, session: session), pendingReader === next,
-                      authorized, self.page?.admits(target) == true else {
+                      authorized, self.page?.id == displayedPage else {
                     next.close()
                     if operation == ticket { pendingReader = nil; finish(ticket) }
                     throw AtlasWorkspaceStructureError.canceled
@@ -472,6 +528,7 @@ private final class AtlasWorkspaceStructureSession: @unchecked Sendable {
         readerHistory.forward(); notice = readerHistory.notice
     }
     func closeReader() {
+        pendingActivation = nil
         pendingReader?.close(); pendingReader = nil
         readerHistory.close()
         if !closed, let authority { bindReaderHistory(authority) }
@@ -501,6 +558,7 @@ private final class AtlasWorkspaceStructureSession: @unchecked Sendable {
         return (ticket, flag)
     }
     private func cancelWork(retireSession: Bool) {
+        pendingActivation = nil
         operation = UUID(); cancellation?.cancel(); task?.cancel(); io.cancel()
         readerHistory.cancel()
         pendingReader?.close(); pendingReader = nil
