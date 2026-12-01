@@ -245,7 +245,8 @@ private struct AtlasPreparedProjectRefresh: Sendable {
             throw AtlasProjectIOError.limit
         }
         guard !cancellation.isCanceled else { throw AtlasProjectIOError.canceled }
-        guard let layout = AtlasViewportLayout.prepare(root: root, entries: reconciled.entries, revision: UUID()) else {
+        guard let layout = AtlasViewportLayout.prepare(root: root, entries: reconciled.entries, revision: UUID(),
+            canceled: { cancellation.isCanceled }) else {
             throw AtlasProjectIOError.invalidResponse
         }
         var bounds = previousBounds, added = CGRect.null
@@ -3288,7 +3289,8 @@ private struct AtlasPreparedProjectRefresh: Sendable {
                 let entries = predicate.matchingFiles(catalog.entries, path: \.rawPath)
                 guard let placed = AtlasParcelLayout.compact(entries) else { throw AtlasProjectIOError.invalidResponse }
                 guard !cancellation.isCanceled else { throw AtlasProjectIOError.canceled }
-                guard let layout = AtlasViewportLayout.prepare(root: requestedRoot, entries: placed, revision: revision) else {
+                guard let layout = AtlasViewportLayout.prepare(root: requestedRoot, entries: placed, revision: revision,
+                    canceled: { cancellation.isCanceled }) else {
                     throw AtlasProjectIOError.invalidResponse
                 }
                 guard !cancellation.isCanceled else { throw AtlasProjectIOError.canceled }
@@ -4255,7 +4257,7 @@ struct AtlasCanvas: View {
                 AtlasRetainedView(tiles: tiles, revision: revision, scale: camera.scale,
                     offset: CGPoint(x: camera.offsetX, y: camera.offsetY),
                     selectedPath: selectedPath, hitPaths: hitPaths, matchRows: searchRows.isEmpty ? (selectedMatch?.rowRects ?? []) : searchRows,
-                    metadata: metadata, contentRevision: contentRevision,
+                    preparedMetadata: residency.displayGeometry, contentRevision: contentRevision,
                     onPresentedContent: { acceptedLayout, acceptedContent, scale, offset in
                         guard active, acceptedLayout == revision, acceptedContent == contentRevision,
                               camera.acceptsNavigation(revision: revision) else { return }

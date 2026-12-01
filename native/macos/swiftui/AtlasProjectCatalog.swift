@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(CoreGraphics)
+import CoreGraphics
+#endif
 
 /// A directory within the already granted project, never a replacement root.
 /// Identity stays in original Unix bytes; escaped labels are presentation only.
@@ -572,5 +575,117 @@ struct AtlasCatalogNavigation {
         return Row(id: Identity(layout: frame.layout, ordinal: ordinal, file: entry.id, rawPath: raw),
             label: pathValid ? AtlasDirectoryFocus.display(rawPath: raw) : "Invalid file path",
             canReveal: canReveal, canRead: canRead, limitation: limitation)
+    }
+}
+
+/// Renderer input for one accepted atlas layout. All parcel, caption and directory
+/// indexes are built together by the project layout worker. The final path is
+/// immutable and no layer or window crosses the worker boundary.
+struct AtlasParcelDisplayGeometry: Sendable {
+    struct Cell: Hashable, Sendable { let x: Int; let y: Int }
+    let revision: UUID
+    let metadataParcels: [String: CGRect]
+    let metadataLabels: [String: String]
+    let metadataPathKeys: [[UInt8]: String]
+    let metadataSpatial: [Cell: [String]]
+    let largeMetadata: [String]
+    let metadataCaptionOrder: [String]
+    let metadataDirectoryRects: [String: CGRect]
+    let metadataDirectoryGutters: [String: Double]
+    let frame: CGRect
+#if canImport(CoreGraphics)
+    // CoreGraphics SDKs differ in their Sendable annotations. Only a frozen
+    // copy of our private construction path crosses the worker boundary.
+    struct Background: @unchecked Sendable { let path: CGPath }
+    let background: Background
+#endif
+
+    init?(entries: [AtlasProjectCatalog.Entry], revision: UUID, canceled: () -> Bool = { false }) {
+        var metadataParcels: [String: CGRect] = [:]
+        var metadataLabels: [String: String] = [:]
+        var metadataPathKeys: [[UInt8]: String] = [:]
+        var metadataSpatial: [Cell: [String]] = [:]
+        var largeMetadata: [String] = []
+        var metadataCaptionOrder: [String] = []
+        var metadataDirectoryRects: [String: CGRect] = [:]
+        var metadataDirectoryGutters: [String: Double] = [:]
+#if canImport(CoreGraphics)
+        let path = CGMutablePath()
+#endif
+        var bounds = CGRect.null
+        guard entries.count <= AtlasProjectCatalog.maximumFiles, !canceled() else { return nil }
+        for (index, entry) in entries.enumerated() {
+            if index.isMultiple(of: 128), canceled() { return nil }
+            let rect = CGRect(x: entry.x, y: entry.y, width: entry.width, height: entry.height)
+            guard rect.width > 0, rect.height > 0,
+                  [rect.minX, rect.minY, rect.maxX, rect.maxY].allSatisfy({ $0.isFinite && abs($0) < 1e12 }) else { continue }
+            // Swift String equality folds canonically equivalent spellings.
+            // Every parcel instead uses its distinct response-local ID;
+            // selection lookup below compares the actual native bytes.
+            let key = "\0raw:\(entry.id)"
+            guard metadataParcels[key] == nil else { continue }
+            metadataParcels[key] = rect; metadataLabels[key] = entry.displayPath
+            metadataPathKeys[entry.rawPath] = key
+            let gutter = min(5.0, min(rect.width, rect.height) * 0.02)
+#if canImport(CoreGraphics)
+            path.addRect(rect.insetBy(dx: gutter * 0.25, dy: gutter * 0.25))
+#endif
+            bounds = bounds.union(rect)
+            if ceil(rect.width / 1024 + 1) * ceil(rect.height / 1024 + 1) > 64 {
+                largeMetadata.append(key)
+            } else {
+                for y in Int(floor(rect.minY / 1024))...Int(floor(rect.maxY / 1024)) {
+                    for x in Int(floor(rect.minX / 1024))...Int(floor(rect.maxX / 1024)) {
+                        metadataSpatial[Cell(x: x, y: y), default: []].append(key)
+                    }
+                }
+            }
+            // Metadata annotations are bounded independently of source.
+            // File geometry remains complete even when deep directory
+            // labels fall outside this small retained annotation set.
+            let components = (entry.sourcePath ?? entry.displayPath).split(separator: "/")
+            if components.count > 1 {
+                for depth in 1...min(4, components.count - 1) {
+                    let directory = components.prefix(depth).joined(separator: "/")
+                    if let previous = metadataDirectoryRects[directory] {
+                        metadataDirectoryRects[directory] = previous.union(rect)
+                        metadataDirectoryGutters[directory] = min(metadataDirectoryGutters[directory] ?? gutter, gutter)
+                    } else if metadataDirectoryRects.count < 4096 {
+                        metadataDirectoryRects[directory] = rect
+                        metadataDirectoryGutters[directory] = gutter
+                    }
+                }
+            }
+        }
+        func captionPriority(_ key: String) -> Double {
+            guard let rect = metadataParcels[key] else { return 0 }
+            return min(rect.width / 48, rect.height / 24)
+        }
+        func earlier(_ lhs: String, _ rhs: String) -> Bool {
+            let a = captionPriority(lhs), b = captionPriority(rhs)
+            return a == b ? lhs < rhs : a > b
+        }
+        metadataCaptionOrder = metadataParcels.keys.sorted(by: earlier)
+        largeMetadata.sort(by: earlier)
+        for (index, cell) in Array(metadataSpatial.keys).enumerated() {
+            if index.isMultiple(of: 128), canceled() { return nil }
+            metadataSpatial[cell]?.sort(by: earlier)
+        }
+        guard !canceled() else { return nil }
+        self.revision = revision
+        self.frame = bounds.isNull ? .zero : CGRect(x: 0, y: 0,
+            width: max(0, bounds.maxX), height: max(0, bounds.maxY))
+#if canImport(CoreGraphics)
+        guard let background = path.copy() else { return nil }
+        self.background = Background(path: background)
+#endif
+        self.metadataParcels = metadataParcels
+        self.metadataLabels = metadataLabels
+        self.metadataPathKeys = metadataPathKeys
+        self.metadataSpatial = metadataSpatial
+        self.largeMetadata = largeMetadata
+        self.metadataCaptionOrder = metadataCaptionOrder
+        self.metadataDirectoryRects = metadataDirectoryRects
+        self.metadataDirectoryGutters = metadataDirectoryGutters
     }
 }

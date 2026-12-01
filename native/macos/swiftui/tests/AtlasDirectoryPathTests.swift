@@ -16,10 +16,11 @@ import QuartzCore
         let metadata = [AtlasProjectCatalog.Entry(id: 1, rawPath: Array(tile.path.utf8), displayPath: tile.path,
             sourcePath: tile.path, observedBytes: UInt64(text.utf8.count), x: 0, y: 0, width: 310, height: 75)]
         let surface = AtlasRetainedSurface(metalEnabled: false), revision = UUID()
+        let geometry = AtlasParcelDisplayGeometry(entries: metadata, revision: revision)!
         surface.frame = CGRect(x: 0, y: 0, width: 320, height: 180)
         func update(_ palette: AtlasAppearancePalette) {
             surface.update(tiles: [tile], revision: revision, scale: 1, offset: .zero,
-                selectedPath: tile.path, hitPaths: [tile.path], metadata: metadata, palette: palette)
+                selectedPath: tile.path, hitPaths: [tile.path], preparedMetadata: geometry, palette: palette)
         }
         update(.canonical)
         let installs = surface.metrics.installs, metadataInstalls = surface.metrics.metadataInstalls
@@ -126,6 +127,10 @@ import QuartzCore
         let surface = AtlasRetainedSurface(metalEnabled: false)
         surface.frame = CGRect(x: 0, y: 0, width: 500, height: 200)
         let layout = UUID(), cold = UUID(), hot = UUID(), evicted = UUID()
+        let geometry = AtlasParcelDisplayGeometry(entries: metadata, revision: layout)!
+        surface.update(tiles: [], revision: UUID(), scale: 1, offset: .zero, selectedPath: nil,
+            hitPaths: [], preparedMetadata: geometry, contentRevision: cold)
+        precondition(surface.metrics.metadataInstalls == 0, "Geometry prepared for an older layout must never become visible")
         var receipts: [(UUID, UUID, Double, CGPoint)] = []
         var legacyLayouts: [UUID] = []
         surface.onPresentedContent = { receipts.append(($0, $1, $2, $3)) }
@@ -138,7 +143,7 @@ import QuartzCore
             precondition(!surface.hasPendingContentNotification, "bounded deferred receipt must drain")
         }
         surface.update(tiles: [], revision: layout, scale: 1, offset: .zero,
-            selectedPath: composed, hitPaths: [], metadata: metadata, contentRevision: cold)
+            selectedPath: composed, hitPaths: [], preparedMetadata: geometry, contentRevision: cold)
         precondition(surface.metrics.metadataParcels == 3 && surface.retainedMetadataRects.count == 3,
                      "every cold raw file remains visible, including distinct canonical Unicode spellings")
         precondition(surface.metrics.overviewAssignments == 0 && surface.metrics.captionRasters == 0,
@@ -155,14 +160,14 @@ import QuartzCore
         precondition(!surface.retainedMetadataSelectionPath!.contains(CGPoint(x: 235, y: 60)))
         let markerBuilds = surface.metrics.metadataMarkerBuilds
         surface.update(tiles: [], revision: layout, scale: 1, offset: CGPoint(x: -20, y: -10),
-            selectedPath: composed, hitPaths: [], metadata: metadata, contentRevision: cold)
+            selectedPath: composed, hitPaths: [], preparedMetadata: geometry, contentRevision: cold)
         precondition(surface.metrics.metadataMarkerBuilds == markerBuilds,
                      "panning reuses marker geometry instead of rebuilding hit paths")
         surface.update(tiles: [], revision: layout, scale: 2, offset: .zero,
-            selectedPath: composed, hitPaths: [], metadata: metadata, contentRevision: cold)
+            selectedPath: composed, hitPaths: [], preparedMetadata: geometry, contentRevision: cold)
         precondition(surface.metrics.metadataMarkerBuilds == markerBuilds, "zoom only changes retained marker stroke width")
         surface.update(tiles: [], revision: layout, scale: 1, offset: .zero,
-            selectedPath: decomposed, hitPaths: [], metadata: metadata, contentRevision: cold)
+            selectedPath: decomposed, hitPaths: [], preparedMetadata: geometry, contentRevision: cold)
         precondition(surface.retainedMetadataSelectionPath!.contains(CGPoint(x: 235, y: 60)))
         precondition(!surface.retainedMetadataSelectionPath!.contains(CGPoint(x: 75, y: 60)),
                      "selection compares native bytes rather than canonical String equality")
@@ -187,7 +192,7 @@ import QuartzCore
         let directoryLayers = surface.metrics.directoryLayersCreated
         let camera = CGPoint(x: 17, y: -9)
         surface.update(tiles: [tile], revision: layout, scale: 1.5, offset: camera,
-            selectedPath: composed, hitPaths: [], metadata: metadata, contentRevision: hot)
+            selectedPath: composed, hitPaths: [], preparedMetadata: geometry, contentRevision: hot)
         drainReceipts()
         precondition(surface.metrics.metadataInstalls == 1 && surface.retainedMetadataPath == metadataPath,
                      "source arrival does not rebuild or move the metadata map")
@@ -200,7 +205,7 @@ import QuartzCore
             surface.retainedDirectoryDrawnPaths == ["src"], "directory geometry survived source arrival")
         surface.prepareDetailPass()
         surface.update(tiles: [], revision: layout, scale: 1.5, offset: camera,
-            selectedPath: nil, hitPaths: [], metadata: metadata, contentRevision: evicted)
+            selectedPath: nil, hitPaths: [], preparedMetadata: geometry, contentRevision: evicted)
         drainReceipts()
         precondition(surface.retainedDetailImages.isEmpty && surface.retainedOverviewImages.isEmpty,
                      "content eviction clears caches keyed by old tile array slots")
@@ -220,8 +225,10 @@ import QuartzCore
                 y: Double(index / 200) * 10, width: 10, height: 10)
         }
         let rasters = surface.metrics.captionRasters
-        surface.update(tiles: [], revision: UUID(), scale: 0.2, offset: .zero,
-            selectedPath: nil, hitPaths: [], metadata: many, contentRevision: UUID())
+        let largeLayout = UUID()
+        let largeGeometry = AtlasParcelDisplayGeometry(entries: many, revision: largeLayout)!
+        surface.update(tiles: [], revision: largeLayout, scale: 0.2, offset: .zero,
+            selectedPath: nil, hitPaths: [], preparedMetadata: largeGeometry, contentRevision: UUID())
         precondition(surface.metrics.metadataParcels == 20_000 && surface.retainedMetadataRects.count == 20_000)
         precondition(surface.retainedMetadataPath!.contains(CGPoint(x: 1995, y: 995)),
                      "the last cold file is present without any source preparation")
@@ -231,7 +238,7 @@ import QuartzCore
         precondition(surface.metrics.captionRasters == rasters && surface.metrics.requestedCaptions == 0,
                      "an overview never shapes the complete metadata catalog")
         surface.update(tiles: [], revision: UUID(), scale: 1, offset: .zero,
-            selectedPath: nil, hitPaths: [], metadata: [], contentRevision: UUID())
+            selectedPath: nil, hitPaths: [], contentRevision: UUID())
         precondition(surface.retainedMetadataRects.isEmpty, "an empty scope replaces prior geometry")
         drainReceipts()
         surface.stopClock()

@@ -47,7 +47,7 @@ struct AtlasRetainedView: NSViewRepresentable {
     let hitPaths: Set<String>
     var matchRows: [CGRect] = []
     var onPresentedFrame: ((UUID, Double, CGPoint) -> Void)? = nil
-    var metadata: [AtlasProjectCatalog.Entry] = []
+    var preparedMetadata: AtlasParcelDisplayGeometry? = nil
     var contentRevision: UUID? = nil
     var onPresentedContent: ((UUID, UUID, Double, CGPoint) -> Void)? = nil
 
@@ -110,7 +110,7 @@ struct AtlasRetainedView: NSViewRepresentable {
         context.coordinator.record(self, view: view)
         view.update(tiles: tiles, revision: revision, scale: scale, offset: offset,
                     selectedPath: selectedPath, hitPaths: hitPaths, matchRows: matchRows,
-                    metadata: metadata, contentRevision: contentRevision, palette: appearance)
+                    preparedMetadata: preparedMetadata, contentRevision: contentRevision, palette: appearance)
     }
     static func dismantleNSView(_ view: AtlasRetainedSurface, coordinator: Coordinator) { view.stopClock() }
 }
@@ -138,7 +138,7 @@ final class AtlasRetainedSurface: NSView {
     private struct SceneSnapshot {
         let identity: SceneIdentity
         let renderRevision: UUID
-        let metadata: [AtlasProjectCatalog.Entry]
+        let metadata: AtlasParcelDisplayGeometry?
     }
     private struct SceneInput {
         let scene: SceneSnapshot
@@ -160,7 +160,7 @@ final class AtlasRetainedSurface: NSView {
     private struct Request { let key: PatchKey; let rect: CGRect }
     private struct CaptionKey: Hashable { let path: String; let backing: Int }
     private struct Caption { let layer: CALayer; let image: CGImage; let bytes: Int; let logicalWidth: Double; var used: UInt64 }
-    private struct Cell: Hashable { let x: Int; let y: Int }
+    private typealias Cell = AtlasParcelDisplayGeometry.Cell
     // CPU detail residency plus one bitmap/image overlap stays below 512 MiB.
     // Allocate on demand: never trade text resolution for a smaller cache.
     // Core Animation's private GPU allocations are measured separately.
@@ -376,7 +376,7 @@ final class AtlasRetainedSurface: NSView {
                 update(tiles: input.tiles, revision: input.scene.identity.layout,
                     scale: input.scale, offset: input.offset, selectedPath: input.selectedPath,
                     hitPaths: input.hitPaths, matchRows: input.matchRows,
-                    metadata: input.scene.metadata, contentRevision: input.scene.identity.content,
+                    preparedMetadata: input.scene.metadata, contentRevision: input.scene.identity.content,
                     palette: input.palette)
             }
             refreshDetail(); startClock()
@@ -400,14 +400,17 @@ final class AtlasRetainedSurface: NSView {
 
     func update(tiles next: [AtlasTextTile], revision nextRevision: UUID, scale: Double,
                 offset: CGPoint, selectedPath: String?, hitPaths: Set<String>, matchRows: [CGRect] = [],
-                metadata: [AtlasProjectCatalog.Entry] = [], contentRevision: UUID? = nil,
+                preparedMetadata: AtlasParcelDisplayGeometry? = nil,
+                contentRevision: UUID? = nil,
                 palette: AtlasAppearancePalette = .canonical) {
-        guard scale.isFinite, scale > 0, offset.x.isFinite, offset.y.isFinite else { return }
+        guard scale.isFinite, scale > 0, offset.x.isFinite, offset.y.isFinite,
+              preparedMetadata.map({ $0.revision == nextRevision }) != false else { return }
         applyPalette(palette)
         let identity = SceneIdentity(layout: nextRevision, content: contentRevision)
         if requestedScene?.identity != identity {
+            let geometry = requestedScene?.identity.layout == nextRevision ? requestedScene?.metadata : preparedMetadata
             requestedScene = SceneSnapshot(identity: identity,
-                renderRevision: contentRevision == nil ? nextRevision : UUID(), metadata: metadata)
+                renderRevision: contentRevision == nil ? nextRevision : UUID(), metadata: geometry)
         }
         guard let scene = requestedScene else { return }
         latestInput = SceneInput(scene: scene, tiles: next, scale: scale, offset: offset,
@@ -649,70 +652,17 @@ final class AtlasRetainedSurface: NSView {
     /// manufacturing thousands of source tiles, CTLines or per-file layers.
     private func installMetadata(_ scene: SceneSnapshot) {
         metadataRevision = scene.identity.layout
-        metadataParcels.removeAll(keepingCapacity: true); metadataLabels.removeAll(keepingCapacity: true)
-        metadataPathKeys.removeAll(keepingCapacity: true)
-        metadataSpatial.removeAll(keepingCapacity: true); largeMetadata.removeAll(keepingCapacity: true)
-        metadataCaptionOrder.removeAll(keepingCapacity: true)
-        metadataDirectoryRects.removeAll(keepingCapacity: true)
-        metadataDirectoryGutters.removeAll(keepingCapacity: true)
-        let path = CGMutablePath()
-        var bounds = CGRect.null
-        if scene.metadata.count <= AtlasProjectCatalog.maximumFiles {
-            for entry in scene.metadata {
-                let rect = CGRect(x: entry.x, y: entry.y, width: entry.width, height: entry.height)
-                guard rect.width > 0, rect.height > 0,
-                      [rect.minX, rect.minY, rect.maxX, rect.maxY].allSatisfy({ $0.isFinite && abs($0) < 1e12 }) else { continue }
-                // Swift String equality folds canonically equivalent spellings.
-                // Every parcel instead uses its distinct response-local ID;
-                // selection lookup below compares the actual native bytes.
-                let key = "\0raw:\(entry.id)"
-                guard metadataParcels[key] == nil else { continue }
-                metadataParcels[key] = rect; metadataLabels[key] = entry.displayPath
-                metadataPathKeys[entry.rawPath] = key
-                let gutter = min(5.0, min(rect.width, rect.height) * 0.02)
-                path.addRect(rect.insetBy(dx: gutter * 0.25, dy: gutter * 0.25))
-                bounds = bounds.union(rect)
-                if ceil(rect.width / 1024 + 1) * ceil(rect.height / 1024 + 1) > 64 {
-                    largeMetadata.append(key)
-                } else {
-                    for y in Int(floor(rect.minY / 1024))...Int(floor(rect.maxY / 1024)) {
-                        for x in Int(floor(rect.minX / 1024))...Int(floor(rect.maxX / 1024)) {
-                            metadataSpatial[Cell(x: x, y: y), default: []].append(key)
-                        }
-                    }
-                }
-                // Metadata annotations are bounded independently of source.
-                // File geometry remains complete even when deep directory
-                // labels fall outside this small retained annotation set.
-                let components = (entry.sourcePath ?? entry.displayPath).split(separator: "/")
-                if components.count > 1 {
-                    for depth in 1...min(4, components.count - 1) {
-                        let directory = components.prefix(depth).joined(separator: "/")
-                        if let previous = metadataDirectoryRects[directory] {
-                            metadataDirectoryRects[directory] = previous.union(rect)
-                            metadataDirectoryGutters[directory] = min(metadataDirectoryGutters[directory] ?? gutter, gutter)
-                        } else if metadataDirectoryRects.count < 4096 {
-                            metadataDirectoryRects[directory] = rect
-                            metadataDirectoryGutters[directory] = gutter
-                        }
-                    }
-                }
-            }
-        }
-        func captionPriority(_ key: String) -> Double {
-            guard let rect = metadataParcels[key] else { return 0 }
-            return min(rect.width / 48, rect.height / 24)
-        }
-        func earlier(_ lhs: String, _ rhs: String) -> Bool {
-            let a = captionPriority(lhs), b = captionPriority(rhs)
-            return a == b ? lhs < rhs : a > b
-        }
-        metadataCaptionOrder = metadataParcels.keys.sorted(by: earlier)
-        largeMetadata.sort(by: earlier)
-        for cell in Array(metadataSpatial.keys) { metadataSpatial[cell]?.sort(by: earlier) }
-        metadataBackground.path = path
-        metadataBackground.frame = bounds.isNull ? .zero : CGRect(x: 0, y: 0,
-            width: max(0, bounds.maxX), height: max(0, bounds.maxY))
+        let geometry = scene.metadata
+        metadataParcels = geometry?.metadataParcels ?? [:]
+        metadataLabels = geometry?.metadataLabels ?? [:]
+        metadataPathKeys = geometry?.metadataPathKeys ?? [:]
+        metadataSpatial = geometry?.metadataSpatial ?? [:]
+        largeMetadata = geometry?.largeMetadata ?? []
+        metadataCaptionOrder = geometry?.metadataCaptionOrder ?? []
+        metadataDirectoryRects = geometry?.metadataDirectoryRects ?? [:]
+        metadataDirectoryGutters = geometry?.metadataDirectoryGutters ?? [:]
+        metadataBackground.path = geometry?.background.path
+        metadataBackground.frame = geometry?.frame ?? .zero
         metadataWorld.isHidden = metadataParcels.isEmpty
         metrics.metadataInstalls += 1; metrics.metadataParcels = metadataParcels.count
     }

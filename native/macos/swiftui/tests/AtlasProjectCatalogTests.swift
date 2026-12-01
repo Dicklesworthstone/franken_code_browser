@@ -220,9 +220,41 @@ import Foundation
               "Oversized replacement cannot keep an older actionable frame")
     }
 
+    @MainActor private static func parcelDisplayGeometry() {
+        let revision = UUID()
+        func entry(_ i: Int, _ raw: [UInt8]) -> AtlasProjectCatalog.Entry {
+            let path = String(bytes: raw, encoding: .utf8)
+            return .init(id: UInt64(i + 1), rawPath: raw, displayPath: path ?? "escaped",
+                sourcePath: path, observedBytes: 0, x: Double(i % 200) * 36,
+                y: Double(i / 200) * 36, width: 32, height: 32)
+        }
+        var rows = (0..<AtlasProjectCatalog.maximumFiles).map { entry($0, Array("src/f-\($0).rs".utf8)) }
+        rows[0] = entry(0, Array("src/é.rs".utf8))
+        rows[1] = entry(1, Array("src/e\u{301}.rs".utf8))
+        rows[2] = entry(2, [115, 114, 99, 47, 255])
+        let geometry = AtlasParcelDisplayGeometry(entries: rows, revision: revision)!
+        check(geometry.revision == revision && geometry.metadataParcels.count == rows.count
+              && geometry.metadataCaptionOrder.count == rows.count, "Every admitted parcel has geometry and caption priority")
+        let keys = rows.prefix(3).compactMap { geometry.metadataPathKeys[$0.rawPath] }
+        check(Set(keys).count == 3 && geometry.metadataLabels[keys[2]] == "escaped",
+              "Canonically equivalent and non-UTF8 names have distinct render identities")
+        check(keys.allSatisfy { geometry.metadataSpatial[.init(x: 0, y: 0)]?.contains($0) == true },
+              "First-viewport caption candidates use the same raw parcel identities")
+        check(geometry.frame == CGRect(x: 0, y: 0, width: 7196, height: 3596)
+              && geometry.metadataDirectoryRects["src"] == geometry.frame,
+              "Worker-built background and directory boundaries cover the full workspace")
+        var polls = 0
+        let interrupted = AtlasParcelDisplayGeometry(entries: rows, revision: revision, canceled: {
+            polls += 1
+            return polls == 3
+        })
+        check(interrupted == nil && polls == 3, "A canceled layout cannot publish a partial scene")
+    }
+
     @MainActor static func main() throws {
         try exactFileScope()
         try atlasFileNavigation()
+        parcelDisplayGeometry()
         let r = try decode(wire())
         check(r.entries.count == 1 && r.entries[0].sourcePath == "a.rs", "Native path comes from reversible bytes, not label")
         check(r.entries[0].displayPath == "label only" && r.entries[0].observedBytes == 17, "Metadata labels and exact sizes retained")

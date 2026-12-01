@@ -243,14 +243,17 @@ struct AtlasViewportLayout: Sendable {
     fileprivate let entries: [UInt64: AtlasProjectCatalog.Entry]
     fileprivate let rawIDs: [[UInt8]: UInt64]
     fileprivate let index: AtlasViewportIndex
+    let displayGeometry: AtlasParcelDisplayGeometry
     fileprivate let previewStates: [UInt64: AtlasViewportPreviewState]
 
-    static func prepare(root: String, entries next: [AtlasProjectCatalog.Entry], revision: UUID) -> Self? {
+    static func prepare(root: String, entries next: [AtlasProjectCatalog.Entry], revision: UUID,
+        canceled: () -> Bool = { false }) -> Self? {
         guard root.hasPrefix("/"), root.utf8.count <= 16_384, !root.utf8.contains(0),
               next.count <= AtlasProjectCatalog.maximumFiles else { return nil }
         var entries: [UInt64: AtlasProjectCatalog.Entry] = [:], rawIDs: [[UInt8]: UInt64] = [:]
         var spellings: [String: (UInt64, [UInt8])] = [:], ambiguous = Set<UInt64>()
-        for entry in next {
+        for (ordinal, entry) in next.enumerated() {
+            if ordinal.isMultiple(of: 128), canceled() { return nil }
             let raw = entry.rawPath
             guard entry.id > 0, entries[entry.id] == nil, rawIDs[raw] == nil,
                   !raw.isEmpty, raw.count <= 16_384, raw.first != 47, !raw.contains(0),
@@ -273,8 +276,11 @@ struct AtlasViewportLayout: Sendable {
             || entry.observedBytes > UInt64(AtlasViewportLimits.sourceFileBytes) {
             states[entry.id] = .readerOnly
         }
+        guard let geometry = AtlasParcelDisplayGeometry(entries: next, revision: revision, canceled: canceled) else { return nil }
+        let index = AtlasViewportIndex(entries: next, readerOnly: Set(states.keys))
+        guard !canceled() else { return nil }
         return Self(root: root, revision: revision, entries: entries, rawIDs: rawIDs,
-            index: AtlasViewportIndex(entries: next, readerOnly: Set(states.keys)), previewStates: states)
+            index: index, displayGeometry: geometry, previewStates: states)
     }
 }
 
@@ -284,6 +290,7 @@ struct AtlasViewportLayout: Sendable {
 @Observable @MainActor final class AtlasViewportResidency {
     private(set) var root = ""
     private(set) var layoutRevision = UUID()
+    private(set) var displayGeometry: AtlasParcelDisplayGeometry?
     private(set) var isInstalled = false
     private(set) var isLoading = false
     private(set) var isSuspended = false
@@ -436,6 +443,7 @@ struct AtlasViewportLayout: Sendable {
         }
         root = layout.root; layoutRevision = layout.revision
         entries = layout.entries; rawIDs = layout.rawIDs; index = layout.index
+        displayGeometry = layout.displayGeometry
         self.accessLease = accessLease; self.cacheLease = cacheLease; self.sourceCacheHandle = sourceCacheHandle
         isInstalled = true; isSuspended = false; selectedID = nil
         wanted = []; remainingDemand = []; blocked = []; pendingCount = 0; lastViewport = nil; lastSelected = nil
@@ -503,7 +511,7 @@ struct AtlasViewportLayout: Sendable {
         pressureMonitor.detach(self)
         active?.cancellation.cancel()
         isInstalled = false; isSuspended = true; root = ""; layoutRevision = UUID()
-        entries = [:]; rawIDs = [:]; index = AtlasViewportIndex(entries: [])
+        entries = [:]; rawIDs = [:]; index = AtlasViewportIndex(entries: []); displayGeometry = nil
         accessLease = nil; cacheLease = nil; sourceCacheHandle = 0
         wanted = []; remainingDemand = []; blocked = []; selectedID = nil; previewStates = [:]
         readerOnlyCount = 0; unavailableCount = 0; capacityLimitedCount = 0
