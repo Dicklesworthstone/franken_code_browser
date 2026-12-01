@@ -122,9 +122,9 @@ fn match_atoms(atoms: &[SegAtom], bytes: &[u8], remaining: &mut u64) -> Result<b
                 spend(remaining, literal.len().min(bytes.len().saturating_sub(s)) + 1)?;
                 bytes.get(s..).filter(|tail| tail.starts_with(literal)).map(|_| literal.len())
             }
-            Some(SegAtom::Class { negated, bytes: class }) if s < bytes.len() => {
-                spend(remaining, class.len() + 1)?;
-                (class.contains(&bytes[s]) != *negated).then_some(1)
+            Some(SegAtom::Class { negated, members }) if s < bytes.len() => {
+                spend(remaining, 1)?;
+                (members.contains(bytes[s]) != *negated).then_some(1)
             }
             _ => None,
         };

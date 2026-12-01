@@ -402,3 +402,28 @@ fn nested_trailing_globstar_keeps_reinclusions_and_work_refusals_distinct() {
     assert_eq!(matcher.decide_bounded(&parent, true, &mut exhausted), Err(IgnoreWorkError::WorkLimit));
     assert_eq!(matcher.excluded_count(), 0);
 }
+
+#[test]
+fn git_named_byte_classes_support_unions_negation_and_non_utf8_filenames() {
+    let cases: &[(&str, &[u8], &[u8])] = &[
+        ("alnum", b"Az9", b"_-"), ("alpha", b"azAZ", b"49"),
+        ("blank", b" \t", b"\r\n"), ("cntrl", b"\t\x0b\x7f", b" 0"),
+        ("digit", b"09", b"aF"), ("graph", b"!~0", b" \t"),
+        ("lower", b"az", b"AZ"), ("print", b" ~", b"\n\x7f"),
+        ("punct", b"!_}", b"a9 "), ("space", b" \t\n\r", b"\x0b\x0c"),
+        ("upper", b"AZ", b"az"), ("xdigit", b"0aF", b"Gz"),
+    ];
+    for &(class, yes, no) in cases {
+        for negated in [false, true] {
+            let mut matcher = IgnoreMatcher::include_all();
+            let marker = if negated { "!" } else { "" };
+            matcher.add_rule_file(None, &format!("x[{marker}[:{class}:]@]y"));
+            assert!(matcher.unsupported().is_empty());
+            for &byte in yes.iter().chain(no).chain(&[b'@', 0xff]) {
+                let path = NormalizedPath::from_dirent_name(&[b'x', byte, b'y']).unwrap();
+                let expected = (yes.contains(&byte) || byte == b'@') != negated;
+                assert_eq!(matcher.decide(&path, false).is_excluded(), expected, "{class} {byte}");
+            }
+        }
+    }
+}

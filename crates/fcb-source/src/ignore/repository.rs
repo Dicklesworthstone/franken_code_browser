@@ -215,9 +215,9 @@ impl RepositoryRules {
             let raw = super::strip_unescaped_trailing_spaces(raw);
             if raw.is_empty() || raw.starts_with('#') { continue; }
             // The compatibility compiler collapses empty path segments and does
-            // not implement POSIX class/collating syntax. Do not silently guess
+            // not implement locale-defined collation or equivalence classes. Do not silently guess
             // their meaning when accepting repository-supplied policy.
-            if raw.contains("//") || raw.contains("[[:") || raw.contains("[[.") || raw.contains("[[=") {
+            if raw.contains("//") || raw.contains("[[.") || raw.contains("[[=") {
                 return Err(RuleError::UnsupportedPattern);
             }
             lines += 1;

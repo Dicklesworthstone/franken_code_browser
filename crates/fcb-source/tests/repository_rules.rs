@@ -90,7 +90,7 @@ fn metadata_only_route_remains_inert_with_respect_to_rule_contents() {
 
 #[test]
 fn invalid_nested_rules_withhold_only_the_affected_subtree_and_mark_scope_partial() {
-    for bad in [b"[broken".as_slice(), b"good.rs\n[broken", b"\xff", b"[[:alpha:]].rs", b"bad\0pattern"] {
+    for bad in [b"[broken".as_slice(), b"good.rs\n[broken", b"\xff", b"[[:unknown:]].rs", b"bad\0pattern"] {
         let tree = Tree::new(); tree.file("safe.rs", b"kept");
         tree.file("bad/.gitignore", bad); tree.file("bad/secret.rs", b"do not include under unknown policy");
         let b = budget(); let mut walker = discovery(&tree, RuleLimits::default(), &b, 4);
@@ -246,4 +246,24 @@ fn sibling_rules_do_not_exhaust_the_budget_for_searchable_files() {
             assert!(!kept.contains(&format!("{dir}/{name}").into_bytes()));
         }
     }
+}
+
+#[test]
+fn named_classes_in_root_rules_preserve_reinclusions_and_complete_discovery() {
+    let tree = Tree::new();
+    tree.file(".gitignore", b"generated-[[:digit:]]*/\n[[:upper:]_]*.tmp\n!KEEP.tmp\n");
+    for path in ["generated-7/deep/a.rs", "generated-dev/a.rs", "UPPER.tmp",
+        "_cache.tmp", "lower.tmp", "KEEP.tmp", "src/main.rs"] {
+        tree.file(path, b"text");
+    }
+    let b = budget();
+    let mut walker = discovery(&tree, RuleLimits::default(), &b, 1);
+    let paths = included(&drain(&mut walker));
+    for expected in ["generated-dev/a.rs", "lower.tmp", "KEEP.tmp", "src/main.rs"] {
+        assert!(paths.iter().any(|p| p == expected.as_bytes()), "missing {expected}");
+    }
+    for excluded in ["generated-7/deep/a.rs", "UPPER.tmp", "_cache.tmp"] {
+        assert!(!paths.iter().any(|p| p == excluded.as_bytes()), "unexpected {excluded}");
+    }
+    assert!(walker.is_complete());
 }

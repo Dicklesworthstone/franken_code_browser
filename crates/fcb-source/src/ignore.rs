@@ -18,6 +18,8 @@ use crate::path::NormalizedPath;
 pub enum UnsupportedReason {
     /// A character class was opened with `[` and never closed.
     UnclosedClass,
+    /// An unrecognized named class in a bracket expression.
+    UnknownClass,
     /// A trailing backslash escaped nothing.
     DanglingEscape,
     /// The line was empty after stripping a lone `!` or `/`.
@@ -57,7 +59,7 @@ impl IgnoreDecision {
 #[derive(Clone, Debug)]
 enum SegAtom {
     Lit(Vec<u8>), Star, Ques,
-    Class { negated: bool, bytes: Vec<u8> },
+    Class { negated: bool, members: ByteClass },
 }
 #[derive(Clone, Debug)]
 enum SegPat { GlobStar, Atoms(Vec<SegAtom>) }
@@ -231,29 +233,79 @@ fn compile_segment_atoms(bytes: &[u8], start: usize) -> Result<(Vec<SegAtom>, us
     flush_lit(&mut lit, &mut atoms);
     Ok((atoms, i))
 }
+/// Membership is defined on raw filename bytes. One lookup also suffices for
+/// unions and negated classes, regardless of the number of ranges in a rule.
+#[derive(Clone, Debug, Default)]
+struct ByteClass([u64; 4]);
+impl ByteClass {
+    fn insert(&mut self, byte: u8) {
+        self.0[usize::from(byte / 64)] |= 1u64 << (byte % 64);
+    }
+    fn contains(&self, byte: u8) -> bool {
+        self.0[usize::from(byte / 64)] & (1u64 << (byte % 64)) != 0
+    }
+    fn add_named(&mut self, name: &[u8]) -> Result<(), UnsupportedReason> {
+        // Git's byte classes are locale-independent. In particular its "space"
+        // includes TAB/LF/CR and space, while VT and FF are control bytes only.
+        let matches: fn(&u8) -> bool = match name {
+            b"alnum" => u8::is_ascii_alphanumeric,
+            b"alpha" => u8::is_ascii_alphabetic,
+            b"blank" => |b| matches!(*b, b' ' | b'\t'),
+            b"cntrl" => u8::is_ascii_control,
+            b"digit" => u8::is_ascii_digit,
+            b"graph" => u8::is_ascii_graphic,
+            b"lower" => u8::is_ascii_lowercase,
+            b"print" => |b| (0x20..=0x7e).contains(b),
+            b"punct" => u8::is_ascii_punctuation,
+            b"space" => |b| matches!(*b, b' ' | b'\t' | b'\n' | b'\r'),
+            b"upper" => u8::is_ascii_uppercase,
+            b"xdigit" => u8::is_ascii_hexdigit,
+            _ => return Err(UnsupportedReason::UnknownClass),
+        };
+        for byte in (0..=127).filter(matches) { self.insert(byte); }
+        Ok(())
+    }
+}
 fn compile_class(bytes: &[u8], start: usize) -> Result<(SegAtom, usize), UnsupportedReason> {
     let mut i = start + 1;
-    if i >= bytes.len() { return Err(UnsupportedReason::UnclosedClass); }
-    let negated = bytes[i] == b'!' || bytes[i] == b'^';
+    let negated = matches!(bytes.get(i), Some(b'!' | b'^'));
     if negated { i += 1; }
-    let mut class_bytes = Vec::new();
-    let mut closed = false;
-    while i < bytes.len() && bytes[i] != b'/' {
+    let first = i;
+    let mut members = ByteClass::default();
+    let mut previous = None;
+    while let Some(&byte) = bytes.get(i) {
+        if byte == b'/' { break; }
+        if byte == b']' && i != first {
+            return Ok((SegAtom::Class { negated, members }, i + 1));
+        }
+        if bytes[i..].starts_with(b"[:") {
+            let name = &bytes[i + 2..];
+            let end = name.iter().position(|&b| b == b']' || b == b'/')
+                .ok_or(UnsupportedReason::UnclosedClass)?;
+            let Some(name) = name[..end].strip_suffix(b":") else { return Err(UnsupportedReason::UnknownClass); };
+            if bytes[i + 2 + end] != b']' { return Err(UnsupportedReason::UnclosedClass); }
+            members.add_named(name)?;
+            i += end + 3;
+            previous = None;
+            continue;
+        }
+        let range_start = previous.filter(|_| byte == b'-' && !matches!(bytes.get(i + 1), None | Some(b']' | b'/')));
+        if range_start.is_some() { i += 1; }
         if bytes[i] == b'\\' {
-            if i + 1 >= bytes.len() { return Err(UnsupportedReason::DanglingEscape); }
-            class_bytes.push(bytes[i + 1]); i += 2; continue;
+            i += 1;
+            if i == bytes.len() { return Err(UnsupportedReason::DanglingEscape); }
         }
-        if bytes[i] == b']' && !class_bytes.is_empty() { closed = true; i += 1; break; }
-        if i + 2 < bytes.len() && bytes[i + 1] == b'-' && bytes[i + 2] != b']' {
-            let (lo, hi) = (bytes[i], bytes[i + 2]);
-            let (start_b, end_b) = if lo <= hi { (lo, hi) } else { (hi, lo) };
-            for b in start_b..=end_b { class_bytes.push(b); }
-            i += 3; continue;
+        let value = bytes[i];
+        if let Some(lo) = range_start {
+            for member in lo..=value { members.insert(member); }
+            previous = None;
+        } else {
+            members.insert(value);
+            previous = Some(value);
         }
-        class_bytes.push(bytes[i]); i += 1;
+        i += 1;
     }
-    if !closed { return Err(UnsupportedReason::UnclosedClass); }
-    Ok((SegAtom::Class { negated, bytes: class_bytes }, i))
+    Err(UnsupportedReason::UnclosedClass)
 }
 impl CompiledPattern {
     fn matches(&self, path: &[&[u8]], is_dir: bool) -> bool {
