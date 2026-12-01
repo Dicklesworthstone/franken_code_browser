@@ -7,6 +7,7 @@ mod support;
 
 use std::{fs, path::PathBuf, sync::atomic::{AtomicU64, Ordering}};
 use fcb::ArenaOwnerId;
+use fcb::search::SymbolNameMode;
 use fcb_app::{EXIT_OK, EXIT_PARTIAL};
 use fcb_app::host::HostResponse;
 use fcb_app::host::atlas_session::{AtlasSession, AtlasSessionOptions};
@@ -306,8 +307,9 @@ fn expanded_original_spelling_can_drive_exact_reader_find_after_search_replaceme
 }
 
 #[test]
-fn canceled_mode_replacement_preserves_accepted_rows_and_unsupported_structure_preserves_pending() {
-    let mut f = Fixture::new(&[("a.rs", b"old NEEDLE"), ("b.rs", b"NEEDLE")]);
+fn canceled_replacement_preserves_accepted_rows_and_invalid_occurrence_mode_preserves_pending() {
+    let source = b"// old\nfn NEEDLE() {}\n";
+    let mut f = Fixture::new(&[("a.rs", source), ("b.rs", b"// NEEDLE")]);
     f.search.search(&f.atlas, 1, "old", options(), || false).unwrap();
     let old = f.search.hit(&f.atlas, 1, 1).unwrap();
     f.search.begin_scoped(&f.atlas, 2, "needle", insensitive(), options(), || false).unwrap();
@@ -317,10 +319,28 @@ fn canceled_mode_replacement_preserves_accepted_rows_and_unsupported_structure_p
     let old_page = f.search.page(&f.atlas, 1, 0, 10, || false).unwrap();
     assert!(json(&old_page).get("case_sensitive").flag());
     f.search.begin_scoped(&f.atlas, 3, "needle", insensitive(), options(), || false).unwrap();
-    assert_eq!(f.search.begin_structure(&f.atlas, 4, "needle", insensitive(),
-        AtlasStructureOptions::new(AtlasStructureMode::Symbols), || false).err(), Some(AtlasSearchError::InvalidScope));
+    // Occurrences compare complete tokens. An invalid prefix request must not
+    // displace either the accepted generation or the pending literal scan.
+    let mut invalid = AtlasStructureOptions::new(AtlasStructureMode::Occurrences);
+    invalid.name_mode = SymbolNameMode::Prefix;
+    assert_eq!(f.search.begin_structure(&f.atlas, 4, "needle", insensitive(), invalid,
+        || false).err(), Some(AtlasSearchError::InvalidLimits));
+    assert_eq!(f.search.hit(&f.atlas, 1, 1).unwrap(), old);
     assert_eq!(f.search.pending_generation(), Some(3));
+    assert_eq!(f.search.begin_scoped(&f.atlas, 4, "needle", insensitive(), options(),
+        || false).err(), Some(AtlasSearchError::StaleQuery));
     f.finish(3);
     assert_eq!(f.search.progress(&f.atlas, 3).unwrap().retained_hits, 2);
     assert_eq!(f.search.hit(&f.atlas, 1, 1).err(), Some(AtlasSearchError::StaleQuery));
+    // Symbols support lowercase name matching. Only the declaration qualifies.
+    let mut symbols = AtlasStructureOptions::new(AtlasStructureMode::Symbols);
+    symbols.limits = options();
+    f.search.begin_structure(&f.atlas, 5, "needle", insensitive(), symbols, || false).unwrap();
+    f.finish(5);
+    assert_eq!(f.search.progress(&f.atlas, 5).unwrap().retained_hits, 1);
+    let hit = f.search.hit(&f.atlas, 5, 1).unwrap();
+    let (reader, _) = f.search.open_reader(&f.atlas, owner(99104), 5, 1, || false).unwrap();
+    assert_eq!(reader.capture().bytes(), source);
+    let range = hit.original_range;
+    assert_eq!(&source[range.start().get() as usize..range.end().get() as usize], b"NEEDLE");
 }

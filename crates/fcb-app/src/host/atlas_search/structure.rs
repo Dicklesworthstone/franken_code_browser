@@ -245,7 +245,7 @@ impl RetainedAtlasSearch {
         indexed: Option<(u64, u64)>, window: Option<AtlasResultWindow>, mut canceled: impl FnMut() -> bool)
         -> Result<HostResponse, AtlasSearchError> {
         self.validate(atlas)?;
-        self.attempt(generation)?;
+        self.record_attempt(generation)?;
         let count_all_matches = window.is_some_and(|window| window.count_all_matches);
         if count_all_matches { options.limits.validate_counted()?; } else { options.limits.validate()?; }
         if window.is_some() && indexed.is_none() {
@@ -311,6 +311,10 @@ impl RetainedAtlasSearch {
             .and_then(|n| n.checked_add(matching_charge))
             .and_then(|n| n.checked_add(MAX_DIAGNOSTICS * size_of::<Unavailable>()
                 + needle.len() + size_of::<SearchWork>() + scope_bytes)).ok_or(AppError::Admission)?;
+        // Burn rejected generation IDs, but keep the pending query until the
+        // replacement passes input, index, matching-policy and size validation.
+        // Retire its leases before reserving the new working set.
+        self.pending = None;
         let state_id = self.next_id()?;
         let extract_id = self.next_id()?;
         let qualification_id = self.next_id()?;

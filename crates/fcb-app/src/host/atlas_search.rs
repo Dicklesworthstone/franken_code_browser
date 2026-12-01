@@ -262,9 +262,13 @@ impl RetainedAtlasSearch {
         }
         Ok(())
     }
-    fn attempt(&mut self, generation: u64) -> Result<(), AtlasSearchError> {
+    fn record_attempt(&mut self, generation: u64) -> Result<(), AtlasSearchError> {
         if generation == 0 || generation <= self.last_attempt { return Err(AtlasSearchError::StaleQuery); }
         self.last_attempt = generation;
+        Ok(())
+    }
+    fn attempt(&mut self, generation: u64) -> Result<(), AtlasSearchError> {
+        self.record_attempt(generation)?;
         // Supersede query work. Index builds have separate progress and survive
         // ordinary queries; only a new build/index-clear or explicit cancellation
         // retires them. All attempts still share one non-reusing identity source.
