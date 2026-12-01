@@ -706,6 +706,17 @@ private final class AtlasProjectBrowserLinkReceiptBox: @unchecked Sendable {
         self.file = file; self.reader = reader; self.catalogOwner = catalogOwner
         self.pageID = pageID; self.captureSHA256 = captureSHA256; self.fragment = fragment
     }
+
+    /// Transfer only the accepted immutable reader from this current project.
+    /// Its row may have left the discovery window, but its origin and source
+    /// identity must still agree before it enters the main source history.
+    func canTransfer(from browser: AtlasProjectBrowserModel, root: String,
+        accessIdentity: ObjectIdentifier?) -> Bool {
+        !browser.closed && !browser.busy && browser.root.utf8.elementsEqual(root.utf8)
+            && browser.rootAccessIdentity == accessIdentity && browser.info?.owner == catalogOwner
+            && !reader.busy && reader.page?.identity.pathBytes == file.rawPath
+            && reader.retainedCaptureSHA256 == captureSHA256
+    }
 }
 
 private final class AtlasProjectBrowserAccess: @unchecked Sendable {

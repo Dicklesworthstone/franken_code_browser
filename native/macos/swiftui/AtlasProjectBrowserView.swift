@@ -16,6 +16,7 @@ import SwiftUI
     let keep: (AtlasPagedReaderModel) -> Void
     let canReadRanges: Bool
     let readRanges: (AtlasProjectBrowserFile, AtlasProjectBrowserPage) throws -> Void
+    var openCaptured: ((AtlasProjectBrowserCapture) -> Void)? = nil
     var searchProject: ((AtlasReaderSelectionQuery) -> Void)? = nil
     var canChangeDiscoveryPolicy = true
     var changeDiscoveryPolicy: ((AtlasDiscoveryPolicy) -> Void)? = nil
@@ -129,7 +130,7 @@ import SwiftUI
                         ? "Folders are immediate children of the current directory; files can be anywhere below it. The latest four pages stay available. Refresh starts discovery again in this folder. Page order follows discovery; the file filter leaves folder navigation visible."
                         : "The latest four pages stay available as you continue; Refresh starts discovery again in the current folder. Page order follows discovery, and the file filter applies to the displayed page.")
                         .font(.caption2).foregroundStyle(.secondary)
-                    Text("Click a filename to retain a complete capture up to 32 MiB. Read ranges opens the current file in bounded observations; earlier captures keep their original bytes.")
+                    Text("Click a filename to read its captured source beside the project, with Source Back and Forward. Open separate reader keeps a file in its own sheet. Complete captures admit up to 32 MiB; Read ranges supports larger files.")
                         .font(.caption2).foregroundStyle(.secondary)
                 } else {
                     Button("Reload latest page", action: model.reload).disabled(!model.canOperate)
@@ -210,13 +211,16 @@ import SwiftUI
                 }.contentShape(Rectangle())
             }.buttonStyle(.plain).disabled(!model.canOperate || readerTask != nil)
                 .accessibilityLabel("Open " + file.display)
-                .help("Capture up to 32 MiB now and read it independently of discovery. Choose Read ranges for larger files.")
+                .help("Read a retained capture in the main source pane. Choose Read ranges for larger files.")
             Button("Read ranges") { observe(file, from: page) }
                 .buttonStyle(.bordered).controlSize(.small)
                 .disabled(!canReadRanges || !model.canOperate || readerTask != nil)
                 .accessibilityLabel("Read current ranges of " + file.display)
                 .help("Open bounded observations of this current project file, including files larger than 32 MiB")
         }.contextMenu {
+            Button("Open separate reader") { open(file, from: page, separate: true) }
+                .disabled(!model.canOperate || readerTask != nil)
+                .help("Keep a source sheet with its own document-link history.")
             if browseDirectory != nil {
                 Button("Browse containing folder") { browseContainingFolder(file, from: page) }
                     .disabled(!canNavigateDirectory
@@ -335,9 +339,9 @@ import SwiftUI
                 ?? (error as? AtlasObservedReaderError)?.message ?? "This current file is unavailable. Choose it again from Project Files."
         }
     }
-    private func open(_ file: AtlasProjectBrowserFile, from page: AtlasProjectBrowserPage) {
+    private func open(_ file: AtlasProjectBrowserFile, from page: AtlasProjectBrowserPage, separate: Bool = false) {
         guard readerTask == nil else { return }
-        let browser = model
+        let browser = model, deliver = separate ? nil : openCaptured
         readerNotice = ""
         readerTask = Task {
             defer { readerTask = nil }
@@ -345,6 +349,7 @@ import SwiftUI
                 let captured = try await browser.openFile(file, from: page, readerTransport: .native,
                     search: .native, outline: .native, document: .native)
                 if Task.isCancelled || browser.closed { captured.reader.close() }
+                else if let deliver { deliver(captured) }
                 else { capture = captured }
             } catch {
                 guard !Task.isCancelled, !browser.closed else { return }

@@ -2194,6 +2194,21 @@ private struct AtlasPreparedProjectRefresh: Sendable {
                     accessLease: authority.access)
                 closeObservedReader()
                 observedReader = AtlasObservedReaderPresentation(source: source, transport: .native)
+            }, openCaptured: { capture in
+                guard projectViewActive, !loadingProject, loadGeneration == project,
+                      projectBrowser === browser, let authority = rangeAuthority,
+                      snapshotExportSource?.identity == authority.identity,
+                      capture.canTransfer(from: browser, root: authority.root,
+                        accessIdentity: authority.access.map(ObjectIdentifier.init)) else {
+                    capture.reader.close()
+                    return
+                }
+                cancelSourceLoad()
+                selectedHit = nil
+                readerHistory.adopt(root: authority.root, relativePath: capture.file.rawPath,
+                    label: capture.file.display, accessLease: authority.access, reader: capture.reader)
+                showsReader = true
+                status = "Reading the selected project capture in source history."
             }, searchProject: selectedSourceProjectSearch,
             canChangeDiscoveryPolicy: !projectRefresh.isRefreshing && !loadingProject,
             changeDiscoveryPolicy: { policy in

@@ -687,6 +687,7 @@ private final class ProjectBrowserDirectoryFixture: @unchecked Sendable {
         try await repositoryRuleFailuresKeepRowsAndDirtyHints()
         try await canceledInitialDiscoveryRejectsLatePage()
         try await emptyPagesLostRepliesPauseAndEviction()
+        try await workspaceTransferKeepsCapturedIdentityAndProjectGrant()
         try await exactRawFileCaptureAndForgedReceipts()
         try await observedRangeAdmissionUsesCurrentRawRowsAndGrant()
         try await captureLimitOffersIndependentCurrentRanges()
@@ -1513,6 +1514,43 @@ private final class ProjectBrowserDirectoryFixture: @unchecked Sendable {
         model.load(page: 3); await wait("retained page replay did not finish") { !model.busy }
         precondition(model.page?.id == 3 && model.info?.latest == 6)
         model.close()
+    }
+    @MainActor private static func workspaceTransferKeepsCapturedIdentityAndProjectGrant() async throws {
+        final class Grant { }
+        let grant = Grant(), replacedGrant = Grant()
+        let f = ProjectBrowserFixture(), model = AtlasProjectBrowserModel(transport: f.transport)
+        let root = "/é", equivalent = "/e\u{301}"
+        precondition(root == equivalent && !root.utf8.elementsEqual(equivalent.utf8))
+        try await model.open(root: root, accessLease: grant)
+        model.advance()
+        await wait("raw file page did not arrive") { !model.busy }
+        let page = model.page!, file = page.files[0]
+        precondition(String(bytes: file.rawPath, encoding: .utf8) == nil)
+        let captured = try await model.openFile(file, from: page, readerTransport: f.readerTransport)
+        let identity = captured.reader.page!.identity, acceptedCalls = f.calls
+        precondition(captured.canTransfer(from: model, root: root, accessIdentity: ObjectIdentifier(grant)))
+        precondition(!captured.canTransfer(from: model, root: equivalent, accessIdentity: ObjectIdentifier(grant)))
+        precondition(!captured.canTransfer(from: model, root: root, accessIdentity: ObjectIdentifier(replacedGrant)))
+        precondition(!captured.canTransfer(from: model, root: root, accessIdentity: nil))
+        for (owner, digest) in [(captured.catalogOwner + 1, captured.captureSHA256),
+            (captured.catalogOwner, String(repeating: "0", count: 64))] {
+            let forged = AtlasProjectBrowserCapture(file: file, reader: captured.reader,
+                catalogOwner: owner, pageID: captured.pageID, captureSHA256: digest)
+            precondition(!forged.canTransfer(from: model, root: root, accessIdentity: ObjectIdentifier(grant)))
+        }
+        precondition(f.calls == acceptedCalls && captured.reader.page?.identity.matches(identity) == true,
+            "transfer admission must neither reread a file nor modify the retained reader")
+        for _ in 0..<4 {
+            model.advance()
+            await wait("discovery did not advance") { !model.busy }
+        }
+        precondition(model.info?.retains(page.id) == false)
+        precondition(captured.canTransfer(from: model, root: root, accessIdentity: ObjectIdentifier(grant)),
+            "evicting metadata does not invalidate an independently retained capture")
+        model.close()
+        precondition(!captured.canTransfer(from: model, root: root, accessIdentity: ObjectIdentifier(grant)))
+        precondition(captured.reader.canPin && captured.reader.page?.identity.matches(identity) == true)
+        captured.reader.close()
     }
     @MainActor private static func exactRawFileCaptureAndForgedReceipts() async throws {
         let f = ProjectBrowserFixture(), model = AtlasProjectBrowserModel(transport: f.transport)
