@@ -242,3 +242,28 @@ fn file_finder_policy_rejects_unknown_values_before_pointers_and_keeps_limits_wi
         u64, u64) -> *mut c_char = fcb_file_finder_open_with_policy;
     assert_eq!(include_str!("../include/fcb_file_finder.h").matches("fcb_file_finder_open_with_policy(").count(), 1);
 }
+
+#[test]
+fn explicit_finder_scope_checks_bounds_before_pointers_and_limits_the_walk() {
+    let _guard = FFI_TEST_LOCK.lock().unwrap();
+    let handle = fcb_file_finder_create(); assert_ne!(handle, 0);
+    let dangling = std::ptr::NonNull::<u8>::dangling().as_ptr();
+    for (kind, length) in [(3, 1), (0, 1), (1, 0), (2, 2049), (1, u64::MAX)] {
+        let error = take(unsafe { fcb_file_finder_open_scoped_with_policy(handle, dangling.cast(), 11,
+            dangling, 1, 0, 1, 16, 0, kind, dangling, length) });
+        assert!(error.contains("FILE_FINDER_HANDLE_INVALID_ARGUMENT"), "{error}");
+    }
+    let root = root(); fs::create_dir(root.join("src")).unwrap();
+    fs::write(root.join("src/main"), b"inside").unwrap(); fs::write(root.join("main"), b"outside").unwrap();
+    let croot = CString::new(root.to_str().unwrap()).unwrap();
+    let mut path = b"src/main".to_vec();
+    let info = take(unsafe { fcb_file_finder_open_scoped_with_policy(handle, croot.as_ptr(), 11,
+        b"main".as_ptr(), 4, 0, 1, 16, 0, 2, path.as_ptr(), path.len() as u64) });
+    assert!(info.contains("\"discovery_scope\":\"file\""), "{info}");
+    path.fill(b'X');
+    let page = policy_finder_drain(handle);
+    assert_eq!(number(&page, "searched_files"), 1); assert_eq!(number(&page, "matches_seen"), 1);
+    assert!(page.contains("7372632f6d61696e"), "{page}");
+    assert_eq!(number(&page, "discovery_source_bytes_read"), 0);
+    assert_eq!(fcb_file_finder_close(handle), 1);
+}

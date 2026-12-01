@@ -324,3 +324,62 @@ fn root_replacement_and_leaf_symlinks_do_not_rebind_retained_hits() {
     assert!(session.info(|| false).is_err());
     assert!(session.open_reader(owner(73803), 1, page.get("revision").number(), hit, 4096, || false).is_err());
 }
+
+#[test]
+fn scoped_finder_keeps_full_raw_hit_identity_without_enumerating_siblings() {
+    use fcb_app::host::catalog_session::{CatalogDiscoveryPolicy, CatalogPathScope};
+    let root = root();
+    let deep = format!("{}/{}", "d".repeat(140), "p".repeat(140));
+    fs::create_dir_all(root.join(&deep)).unwrap();
+    fs::create_dir(root.join("sibling")).unwrap();
+    let name = b"source-\xff.rs";
+    let mut member = deep.as_bytes().to_vec();
+    member.push(b'/'); member.extend_from_slice(name);
+    fs::write(root.join(OsString::from_vec(member.clone())), b"scoped bytes").unwrap();
+    fs::write(root.join("sibling").join(OsString::from_vec(name.to_vec())), b"wrong source").unwrap();
+    fs::write(root.join(&deep).join("other"), b"neighbor").unwrap();
+    linked_files(&root, 650);
+    let cases = [(CatalogPathScope::Directory(deep.as_bytes()), "directory", 2),
+        (CatalogPathScope::File(&member), "file", 1)];
+    for (scope, kind, count) in cases {
+        let mut finder = FileFinderSession::open_scoped_with_policy(owner(78001), &root, 1, name,
+            FileFinderOptions { mode: PathMatchMode::Exact, case: PathCase::Sensitive, max_results: 1 },
+            CatalogDiscoveryPolicy::RepositoryRules, scope, || false).unwrap();
+        let page = finish(&mut finder);
+        assert!(page.get("search_complete").flag());
+        assert_eq!(page.get("discovery_scope").text(), kind);
+        assert_eq!(page.get("path_basis").text(), "project-root");
+        assert_eq!(page.get("catalogued_files").number(), count);
+        assert_eq!(page.get("searched_files").number(), count);
+        let hit = &page.get("hits").array()[0];
+        assert_eq!(raw(hit), member);
+        let (_, captured) = finder.open_reader(owner(78002), 1, page.get("revision").number(),
+            file(finder.owner(), hit.get("file_id").number()), 64, || false).unwrap();
+        let receipt = json(&captured);
+        for key in ["discovery_scope", "discovery_directory", "discovery_file", "path_basis"] {
+            assert_eq!(receipt.get(key), page.get(key));
+        }
+        assert_eq!(receipt.get("reader").get("capture_sha256").text(),
+            fcb::store::Sha256::digest(b"scoped bytes").to_hex());
+    }
+}
+
+#[test]
+fn exact_finder_applies_inherited_ignore_rules_and_rejects_escaping_paths() {
+    use fcb_app::host::catalog_session::{CatalogDiscoveryPolicy, CatalogPathScope};
+    let root = root(); fs::create_dir_all(root.join("src/nested")).unwrap();
+    fs::write(root.join("src/.gitignore"), b"nested/\n").unwrap();
+    fs::write(root.join("src/nested/needle.rs"), b"source").unwrap();
+    symlink(root.join("src/nested"), root.join("alias")).unwrap();
+    let open = |path, policy| FileFinderSession::open_scoped_with_policy(owner(78003), &root,
+        1, b"needle.rs", FileFinderOptions::default(), policy, CatalogPathScope::File(path), || false);
+    let mut normal = open(b"src/nested/needle.rs", CatalogDiscoveryPolicy::RepositoryRules).unwrap();
+    assert!(finish(&mut normal).get("hits").array().is_empty());
+    let mut all = open(b"src/nested/needle.rs", CatalogDiscoveryPolicy::IncludeExcluded).unwrap();
+    let page = finish(&mut all);
+    assert_eq!(page.get("searched_files").number(), 1);
+    assert_eq!(raw(&page.get("hits").array()[0]), b"src/nested/needle.rs");
+    for bad in [b"../needle.rs".as_slice(), b"/needle.rs", b"src//needle.rs", b"alias/needle.rs"] {
+        assert!(open(bad, CatalogDiscoveryPolicy::IncludeExcluded).is_err(), "{bad:?}");
+    }
+}

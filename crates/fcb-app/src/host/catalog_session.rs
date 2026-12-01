@@ -63,6 +63,10 @@ const WALK_DEPTH: u32 = 32;
 const STATE_BYTES: u64 = 64 * 1024 * 1024;
 const FIRST_WINDOW_BYTES: usize = 16 * 1024;
 
+/// Project-relative native bytes. Scope constrains enumeration before ranking.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CatalogPathScope<'a> { Workspace, Directory(&'a [u8]), File(&'a [u8]) }
+
 /// An explicit, immutable discovery scope. Including excluded files bypasses
 /// repository and product ignore rules, not root authority, special-object
 /// refusal, or the walker's independent own-artifact exclusions and limits.
@@ -180,7 +184,7 @@ impl CatalogSession {
     pub fn open_with_policy(owner: ArenaOwnerId, root: &Path, policy: CatalogDiscoveryPolicy,
         canceled: impl FnMut() -> bool)
         -> Result<Self, CatalogSessionError> {
-        Self::open_scoped(owner, root, policy, || Ok(DiscoveryScope::Workspace), canceled)
+        Self::open_for_path(owner, root, policy, CatalogPathScope::Workspace, canceled)
     }
 
     /// Browse one existing directory without enumerating its siblings. Paths,
@@ -190,10 +194,7 @@ impl CatalogSession {
     pub fn open_directory_with_policy(owner: ArenaOwnerId, root: &Path,
         directory: &[u8], policy: CatalogDiscoveryPolicy, canceled: impl FnMut() -> bool)
         -> Result<Self, CatalogSessionError> {
-        Self::open_scoped(owner, root, policy, || {
-            super::atlas_session::directory_path(directory).map(DiscoveryScope::Directory)
-                .map_err(|_| CatalogSessionError::InvalidLimits)
-        }, canceled)
+        Self::open_for_path(owner, root, policy, CatalogPathScope::Directory(directory), canceled)
     }
 
     /// Start inside an explicit folder or at the exact file. A visible set can
@@ -203,17 +204,16 @@ impl CatalogSession {
         -> Result<Self, CatalogSessionError> {
         use super::atlas_search::AtlasSearchPathKind;
         let (kind, raw) = scope.path_predicate();
-        Self::open_scoped(owner, root, policy, || {
-            match kind {
-                AtlasSearchPathKind::Directory => super::atlas_session::directory_path(raw).map(DiscoveryScope::Directory),
-                AtlasSearchPathKind::File => super::atlas_session::file_path(raw).map(DiscoveryScope::File),
-                AtlasSearchPathKind::Workspace | AtlasSearchPathKind::Visible => Ok(DiscoveryScope::Workspace),
-            }.map_err(|_| CatalogSessionError::InvalidLimits)
-        }, canceled)
+        let target = match kind {
+            AtlasSearchPathKind::Directory => CatalogPathScope::Directory(raw),
+            AtlasSearchPathKind::File => CatalogPathScope::File(raw),
+            AtlasSearchPathKind::Workspace | AtlasSearchPathKind::Visible => CatalogPathScope::Workspace,
+        };
+        Self::open_for_path(owner, root, policy, target, canceled)
     }
 
-    fn open_scoped(owner: ArenaOwnerId, root: &Path, policy: CatalogDiscoveryPolicy,
-        make_scope: impl FnOnce() -> Result<DiscoveryScope, CatalogSessionError>,
+    fn open_for_path(owner: ArenaOwnerId, root: &Path, policy: CatalogDiscoveryPolicy,
+        target: CatalogPathScope<'_>,
         mut canceled: impl FnMut() -> bool)
         -> Result<Self, CatalogSessionError> {
         check(&mut canceled)?;
@@ -227,7 +227,11 @@ impl CatalogSession {
         // Share the existing raw Unix component admission with directory atlas
         // focus. This preserves backslashes/non-UTF-8 names and the 31-component
         // limit; all path allocations are covered by the state reservation.
-        let scope = make_scope()?;
+        let scope = match target {
+            CatalogPathScope::Workspace => Ok(DiscoveryScope::Workspace),
+            CatalogPathScope::Directory(raw) => super::atlas_session::directory_path(raw).map(DiscoveryScope::Directory),
+            CatalogPathScope::File(raw) => super::atlas_session::file_path(raw).map(DiscoveryScope::File),
+        }.map_err(|_| CatalogSessionError::InvalidLimits)?;
         if scope.directory().or_else(|| scope.file()).is_some_and(|path| path.as_bytes().len() > MAX_CATALOG_PATH_BYTES) {
             return Err(CatalogSessionError::InvalidLimits);
         }

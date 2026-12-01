@@ -14,7 +14,7 @@ extern "C" {
  * worker operations; no call presents pixels or implicitly captures source.
  *
  * A handle owns one immutable query. Query edits require a new handle and a new
- * scan from the root. There are at most four live or retiring finder handles.
+ * scan from the selected discovery scope. There are at most four live or retiring finder handles.
  * Handles never alias reader, catalog, atlas or saved-repository identities.
  *
  * Every non-null JSON response is independently caller-owned and must be freed
@@ -44,6 +44,17 @@ char *fcb_file_finder_open(uint64_t handle, const char *root, uint64_t generatio
 char *fcb_file_finder_open_with_policy(uint64_t handle, const char *root,
     uint64_t generation, const uint8_t *query, uint64_t query_bytes, uint32_t mode,
     uint8_t match_case, uint64_t max_results, uint64_t discovery_policy);
+
+/* Scope kind 0 searches the project (scope_bytes = 0), 1 searches a folder,
+ * and 2 observes one exact file. Folder/file paths are 1..2048 native bytes
+ * relative to the original grant. The search needle has its independent bound.
+ * All result and reader receipts identify the fixed scope; rows retain full
+ * project-relative paths. The same discovery policy applies at every scope.
+ */
+char *fcb_file_finder_open_scoped_with_policy(uint64_t handle, const char *root,
+    uint64_t generation, const uint8_t *query, uint64_t query_bytes, uint32_t mode,
+    uint8_t match_case, uint64_t max_results, uint64_t discovery_policy,
+    uint64_t scope_kind, const uint8_t *scope_path, uint64_t scope_bytes);
 
 /* Info/page/stop include the complete retained top-K and coverage. Page accepts
  * only the current query/revision and never advances. Search completeness,

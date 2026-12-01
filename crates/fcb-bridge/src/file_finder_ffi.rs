@@ -5,7 +5,7 @@
 use std::{ffi::c_char, path::Path, sync::OnceLock};
 use fcb::search::{PathCase, PathMatchMode};
 use fcb_app::host::{HostResponse, file_finder_session::{FileFinderOptions, MAX_FILE_FINDER_QUERY_BYTES}};
-use fcb_app::host::catalog_session::CatalogDiscoveryPolicy;
+use fcb_app::host::catalog_session::{CatalogDiscoveryPolicy, CatalogPathScope, MAX_CATALOG_PATH_BYTES};
 use super::{cstr, reply, string_out};
 use super::file_finder_sessions::{AccessError, Command, FileFinderSessions};
 
@@ -43,6 +43,19 @@ pub unsafe extern "C" fn fcb_file_finder_open(handle: u64, root: *const c_char,
 pub unsafe extern "C" fn fcb_file_finder_open_with_policy(handle: u64, root: *const c_char,
     generation: u64, query: *const u8, query_bytes: u64, mode: u32, match_case: u8,
     max_results: u64, discovery_policy: u64) -> *mut c_char {
+    unsafe { fcb_file_finder_open_scoped_with_policy(handle, root, generation, query, query_bytes,
+        mode, match_case, max_results, discovery_policy, 0, std::ptr::null(), 0) }
+}
+/// Fix a workspace, directory or exact-file scope alongside the query.
+/// # Safety
+/// Root and query obey fcb_file_finder_open's contract. A folder or file path
+/// must be readable for scope_bytes (1..=2048) until return. A workspace has
+/// zero path bytes. Invalid kinds and lengths refuse before any pointer read.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fcb_file_finder_open_scoped_with_policy(handle: u64, root: *const c_char,
+    generation: u64, query: *const u8, query_bytes: u64, mode: u32, match_case: u8,
+    max_results: u64, discovery_policy: u64, scope_kind: u64, scope_path: *const u8,
+    scope_bytes: u64) -> *mut c_char {
     reply(|| answer(handle, |finders| {
         let policy = match discovery_policy {
             0 => CatalogDiscoveryPolicy::RepositoryRules,
@@ -61,13 +74,19 @@ pub unsafe extern "C" fn fcb_file_finder_open_with_policy(handle: u64, root: *co
             0 => PathCase::UnicodeLowercase, 1 => PathCase::Sensitive,
             _ => return Err(AccessError::InvalidArgument),
         };
+        let path_len = number(scope_bytes)?;
+        let scope = match scope_kind {
+            0 if path_len == 0 => CatalogPathScope::Workspace,
+            1 | 2 if !scope_path.is_null() && (1..=MAX_CATALOG_PATH_BYTES).contains(&path_len) => {
+                let raw = unsafe { std::slice::from_raw_parts(scope_path, path_len) };
+                if scope_kind == 1 { CatalogPathScope::Directory(raw) } else { CatalogPathScope::File(raw) }
+            }
+            _ => return Err(AccessError::InvalidArgument),
+        };
         let root = unsafe { cstr(root) }.ok_or(AccessError::InvalidArgument)?;
         let needle = unsafe { std::slice::from_raw_parts(query, length) };
         let options = FileFinderOptions { max_results: number(max_results)?, case, mode };
-        match policy {
-            CatalogDiscoveryPolicy::RepositoryRules => finders.open(handle, Path::new(root), generation, needle, options, || false),
-            CatalogDiscoveryPolicy::IncludeExcluded => finders.open_with_policy(handle, Path::new(root), generation, needle, options, policy, || false),
-        }
+        finders.open_scoped_with_policy(handle, Path::new(root), generation, needle, options, policy, scope, || false)
     }))
 }
 /// Return current retained results and coverage without walking another batch.
