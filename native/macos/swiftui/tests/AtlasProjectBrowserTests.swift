@@ -685,6 +685,7 @@ private final class ProjectBrowserDirectoryFixture: @unchecked Sendable {
         try await discoveryPolicyTransactions()
         try await refreshRejectsCatalogPolicyMismatch()
         try await repositoryRuleFailuresKeepRowsAndDirtyHints()
+        try await canceledInitialDiscoveryRejectsLatePage()
         try await emptyPagesLostRepliesPauseAndEviction()
         try await exactRawFileCaptureAndForgedReceipts()
         try await observedRangeAdmissionUsesCurrentRawRowsAndGrant()
@@ -1468,6 +1469,20 @@ private final class ProjectBrowserDirectoryFixture: @unchecked Sendable {
             precondition(capture.reader.canPin && !f.calls.contains("LABEL-OPEN"))
             capture.reader.close()
         }
+    }
+    @MainActor private static func canceledInitialDiscoveryRejectsLatePage() async throws {
+        let fixture = ProjectBrowserFixture(), model = AtlasProjectBrowserModel(transport: fixture.transport)
+        fixture.blockNext()
+        let opening = Task { try await model.open(root: "/repo", accessLease: nil) }
+        await wait("first page never entered discovery") { fixture.entered.wait(timeout: .now()) == .success }
+        opening.cancel()
+        precondition(fixture.calls.contains("cancel:40"), "Stop must signal the entered native cursor")
+        precondition(model.busy && model.page == nil && !fixture.calls.contains("close:40"))
+        fixture.resume.signal()
+        await refuse("the canceled first page was accepted") { try await opening.value }
+        await wait("canceled cursor did not retire") { fixture.calls.contains("close:40") }
+        precondition(model.closed && !model.busy && model.info == nil && model.page == nil)
+        precondition(!fixture.calls.contains("info:40"), "lost-reply recovery revived a canceled open")
     }
     @MainActor private static func emptyPagesLostRepliesPauseAndEviction() async throws {
         let failed = ProjectBrowserFixture(), recovered = AtlasProjectBrowserModel(transport: failed.transport)

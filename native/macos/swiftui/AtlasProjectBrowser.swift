@@ -828,6 +828,7 @@ struct AtlasProjectBrowserBreadcrumb: Identifiable, Sendable {
 
     func open(root: String, accessLease: AnyObject?, discoveryPolicy: AtlasDiscoveryPolicy = .repositoryRules,
         directory: AtlasDirectoryFocus = .project) async throws {
+        try Task.checkCancellation()
         guard !closed, !busy, session == nil, root.hasPrefix("/"), root.utf8.count <= 16_384,
               !root.utf8.contains(0) else { throw AtlasProjectBrowserError.unavailable }
         let lease = try AtlasProjectBrowserSession(transport: transport, access: accessLease,
@@ -836,17 +837,26 @@ struct AtlasProjectBrowserBreadcrumb: Identifiable, Sendable {
         self.discoveryPolicy = discoveryPolicy; self.directory = directory
         session = lease; busy = true
         let flag = AtlasSearchCancellation(); self.flag = flag
-        defer { finish() }
-        do {
-            let first = try AtlasProjectBrowserPage.decode(await run(lease, .open(root), flag: flag), owner: lease.owner, page: 1)
-            try lease.validate(first.info)
-            guard !closed, session === lease else { throw AtlasProjectBrowserError.canceled }
-            accept(first)
-        } catch {
-            // Opening/advancing can consume a batch before cancellation or a
-            // lost reply. Recover accepted metadata; never repeat the walk.
-            guard await recover(lease) else { notice = Self.message(error); throw error }
+        defer {
+            if Task.isCancelled { close() }
+            finish()
         }
+        try await withTaskCancellationHandler(operation: {
+            do {
+                let first = try AtlasProjectBrowserPage.decode(await run(lease, .open(root), flag: flag), owner: lease.owner, page: 1)
+                try lease.validate(first.info)
+                try Task.checkCancellation()
+                guard !closed, session === lease else { throw AtlasProjectBrowserError.canceled }
+                accept(first)
+            } catch {
+                // A lost reply can follow an accepted native batch. Recover
+                // that page only while this opening attempt still owns it.
+                guard !Task.isCancelled, !closed, await recover(lease) else {
+                    notice = Self.message(error); throw error
+                }
+                try Task.checkCancellation()
+            }
+        }, onCancel: { flag.cancel(); lease.cancel() })
     }
     /// Stage one independent cursor under the same project grant. Only a
     /// verified first page changes the accepted scope, row authority or history.

@@ -2925,7 +2925,12 @@ private struct AtlasPreparedProjectRefresh: Sendable {
     }
 
     private func cancelAtlasLoad() {
-        if projectOpening.isDiscovering { projectChanges.cancelDiscovery(project: browserProject) }
+        if projectOpening.isDiscovering {
+            projectChanges.cancelDiscovery(project: browserProject)
+            // Revoke the unopened cursor before a delayed first page can make
+            // the canceled project browsable through the lost-response handler.
+            projectBrowser.close()
+        }
         loadTask?.cancel()
         loadCancellation?.cancel()
         projectIO.cancel()
