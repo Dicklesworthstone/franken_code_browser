@@ -423,7 +423,7 @@ private struct AtlasPreparedProjectRefresh: Sendable {
     @State private var atlasLayoutTask: Task<Void, Never>?
     @State private var atlasLayoutCancellation: AtlasSearchCancellation?
     @State private var atlasLayoutPending = false
-    @State private var projectCache: AtlasProjectCache?
+    @State private var projectCache: AtlasViewportCacheLease?
     @State private var atlasRevision = UUID()
     @State private var retainedAtlasRevision: UUID?
     @State private var atlasPreservesNavigation = false
@@ -3086,14 +3086,6 @@ private struct AtlasPreparedProjectRefresh: Sendable {
         guard !cancellation.isCanceled, projectOpening.accepts(ticket),
               browserProject == ticket.project, projectBrowser.discoveryPolicy == discoveryPolicy,
               atlasCatalogTarget == target else { return }
-        // The viewport worker borrows this owner for Rust source captures and
-        // immutable prepared glyph/pixel artifacts. Its legacy hot document
-        // table never retains the viewport's evicted source documents.
-        if projectCache?.root.utf8.elementsEqual(requestedRoot.utf8) != true {
-            projectCache = AtlasProjectCache.defaultDirectory(root: requestedRoot).map {
-                AtlasProjectCache(root: requestedRoot, cacheDirectory: $0)
-            }
-        }
         let request = UUID()
         atlasLayoutRequest = request
         atlasLayoutPending = true
@@ -3271,7 +3263,8 @@ private struct AtlasPreparedProjectRefresh: Sendable {
         let scopeLabel = requestedScope == .custom ? requestedExtensions : requestedScope.rawValue
         guard let predicate = try? requestedScope.searchScope(custom: requestedExtensions) else { return false }
         let revision = UUID()
-        let prepared: (entries: [AtlasProjectCatalog.Entry], layout: AtlasViewportLayout)
+        let currentCache = projectCache
+        let prepared: (entries: [AtlasProjectCatalog.Entry], layout: AtlasViewportLayout, cache: AtlasViewportCacheLease?)
         do {
             prepared = try await atlasLayoutIO.perform(cancellation: cancellation,
                 keepingAlive: accessLease.map { [$0] } ?? []) {
@@ -3283,7 +3276,8 @@ private struct AtlasPreparedProjectRefresh: Sendable {
                     throw AtlasProjectIOError.invalidResponse
                 }
                 guard !cancellation.isCanceled else { throw AtlasProjectIOError.canceled }
-                return (entries: placed, layout: layout)
+                let cache = AtlasViewportCacheLease.prepare(root: requestedRoot, reusing: currentCache)
+                return (entries: placed, layout: layout, cache: cache)
             }
         } catch {
             if !cancellation.isCanceled, atlasLayoutRequest == request, loadGeneration == project,
@@ -3326,11 +3320,12 @@ private struct AtlasPreparedProjectRefresh: Sendable {
         }
         let hadCurrentSearch = searchIsCurrent
         guard atlasResidency.install(prepared.layout, accessLease: accessLease,
-            sourceCacheHandle: projectCache?.sourceHandle ?? 0,
-            cacheLease: projectCache, preservingCaptures: preservingCaptures) else {
+            sourceCacheHandle: prepared.cache?.sourceHandle ?? 0,
+            cacheLease: prepared.cache, preservingCaptures: preservingCaptures) else {
             status = "Atlas metadata could not be admitted. Project Files remains available."
             return false
         }
+        projectCache = prepared.cache
         if replacementCatalog != nil { projectOpening = acceptedOpening }
         atlasFolderNavigation = acceptedNavigation
         atlasSavedDestination = nil
@@ -3520,7 +3515,7 @@ private struct AtlasPreparedProjectRefresh: Sendable {
         atlasPreservesNavigation = false
         atlasRefreshSummary = ""; atlasAddedBounds = nil; atlasUnconfirmedPaths = []
         cityRefreshCamera = nil; cityPresentedCamera = nil
-        atlasResidency.close(); atlasEntries = []
+        atlasResidency.close(); atlasEntries = []; projectCache = nil
     }
 
     private func applyFileScope() {

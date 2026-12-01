@@ -266,6 +266,23 @@ import CoreText
         let changed = second.document(path: "file.rs", fallback: { nil })!
         precondition(second.rebuilt == 1 && changed.source.text == "fn other() {}\n")
     }
+    static func viewportCacheLease() throws {
+        let base = URL(fileURLWithPath: "/private/tmp", isDirectory: true)
+            .appendingPathComponent("fcb-viewport-owner-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: base, withIntermediateDirectories: false)
+        let first = base.appendingPathComponent("a").path, second = base.appendingPathComponent("b").path
+        let composed = "/é", decomposed = "/e\u{301}"
+        let owner = AtlasViewportCacheLease.prepare(root: composed, reusing: nil, directory: { _ in first })!
+        precondition(AtlasViewportCacheLease.prepare(root: composed, reusing: owner, directory: { _ in
+            fatalError("reusing the same project must not reopen disk storage")
+        }) === owner)
+        precondition(composed == decomposed && !composed.utf8.elementsEqual(decomposed.utf8))
+        precondition(AtlasViewportCacheLease.prepare(root: decomposed, reusing: owner, directory: { _ in nil }) == nil)
+        let other = AtlasViewportCacheLease.prepare(root: decomposed, reusing: owner, directory: { _ in second })!
+        precondition(other.sourceHandle != owner.sourceHandle && other.root.utf8.elementsEqual(decomposed.utf8))
+        precondition(AtlasViewportCacheLease.prepare(root: "/third", reusing: owner, directory: { _ in first }) == nil,
+            "a refused exclusive open leaves the new project uncached")
+    }
     static func workerPreparedCache() throws {
         let base = URL(fileURLWithPath: "/private/tmp", isDirectory: true)
             .appendingPathComponent("fcb-worker-prepared-\(UUID().uuidString)")
@@ -417,6 +434,7 @@ import CoreText
         try fontFingerprintSurvivesShaping()
         try sharedFontSeedVariants()
         try realCache()
+        try viewportCacheLease()
         try workerPreparedCache()
 
         let fonts = AtlasPreparedFonts()

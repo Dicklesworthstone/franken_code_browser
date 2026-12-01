@@ -1,4 +1,5 @@
 import Foundation
+import Dispatch
 import AppKit
 import CoreText
 import CryptoKit
@@ -17,6 +18,37 @@ import ImageIO
 @_silgen_name("fcb_source_cache_free") private func cacheFree(_ bytes: UnsafeMutablePointer<UInt8>, _ length: UInt64)
 @_silgen_name("fcb_source_cache_stats") private func cacheStats(_ handle: UInt64) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("fcb_free_string") private func sourceFree(_ text: UnsafeMutablePointer<CChar>)
+
+/// The viewport owns its own font environment and prepared rows. Its only
+/// shared cache state is the Rust handle, which workers borrow with this lease.
+final class AtlasViewportCacheLease: Sendable {
+    private static let retirement = DispatchQueue(label: "dev.frankencode.browser.cache-close", qos: .utility)
+    let root: String
+    let sourceHandle: UInt64
+
+    private init(root: String, sourceHandle: UInt64) {
+        self.root = root
+        self.sourceHandle = sourceHandle
+    }
+
+    /// Called by the layout worker. Even resolving the default directory can
+    /// access the filesystem. Unavailable disk storage leaves previews usable.
+    static func prepare(root: String, reusing current: AtlasViewportCacheLease?,
+        directory: (String) -> String? = AtlasProjectCache.defaultDirectory(root:)) -> AtlasViewportCacheLease? {
+        if let current, current.root.utf8.elementsEqual(root.utf8) { return current }
+        guard let path = directory(root) else { return nil }
+        let handle = path.withCString { cacheOpen($0) }
+        guard handle != 0 else { return nil }
+        return AtlasViewportCacheLease(root: root, sourceHandle: handle)
+    }
+
+    deinit {
+        // No final release of a hot Rust cache on the interaction thread.
+        // The registry admits at most eight live handles, including queued closes.
+        let handle = sourceHandle
+        Self.retirement.async { _ = cacheClose(handle) }
+    }
+}
 
 /// One explicit project owner. Disk authority/quota/publication live in Rust;
 /// this object only serializes Apple text/bitmap resources and retains hot ones.
