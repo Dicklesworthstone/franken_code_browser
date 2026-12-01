@@ -117,6 +117,13 @@ struct AtlasMarkdownPreviewPreference {
     private(set) var followsSource = false
     private var prefersStyled = true
     private var displayHistory: [UInt64] = []
+    // Logical rows and shaped elements advance independently. Keep numeric
+    // cursors only for this prepared layout, never old page/action tokens.
+    private struct StyledLocation: Equatable {
+        let row: UInt64
+        let element: UInt64
+    }
+    private var styledLocations = AtlasNavigationHistory<StyledLocation>()
     private(set) var busy = false
     private(set) var authorized = false
     private(set) var notice = ""
@@ -192,6 +199,8 @@ struct AtlasMarkdownPreviewPreference {
     var canLinksBack: Bool { canNavigate && !linkHistory.isEmpty }
     var canLinksNext: Bool { canNavigate && links?.next != nil }
     var canDisplayBack: Bool { canNavigate && !displayHistory.isEmpty }
+    var canGoBackInStyled: Bool { showsStyled && canLocateSource && styledLocations.canBack }
+    var canGoForwardInStyled: Bool { showsStyled && canLocateSource && styledLocations.canForward }
     var canDisplayNext: Bool { canNavigate && displayPage?.next != nil }
     var canFind: Bool {
         findSupported && canLocateSource && AtlasReaderDocumentLimits.validFindNeedle(findInput)
@@ -372,7 +381,7 @@ struct AtlasMarkdownPreviewPreference {
         source = nil
         findResults = nil; selectedFindID = nil
         links = nil; linkHistory = []
-        displayPage = nil; displayFonts = []; displayHistory = []; showsStyled = false
+        displayPage = nil; displayFonts = []; displayHistory = []; styledLocations.reset(); showsStyled = false
         revoke()
         perform(.prepare(width: width), notice: "Preparing retained Markdown…", resolve: { result, execute in
             guard case .prepared(let firstPage, let headings) = result,
@@ -432,7 +441,7 @@ struct AtlasMarkdownPreviewPreference {
         return display.items.lazy.compactMap(\.original).first?.start
     }
     private func retireDisplayLocation() {
-        displayPage = nil; displayHistory = []; showsStyled = false
+        displayPage = nil; displayHistory = []; styledLocations.reset(); showsStyled = false
     }
     /// Navigation reuses the accepted shaped layout and bundled fonts. Both
     /// coordinate domains publish together only after the source remap validates.
@@ -458,6 +467,8 @@ struct AtlasMarkdownPreviewPreference {
     private func installNavigationPage(_ page: AtlasReaderDocumentPage, display: AtlasDocumentDisplayPage?) {
         self.page = page; source = nil; lineInput = String(page.first + 1)
         if let display {
+            let destination = StyledLocation(row: page.first, element: display.first)
+            _ = styledLocations.commit(styledLocations.visit(destination), resolved: destination)
             displayPage = display; displayHistory = []; showsStyled = prefersStyled
         } else { retireDisplayLocation() }
     }
@@ -501,6 +512,7 @@ struct AtlasMarkdownPreviewPreference {
             }
             try display.validateFonts(fonts)
             model.displayPage = display; model.displayFonts = fonts; model.displayHistory = []
+            model.styledLocations.reset(to: StyledLocation(row: page.first, element: display.first))
             model.showsStyled = model.prefersStyled
         }
     }
@@ -513,7 +525,7 @@ struct AtlasMarkdownPreviewPreference {
         loadDisplay(first: first, goingBack: true)
     }
     private func loadDisplay(first: UInt64, goingBack: Bool) {
-        guard canNavigate, let previous = displayPage else { return }
+        guard canNavigate, let previous = displayPage, let page else { return }
         perform(.displayPage(first: first), notice: "Reading document typography…") { model, result in
             guard case .display(let display, nil) = result,
                   display.inventory.matches(previous.inventory), display.first == first else {
@@ -525,10 +537,48 @@ struct AtlasMarkdownPreviewPreference {
                 model.displayHistory.append(previous.first)
                 if model.displayHistory.count > 128 { model.displayHistory.removeFirst() }
             }
+            model.styledLocations.replaceCurrent(StyledLocation(row: page.first, element: display.first))
             model.displayPage = display
             model.showsStyled = model.prefersStyled
         }
     }
+    func backInStyled() {
+        guard canGoBackInStyled, let move = styledLocations.back() else { return }
+        restoreStyled(move)
+    }
+    func forwardInStyled() {
+        guard canGoForwardInStyled, let move = styledLocations.forward() else { return }
+        restoreStyled(move)
+    }
+
+    private func restoreStyled(_ move: AtlasNavigationHistory<StyledLocation>.Move) {
+        guard let logical = page?.inventory, let shaped = displayPage?.inventory,
+              shaped.document.matches(logical) else { return }
+        let location = move.target, fonts = displayFonts
+        // The first worker call may replace its logical token even if the
+        // shaped request fails. Retain the visible pages and retryable history.
+        authorized = false; canRestoreNavigation = true; source = nil
+        var restored: AtlasDocumentDisplayPage?
+        perform(.window(first: location.row), notice: "Returning to the Markdown location…",
+            resolve: { result, execute in
+                guard case .page(let page) = result, page.inventory.matches(logical),
+                      page.first == location.row else { throw AtlasReaderError.invalidResponse }
+                let response = try await execute(.displayPage(first: location.element))
+                guard case .display(let display, nil) = response, display.inventory.matches(shaped),
+                      display.first == location.element else { throw AtlasReaderError.invalidResponse }
+                try display.validateFonts(fonts)
+                restored = display
+                return result
+            }) { model, result in
+                guard case .page(let page) = result, let restored,
+                      model.styledLocations.commit(move, resolved: location) else { throw AtlasReaderError.invalidResponse }
+                model.page = page; model.lineInput = String(page.first + 1)
+                model.history.replaceCurrent(page.first)
+                model.displayPage = restored; model.displayHistory = []
+                model.authorized = true; model.canRestoreNavigation = false
+            }
+    }
+
     func allowsDisplayItem(_ item: AtlasDocumentDisplayItem, pageID: UUID) -> Bool {
         canNavigate && displayPage?.id == pageID && item.original != nil
             && displayPage?.items.contains(where: { $0.id == item.id && $0.original == item.original }) == true
@@ -550,6 +600,9 @@ struct AtlasMarkdownPreviewPreference {
                 guard case .page(let page) = result, page.inventory.matches(previous.inventory),
                       model.history.commit(move, resolved: page.first) else { throw AtlasReaderError.invalidResponse }
                 model.page = page; model.lineInput = String(page.first + 1)
+                if let display = model.displayPage {
+                    model.styledLocations.replaceCurrent(StyledLocation(row: page.first, element: display.first))
+                }
                 model.source = nil
             }
     }
@@ -866,7 +919,7 @@ struct AtlasMarkdownPreviewPreference {
         preferredPresentation = nil
         followsSource = false; pendingSourceFollow = nil; sourceNavigationEcho = nil
         canRestoreNavigation = false
-        displayPage = nil; displayFonts = []; displayHistory = []; showsStyled = false
+        displayPage = nil; displayFonts = []; displayHistory = []; styledLocations.reset(); showsStyled = false
         authorized = false; history.reset(); headingHistory = []; linkHistory = []
         sourceOffset = 0; lineInput = "1"; notice = ""
     }

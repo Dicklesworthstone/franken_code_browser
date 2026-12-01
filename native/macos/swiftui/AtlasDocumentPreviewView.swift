@@ -106,6 +106,10 @@ import AppKit
     private var flowControls: some View {
         HStack(spacing: 6) {
             if model.showsStyled {
+                Button("Back", action: model.backInStyled).disabled(!model.canGoBackInStyled)
+                    .help("Return to the styled page you left when following a document link or heading")
+                Button("Forward", action: model.forwardInStyled).disabled(!model.canGoForwardInStyled)
+                    .help("Revisit a styled location after Back")
                 Button("Previous page", action: model.previousDisplay).disabled(!model.canDisplayBack)
                 Button("Next page", action: model.nextDisplay).disabled(!model.canDisplayNext)
                 if let page = model.displayPage {

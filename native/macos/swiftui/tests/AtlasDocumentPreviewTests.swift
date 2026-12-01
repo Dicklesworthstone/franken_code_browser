@@ -448,6 +448,7 @@ import Foundation
         await styledDeliveries()
         await sourceFollowing()
         await styledNavigationTransactions()
+        await styledLocationHistory()
         await documentFind()
         await documentFindHighlights()
         for encoding in ["utf16le", "utf16be"] {
@@ -798,6 +799,52 @@ import Foundation
             check(!m.authorized && (closing ? !m.canLocateSource : m.canLocateSource),
                   "Canceled automatic Text following cannot reactivate old logical row tokens and can recover without reflow")
         }
+    }
+
+    @MainActor private static func styledLocationHistory() async {
+        let f = Fixture(), m = f.model(richSupported: true)
+        await ready(f, m)
+        m.prepareLinks(); await wait { !m.busy }
+        m.nextDisplay(); await wait { !m.busy }
+        let origin = m.displayPage!
+        check(origin.first == 128 && m.page?.first == 0 && !m.canGoBackInStyled,
+              "Reading the next shaped page updates the current location without creating a jump")
+        m.openLink(m.links!.target(id: 2)!); await wait { !m.busy }
+        let start = m.displayPage!
+        check(start.first == 0 && m.page?.first == 0 && m.canGoBackInStyled,
+              "A same-document start link records the visible shaped origin even on the same logical row")
+
+        f.holdDisplay = true
+        m.backInStyled(); await wait { f.pending.count == 1 }
+        check(m.displayPage?.id == start.id && !m.authorized,
+              "History withdraws row actions until both replacement windows validate")
+        // A page from the same layout with the wrong element cursor cannot
+        // consume Back or resurrect the old action tokens.
+        f.release(replacement: .display(f.display(first: 1), fonts: nil)); await wait { !m.busy }
+        check(m.displayPage?.id == start.id && m.canGoBackInStyled && !m.canGoForwardInStyled,
+              "A wrong display page leaves the same history move available for retry")
+        m.backInStyled(); await wait { f.pending.count == 1 }
+        m.cancel(silent: true); f.release(); await settle()
+        check(m.displayPage?.id == start.id && m.canGoBackInStyled,
+              "Canceled history cannot publish a late shaped page")
+        f.holdDisplay = false
+        m.backInStyled(); await wait { !m.busy }
+        check(m.authorized && m.page?.first == 0 && m.displayPage?.first == origin.first
+              && m.displayPage?.id != origin.id && m.canGoForwardInStyled && !m.canGoBackInStyled,
+              "Back restores the exact shaped page under a fresh page token")
+        m.forwardInStyled(); await wait { !m.busy }
+        check(m.displayPage?.first == start.first && m.canGoBackInStyled,
+              "Forward restores the followed link destination")
+        m.backInStyled(); await wait { !m.busy }
+        m.openHeading(m.headings!.target(slug: "section-5")!); await wait { !m.busy }
+        check(m.page?.first == 5 && m.displayPage?.first == 2 && !m.canGoForwardInStyled,
+              "A new heading starts a branch and discards the abandoned Forward destination")
+        m.backInStyled(); await wait { !m.busy }
+        check(m.page?.first == 0 && m.displayPage?.first == origin.first && f.generation == 1,
+              "Heading Back restores logical and shaped cursors without document reflow")
+        m.widthInput = "80"; m.prepare(); await wait { !m.busy }
+        check(m.showsStyled && !m.canGoBackInStyled && !m.canGoForwardInStyled,
+              "Reflow retires the earlier layout's styled positions")
     }
 
     @MainActor private static func styledNavigationTransactions() async {
