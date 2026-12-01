@@ -781,6 +781,11 @@ private final class AtlasProjectBrowserSession: @unchecked Sendable {
     }
 }
 
+enum AtlasProjectFileOpening {
+    case captured(AtlasProjectBrowserCapture)
+    case readRanges(AtlasProjectBrowserFile)
+}
+
 enum AtlasProjectBrowserDirectoryMove { case visit, back, forward }
 
 struct AtlasProjectBrowserBreadcrumb: Identifiable, Sendable {
@@ -1004,6 +1009,26 @@ struct AtlasProjectBrowserBreadcrumb: Identifiable, Sendable {
             }
         }
     }
+    /// The discovery page selects the initial reading strategy. If a formerly
+    /// small file grew, only the engine's actual capture-size refusal may fall
+    /// back to live ranges. The host still verifies its current grant and row.
+    func openForReading(_ file: AtlasProjectBrowserFile, from page: AtlasProjectBrowserPage,
+        allowRanges: Bool, readerTransport: AtlasReaderTransport, search: AtlasReaderSearchTransport? = nil,
+        outline: AtlasReaderOutlineTransport? = nil, document: AtlasReaderDocumentTransport? = nil) async throws -> AtlasProjectFileOpening {
+        try Task.checkCancellation()
+        guard let accepted = currentFile(file, from: page) else { throw AtlasProjectBrowserError.stale }
+        if allowRanges && accepted.observedBytes > AtlasReaderLimits.captureBytes { return .readRanges(accepted) }
+        do {
+            let capture = try await openFile(accepted, from: page, readerTransport: readerTransport,
+                search: search, outline: outline, document: document)
+            return .captured(capture)
+        } catch AtlasProjectBrowserError.engine("CLI_INPUT_LIMIT") where allowRanges {
+            try Task.checkCancellation()
+            guard let current = currentFile(accepted, from: page) else { throw AtlasProjectBrowserError.stale }
+            return .readRanges(current)
+        }
+    }
+
     func openFile(_ file: AtlasProjectBrowserFile, from page: AtlasProjectBrowserPage,
         readerTransport: AtlasReaderTransport, search: AtlasReaderSearchTransport? = nil,
         outline: AtlasReaderOutlineTransport? = nil, document: AtlasReaderDocumentTransport? = nil) async throws -> AtlasProjectBrowserCapture {

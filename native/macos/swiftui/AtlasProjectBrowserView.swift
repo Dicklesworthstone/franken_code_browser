@@ -130,7 +130,7 @@ import SwiftUI
                         ? "Folders are immediate children of the current directory; files can be anywhere below it. The latest four pages stay available. Refresh starts discovery again in this folder. Page order follows discovery; the file filter leaves folder navigation visible."
                         : "The latest four pages stay available as you continue; Refresh starts discovery again in the current folder. Page order follows discovery, and the file filter applies to the displayed page.")
                         .font(.caption2).foregroundStyle(.secondary)
-                    Text("Click a filename to read its captured source beside the project, with Source Back and Forward. Open separate reader keeps a file in its own sheet. Complete captures admit up to 32 MiB; Read ranges supports larger files.")
+                    Text("Click a filename to read its source. Files over 32 MiB open in the range reader when available. Choose Read ranges to inspect current bytes of any file.")
                         .font(.caption2).foregroundStyle(.secondary)
                 } else {
                     Button("Reload latest page", action: model.reload).disabled(!model.canOperate)
@@ -205,13 +205,13 @@ import SwiftUI
                     VStack(alignment: .trailing, spacing: 2) {
                         Text("\(file.observedBytes) bytes observed")
                         if file.observedBytes > AtlasReaderLimits.captureBytes {
-                            Text("Read ranges recommended").foregroundStyle(.orange)
+                            Text(canReadRanges ? "Opens in range reader" : "Above capture limit").foregroundStyle(.orange)
                         }
                     }.font(.caption2).foregroundStyle(.secondary)
                 }.contentShape(Rectangle())
             }.buttonStyle(.plain).disabled(!model.canOperate || readerTask != nil)
                 .accessibilityLabel("Open " + file.display)
-                .help("Read a retained capture in the main source pane. Choose Read ranges for larger files.")
+                .help("Open this file. The range reader can show larger files without loading them in full.")
             Button("Read ranges") { observe(file, from: page) }
                 .buttonStyle(.bordered).controlSize(.small)
                 .disabled(!canReadRanges || !model.canOperate || readerTask != nil)
@@ -220,7 +220,7 @@ import SwiftUI
         }.contextMenu {
             Button("Open separate reader") { open(file, from: page, separate: true) }
                 .disabled(!model.canOperate || readerTask != nil)
-                .help("Keep a source sheet with its own document-link history.")
+                .help("Open a complete capture up to 32 MiB in a separate reader with its own document-link history.")
             if browseDirectory != nil {
                 Button("Browse containing folder") { browseContainingFolder(file, from: page) }
                     .disabled(!canNavigateDirectory
@@ -331,6 +331,10 @@ import SwiftUI
     }
     private func observe(_ file: AtlasProjectBrowserFile, from page: AtlasProjectBrowserPage) {
         guard canReadRanges, readerTask == nil else { return }
+        presentRanges(file, from: page)
+    }
+
+    private func presentRanges(_ file: AtlasProjectBrowserFile, from page: AtlasProjectBrowserPage) {
         do {
             try readRanges(file, page)
             readerNotice = "Opening the current file in the Observed Range Reader. Each range is a separate observation."
@@ -346,11 +350,18 @@ import SwiftUI
         readerTask = Task {
             defer { readerTask = nil }
             do {
-                let captured = try await browser.openFile(file, from: page, readerTransport: .native,
+                let opening = try await browser.openForReading(file, from: page,
+                    allowRanges: canReadRanges && !separate, readerTransport: .native,
                     search: .native, outline: .native, document: .native)
-                if Task.isCancelled || browser.closed { captured.reader.close() }
-                else if let deliver { deliver(captured) }
-                else { capture = captured }
+                switch opening {
+                case .readRanges(let current):
+                    guard !Task.isCancelled, !browser.closed else { return }
+                    presentRanges(current, from: page)
+                case .captured(let captured):
+                    if Task.isCancelled || browser.closed { captured.reader.close() }
+                    else if let deliver { deliver(captured) }
+                    else { capture = captured }
+                }
             } catch {
                 guard !Task.isCancelled, !browser.closed else { return }
                 readerNotice = (error as? AtlasProjectBrowserError)?.captureMessage

@@ -690,6 +690,7 @@ private final class ProjectBrowserDirectoryFixture: @unchecked Sendable {
         try await workspaceTransferKeepsCapturedIdentityAndProjectGrant()
         try await exactRawFileCaptureAndForgedReceipts()
         try await observedRangeAdmissionUsesCurrentRawRowsAndGrant()
+        try await projectFileOpeningChoosesAuthorizedReader()
         try await captureLimitOffersIndependentCurrentRanges()
         try await projectRangeRevocationDrainsWithoutClosingCaptures()
         try await closeDrainsGrantAndLateCapture()
@@ -1668,6 +1669,55 @@ private final class ProjectBrowserDirectoryFixture: @unchecked Sendable {
                 project: project, browserOwner: page.info.owner, accessLease: grant)
         }
         precondition(!f.calls.contains(where: { $0.hasPrefix("capture:") }) && !f.calls.contains("LABEL-OPEN"))
+    }
+
+    @MainActor private static func projectFileOpeningChoosesAuthorizedReader() async throws {
+        let large = ProjectBrowserFixture(observedBytes: AtlasReaderLimits.captureBytes + 1)
+        let browser = AtlasProjectBrowserModel(transport: large.transport)
+        try await browser.open(root: "/repo", accessLease: nil)
+        let page = browser.page!, file = page.files[0]
+        let opened = try await browser.openForReading(file, from: page, allowRanges: true,
+            readerTransport: large.readerTransport)
+        guard case .readRanges(let current) = opened else { preconditionFailure("Large row tried to allocate a full capture") }
+        precondition(current.matches(file) && !large.calls.contains(where: { $0.hasPrefix("capture:") }))
+        guard case .captured(let previous) = try await browser.openForReading(file, from: page,
+            allowRanges: false, readerTransport: large.readerTransport) else {
+            preconditionFailure("Explicit capture was silently replaced with live observations")
+        }
+        let identity = previous.reader.page!.identity
+        browser.close()
+        do {
+            _ = try await browser.openForReading(file, from: page, allowRanges: true, readerTransport: large.readerTransport)
+            preconditionFailure("A stale large row could open a range reader")
+        } catch AtlasProjectBrowserError.stale {}
+        precondition(previous.reader.page?.identity.matches(identity) == true)
+        previous.reader.close()
+
+        let small = ProjectBrowserFixture(observedBytes: AtlasReaderLimits.captureBytes)
+        let model = AtlasProjectBrowserModel(transport: small.transport)
+        try await model.open(root: "/repo", accessLease: nil)
+        let smallPage = model.page!, row = smallPage.files[0]
+        guard case .captured(let exact) = try await model.openForReading(row, from: smallPage,
+            allowRanges: true, readerTransport: small.readerTransport) else {
+            preconditionFailure("The inclusive capture limit lost the complete reader")
+        }
+        small.corrupt("capture-limit")
+        guard case .readRanges(let grown) = try await model.openForReading(row, from: smallPage,
+            allowRanges: true, readerTransport: small.readerTransport), grown.matches(row) else {
+            preconditionFailure("A file that grew after discovery did not reach the range reader")
+        }
+        small.corrupt("capture-limit")
+        do {
+            _ = try await model.openForReading(row, from: smallPage, allowRanges: false, readerTransport: small.readerTransport)
+            preconditionFailure("A host without range access cannot change capture semantics")
+        } catch AtlasProjectBrowserError.engine("CLI_INPUT_LIMIT") {}
+        small.corrupt("path")
+        do {
+            _ = try await model.openForReading(row, from: smallPage, allowRanges: true, readerTransport: small.readerTransport)
+            preconditionFailure("A wrong source receipt fell through to a live file")
+        } catch AtlasProjectBrowserError.invalidResponse {}
+        precondition(exact.reader.page?.identity.capturedBytes == 9)
+        exact.reader.close(); model.close()
     }
 
     @MainActor private static func captureLimitOffersIndependentCurrentRanges() async throws {
