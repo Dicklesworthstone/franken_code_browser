@@ -149,6 +149,7 @@ import Observation
 
     var canGoBack: Bool { history.canBack && !busy }
     var canGoForward: Bool { history.canForward && !busy }
+    var canGoPrevious: Bool { page?.previousWindow != nil && !busy }
     var canGoNext: Bool { page?.nextOffset != nil && !busy }
     /// The visible split pane opts in. Binding an accepted source page only
     /// queues its latest anchor; automatic preview work never preempts a source
@@ -1110,6 +1111,10 @@ import Observation
         }
     }
 
+    func previousPage() {
+        guard !busy, let previous = page?.previousWindow else { return }
+        navigate(previous)
+    }
     func next() {
         guard let offset = page?.nextOffset else { return }
         navigate(.window(offset: offset, bytes: AtlasReaderLimits.pageBytes))

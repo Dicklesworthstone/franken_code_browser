@@ -656,6 +656,8 @@ import AppKit
                     .help("Return to the previous retained byte window")
                 Button("Forward", action: model.forward).disabled(!model.canGoForward)
                     .help("Revisit the retained window left by Back; this does not restore an expired search selection")
+                Button("Previous page", action: model.previousPage).disabled(!model.canGoPrevious)
+                    .help("Read the source immediately before this page from the same capture")
                 Button("Next page", action: model.next).disabled(!model.canGoNext)
                     .help("Continue after this page without reopening the file; distinct from navigation history")
                 TextField("Byte offset", text: $model.offsetInput)

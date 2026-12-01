@@ -177,6 +177,14 @@ private final class Driver: @unchecked Sendable {
             request: .window(offset: start, bytes: UInt64(text.utf8.count)))
         check(page.start == start && page.nextOffset == start + UInt64(text.utf8.count)
             && page.text.utf8.elementsEqual(text.utf8), "far byte page lost original coordinates or source")
+        check(page.previousWindow == .window(offset: start - AtlasReaderLimits.pageBytes,
+            bytes: AtlasReaderLimits.pageBytes), "far backward page is not adjacent")
+        var bom = window(raw: [0xef, 0xbb, 0xbf, 65], start: 3, end: 4)
+        bom["requested_original_range"] = ["start": "0", "end": "4"]
+        bom["boundaries_adjusted"] = true
+        let bomInfo = try AtlasReaderInfo.decode(json(header(length: 4)), handle: 2, path: path)
+        let first = try AtlasReaderPage.decode(json(bom), info: bomInfo, request: .firstPage)
+        check(first.start == 3 && first.previousWindow == nil, "BOM created a phantom previous page")
         var indexed = pageWire(text, start: start)
         indexed["visible_start_line"] = "900001"
         let indexedPage = try AtlasReaderPage.decode(json(indexed), info: info,
@@ -694,7 +702,18 @@ private final class Driver: @unchecked Sendable {
             check(model.page?.end == 9, "Back widened the previous line request into a byte window")
             model.back()
             wait("model back to beginning") { !model.busy && model.page?.start == 0 }
-            check(!model.canGoBack, "failed request polluted navigation history")
+            check(!model.canGoBack && !model.canGoPrevious, "failed request polluted navigation history")
+            model.lineInput = "2"; model.goToLine()
+            wait("repeat direct jump") { !model.busy && model.page?.firstPhysicalLine == 2 }
+            check(model.canGoPrevious, "preceding source unavailable after direct jump")
+            model.previousPage()
+            wait("model previous page") { !model.busy && model.page?.start == 0 }
+            check(model.page?.end == 5 && model.source?.text == "zero\n" && !model.canGoPrevious,
+                  "previous page replayed history instead of reading the preceding bytes")
+            model.back()
+            wait("Back after previous page") { !model.busy && model.page?.firstPhysicalLine == 2 }
+            check(model.page?.start == 5 && model.page?.end == 9,
+                  "backward paging lost the original line target")
             let original = model.source
             model.offsetInput = "18446744073709551615"; model.goToByte()
             check(model.source === original && !model.busy, "wide invalid offset revoked source")

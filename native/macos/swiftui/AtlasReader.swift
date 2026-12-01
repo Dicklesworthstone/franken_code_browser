@@ -506,19 +506,33 @@ struct AtlasReaderPage: Sendable {
     let symbolSelection: AtlasReaderSymbolSelection?
     let referenceSelection: AtlasReaderReferenceSelection?
     let position: AtlasReaderPosition?
+    /// A request from byte zero can display its first scalar after an encoding BOM.
+    private let requestedFromStart: Bool
+
+    var previousWindow: AtlasReaderRequest? {
+        guard start > 0, !requestedFromStart else { return nil }
+        let bytes = min(start, AtlasReaderLimits.pageBytes)
+        // The ABI admits at least four bytes. At a smaller prefix, read the
+        // first normal page so even a BOM followed by a wide scalar decodes.
+        guard bytes >= 4 else { return .firstPage }
+        return .window(offset: start - bytes, bytes: bytes)
+    }
+
     var nextOffset: UInt64? { end < identity.capturedBytes ? end : nil }
 
     init(identity: AtlasReaderIdentity, start: UInt64, end: UInt64, text: String,
          originalHex: String, firstPhysicalLine: UInt64?, rangeLimited: Bool,
          boundariesAdjusted: Bool, hasReplacements: Bool, highlight: AtlasReaderHighlight?,
          selection: AtlasReaderHitSelection?, symbolSelection: AtlasReaderSymbolSelection?,
-         position: AtlasReaderPosition? = nil, referenceSelection: AtlasReaderReferenceSelection? = nil) {
+         position: AtlasReaderPosition? = nil, referenceSelection: AtlasReaderReferenceSelection? = nil,
+         requestedFromStart: Bool = false) {
         self.identity = identity; self.start = start; self.end = end; self.text = text
         self.originalHex = originalHex; self.firstPhysicalLine = firstPhysicalLine
         self.rangeLimited = rangeLimited; self.boundariesAdjusted = boundariesAdjusted
         self.hasReplacements = hasReplacements; self.highlight = highlight
         self.selection = selection; self.symbolSelection = symbolSelection; self.position = position
         self.referenceSelection = referenceSelection
+        self.requestedFromStart = requestedFromStart
     }
 
     static func decode(_ json: String?, info: AtlasReaderInfo, request: AtlasReaderRequest) throws -> Self {
@@ -729,7 +743,7 @@ struct AtlasReaderPage: Sendable {
                 rangeLimited: wire.range_limited, boundariesAdjusted: wire.boundaries_adjusted,
                 hasReplacements: wire.has_replacements, highlight: highlight,
                 selection: selection, symbolSelection: symbolSelection, position: position,
-                referenceSelection: referenceSelection)
+                referenceSelection: referenceSelection, requestedFromStart: requested.start == 0)
         } catch let error as AtlasReaderError { throw error }
         catch { throw AtlasReaderError.invalidResponse }
     }
