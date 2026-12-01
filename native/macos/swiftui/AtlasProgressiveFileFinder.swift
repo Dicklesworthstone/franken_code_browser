@@ -70,7 +70,7 @@ enum AtlasProgressiveFileError: Error, Sendable {
     case engine(String)
     var message: String {
         switch self {
-        case .invalidScope: return "Enter a project-relative path of 1–2,048 UTF-8 bytes with no empty, dot or parent components."
+        case .invalidScope: return "Enter a project-relative path of 1–2,048 UTF-8 bytes with no empty, dot or parent components. Use up to 31 folders or 32 components for a file."
         case .unavailable: return "File finding is unavailable. Reload accepted results or start this search again."
         case .invalidResponse: return "The file results could not be verified. Reload before opening a file."
         case .stale: return "This file result is no longer current. Select a current result before opening it."
@@ -92,6 +92,7 @@ private struct AtlasFinderNumber: Decodable {
 private struct AtlasFinderPath: Decodable {
     let raw: [UInt8]
     let display: String
+    let depth: Int
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let hex = try c.decode(String.self, forKey: .hex)
@@ -99,8 +100,10 @@ private struct AtlasFinderPath: Decodable {
               hex.utf8.count <= 4096 else { throw AtlasProgressiveFileError.invalidResponse }
         raw = try AtlasReaderWire.pathBytes(hex)
         display = try c.decode(String.self, forKey: .display)
+        let components = raw.split(separator: 47, omittingEmptySubsequences: false)
+        depth = components.count
         guard !raw.isEmpty, raw.count <= 2048, raw.first != 47, !raw.contains(0),
-              !raw.split(separator: 47, omittingEmptySubsequences: false).contains(where: {
+              !components.contains(where: {
                   $0.isEmpty || $0.elementsEqual([46]) || $0.elementsEqual([46, 46])
               }), !display.isEmpty, display.utf8.count <= 16_384 else {
             throw AtlasProgressiveFileError.invalidResponse
@@ -131,10 +134,15 @@ enum AtlasProgressiveFileScope: Equatable, Sendable {
         }
     }
 
-    static func validated(_ path: String) throws -> [UInt8] {
+    static let directoryDepth = 31, fileDepth = 32
+
+    static func validated(_ path: String, maxComponents: Int) throws -> [UInt8] {
         let utf8 = path.utf8
-        guard !utf8.isEmpty, utf8.prefix(2049).count <= 2048, !utf8.contains(0),
-              !utf8.split(separator: 47, omittingEmptySubsequences: false).contains(where: {
+        guard !utf8.isEmpty, utf8.prefix(2049).count <= 2048, !utf8.contains(0) else {
+            throw AtlasProgressiveFileError.invalidScope
+        }
+        let components = utf8.split(separator: 47, omittingEmptySubsequences: false)
+        guard components.count <= maxComponents, !components.contains(where: {
                   $0.isEmpty || $0.elementsEqual([46]) || $0.elementsEqual([46, 46])
               }) else { throw AtlasProgressiveFileError.invalidScope }
         return Array(utf8)
@@ -158,8 +166,10 @@ private struct AtlasFinderScopeReceipt: Decodable {
         let file = try c.decodeIfPresent(AtlasFinderPath.self, forKey: .discovery_file)
         switch (try c.decode(String.self, forKey: .discovery_scope), dir, file) {
         case ("workspace", nil, nil): value = .workspace
-        case ("directory", let dir?, nil): value = .directory(dir.raw)
-        case ("file", nil, let file?): value = .file(file.raw)
+        case ("directory", let dir?, nil) where dir.depth <= AtlasProgressiveFileScope.directoryDepth:
+            value = .directory(dir.raw)
+        case ("file", nil, let file?) where file.depth <= AtlasProgressiveFileScope.fileDepth:
+            value = .file(file.raw)
         default: throw AtlasProgressiveFileError.invalidResponse
         }
     }
@@ -605,12 +615,14 @@ private final class AtlasProgressiveFileSession: @unchecked Sendable {
             (area == .project && input.position != nil && (input.hasProjectPathPrefix || input.filename.utf8.contains(47))))
     }
     private func scope(for input: AtlasQuickOpenInput) throws -> AtlasProgressiveFileScope {
-        if targetsExactFile(input) { return .file(try AtlasProgressiveFileScope.validated(input.filename)) }
+        if targetsExactFile(input) {
+            return .file(try AtlasProgressiveFileScope.validated(input.filename, maxComponents: AtlasProgressiveFileScope.fileDepth))
+        }
         if area == .folder {
             var relative = folder[...]
             if relative.hasPrefix("./") { relative = relative.dropFirst(2) }
             if relative.last == "/" { relative = relative.dropLast() }
-            return .directory(try AtlasProgressiveFileScope.validated(String(relative)))
+            return .directory(try AtlasProgressiveFileScope.validated(String(relative), maxComponents: AtlasProgressiveFileScope.directoryDepth))
         }
         guard area == .project else { throw AtlasProgressiveFileError.unavailable }
         return .workspace
@@ -698,12 +710,20 @@ private final class AtlasProgressiveFileSession: @unchecked Sendable {
     }
     func openSelected(readerTransport: AtlasReaderTransport, search: AtlasReaderSearchTransport? = nil,
         outline: AtlasReaderOutlineTransport? = nil, document: AtlasReaderDocumentTransport? = nil,
+        openRanges: (@MainActor (AtlasProgressiveFileRow, AtlasQuickOpenInput.Position?) -> Bool)? = nil,
         deliver: @escaping @MainActor (AtlasProgressiveFileCapture) -> Void) {
         guard canOpen, let report, let id = selected, let row = report.row(id), let lease = session,
               let domain = transport.readerDomain, readerTransport.comparison?.domain == domain else { return }
         let ticket = version, root = root, position = destination.position
         opening = true
         perform { model, flag in
+            // The finder revision authorizes this handoff only while the same raw
+            // row and typed location remain selected, including after a size refusal.
+            func stillSelected() -> Bool {
+                model.accepts(lease, ticket: ticket) && !flag.isCanceled && model.selected == id &&
+                    model.report?.revision == report.revision && model.report?.row(id)?.matches(row) == true &&
+                    !model.destination.invalidPosition && model.destination.position == position
+            }
             let reader = AtlasPagedReaderModel(transport: readerTransport, search: search, outline: outline, document: document)
             do {
                 let receipt = AtlasProgressiveFileReceiptBox()
@@ -718,8 +738,7 @@ private final class AtlasProgressiveFileSession: @unchecked Sendable {
                         return admitted.readerJSON
                     }
                 }
-                guard model.accepts(lease, ticket: ticket), !flag.isCanceled, model.selected == id,
-                      model.report?.revision == report.revision else { throw AtlasProgressiveFileError.canceled }
+                guard stillSelected() else { throw AtlasProgressiveFileError.canceled }
                 try receipt.accepted().validate(reader.page)
                 if let position {
                     guard reader.canGoToPosition else { throw AtlasReaderError.unavailable }
@@ -733,7 +752,13 @@ private final class AtlasProgressiveFileSession: @unchecked Sendable {
                 if position != nil, reader.canGoToPosition { reader.goToPosition() }
             } catch {
                 reader.close()
-                if model.accepts(lease, ticket: ticket) { model.notice = Self.message(error) }
+                guard stillSelected() else { return }
+                if case AtlasProgressiveFileError.engine("CLI_INPUT_LIMIT") = error,
+                   openRanges?(row, position) == true {
+                    model.notice = "This file exceeds the capture limit. Reading current on-disk ranges."
+                } else {
+                    model.notice = Self.message(error)
+                }
             }
         }
     }

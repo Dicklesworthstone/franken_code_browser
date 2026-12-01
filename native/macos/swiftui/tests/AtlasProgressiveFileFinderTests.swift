@@ -214,6 +214,12 @@ private final class ProgressiveFinderFixture: @unchecked Sendable {
                     guard let session = sessions[owner], session.generation == generation, session.revision == revision,
                           file == fileID(session), bytes == AtlasReaderLimits.captureBytes else { return nil }
                     log.append("capture:\(owner):\(revision):\(file)")
+                    if let code = fault, ["CLI_INPUT_LIMIT", "CLI_SOURCE_CHANGED", "foreign-limit"].contains(code) {
+                        fault = nil
+                        return json(["schema": "fcb.file-finder-session/1", "status": "error",
+                            "owner": String(code == "foreign-limit" ? owner + 1 : owner),
+                            "error": ["code": code == "foreign-limit" ? "CLI_INPUT_LIMIT" : code]])
+                    }
                     let raw = raw(file, owner: owner); readers[reader] = raw
                     var out = header(session, owner: owner, command: "open-reader")
                     out.removeValue(forKey: "hits")
@@ -298,6 +304,7 @@ private final class ProgressiveFinderFixture: @unchecked Sendable {
         await discoveryPolicyReplacesAndRecovers()
         try await scopeReplacesAndVerifiesRawResults()
         await pastedPositionsReuseDiscoveryAndNavigateCapturedBytes()
+        await largeFilesOpenInRanges()
         await exactRawCaptureAndForgedReceipts()
         await ruleAwareCaptureReceipts()
         await closeDrainsGrantAndCapture()
@@ -531,7 +538,7 @@ private final class ProgressiveFinderFixture: @unchecked Sendable {
                 model.destination.position == .init(line: 17, column: 1))
         }
         // Same basename and needle, but a different raw path creates a new session.
-        let prefix = String(repeating: "folder/", count: 50)
+        let prefix = String(repeating: "long_component_for_diagnostics/", count: 10)
         model.text = "/repo/" + prefix + "one/file.rs:1:3"
         await wait("long diagnostic did not open scoped discovery") { !model.busy }
         let first = model.selected
@@ -566,8 +573,20 @@ private final class ProgressiveFinderFixture: @unchecked Sendable {
         precondition(pinned.page?.identity.pathBytes == path && pinned.page?.position?.originalOffset == 3)
         pinned.close()
         model.area = .file
-        model.text = "../outside.rs"
-        await wait("invalid exact path did not drain") { !model.busy }
+        let deepestDirectory = Array(repeating: "d", count: 31).joined(separator: "/")
+        model.text = deepestDirectory + "/file.rs"
+        await wait("depth-32 file did not open") { !model.busy }
+        precondition(model.canOpen && model.report?.scope == .file(Array(model.text.utf8)))
+        for invalid in [deepestDirectory + "/d/file.rs", "../outside.rs"] {
+            model.text = invalid
+            await wait("invalid exact path did not drain") { !model.busy }
+            precondition(!model.canOpen && model.report == nil)
+        }
+        model.folder = deepestDirectory; model.area = .folder; model.text = "rs"
+        await wait("depth-31 folder did not open") { !model.busy }
+        precondition(model.canOpen && model.report?.scope == .directory(Array(deepestDirectory.utf8)))
+        model.folder += "/d"
+        await wait("excessive folder depth did not drain") { !model.busy }
         precondition(!model.canOpen && model.report == nil)
         model.close()
     }
@@ -619,6 +638,60 @@ private final class ProgressiveFinderFixture: @unchecked Sendable {
         precondition(other.report?.query.text == "rs:13" && other.destination.position == nil)
         other.close()
     }
+    @MainActor private static func largeFilesOpenInRanges() async {
+        let fixture = ProgressiveFinderFixture(scopeAware: true), model = await started(fixture)
+        func refuseCapture(_ code: String, expectPath: [UInt8], grant: Bool) async {
+            fixture.corrupt(code)
+            var attempts = 0
+            let selected = model.selected, revision = model.report?.revision
+            model.openSelected(readerTransport: fixture.readerTransport, openRanges: { row, position in
+                attempts += 1
+                precondition(model.selected == selected && model.report?.revision == revision &&
+                    model.report?.row(selected!)?.matches(row) == true)
+                precondition(row.rawPath == expectPath && position == .init(line: 37, column: 9))
+                return grant
+            }) { _ in preconditionFailure("failed capture delivered as a retained reader") }
+            await wait("capture refusal did not drain") { !model.busy }
+            precondition(attempts == (code == "CLI_INPUT_LIMIT" ? 1 : 0))
+            precondition(model.notice.contains("on-disk ranges") == (attempts == 1 && grant))
+        }
+
+        model.text = "rs:37:9"
+        await refuseCapture("CLI_INPUT_LIMIT", expectPath: [255, 46, 114, 115], grant: true)
+        model.text = "/repo/nested/target.rs:37:9"
+        await wait("qualified diagnostic did not find its file") { !model.busy }
+        let target = Array("nested/target.rs".utf8)
+        precondition(model.report?.scope == .file(target))
+        await refuseCapture("CLI_INPUT_LIMIT", expectPath: target, grant: true)
+        await refuseCapture("CLI_INPUT_LIMIT", expectPath: target, grant: false)
+        for fault in ["CLI_SOURCE_CHANGED", "foreign-limit", "revision", "lost"] {
+            await refuseCapture(fault, expectPath: target, grant: true)
+        }
+
+        for change in ["position", "path", "selection", "stop", "close"] {
+            let fixture = ProgressiveFinderFixture(scopeAware: true), model = await started(fixture)
+            model.text = "/repo/one/main.rs:37:9"
+            await wait("selected diagnostic did not open") { !model.busy }
+            fixture.corrupt("CLI_INPUT_LIMIT"); fixture.blockNext()
+            model.openSelected(readerTransport: fixture.readerTransport, openRanges: { _, _ in
+                preconditionFailure("stale location opened current ranges after \(change)")
+            }) { _ in preconditionFailure("oversized file delivered as a capture") }
+            await wait("selected capture did not enter") { fixture.entered.wait(timeout: .now()) == .success }
+            switch change {
+            case "position": model.text = "/repo/one/main.rs:37:10"
+            case "path": model.text = "/repo/two/main.rs:37:9"
+            case "selection": model.selected = nil
+            case "stop": model.stop()
+            default: model.close()
+            }
+            fixture.resume.signal()
+            await wait("superseded selection did not drain") { !model.busy && fixture.calls.contains("reader-close:100") }
+            precondition(!fixture.calls.contains("LABEL-OPEN"))
+            model.close()
+        }
+        precondition(!fixture.calls.contains("LABEL-OPEN")); model.close()
+    }
+
     @MainActor private static func exactRawCaptureAndForgedReceipts() async {
         let fixture = ProgressiveFinderFixture(), model = await started(fixture)
         var capture: AtlasProgressiveFileCapture?

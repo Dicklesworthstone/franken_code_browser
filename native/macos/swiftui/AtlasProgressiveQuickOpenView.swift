@@ -118,7 +118,7 @@ import SwiftUI
             HStack(alignment: .bottom) {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(model.notice).textSelection(.enabled)
-                    Text("Filenames are searched without loading source. Opening a result captures its current contents.")
+                    Text("Open file captures the current contents. Large files open in current on-disk ranges.")
                 }
                 .font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
                 Button("Reload results", action: model.reload).disabled(!model.canReload)
@@ -145,18 +145,23 @@ import SwiftUI
         }
     }
     private func activate() {
-        model.openSelected(readerTransport: .native, search: .native, outline: .native, document: .native, deliver: open)
+        model.openSelected(readerTransport: .native, search: .native, outline: .native, document: .native,
+            openRanges: presentRanges, deliver: open)
     }
     private func observeSelected() {
-        guard canObserveCurrentProject(), model.canOpen, model.root.utf8.elementsEqual(root.utf8),
-              let selected = model.selected, let row = model.report?.row(selected),
-              let input = try? AtlasObservedReaderInput(root: root, relativePath: row.rawPath) else { return }
+        guard model.canOpen, let selected = model.selected, let row = model.report?.row(selected) else { return }
+        _ = presentRanges(row, model.destination.position)
+    }
+    private func presentRanges(_ row: AtlasProgressiveFileRow, _ position: AtlasQuickOpenInput.Position?) -> Bool {
+        guard canObserveCurrentProject(), model.root.utf8.elementsEqual(root.utf8),
+              let input = try? AtlasObservedReaderInput(root: root, relativePath: row.rawPath) else { return false }
         // A current filename result and the host's current project grant
         // authorize a new observation, never an exact old content anchor.
         closeObservedReader()
         let source = AtlasObservedReaderSource(input: input, project: project, access: accessLease)
-        let location = model.destination.position.map { (line: $0.line, column: $0.column) }
+        let location = position.map { (line: $0.line, column: $0.column) }
         observedReader = AtlasObservedReaderPresentation(source: source, transport: .native, initialLocation: location)
+        return true
     }
     private func closeObservedReader() { observedReader?.close(); observedReader = nil }
 }
