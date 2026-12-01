@@ -372,9 +372,6 @@ fn may_match_segment(segment: &Segment, grams: &[u32], query: &ParsedQuery,
     options: &QueryOptions) -> Result<bool, IndexError> {
     let needle = query.primary_needle.as_str();
     if needle.is_empty() { return Err(QueryError::EmptyNeedle.into()); }
-    let utf16 = utf16_query_encoding(segment, options);
-    if utf16.is_none() && !compatible_segment(segment, options) { return Ok(true); }
-    let keys = &grams[segment.start..segment.start + segment.len];
     // Required terms are independent necessary conditions. Missing a trigram
     // from ANY positive term can avoid decoding a file with a common primary
     // needle. Present grams never establish co-occurrence or an excluded term:
@@ -383,26 +380,26 @@ fn may_match_segment(segment: &Segment, grams: &[u32], query: &ParsedQuery,
     // Public AST fields may bypass parser validation. Probe at most the normal
     // token limit even for such a value; ignoring excess terms only admits extra
     // candidates. Query constructors separately reject malformed/oversized ASTs.
-    for needle in std::iter::once(needle)
+    Ok(std::iter::once(needle)
         .chain(query.conjunction_terms.iter().map(String::as_str))
-        .take(crate::MAX_QUERY_TOKENS) {
-        if let Some(encoding) = utf16 {
-            if utf16_probe_supported(needle, options.mode)
-                && !utf16_prefix_present(segment, keys, needle, encoding, options.mode) { return Ok(false); }
-            continue;
-        }
-        let needle = needle.as_bytes();
-        if !compatible_needle(needle, options.mode) { continue; }
-        if needle.len() < 3 {
-            if !contains_short(segment, keys, needle, options.mode) { return Ok(false); }
-            continue;
-        }
-        let last = needle.len() - 3;
-        for offset in [0, last / 2, last] {
-            if !contains_gram(keys, &needle[offset..offset + 3], options.mode) { return Ok(false); }
-        }
+        .take(crate::MAX_QUERY_TOKENS)
+        .all(|term| segment_may_contain_literal(segment, grams, term, options)))
+}
+
+fn segment_may_contain_literal(segment: &Segment, grams: &[u32], needle: &str, options: &QueryOptions) -> bool {
+    let keys = &grams[segment.start..segment.start + segment.len];
+    if let Some(encoding) = utf16_query_encoding(segment, options) {
+        return !utf16_probe_supported(needle, options.mode)
+            || utf16_prefix_present(segment, keys, needle, encoding, options.mode);
     }
-    Ok(true)
+    let bytes = needle.as_bytes();
+    if !compatible_segment(segment, options) || !compatible_needle(bytes, options.mode) {
+        return true;
+    }
+    if bytes.len() < 3 { return contains_short(segment, keys, bytes, options.mode); }
+    let last = bytes.len() - 3;
+    [0, last / 2, last].into_iter().all(|offset|
+        contains_gram(keys, &bytes[offset..offset + 3], options.mode))
 }
 // A malformed member must reach the exact scanner even for an absent term:
 // it contributes an unsupported file to the coverage report.

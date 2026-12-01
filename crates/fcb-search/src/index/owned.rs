@@ -12,7 +12,7 @@ use std::{mem::{size_of, take}, sync::Arc};
 use fcb_core::{ByteLength, FileId, ResourceAllocationId, ResourceBudget, ResourceLease};
 use fcb_source::CompleteCapture;
 use super::super::{EphemeralIndex, IndexError, IndexStatistics, MembershipState,
-    SearchManifest, SearchManifestId, Segment, may_match_segment, segment_uses_fallback};
+    SearchManifest, SearchManifestId, Segment, may_match_segment, segment_may_contain_literal, segment_uses_fallback};
 use crate::{SearchDocument, ParsedQuery, QueryOptions};
 use crate::indexed_query::QuerySource;
 
@@ -100,6 +100,11 @@ impl EphemeralIndex<'_> {
             _source_lease: source_lease, _index_lease: self._lease })
     }
 }
+/// Candidate evidence over one immutable capture. Both positive and fallback
+/// cases require the consumer's exact verifier.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LiteralCandidate { Absent, Verify, Fallback }
+
 impl OwnedEphemeralIndex {
     pub const fn id(&self) -> SearchManifestId { self.id }
     pub const fn membership(&self) -> MembershipState { self.membership }
@@ -110,6 +115,26 @@ impl OwnedEphemeralIndex {
     pub fn capture(&self, file: FileId) -> Option<&CompleteCapture> {
         self.documents.binary_search_by_key(&file, |doc| doc.file)
             .ok().map(|i| &self.documents[i].capture)
+    }
+    /// Probe a necessary literal before running a more selective verifier,
+    /// such as whole-token occurrence search. This reads segment metadata only.
+    pub fn literal_candidate(&self, file: FileId, needle: &str, options: &QueryOptions)
+        -> Result<LiteralCandidate, IndexError> {
+        if file.owner() != self.id.owner() || options.generation.owner() != self.id.owner() {
+            return Err(IndexError::OwnerMismatch);
+        }
+        if needle.is_empty() { return Err(crate::QueryError::EmptyNeedle.into()); }
+        if needle.len() > crate::MAX_QUERY_LEN { return Err(crate::QueryError::NeedleTooLong.into()); }
+        let ordinal = self.documents.binary_search_by_key(&file, |doc| doc.file)
+            .map_err(|_| IndexError::InvalidManifest)?;
+        let segment = &self.segments[ordinal];
+        if segment_uses_fallback(segment, options, needle) {
+            Ok(LiteralCandidate::Fallback)
+        } else if segment_may_contain_literal(segment, &self.grams, needle, options) {
+            Ok(LiteralCandidate::Verify)
+        } else {
+            Ok(LiteralCandidate::Absent)
+        }
     }
     pub(crate) fn query_identity(&self) -> &Arc<()> { &self.query_identity }
 

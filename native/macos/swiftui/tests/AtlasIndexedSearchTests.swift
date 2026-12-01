@@ -265,6 +265,24 @@ import Dispatch
                 "The larger indexed occurrence keeps its exact captured source authority")
         }
 
+        for mode in [AtlasSearchMode.occurrences, .symbols, .headings] {
+            let f = IndexedFixture()
+            f.patch { phase, original in
+                var value = original
+                if (phase == "query-step" || phase == "page"), value["examined_files"] as? String == "2" {
+                    value["skipped_by_index"] = "1"; value["scanned_files"] = "1"
+                    value["verified_files"] = "1"; value["verification_source_bytes"] = "4096"
+                }
+                return value
+            }
+            do {
+                let report = try search(AtlasIndexedSearch(transport: f.structuralTransport), mode)
+                check(mode == .occurrences && report.complete && report.indexStatus?.skippedFiles == 1
+                    && report.indexStatus?.verifiedFiles == 1, "Only occurrences can certify a structural skip")
+            } catch AtlasSearchError.invalidResponse {
+                check(mode != .occurrences, "Valid whole-token skip failed capture accounting")
+            }
+        }
         // A late symbol in a full 1 MiB captured source keeps its original
         // range through index-to-reader transfer, independently of query state.
         // Scripted receipts do not claim execution of the Rust extractor.

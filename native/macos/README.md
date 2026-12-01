@@ -2507,10 +2507,13 @@ including declarations, comments and literals; they do not establish compiler
 name binding or a complete semantic-reference inventory.
 
 Occurrences honors the selected file types and **Workspace**, **Folder**,
-**File**, or frozen **Visible atlas files** location. It captures sources during
-the query and publishes bounded progressive results through the normal results
-list and atlas overlays. The captured-index switch is inactive for this mode.
-All file extensions can participate when their source encoding is supported;
+**File**, or frozen **Visible atlas files** location. Live search captures
+sources as the query advances. With **Captured index**, an occurrence query
+can skip a file when its index proves the identifier text is absent under the
+selected case and encoding rules. Only files sent to the token extractor spend
+its verification-byte budget. A substring inside a longer name still requires
+whole-token verification. Unindexed and incompatible files use the same
+extractor, and unreadable text keeps coverage partial. All file extensions can participate when their source encoding is supported;
 this mode does not rely on the declaration extractor's language list.
 
 The native atlas query retains at most 1,000 matches, examines at most 4,096 files

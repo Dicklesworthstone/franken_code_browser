@@ -158,6 +158,8 @@ impl IndexQueryUsage {
         else { out.literal("null")?; }
         Ok(())
     }
+    pub(super) fn record_structure_skip(&mut self) { self.skipped += 1; }
+    pub(super) fn record_structure_fallback(&mut self) { self.fallback += 1; }
     pub(super) fn record_structure_work(&mut self, verified: usize, scanned_bytes: u64) {
         self.verified = verified;
         self.scanned_bytes = scanned_bytes;
@@ -227,11 +229,11 @@ impl RetainedAtlasSearch {
             scanned_bytes: 0, outside_capture_scope, capture_stop: retained.stop }, usage, diagnostics))
     }
 
-    pub(super) fn structure_capture(&self, index_generation: u64, file: FileId)
-        -> Result<CompleteCapture, AtlasSearchError> {
+    pub(super) fn structure_index(&self, index_generation: u64)
+        -> Result<&OwnedEphemeralIndex, AtlasSearchError> {
         let retained = self.index.as_ref().ok_or(AtlasSearchError::MissingIndex)?;
         if retained.generation != index_generation { return Err(AtlasSearchError::StaleIndex); }
-        retained.engine.capture(file).cloned().ok_or(AtlasSearchError::WrongAtlas)
+        Ok(&retained.engine)
     }
 
     /// Compatibility worker call over the SAME one-file preparation pipeline.

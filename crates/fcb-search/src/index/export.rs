@@ -8,7 +8,7 @@
 
 #[path = "owned.rs"]
 mod owned;
-pub use owned::{OwnedEphemeralIndex, SourceRetentionLimits};
+pub use owned::{LiteralCandidate, OwnedEphemeralIndex, SourceRetentionLimits};
 pub use owned::builder::OwnedIndexBuilder;
 
 use super::{EphemeralIndex, SegmentCoverage};

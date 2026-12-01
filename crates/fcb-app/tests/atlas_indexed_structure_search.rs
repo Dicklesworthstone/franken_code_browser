@@ -231,7 +231,8 @@ fn all_structural_modes_reuse_original_captures_and_revision_after_live_paths_ch
         count(&page, "retained_hits", expected); count(&page, "matching_files", 1);
         count(&page, "index_generation", 1); count(&page, "verified_files", 1);
         count(&page, "verification_source_bytes", source.len() as u64);
-        count(&page, "skipped_by_index", 0); count(&page, "fallback_files", 0);
+        count(&page, "skipped_by_index", 0);
+        count(&page, "fallback_files", if mode == AtlasStructureMode::Occurrences { 1 } else { 0 });
         let hit = search.hit(&atlas, 2, 1).unwrap();
         assert_eq!(hit.revision.get(), 1);
         if mode == AtlasStructureMode::Symbols {
@@ -624,4 +625,58 @@ fn qualified_captured_symbol_windows_keep_utf16_leaf_identity_and_ignore_changed
         assert_eq!(reader.capture().bytes(), source);
         assert!(receipt.as_str().contains("\"source_reopened\":false"));
     }
+}
+
+#[test]
+fn indexed_occurrences_skip_absent_files_but_still_check_token_boundaries() {
+    for little in [true, false] {
+        let encode = |text: &str| {
+            std::iter::once(0xfeffu16).chain(text.encode_utf16())
+                .flat_map(|unit| if little { unit.to_le_bytes() } else { unit.to_be_bytes() })
+                .collect::<Vec<_>>()
+        };
+        let noise = encode(&"noise ".repeat(256));
+        let prefix_only = encode("gopher");
+        let target = encode("Go");
+        let fixture = Fixture::new(&[("a-noise.txt", &noise), ("b-prefix.txt", &prefix_only),
+            ("c-target.txt", &target)]);
+        let atlas = fixture.open();
+        let mut search = RetainedAtlasSearch::new(&atlas).unwrap();
+        search.prepare_index(&atlas, 1, AtlasIndexOptions {
+            max_index_grams: 4096, ..index_options()
+        }, || false).unwrap();
+        fs::write(fixture.0.join("c-target.txt"), b"replaced").unwrap();
+        let mut settings = options(AtlasStructureMode::Occurrences);
+        settings.max_scan_bytes = (prefix_only.len() + target.len()) as u64;
+        search.begin_indexed_structure_window(&atlas, 2, 1, "go",
+            AtlasSearchScope::all().with_case_sensitive(false), settings,
+            AtlasResultWindow { result_offset: 0, count_all_matches: true }, || false).unwrap();
+        let page = finish(&mut search, &atlas, 2);
+        assert!(page.contains("\"search_complete\":true"), "{page}");
+        count(&page, "matches_seen", 1); count(&page, "skipped_by_index", 1);
+        count(&page, "verified_files", 2); count(&page, "fallback_files", 0);
+        count(&page, "verification_source_bytes", settings.max_scan_bytes);
+        assert!(page.contains("\"name\":\"Go\""));
+        let hit = search.hit(&atlas, 2, 1).unwrap();
+        assert_eq!((hit.original_range.start().get(), hit.original_range.end().get()), (2, 6));
+        let (reader, _) = search.open_reader(&atlas, ArenaOwnerId::new(31623).unwrap(), 2, 1, || false).unwrap();
+        assert_eq!(reader.capture().bytes(), target);
+    }
+}
+
+#[test]
+fn malformed_occurrence_sources_keep_partial_coverage_even_for_absent_literals() {
+    let fixture = Fixture::new(&[("a.txt", b"quiet"), ("b.txt", b"malformed\xff")]);
+    let atlas = fixture.open();
+    let mut search = RetainedAtlasSearch::new(&atlas).unwrap();
+    search.prepare_index(&atlas, 1, AtlasIndexOptions {
+        max_index_grams: 4096, ..index_options()
+    }, || false).unwrap();
+    search.begin_indexed_structure(&atlas, 2, 1, "absent", AtlasSearchScope::all(),
+        options(AtlasStructureMode::Occurrences), || false).unwrap();
+    let page = finish(&mut search, &atlas, 2);
+    assert!(page.contains("\"search_complete\":false"));
+    count(&page, "skipped_by_index", 1); count(&page, "unavailable_files", 1);
+    count(&page, "retained_hits", 0); count(&page, "pending_files", 0);
+    count(&page, "verification_source_bytes", b"malformed\xff".len() as u64);
 }

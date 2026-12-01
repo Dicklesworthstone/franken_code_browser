@@ -8,7 +8,8 @@
 
 use fcb::document::reader::{DocumentReadError, DocumentReadOptions, DocumentReader,
     MAX_HEADING_SEARCH_SOURCE_BYTES};
-use fcb::search::{CaptureRequest, CapturedSymbols, QueryGeneration, SymbolError,
+use fcb::search::index::export::LiteralCandidate;
+use fcb::search::{CaptureRequest, CapturedSymbols, QueryGeneration, QueryOptions, SearchMode, UnicodeNormalization, SymbolError,
     SymbolLanguage, SymbolNameMode, MAX_SYMBOL_ITEMS, MAX_SYMBOL_SOURCE_BYTES};
 use fcb::search::symbols::{CapturedReferences, ReferenceError, MAX_REFERENCE_ITEMS,
     QualifiedSymbolName, SYMBOL_QUALIFICATION_BASIS, symbol_name_matches, symbol_name_match_scratch_bytes,
@@ -202,8 +203,8 @@ impl RetainedAtlasSearch {
     }
 
     /// Search selected captured sources without reopening any live path. Name
-    /// extraction is the same qualified engine used by begin_structure; gram
-    /// negatives never exclude structural candidates. Uncaptured scope members
+    /// extraction is the same qualified engine used by begin_structure. Only
+    /// whole tokens have a literal necessary condition. Uncaptured scope members
     /// remain pending and failed captures remain unavailable. Existing captured
     /// result activation survives later index replacement or clearing.
     pub fn begin_indexed_structure(&mut self, atlas: &AtlasSession, generation: u64,
@@ -397,11 +398,33 @@ impl RetainedAtlasSearch {
             candidate.unavailable(file, "STRUCTURE_FILE_BYTE_LIMIT"); return Ok(());
         }
         let owner = self.manifest.owner();
+        let mut occurrence_fallback = false;
         let capture = if let Some(indexed) = work.indexed.as_mut() {
-            let capture = self.structure_capture(indexed.generation, file)?;
+            let index = self.structure_index(indexed.generation)?;
+            let capture = index.capture(file).ok_or(AtlasSearchError::WrongAtlas)?;
             if capture.bytes().len() > work.options.limits.max_file_bytes {
                 candidate.examined += 1; indexed.cursor += 1;
                 candidate.unavailable(file, "STRUCTURE_FILE_BYTE_LIMIT"); return Ok(());
+            }
+            if work.options.mode == AtlasStructureMode::Occurrences {
+                // A whole-token hit must first be a decoded substring under
+                // this same case policy. Always run the token extractor for
+                // positive probes and for data without a compatible index.
+                let generation = QueryGeneration::new(owner, candidate.generation)
+                    .map_err(|_| AtlasSearchError::IdentityExhausted)?;
+                let options = QueryOptions::new(generation).with_mode(SearchMode::DecodedText {
+                    case_sensitive: candidate.scope.case_sensitive(), normalization: UnicodeNormalization::Exact,
+                });
+                match index.literal_candidate(file, &candidate.needle, &options)? {
+                    LiteralCandidate::Absent => {
+                        indexed.cursor += 1;
+                        candidate.examined += 1;
+                        candidate.index_usage.as_mut().ok_or(AtlasSearchError::WrongAtlas)?.record_structure_skip();
+                        return Ok(());
+                    }
+                    LiteralCandidate::Verify => {}
+                    LiteralCandidate::Fallback => occurrence_fallback = true,
+                }
             }
             let next_bytes = indexed.scanned_bytes.checked_add(capture.bytes().len() as u64)
                 .ok_or(AppError::Admission)?;
@@ -414,7 +437,7 @@ impl RetainedAtlasSearch {
             }
             indexed.scanned_bytes = next_bytes;
             indexed.cursor += 1; candidate.examined += 1;
-            capture
+            capture.clone()
         } else {
             examine_file(candidate, work);
             let revision = SourceRevision::new(owner, candidate.generation)
@@ -497,6 +520,9 @@ impl RetainedAtlasSearch {
                     Err(error) => { candidate.unavailable(file, error.code()); return Ok(()); }
                 };
                 candidate.scanned += 1;
+                if occurrence_fallback {
+                    candidate.index_usage.as_mut().ok_or(AtlasSearchError::WrongAtlas)?.record_structure_fallback();
+                }
                 let name_capacity = matched_text_capacity(&candidate.needle, &candidate.scope)?
                     .max(candidate.needle.len());
                 let mut source_name = String::new();

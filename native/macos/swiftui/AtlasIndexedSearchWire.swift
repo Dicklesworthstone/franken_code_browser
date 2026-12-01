@@ -481,12 +481,16 @@ struct AtlasIndexedQueryPage {
         } else {
             // Unsupported or oversized captures are examined without running
             // an extractor. They remain unavailable, never proven negatives.
-            guard skipped == 0, fallback == 0, examined >= scanned + captureUnavailable,
+            // Only whole-token occurrences can exclude a capture using its
+            // literal index. An excluded capture contributes no extraction work.
+            guard mode == .occurrences || (skipped == 0 && fallback == 0),
+                  examined >= scanned + skipped + captureUnavailable,
                   examined <= captured + captureUnavailable,
-                  examined - scanned <= unavailable else { throw AtlasIndexWire.invalid() }
+                  examined - scanned - skipped <= unavailable,
+                  unavailable <= examined - skipped else { throw AtlasIndexWire.invalid() }
         }
         let structureCoverage = try AtlasIndexedStructure.coverage(w, mode: mode,
-            nameMode: nameMode, scanned: scanned, examined: examined - captureUnavailable,
+            nameMode: nameMode, scanned: scanned, examined: examined - captureUnavailable - skipped,
             unavailable: unavailable - captureUnavailable, retained: retained, matches: matches, window: resultWindow,
             caseSensitive: caseSensitive)
         if let stop, !["all-files-examined", "file-limit", "source-byte-limit", "capture-scope", "match-limit", "verification-byte-limit"].contains(stop) {
