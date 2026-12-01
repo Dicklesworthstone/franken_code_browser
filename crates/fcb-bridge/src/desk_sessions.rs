@@ -99,6 +99,7 @@ pub(super) enum Command<'a> {
     EditObservedPassage { expected: u64, attempt: u64, passage: u64, sequence: u64,
         label: &'a str, body: &'a str },
     ForgetObservedPassage { expected: u64, attempt: u64, passage: u64, sequence: u64 },
+    BookmarkCopies { expected: u64, bookmark: u64, sequence: u64, pane: u64, start: u64, max_work: u64 },
     SuggestReattachment { expected: u64, bookmark: u64, sequence: u64, pane: u64,
         max_work: u64, max_edits: usize },
     ReattachRange { expected: u64, attempt: u64, bookmark: u64, sequence: u64, pane: u64,
@@ -208,6 +209,10 @@ impl DeskSessions {
                     desk.apply(expected, attempt, DeskCommand::EditBookmark {
                         bookmark, label: label.to_owned(), body: body.to_owned(),
                     }, &mut *stop)?;
+                }
+                Command::BookmarkCopies { expected, bookmark, sequence, pane, start, max_work } => {
+                    let pane = desk.model().pane_id(pane).map_err(DeskSessionError::from)?;
+                    return Ok(desk.bookmark_copies(expected, bookmark, sequence, pane, start, max_work, &mut *stop)?);
                 }
                 Command::SuggestReattachment { expected, bookmark, sequence, pane, max_work, max_edits } => {
                     let pane = desk.model().pane_id(pane).map_err(DeskSessionError::from)?;

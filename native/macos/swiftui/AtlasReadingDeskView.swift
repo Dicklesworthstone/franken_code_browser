@@ -488,6 +488,9 @@ private struct AtlasDeskComparisonReview: Identifiable {
     @Environment(\.dismiss) private var dismiss
     @State private var paneID: UInt64
     @State private var proposal: AtlasDeskReattachmentProposal?
+    @State private var copyPage: AtlasDeskBookmarkCopies?
+    @State private var pickedCopy: UInt64?
+    @State private var priorCopyStarts: [UInt64] = []
     @State private var task: Task<Void, Never>?
     @State private var notice = ""
 
@@ -503,6 +506,10 @@ private struct AtlasDeskComparisonReview: Identifiable {
     }
     private var confirmation: AtlasDeskReattachment? {
         guard let proposal, proposal.target.pane.id == paneID, proposal.target.isCurrent(in: model.state) else { return nil }
+        if let page = copyPage {
+            guard let copy = page.copies.first(where: { $0.range.start == pickedCopy }) else { return nil }
+            return AtlasDeskReattachment(page: page, range: copy.range)
+        }
         return AtlasDeskReattachment(proposal: proposal)
     }
     var body: some View {
@@ -530,6 +537,10 @@ private struct AtlasDeskComparisonReview: Identifiable {
                     Button("Compare with larger budget") { compare(expanded: true) }
                         .disabled(!model.canOperate || target?.isCurrent(in: model.state) != true || task != nil)
                 }
+                if let proposal, copyPage == nil {
+                    Button("Browse exact copies") { loadCopies(proposal.target, start: 0) }
+                        .disabled(!model.canOperate || !proposal.target.isCurrent(in: model.state) || task != nil)
+                }
                 if task != nil { ProgressView().controlSize(.small); Button("Cancel comparison") { task?.cancel() } }
             }
             if target?.isCurrent(in: model.state) != true {
@@ -537,7 +548,9 @@ private struct AtlasDeskComparisonReview: Identifiable {
                     .foregroundStyle(.orange)
             }
             if let proposal, proposal.target.pane.id == paneID {
-                result(proposal)
+                if let page = copyPage { copies(page, proposal: proposal) }
+                else { result(proposal) }
+                if !notice.isEmpty { Text(notice).font(.caption).foregroundStyle(.secondary) }
             } else {
                 Text(notice.isEmpty ? "Comparison uses exact saved bytes, including the original capture if its pane has been closed." : notice)
                     .foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -553,7 +566,7 @@ private struct AtlasDeskComparisonReview: Identifiable {
             }
         }
         .padding(20).frame(minWidth: 820, idealWidth: 1000, minHeight: 600, idealHeight: 720)
-        .onChange(of: paneID) { _, _ in proposal = nil; notice = "" }
+        .onChange(of: paneID) { _, _ in proposal = nil; copyPage = nil; pickedCopy = nil; notice = "" }
         .onDisappear { task?.cancel() }
     }
 
@@ -569,7 +582,7 @@ private struct AtlasDeskComparisonReview: Identifiable {
                 .font(.caption).foregroundStyle(.secondary)
         case .ambiguous:
             Text("The target contains multiple exact copies of this passage.").font(.headline)
-            Text("Select the intended copy in the target pane to move the note there.")
+            Text("Browse exact copies to review their locations and choose which one should keep this note.")
                 .font(.caption).foregroundStyle(.secondary)
         case .unchanged:
             Text("This is already the same saved source range.").font(.headline)
@@ -619,11 +632,65 @@ private struct AtlasDeskComparisonReview: Identifiable {
             }
         }.frame(maxWidth: .infinity, maxHeight: .infinity)
     }
+    @ViewBuilder private func copies(_ page: AtlasDeskBookmarkCopies, proposal: AtlasDeskReattachmentProposal) -> some View {
+        Text("Exact copies in \(page.afterSource.label)").font(.headline)
+        Text("Choose a byte range to review before reattaching the note.").font(.caption).foregroundStyle(.secondary)
+        ForEach(page.copies, id: \.range.start) { copy in
+            Button {
+                pickedCopy = copy.range.start
+            } label: {
+                Label("Bytes \(copy.range.start)..<\(copy.range.end)",
+                    systemImage: pickedCopy == copy.range.start ? "checkmark.circle.fill" : "circle")
+            }
+        }
+        if page.copies.isEmpty {
+            Text(page.next == nil ? "No further exact copies." : "No copy found in this part of the capture.")
+        }
+        if page.limited { Text("The search reached its work limit.").font(.caption) }
+        HStack {
+            if page.start > 0 {
+                Button("First copies") { loadCopies(page.target, start: 0) }
+                if let previous = priorCopyStarts.last, previous != 0 {
+                    Button("Previous copies") {
+                        loadCopies(page.target, start: previous, history: Array(priorCopyStarts.dropLast()))
+                    }
+                }
+            }
+            if let next = page.next {
+                Button(page.limited ? "Continue search" : "More copies") {
+                    let history = next == page.start ? priorCopyStarts : Array((priorCopyStarts + [page.start]).suffix(32))
+                    loadCopies(page.target, start: next, expanded: page.limited, history: history)
+                }
+            }
+            Button("Back to comparison") { pickedCopy = nil; copyPage = nil; notice = "" }
+        }.disabled(task != nil)
+        HStack(alignment: .top, spacing: 12) {
+            preview(proposal.beforePreview, source: proposal.beforeSource,
+                selected: proposal.target.bookmark.location.selection!, title: "Saved source")
+            if let copy = page.copies.first(where: { $0.range.start == pickedCopy }) {
+                preview(copy.preview, source: page.afterSource, selected: copy.range, title: "Selected destination")
+            }
+        }.frame(maxHeight: .infinity)
+    }
+    private func loadCopies(_ target: AtlasDeskComparisonTarget, start: UInt64, expanded: Bool = false, history: [UInt64] = []) {
+        guard task == nil, model.canOperate, target.isCurrent(in: model.state),
+              let request = AtlasDeskComparisonTarget(state: target.state, bookmark: target.bookmark, pane: target.pane,
+                maxWork: expanded ? 64 * 1024 * 1024 : target.maxWork, maxEdits: target.maxEdits) else { return }
+        notice = ""
+        task = Task {
+            do {
+                let page = try await model.bookmarkCopies(request, start: start)
+                copyPage = page; pickedCopy = nil; priorCopyStarts = history
+            } catch { notice = (error as? AtlasReadingDeskError)?.message ?? "The copy search was interrupted." }
+            task = nil
+        }
+    }
+
     private func compare(expanded: Bool) {
         guard let target, model.canOperate, task == nil,
               let request = AtlasDeskComparisonTarget(state: target.state, bookmark: target.bookmark, pane: target.pane,
                 maxWork: expanded ? 64 * 1024 * 1024 : 8 * 1024 * 1024, maxEdits: expanded ? 512 : 256) else { return }
-        proposal = nil; notice = "Comparing the retained captures…"
+        proposal = nil; copyPage = nil; pickedCopy = nil; notice = "Comparing the retained captures…"
         task = Task {
             do { proposal = try await model.suggestReattachment(request); notice = "" }
             catch { notice = (error as? AtlasReadingDeskError)?.message ?? "The comparison was canceled or could not finish." }

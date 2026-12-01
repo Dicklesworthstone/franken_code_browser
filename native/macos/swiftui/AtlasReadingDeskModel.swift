@@ -406,6 +406,18 @@ private final class AtlasDeskCancellation: @unchecked Sendable {
     /// Compare immutable retained captures on the desk's worker. The result is
     /// only review material: no navigation, note mutation or attempt is issued.
     func suggestReattachment(_ target: AtlasDeskComparisonTarget) async throws -> AtlasDeskReattachmentProposal {
+        let json = try await readReattachment(target, request: target.request)
+        return try AtlasDeskReattachmentProposal.decode(json, target: target)
+    }
+
+    func bookmarkCopies(_ target: AtlasDeskComparisonTarget, start: UInt64) async throws -> AtlasDeskBookmarkCopies {
+        let request = AtlasDeskRequest.bookmarkCopies(revision: target.state.revision, bookmark: target.bookmark.id,
+            sequence: target.bookmark.updateSequence, pane: target.pane.id, start: start, maxWork: target.maxWork)
+        let json = try await readReattachment(target, request: request)
+        return try AtlasDeskBookmarkCopies.decode(json, target: target, start: start)
+    }
+
+    private func readReattachment(_ target: AtlasDeskComparisonTarget, request: AtlasDeskRequest) async throws -> String? {
         guard canOperate else { throw AtlasReadingDeskError.unavailable }
         guard target.isCurrent(in: state) else { throw AtlasReadingDeskError.staleReattachment }
         try Task.checkCancellation()
@@ -419,13 +431,13 @@ private final class AtlasDeskCancellation: @unchecked Sendable {
         guard target.isCurrent(in: state) else { throw AtlasReadingDeskError.staleReattachment }
         let json = try await withTaskCancellationHandler(operation: {
             try await io.perform(keepingAlive: [lease], cancellation: cancellation) {
-                transport.run(lease.handle, target.request)
+                transport.run(lease.handle, request)
             }
         }, onCancel: { cancellation.cancel(); _ = transport.cancel(lease.handle) })
         try cancellation.check()
         try Task.checkCancellation()
         guard !closed, target.isCurrent(in: state) else { throw AtlasReadingDeskError.staleReattachment }
-        return try AtlasDeskReattachmentProposal.decode(json, target: target)
+        return json
     }
 
     /// Submit the confirmed source mapping once. A lost reply triggers only a

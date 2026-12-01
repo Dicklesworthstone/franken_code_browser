@@ -95,6 +95,12 @@ char *fcb_desk_edit_bookmark(uint64_t handle, uint64_t expected, uint64_t attemp
  * operation reads retained captures and leaves the desk and bookmark intact. */
 char *fcb_desk_suggest_reattachment(uint64_t handle, uint64_t expected,
     uint64_t bookmark, uint64_t sequence, uint64_t pane, uint64_t max_work, uint64_t max_edits);
+/* Browse byte-identical copies in source order. Each page contains up to four
+ * original byte ranges with bounded previews. Start at zero, then pass the
+ * returned next_start_byte. A null cursor proves exhaustion. A work-limited
+ * page may return the same cursor if a larger budget is needed. */
+char *fcb_desk_bookmark_copies(uint64_t handle, uint64_t expected, uint64_t bookmark,
+    uint64_t sequence, uint64_t pane, uint64_t start, uint64_t max_work);
 /* Explicit confirmation, independent of the proposal receipt: validates current
  * desk revision, bookmark sequence and target pane/file/source_revision, then
  * re-compares the actual retained original bytes. Moves only this note's anchor

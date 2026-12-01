@@ -14,7 +14,8 @@ private final class NoteFixture: @unchecked Sendable {
     }
     private let lock = NSLock()
     let owner: UInt64 = 55
-    let source = "retained source\n"
+    let source: String
+    init(source: String = "retained source\n") { self.source = source }
     private var revision: UInt64 = 1
     private var lastAttempt: UInt64 = 1
     private var pane: UInt64 = 1
@@ -151,6 +152,20 @@ private final class NoteFixture: @unchecked Sendable {
                 w["text_kind"] = "logical-captured-text-not-shaped"; w["line_semantics"] = "editor-rows"
                 w["has_replacements"] = false; w["reaches_eof"] = true; w["next_offset"] = NSNull()
                 w["rows"] = [["line": "1"]]; return encode(w)
+            case .bookmarkCopies(let expected, let bookmark, let sequence, let subject, let start, let work):
+                guard expected == revision, subject == pane, let mark = marks.first, mark.id == bookmark,
+                      mark.sequence == sequence else { return error("DESK_STALE_BOOKMARK") }
+                var w = proposal(maxWork: work, maxEdits: 256)
+                w["command"] = "bookmark-copies"; w["start_byte"] = String(start)
+                w["next_start_byte"] = NSNull(); w["work_limited"] = false; w["work_units"] = "32"
+                w["copies"] = [2, 10].filter { UInt64($0) >= start }.map { offset -> [String: Any] in
+                    let range = ["start": String(offset), "end": String(offset + 5)]
+                    let preview: [String: Any] = ["original_range": ["start": "0", "end": String(source.utf8.count)],
+                        "content_start": "0", "text": source, "text_kind": "logical-captured-text-not-shaped",
+                        "has_replacements": false, "selection_window_utf8_range": range]
+                    return ["range": range, "preview": preview]
+                }
+                return encode(w)
             case .suggestReattachment(let expected, let bookmark, let sequence, let subject, let maxWork, let maxEdits):
                 comparisonRequests += 1
                 guard expected == revision, subject == pane,
@@ -277,6 +292,7 @@ private final class NoteFixture: @unchecked Sendable {
         try await guidedReattachmentOutcomes()
         try await guidedReattachmentGuardsAndCancellation()
         try guidedReattachmentWire()
+        try await chooseRepeatedCopy()
         print("Desk note decoding, exact anchors, edit sequences, preserved drafts, lost replies and cancellation source fixtures passed")
     }
 
@@ -654,6 +670,37 @@ extension AtlasDeskNoteTests {
         model.reattachBookmark(confirmed); await entered(commitGate); model.cancel(); commitResume.signal(); await idle(model)
         precondition(fixture.reattachmentCount == 1 && model.state?.bookmarks[0].location == confirmed.destination)
         precondition(model.state?.active?.location == before.active?.location)
+        model.close()
+    }
+
+    @MainActor static func chooseRepeatedCopy() async throws {
+        let fixture = NoteFixture(source: "--hello---hello!")
+        fixture.seedBookmark(body: "Follow this call site")
+        fixture.selectOtherCapture(); fixture.movePane()
+        let model = await started(fixture), state = model.state!, mark = state.bookmarks[0]
+        let target = AtlasDeskComparisonTarget(state: state, bookmark: mark, pane: state.active!)!
+        let raw = fixture.transport.run(fixture.owner, .bookmarkCopies(revision: state.revision,
+            bookmark: mark.id, sequence: mark.updateSequence, pane: state.active!.id, start: 0, maxWork: target.maxWork))!
+        let base = try JSONSerialization.jsonObject(with: Data(raw.utf8)) as! [String: Any]
+        let copies = base["copies"] as! [[String: Any]]
+        for (key, invalid) in [("copies", [copies[1], copies[0]] as Any), ("copies", [copies[0], copies[0]] as Any),
+            ("next_start_byte", "0" as Any), ("work_limited", true as Any), ("target_pane", "999" as Any)] {
+            var changed = base; changed[key] = invalid
+            let bad = String(decoding: try JSONSerialization.data(withJSONObject: changed), as: UTF8.self)
+            do { _ = try AtlasDeskBookmarkCopies.decode(bad, target: target, start: 0); fatalError("invalid copy page: \(key)") }
+            catch { }
+        }
+        let page = try await model.bookmarkCopies(target, start: 0)
+        precondition(page.copies.count == 2 && page.copies.last?.range.start == 10 && page.next == nil)
+        precondition(fixture.reattachmentCount == 0 && model.state?.revision == state.revision)
+        let last = try await model.bookmarkCopies(target, start: 8)
+        precondition(last.copies.count == 1 && AtlasDeskReattachment(page: last, range: page.copies[0].range) == nil)
+        let choice = AtlasDeskReattachment(page: last, range: last.copies[0].range)!
+        model.reattachBookmark(choice); await idle(model)
+        let updated = model.state!.bookmarks[0]
+        precondition(updated.body == mark.body && updated.location.selection?.start == 10 && updated.updateSequence == 2)
+        precondition(model.state?.active?.location == state.active?.location && !choice.isCurrent(in: model.state))
+        do { _ = try await model.bookmarkCopies(target, start: 0); fatalError("stale copy page") } catch { }
         model.close()
     }
 

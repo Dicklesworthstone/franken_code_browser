@@ -217,7 +217,17 @@ struct AtlasDeskReattachment: Sendable {
     init?(proposal: AtlasDeskReattachmentProposal) {
         guard proposal.outcome == .mapped || proposal.outcome == .relocated, let range = proposal.targetRange,
               proposal.target.bookmark.updateSequence < UInt64.max else { return nil }
-        let target = proposal.target, state = target.state
+        self.init(target: proposal.target, range: range)
+    }
+    init?(page: AtlasDeskBookmarkCopies, range: AtlasDeskRange) {
+        guard page.copies.contains(where: { $0.range == range }) else { return nil }
+        self.init(target: page.target, range: range)
+    }
+    private init?(target: AtlasDeskComparisonTarget, range: AtlasDeskRange) {
+        let state = target.state
+        if target.bookmark.location.file == target.pane.location.file,
+           target.bookmark.location.revision == target.pane.location.revision,
+           target.bookmark.location.selection == range { return nil }
         owner = state.owner; baseRevision = state.revision
         bookmark = target.bookmark; pane = target.pane
         priorBookmarks = Set(state.bookmarks.map(\.id)); priorActivePane = state.activePane
@@ -984,6 +994,7 @@ enum AtlasDeskRequest: Sendable {
     case apply(revision: UInt64, attempt: UInt64, kind: UInt64, subject: UInt64, start: UInt64, end: UInt64, label: String)
     case annotate(revision: UInt64, attempt: UInt64, pane: UInt64, label: String, body: String)
     case editBookmark(revision: UInt64, attempt: UInt64, bookmark: UInt64, label: String, body: String)
+    case bookmarkCopies(revision: UInt64, bookmark: UInt64, sequence: UInt64, pane: UInt64, start: UInt64, maxWork: UInt64)
     case suggestReattachment(revision: UInt64, bookmark: UInt64, sequence: UInt64, pane: UInt64,
         maxWork: UInt64, maxEdits: UInt64)
     case reattachRange(revision: UInt64, attempt: UInt64, bookmark: UInt64, sequence: UInt64, pane: UInt64,
@@ -1202,5 +1213,61 @@ struct AtlasDeskReattachmentProposal: Sendable {
         let before_source, after_source: AtlasDeskComparisonSource
         let before_preview: AtlasDeskReattachmentPreview
         let after_preview: AtlasDeskPresentOptional<AtlasDeskReattachmentPreview>
+    }
+}
+
+struct AtlasDeskBookmarkCopies: Sendable {
+    struct Copy: Decodable, Sendable {
+        let range: AtlasDeskRange
+        let preview: AtlasDeskReattachmentPreview
+    }
+    let target: AtlasDeskComparisonTarget
+    let start: UInt64
+    let next: UInt64?
+    let limited: Bool
+    let afterSource: AtlasDeskComparisonSource
+    let copies: [Copy]
+
+    static func decode(_ json: String?, target: AtlasDeskComparisonTarget, start: UInt64) throws -> Self {
+        let data = try AtlasDeskWire.admit(json, handle: target.state.owner, command: "bookmark-copies")
+        do {
+            let w = try JSONDecoder().decode(Wire.self, from: data)
+            guard target.isCurrent(in: target.state), w.model_revision.value == target.state.revision,
+                  w.last_attempt.value == target.state.lastAttempt, w.bookmark.value == target.bookmark.id,
+                  w.update_sequence.value == target.bookmark.updateSequence, w.target_pane.value == target.pane.id,
+                  w.original_range == target.bookmark.location.selection, w.original_range.start < w.original_range.end,
+                  w.before_source.matches(target.bookmark.location), w.after_source.matches(target.pane.location),
+                  w.after_source.label.utf8.elementsEqual(target.pane.label.utf8),
+                  w.start_byte.value == start, start <= w.after_source.bytes.value, w.copies.count <= 4,
+                  w.max_work.value == target.maxWork, w.work_units.value <= target.maxWork,
+                  !w.native_presented, w.additional_source_bytes_read.value == 0 else { throw AtlasReadingDeskError.invalidResponse }
+            let length = w.original_range.end - w.original_range.start
+            var floor = start
+            for copy in w.copies {
+                guard copy.range.start >= floor, copy.range.end - copy.range.start == length,
+                      copy.range.end <= w.after_source.bytes.value, w.work_units.value >= length else {
+                    throw AtlasReadingDeskError.invalidResponse
+                }
+                try copy.preview.validate(selected: copy.range, sourceBytes: w.after_source.bytes.value)
+                floor = copy.range.start + 1
+            }
+            let next = w.next_start_byte.value?.value
+            if let next {
+                guard next >= floor, next <= w.after_source.bytes.value, length <= w.after_source.bytes.value - next,
+                      w.work_limited || (w.copies.count == 4 && next == floor) else { throw AtlasReadingDeskError.invalidResponse }
+            } else if w.work_limited { throw AtlasReadingDeskError.invalidResponse }
+            return Self(target: target, start: start, next: next, limited: w.work_limited,
+                afterSource: w.after_source, copies: w.copies)
+        } catch { throw AtlasReadingDeskError.invalidResponse }
+    }
+
+    private struct Wire: Decodable {
+        let model_revision, last_attempt, bookmark, update_sequence, target_pane: AtlasDeskNumber
+        let original_range: AtlasDeskRange
+        let before_source, after_source: AtlasDeskComparisonSource
+        let start_byte, work_units, max_work, additional_source_bytes_read: AtlasDeskNumber
+        let next_start_byte: AtlasDeskPresentOptional<AtlasDeskNumber>
+        let work_limited, native_presented: Bool
+        let copies: [Copy]
     }
 }

@@ -94,6 +94,8 @@ STUB(fcb_desk_annotate, (uint64_t h U, uint64_t r U, uint64_t a U, uint64_t p U,
     const char *l U, const uint8_t *b U, uint64_t n U))
 STUB(fcb_desk_edit_bookmark, (uint64_t h U, uint64_t r U, uint64_t a U, uint64_t p U,
     const char *l U, const uint8_t *b U, uint64_t n U))
+STUB(fcb_desk_bookmark_copies, (uint64_t h U, uint64_t r U, uint64_t b U,
+    uint64_t s U, uint64_t p U, uint64_t start U, uint64_t work U))
 STUB(fcb_desk_suggest_reattachment, (uint64_t h U, uint64_t r U, uint64_t b U,
     uint64_t s U, uint64_t p U, uint64_t w U, uint64_t e U))
 STUB(fcb_desk_reattach_range, (uint64_t h U, uint64_t r U, uint64_t a U, uint64_t b U,

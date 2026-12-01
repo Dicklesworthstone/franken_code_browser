@@ -101,6 +101,14 @@ pub extern "C" fn fcb_desk_suggest_reattachment(handle: u64, expected: u64, book
         expected, bookmark, sequence, pane, max_work, max_edits: number(max_edits)?,
     }, || false)))
 }
+/// List a bounded page of verified alternatives in a retained destination.
+#[unsafe(no_mangle)]
+pub extern "C" fn fcb_desk_bookmark_copies(handle: u64, expected: u64, bookmark: u64,
+    sequence: u64, pane: u64, start: u64, max_work: u64) -> *mut c_char {
+    reply(|| answer(handle, |desks| desks.execute(handle, Command::BookmarkCopies {
+        expected, bookmark, sequence, pane, start, max_work,
+    }, || false)))
+}
 /// Atomic explicit confirmation. Rechecks note version, destination capture and
 /// exact original bytes; does not change pane selections or navigation history.
 /// A lost reply requires state reconciliation, never automatic replay.

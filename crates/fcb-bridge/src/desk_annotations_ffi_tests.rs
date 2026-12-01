@@ -139,6 +139,12 @@ fn guided_reattachment_abi_reviews_retained_sources_and_confirms_without_selecti
     assert!(proposal.contains("\"source_reopened\":false"));
     assert!(proposal.contains("\"additional_source_bytes_read\":\"0\""));
     assert_eq!(ok(fcb_desk_state(desk)), target);
+    let copies = ok(fcb_desk_bookmark_copies(desk, 4, bookmark, 1, pane, 0, 1024));
+    assert!(copies.contains("\"command\":\"bookmark-copies\""));
+    assert!(copies.contains("\"range\":{\"start\":\"11\",\"end\":\"16\"}"));
+    assert!(copies.contains("\"next_start_byte\":null"));
+    assert_eq!(ok(fcb_desk_state(desk)), target);
+    assert!(consume(fcb_desk_bookmark_copies(desk, 4, bookmark, 2, pane, 0, 1024)).contains("DESK_STALE_BOOKMARK"));
     let stale = consume(fcb_desk_suggest_reattachment(desk, 4, bookmark, 2, pane, 1024, 256));
     assert!(stale.contains("DESK_STALE_BOOKMARK"));
     let limit = consume(fcb_desk_suggest_reattachment(desk, 4, bookmark, 1, pane, 1024, 513));

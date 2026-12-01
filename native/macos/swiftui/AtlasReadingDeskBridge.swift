@@ -34,6 +34,8 @@ extension AtlasDeskRecoveryService {
     _ pane: UInt64, _ label: UnsafePointer<CChar>?, _ body: UnsafePointer<UInt8>?, _ bytes: UInt64) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("fcb_desk_edit_bookmark") private func fcb_desk_edit_bookmark(_ h: UInt64, _ revision: UInt64, _ attempt: UInt64,
     _ bookmark: UInt64, _ label: UnsafePointer<CChar>?, _ body: UnsafePointer<UInt8>?, _ bytes: UInt64) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("fcb_desk_bookmark_copies") private func fcb_desk_bookmark_copies(_ h: UInt64, _ revision: UInt64,
+    _ bookmark: UInt64, _ sequence: UInt64, _ pane: UInt64, _ start: UInt64, _ work: UInt64) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("fcb_desk_suggest_reattachment") private func fcb_desk_suggest_reattachment(_ h: UInt64, _ revision: UInt64,
     _ bookmark: UInt64, _ sequence: UInt64, _ pane: UInt64, _ work: UInt64, _ edits: UInt64) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("fcb_desk_reattach_range") private func fcb_desk_reattach_range(_ h: UInt64, _ revision: UInt64, _ attempt: UInt64,
@@ -100,6 +102,9 @@ extension AtlasReadingDeskTransport {
             }
         case .window(let revision, let pane, let offset):
             return take(fcb_desk_window(handle, revision, pane, offset, 64 * 1024))
+        case .bookmarkCopies(let revision, let bookmark, let sequence, let pane, let start, let work):
+            guard start <= 4 * 1024 * 1024, work <= 64 * 1024 * 1024 else { return nil }
+            return take(fcb_desk_bookmark_copies(handle, revision, bookmark, sequence, pane, start, work))
         case .suggestReattachment(let revision, let bookmark, let sequence, let pane, let work, let edits):
             guard work <= 64 * 1024 * 1024, edits <= 512 else { return nil }
             return take(fcb_desk_suggest_reattachment(handle, revision, bookmark, sequence, pane, work, edits))
