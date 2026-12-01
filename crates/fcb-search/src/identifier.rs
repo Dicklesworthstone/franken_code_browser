@@ -30,6 +30,31 @@ pub fn validate_identifier(name: &str) -> Result<(), InvalidIdentifier> {
     Ok(())
 }
 
+/// Locate the token containing a decoded UTF-8 caret. At a token's trailing
+/// boundary, the immediately preceding token is selected. Whitespace beyond
+/// that boundary does not search for a nearby word. Work and the returned name
+/// are bounded by MAX_IDENTIFIER_BYTES, independently of the supplied text.
+///
+/// A caller using a clipped source window must separately establish both token
+/// boundaries. A window edge is not proof of a source or token boundary.
+pub fn identifier_at(text: &str, caret: usize) -> Result<std::ops::Range<usize>, InvalidIdentifier> {
+    if !text.is_char_boundary(caret) { return Err(InvalidIdentifier); }
+    let mut start = caret;
+    for (at, scalar) in text[..caret].char_indices().rev() {
+        if !token_scalar(scalar) { break; }
+        start = at;
+        if caret - start > MAX_IDENTIFIER_BYTES { return Err(InvalidIdentifier); }
+    }
+    let mut end = caret;
+    for scalar in text[caret..].chars() {
+        if !token_scalar(scalar) { break; }
+        end += scalar.len_utf8();
+        if end - start > MAX_IDENTIFIER_BYTES { return Err(InvalidIdentifier); }
+    }
+    validate_identifier(&text[start..end])?;
+    Ok(start..end)
+}
+
 /// Allocation-free whole-token comparison. Only bounded query state and a
 /// mismatch bit survive a long token; source-sized token strings are never kept.
 /// The caller owns decoding, original-byte provenance, work/count budgets and
@@ -200,4 +225,36 @@ mod tests {
         assert!(validate_identifier(&"x".repeat(MAX_IDENTIFIER_BYTES)).is_ok());
         assert!(validate_identifier(&"x".repeat(MAX_IDENTIFIER_BYTES + 1)).is_err());
     }
+    #[test]
+    fn caret_lookup_keeps_whole_token_boundaries_and_original_spelling() {
+        let text = " first $café\u{301}🦀 second ";
+        let start = text.find('$').unwrap();
+        let end = text.find(" second").unwrap();
+        for at in start..=end {
+            if text.is_char_boundary(at) {
+                assert_eq!(identifier_at(text, at).unwrap(), start..end);
+            } else {
+                assert!(identifier_at(text, at).is_err());
+            }
+        }
+        assert_eq!(identifier_at("foo.bar", 3).unwrap(), 0..3);
+        assert_eq!(identifier_at("foo.bar", 4).unwrap(), 4..7);
+        assert_eq!(identifier_at("foo", 3).unwrap(), 0..3);
+        for (text, at) in [("", 0), ("foo  bar", 4), ("123abc", 3), ("foo", usize::MAX)] {
+            assert!(identifier_at(text, at).is_err());
+        }
+    }
+
+    #[test]
+    fn caret_lookup_refuses_oversized_tokens_instead_of_returning_a_prefix() {
+        let maximum = "a".repeat(MAX_IDENTIFIER_BYTES);
+        for at in [0, maximum.len() / 2, maximum.len()] {
+            assert_eq!(identifier_at(&maximum, at).unwrap(), 0..maximum.len());
+        }
+        let large = "a".repeat(1024 * 1024);
+        for at in [0, 1024, large.len() / 2, large.len()] {
+            assert!(identifier_at(&large, at).is_err());
+        }
+    }
+
 }

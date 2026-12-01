@@ -209,6 +209,18 @@ char *fcb_reader_export_original_cancelable(uint64_t handle, uint64_t start,
 char *fcb_reader_resolve_selection(uint64_t handle, uint64_t window_start,
     uint64_t window_end, uint64_t utf8_start, uint64_t utf8_end);
 
+/* Resolve the whole identifier at a decoded UTF-8 caret in an accepted page.
+ * Tokens may cross page edges. Uses retained bytes and the occurrence policy,
+ * including comments/strings, with at most 1024 decoded UTF-8 identifier bytes.
+ * At a trailing token boundary, selects the token immediately before the caret.
+ * Success uses command "identifier-at-caret", window_original_range,
+ * window_utf8_caret, caret_original_offset, original_range, text, original_hex,
+ * and evidence_level "whole-token-text-candidate". All coordinates are decimal
+ * strings. Invalid boundaries, oversized tokens and malformed token bytes fail.
+ * No source I/O, query replacement, text selection or native action occurs. */
+char *fcb_reader_identifier_at_caret(uint64_t handle, uint64_t window_start,
+    uint64_t window_end, uint64_t utf8_caret);
+
 /* Find the lexical mate of one selected ()[]{} scalar in a retained complete
  * capture with at most MAX_DELIMITER_SOURCE_BYTES original and decoded bytes.
  * start/end are half-open ORIGINAL-byte offsets; UTF-16 code units,

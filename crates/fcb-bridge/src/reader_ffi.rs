@@ -185,6 +185,15 @@ pub extern "C" fn fcb_reader_resolve_selection(handle: u64, window_start: u64,
         Command::ResolveSelection { window_start, window_end, utf8_start, utf8_end }, || false)))
 }
 
+/// Resolve a page-local decoded UTF-8 caret to a complete retained identifier,
+/// including a token extending outside the displayed page. No live path is read.
+#[unsafe(no_mangle)]
+pub extern "C" fn fcb_reader_identifier_at_caret(handle: u64, window_start: u64,
+    window_end: u64, utf8_caret: u64) -> *mut c_char {
+    reply(|| answer(handle, |readers| readers.execute(handle,
+        Command::IdentifierAtCaret { window_start, window_end, utf8_caret }, || false)))
+}
+
 /// Find a selected bracket's lexical mate in the same complete source capture.
 /// Half-open coordinates name original bytes, never decoded or visual offsets.
 /// This bounded worker call does not read the live file or change search state.

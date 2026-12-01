@@ -108,3 +108,20 @@ fn c_selection_json_owns_its_bytes_after_reader_close_and_matches_header_signatu
     assert_eq!(fcb_reader_close(handle), 1);
     assert!(take(reply).contains("\"text\":\"retained\""));
 }
+
+#[test]
+fn c_identifier_at_caret_uses_complete_retained_tokens_and_owns_its_reply() {
+    let _: extern "C" fn(u64, u64, u64, u64) -> *mut c_char = fcb_reader_identifier_at_caret;
+    assert!(include_str!("../include/fcb_reader_sessions.h").contains("char *fcb_reader_identifier_at_caret("));
+    let _guard = FFI_TEST_LOCK.lock().unwrap();
+    let (path, handle) = source(b"one CompleteName two");
+    fs::write(path, b"different live content").unwrap();
+    let reply = fcb_reader_identifier_at_caret(handle, 7, 11, 1);
+    assert!(take(fcb_reader_identifier_at_caret(handle, 7, 11, u64::MAX)).contains("\"status\":\"error\""));
+    assert_eq!(fcb_reader_close(handle), 1);
+    let reply = take(reply);
+    assert!(reply.contains("\"command\":\"identifier-at-caret\""), "{reply}");
+    assert!(reply.contains("\"text\":\"CompleteName\""));
+    assert!(reply.contains("\"original_range\":{\"start\":\"4\",\"end\":\"16\"}"));
+    assert!(reply.contains("\"additional_source_bytes_read\":\"0\""));
+}
