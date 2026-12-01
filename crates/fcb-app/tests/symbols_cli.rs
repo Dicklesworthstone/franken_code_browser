@@ -611,3 +611,22 @@ fn qualified_cli_symbols_share_leaf_evidence_across_file_workspace_and_offline_a
     values(&mut bare, &["--name", "run"]);
     assert_eq!(invoke(&bare, || false).1.get("candidates").array().len(), 2);
 }
+
+#[test]
+fn rust_named_data_members_are_navigable_in_files_live_roots_and_saved_captures() {
+    let fixture = Fixture::new();
+    let source = utf16("mod wire { enum Event { Data { payload: Vec<u8> } } struct Other { payload: u32 } }", false);
+    fixture.file("model.rs", &source);
+    fixture.save();
+    for mut args in [fixture.file_args("model.rs"), fixture.workspace_args(), fixture.saved_args()] {
+        values(&mut args, &["--name", "wire::Event::Data::payload"]);
+        let (exit, page) = invoke(&args, || false);
+        assert_eq!(exit, EXIT_OK);
+        let rows = page.get("candidates").array();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get("qualified_name").text(), "wire::Event::Data::payload");
+        let range = rows[0].get("name_range");
+        assert_eq!(&source[range.get("start").number() as usize..range.get("end").number() as usize],
+            &utf16("payload", false)[2..]);
+    }
+}

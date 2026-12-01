@@ -223,3 +223,43 @@ fn every_cancellation_checkpoint_releases_the_inventory_reservation() {
         assert_eq!(budget.accounting().reserved().get(), 0);
     }
 }
+
+#[test]
+fn data_members_retain_parents_and_do_not_surface_types_or_initializers_as_names() {
+    let src = br#"mod net {
+        pub struct Packet<T> { #[doc = "fake: T"] pub(crate) payload: Pair<T, fn(A, B) -> C>, flag: bool }
+        union Bits { value: u32, bytes: [u8; 4] }
+        enum Event {
+            Empty, Tuple(fn(A, B) -> C),
+            Data { payload: Pair<A, Pair<B, C>>, r#type: macro_type!{fake: T, other: U} },
+            Explicit = -1, Computed = { const DECOY: u8 = 3; DECOY }, Final
+        }
+        struct Tuple(pub u8, pub u8);
+    }"#;
+    let budget = budget();
+    let outline = build(src, 64, &budget);
+    assert_eq!(names(&outline), ["net", "Packet", "payload", "flag", "Bits", "value", "bytes",
+        "Event", "Empty", "Tuple", "Data", "payload", "r#type", "Explicit", "Computed", "Final", "Tuple"]);
+    let candidates = outline.candidates();
+    let named = |index: usize, parent: usize, kind: OutlineItemKind| {
+        assert_eq!(candidates[index].parent_id(), Some(candidates[parent].id()));
+        assert_eq!(candidates[index].kind(), &kind);
+        assert_eq!(outline.name_bytes(candidates[index].id()).unwrap().unwrap(), candidates[index].name().as_bytes());
+    };
+    named(2, 1, OutlineItemKind::Property);
+    named(6, 4, OutlineItemKind::Property);
+    named(10, 7, OutlineItemKind::Variant);
+    named(11, 10, OutlineItemKind::Property);
+    assert_eq!(outline.source_bytes(candidates[11].id()).unwrap(), b"payload: Pair<A, Pair<B, C>>");
+    assert!(!outline.output_limited());
+    let limited = build(src, 11, &budget);
+    assert!(limited.output_limited());
+}
+
+#[test]
+fn discriminants_handle_grouped_commas_and_stop_at_ambiguous_boundaries() {
+    let budget = budget();
+    let outline = build(b"enum Tag { First, Generic = value::<A, B>(), Next = CONST, \
+        Opaque = x as Type<A, B>, Last } fn after() {}", 64, &budget);
+    assert_eq!(names(&outline), ["Tag", "First", "Generic", "Next", "after"]);
+}

@@ -4,7 +4,7 @@
 //!
 //! FMD owns comment, literal and identifier boundaries. Delimiter pairing and
 //! item-bearing scope traversal are iterative: sequential items do not spend
-//! the nesting budget. Function bodies, field lists, initializers, attributes
+//! the nesting budget. Function bodies, tuple payloads, initializers, attributes
 //! and macro token trees remain opaque. Conditional attributes are not
 //! evaluated, and every result retains the heuristic candidate evidence label.
 
@@ -31,7 +31,7 @@ fn checkpoint(canceled: &mut impl FnMut() -> bool) -> Result<(), SymbolError> {
 struct Name { start: usize, end: usize, next: usize }
 
 #[derive(Clone, Copy)]
-enum Context { Items, Impl, Trait, Foreign }
+enum Context { Items, Impl, Trait, Foreign, Fields, Variants }
 
 #[derive(Clone, Copy)]
 struct Scope { cursor: usize, end: usize, parent: Option<u64>, depth: usize, context: Context }
@@ -214,7 +214,79 @@ impl<'text> Tokens<'text> {
         Ok(end)
     }
 
+    fn member(&self, scope: Scope, canceled: &mut impl FnMut() -> bool) -> Result<Item, SymbolError> {
+        // An ambiguous boundary must never turn type arguments, macro tokens,
+        // or parts of an arbitrary discriminant into sibling member names.
+        let opaque_tail = Item { declaration: None, next: scope.end, body: None };
+        let mut head = scope.cursor;
+        while head < scope.end && self.word(head) == "#" && self.word(head + 1) == "[" {
+            checkpoint(canceled)?;
+            head = self.after_group(head + 1);
+        }
+        if matches!(scope.context, Context::Fields) && self.word(head) == "pub" {
+            head += 1;
+            if self.word(head) == "(" { head = self.after_group(head); }
+        }
+        let Some(name) = self.name(head) else { return Ok(opaque_tail); };
+        let mut tail = name.next;
+        let mut body = None;
+        let kind = match scope.context {
+            Context::Fields => {
+                if self.word(tail) != ":" { return Ok(opaque_tail); }
+                tail += 1;
+                let type_start = tail;
+                while tail < scope.end && self.word(tail) != "," {
+                    checkpoint(canceled)?;
+                    if self.word(tail) == "<" {
+                        let Some(next) = self.generic_end(tail, scope.end, canceled)? else { return Ok(opaque_tail); };
+                        tail = next;
+                    } else {
+                        tail = self.after_group(tail);
+                    }
+                }
+                if tail == type_start { return Ok(opaque_tail); }
+                OutlineItemKind::Property
+            }
+            Context::Variants => {
+                if tail < scope.end && matches!(self.word(tail), "(" | "{") {
+                    if self.word(tail) == "{" {
+                        body = Some((tail + 1, self.closes[tail], Context::Fields));
+                    }
+                    tail = self.after_group(tail);
+                }
+                if self.word(tail) == "=" {
+                    tail += 1;
+                    let expr_start = tail;
+                    while tail < scope.end && self.word(tail) != "," {
+                        checkpoint(canceled)?;
+                        match self.word(tail) {
+                            // A turbofish can contain ungrouped commas. Other
+                            // angle brackets can be comparisons or type syntax.
+                            "<" if tail >= expr_start + 2 && self.word(tail - 1) == ":" && self.word(tail - 2) == ":" => {
+                                let Some(next) = self.generic_end(tail, scope.end, canceled)? else { return Ok(opaque_tail); };
+                                tail = next;
+                            }
+                            // A bare closure can itself have comma-separated
+                            // parameters. Its interior is safe inside a group.
+                            "<" | "|" | ";" => return Ok(opaque_tail),
+                            _ => tail = self.after_group(tail),
+                        }
+                    }
+                    if tail == expr_start { return Ok(opaque_tail); }
+                }
+                OutlineItemKind::Variant
+            }
+            _ => return Err(SymbolError::InvalidEvidence),
+        };
+        if tail < scope.end && self.word(tail) != "," { return Ok(opaque_tail); }
+        Ok(Item { declaration: Some(Declaration { keyword: head, name: Some(name), kind, end: tail - 1 }),
+            next: tail + usize::from(tail < scope.end), body })
+    }
+
     fn item(&self, scope: Scope, canceled: &mut impl FnMut() -> bool) -> Result<Item, SymbolError> {
+        if matches!(scope.context, Context::Fields | Context::Variants) {
+            return self.member(scope, canceled);
+        }
         let keyword = self.prefix(scope.cursor, scope.end, canceled)?;
         let word = self.word(keyword);
         if word == "extern" {
@@ -257,7 +329,8 @@ impl<'text> Tokens<'text> {
                     if word != "impl" || (end > keyword + 1 && self.word(end) == "{") {
                         let body_context = match word {
                             "mod" => Some(Context::Items), "impl" => Some(Context::Impl),
-                            "trait" => Some(Context::Trait), _ => None,
+                            "trait" => Some(Context::Trait), "enum" => Some(Context::Variants),
+                            "struct" | "union" => Some(Context::Fields), _ => None,
                         };
                         let body = body_context.filter(|_| self.word(end) == "{")
                             .map(|context| (end + 1, self.closes[end], context));
