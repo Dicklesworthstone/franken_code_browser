@@ -225,10 +225,8 @@ private struct AtlasFrozenViewportSearch: Sendable {
 /// indexing or file-presentation construction is needed at publication.
 private struct AtlasPreparedProjectRefresh: Sendable {
     let catalog: AtlasProjectCatalog
-    let visibleCatalog: [AtlasProjectCatalog.Entry]
     let reconciliation: AtlasRefreshLayout.Result
     let layout: AtlasViewportLayout
-    let files: [AtlasFile]
     let bounds: CGRect
     let addedBounds: CGRect?
     let retainingPreviousMembership: Bool
@@ -251,18 +249,14 @@ private struct AtlasPreparedProjectRefresh: Sendable {
             throw AtlasProjectIOError.invalidResponse
         }
         var bounds = previousBounds, added = CGRect.null
-        let files = reconciled.entries.compactMap { entry -> AtlasFile? in
+        for entry in reconciled.entries {
             let rect = CGRect(x: entry.x, y: entry.y, width: entry.width, height: entry.height)
             bounds = bounds.union(rect)
             if reconciled.addedRawPaths.contains(entry.rawPath) { added = added.union(rect) }
-            guard let path = entry.sourcePath else { return nil }
-            return AtlasFile(path: path, x: entry.x, y: entry.y, w: entry.width, h: entry.height,
-                bytes: Int(clamping: entry.observedBytes), lineCount: 0, sourceLineCount: nil,
-                profileState: "disabled", profile: [], avgColor: AtlasFile.averageColor(profile: []))
         }
         guard !cancellation.isCanceled else { throw AtlasProjectIOError.canceled }
-        return Self(catalog: catalog, visibleCatalog: visible, reconciliation: reconciled, layout: layout,
-            files: files, bounds: bounds, addedBounds: added.isNull ? nil : added,
+        return Self(catalog: catalog, reconciliation: reconciled, layout: layout,
+            bounds: bounds, addedBounds: added.isNull ? nil : added,
             retainingPreviousMembership: retainingPreviousMembership)
     }
 
@@ -377,7 +371,6 @@ private struct AtlasPreparedProjectRefresh: Sendable {
     @State private var selectedHit: AtlasSearchRowID?
     @State private var searchTitle = "Search project"
     @State private var searchSummary = "Enter text to search the project."
-    @State private var files: [AtlasFile] = []
     @State private var fileScope: AtlasFileScope = .all
     @State private var customExtensions = ""
     @State private var searchPathKind: AtlasSearchPathScope.Kind = .workspace
@@ -390,7 +383,6 @@ private struct AtlasPreparedProjectRefresh: Sendable {
     @State private var visibleSearchCancellation: AtlasSearchCancellation?
     @State private var visibleSearchRequest = UUID()
     @State private var visibleSearchNotice = ""
-    @State private var displayedFiles: [AtlasFile] = []
     @State private var selectedPath: String?
     @State private var fileText = ""
     @State private var selectedSource: AtlasSource?
@@ -1416,30 +1408,8 @@ private struct AtlasPreparedProjectRefresh: Sendable {
                 }
                 .padding(.horizontal, 10).padding(.bottom, 8)
             }
-            if query.isEmpty && !loadingProject && !displayedFiles.isEmpty {
-                // Catalog membership, not an eager source/Metal tile, makes a
-                // file discoverable. UTF-16 and unprepared files remain usable.
-                List {
-                    Section("\(hasRetainedAtlas ? "Earlier atlas files" : "Project files") · \(displayedFiles.count)") {
-                        ForEach(displayedFiles, id: \.rawPathKey) { file in
-                            Button {
-                                selectedHit = nil
-                                openFile(file.path)
-                                showsReader = true
-                            } label: {
-                                Text(String(reflecting: file.path))
-                                    .font(.system(size: 11, design: .monospaced))
-                                    .lineLimit(2)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("Open " + String(reflecting: file.path))
-                            .help("Read the file even when its atlas preview is unavailable")
-                        }
-                    }
-                }
-                .listStyle(.sidebar)
+            if query.isEmpty && !loadingProject && !catalogEntries.isEmpty {
+                sidebarFiles
             } else if hits.isEmpty {
                 ContentUnavailableView {
                     Label(searchTitle, systemImage: "magnifyingglass")
@@ -2071,7 +2041,6 @@ private struct AtlasPreparedProjectRefresh: Sendable {
                             selectedMatch: overlayIsCurrent ? selectedMatch : nil,
                             searchRows: overlayIsCurrent ? searchRows : [],
                             scopeLabel: atlasScopeLabel,
-                            files: displayedFiles,
                             metadata: atlasEntries,
                             residency: atlasResidency,
                             camera: camera,
@@ -2182,16 +2151,18 @@ private struct AtlasPreparedProjectRefresh: Sendable {
         return true
     }
 
-    private func catalogView(_ catalog: AtlasProjectCatalog) -> some View {
+    private var sidebarFiles: some View {
         let project = loadGeneration, catalogRevision = projectOpening.catalogRevision
-        return AtlasProjectCatalogView(catalog: catalog, entries: catalogEntries,
-            preparing: projectOpening.isPreparing, canPrepare: projectOpening.canPrepare,
-            hasAtlas: hasMetadataAtlas, progress: loadProgress,
-            build: requestAtlasPreviews, cancel: cancelAtlasLoad, refresh: requestAtlasLoad,
-            showAtlas: { showsCatalog = false }) { id in
-                openCatalogFile(id, project: project, catalogRevision: catalogRevision)
+        let layout = hasMetadataAtlas ? atlasRevision : nil
+        return AtlasCatalogFileList(entries: catalogEntries, earlier: hasRetainedAtlas) { entry in
+            guard project == loadGeneration else { return }
+            if let layout {
+                _ = openAtlasEntry(entry, layout: layout)
+            } else if !hasMetadataAtlas {
+                openCatalogFile(entry.id, project: project, catalogRevision: catalogRevision)
             }
-            .id(project)
+        }.id(layout ?? catalogRevision)
+            .disabled(layout != nil && atlasLayoutPending)
     }
 
     private var progressiveProjectView: some View {
@@ -2295,13 +2266,18 @@ private struct AtlasPreparedProjectRefresh: Sendable {
         catalogEntries = scope?.matchingFiles(projectOpening.catalog?.entries ?? [], path: \.rawPath) ?? []
     }
 
+    private func inspectorEntry(_ path: String) -> AtlasProjectCatalog.Entry? {
+        if hasMetadataAtlas { return atlasResidency.file(rawPath: Array(path.utf8), revision: atlasRevision) }
+        return catalogEntries.first { $0.rawPath.elementsEqual(path.utf8) }
+    }
+
     private var inspector: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text("Inspector")
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(Color.accentColor)
-            if let path = selectedPath, let file = files.first(where: { $0.path.utf8.elementsEqual(path.utf8) }) {
-                Text(file.fileName + " · file")
+            if let path = selectedPath, let entry = inspectorEntry(path) {
+                Text((path as NSString).lastPathComponent + " · file")
                     .font(.system(size: 13, weight: .medium))
                 Text(path)
                     .font(.system(size: 10.5, design: .monospaced))
@@ -2309,26 +2285,24 @@ private struct AtlasPreparedProjectRefresh: Sendable {
                     .textSelection(.enabled)
                 Divider()
                 if atlasUnconfirmedPaths.contains(Array(path.utf8)) {
-                    stat("earlier observed bytes", ByteCountFormatter.string(fromByteCount: Int64(file.bytes), countStyle: .file))
+                    stat("earlier observed bytes", String(entry.observedBytes))
                     Text("Not re-observed in the partial refresh. This parcel does not prove the file is still present.")
                         .font(.caption).foregroundStyle(.orange)
-                } else if !hasRetainedAtlas, let entry = projectOpening.catalog?.entries.first(where: { $0.rawPath.elementsEqual(path.utf8) }) {
-                    stat("observed bytes", String(entry.observedBytes))
                 } else {
-                    stat(hasRetainedAtlas ? "earlier observed bytes" : "bytes",
-                        ByteCountFormatter.string(fromByteCount: Int64(file.bytes), countStyle: .file))
+                    stat(hasRetainedAtlas ? "earlier observed bytes" : "observed bytes", String(entry.observedBytes))
                 }
-                stat("profile rows", "\(file.lineCount)")
-                stat("preview coverage", file.previewCoverage)
+                if hasMetadataAtlas {
+                    stat("preview", (atlasResidency.previewStates[entry.id] ?? .cold).label)
+                }
                 stat("captured lines", selectedSource.map { "\($0.lines.count)" } ?? "—")
                 let fileHits = hits.filter { $0.sourcePath == path }
                 stat("matches", "\(fileHits.count)")
-                stat(hasRetainedAtlas ? "earlier atlas files" : "project files", "\(files.count)")
+                stat(hasRetainedAtlas ? "earlier atlas files" : "atlas files", "\(catalogEntries.count)")
             } else {
                 Text("Click a file cell to inspect it.")
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)
-                stat(hasRetainedAtlas ? "earlier atlas files" : "project files", "\(files.count)")
+                stat(hasRetainedAtlas ? "earlier atlas files" : "atlas files", "\(catalogEntries.count)")
                 stat("project", (root as NSString).lastPathComponent)
             }
             Divider()
@@ -2823,17 +2797,14 @@ private struct AtlasPreparedProjectRefresh: Sendable {
             atlasUnconfirmedPaths = atlas.reconciliation.unconfirmedRawPaths
             atlasRefreshSummary = atlas.notice
             atlasAddedBounds = atlas.addedBounds
-            files = atlas.files; displayedFiles = atlas.files
             contentBounds = atlas.bounds; camera.contentBounds = atlas.bounds
             camera.bindNavigation(to: atlas.layout.revision, preservingHistory: preservesFolderSession)
             atlasPreservesNavigation = preservesFolderSession
             atlasRevision = atlas.layout.revision
-            catalogEntries = atlas.visibleCatalog
+            catalogEntries = atlas.reconciliation.entries
         } else {
             showsCatalog = true
             showsCity = false
-            files = []
-            displayedFiles = []
             catalogEntries = []
         }
         if !preservesFolderSession { resetAtlasFolderNavigation() }
@@ -2916,8 +2887,6 @@ private struct AtlasPreparedProjectRefresh: Sendable {
         showsCatalog = true
         focusRequest = UUID()
         renewAtlasRevision()
-        files = []
-        displayedFiles = []
         catalogEntries = []
         loadProgress = "Discovering the first file page…"
         let browser = projectBrowser
@@ -2993,10 +2962,13 @@ private struct AtlasPreparedProjectRefresh: Sendable {
     private func loadPreviewCatalog(root requestedRoot: String, target: AtlasCatalogTarget,
         discoveryPolicy: AtlasDiscoveryPolicy,
         ticket: AtlasProjectOpening.Ticket, cancellation: AtlasSearchCancellation, accessLease: AnyObject?) async throws {
-        let catalog = try await projectIO.perform(cancellation: cancellation,
+        let scope = fileScope, extensions = customExtensions
+        let predicate = try? scope.searchScope(custom: extensions)
+        let (catalog, visible) = try await projectIO.perform(cancellation: cancellation,
             keepingAlive: accessLease.map { [$0] } ?? []) {
-            try AtlasProjectWorker.catalogReport(root: requestedRoot, target: target, discoveryPolicy: discoveryPolicy,
-                cancellation: cancellation)
+            let report = try AtlasProjectWorker.catalogReport(root: requestedRoot, target: target,
+                discoveryPolicy: discoveryPolicy, cancellation: cancellation)
+            return (report, predicate?.matchingFiles(report.entries, path: \.rawPath) ?? [])
         }
         guard !Task.isCancelled, !cancellation.isCanceled, projectOpening.accepts(ticket),
               browserProject == ticket.project, projectBrowser.discoveryPolicy == discoveryPolicy,
@@ -3007,20 +2979,13 @@ private struct AtlasPreparedProjectRefresh: Sendable {
         // A retained map remains one coherent layout while its replacement is
         // prepared. Publish the fresh files with the new layout, never beneath
         // old parcels if preparation fails or the user cancels it.
-        if !hasRetainedAtlas { updateAtlasFiles(catalog) }
-        updateCatalogFilter()
-    }
-
-    private func updateAtlasFiles(_ catalog: AtlasProjectCatalog) {
-        // AtlasFile's legacy byte field is presentation-only. The catalog keeps
-        // full UInt64 observations, including values above native Int.max.
-        files = catalog.entries.compactMap { entry in
-            guard let path = entry.sourcePath else { return nil }
-            return AtlasFile(path: path, x: entry.x, y: entry.y, w: entry.width, h: entry.height,
-                bytes: Int(clamping: entry.observedBytes), lineCount: 0, sourceLineCount: nil,
-                profileState: "disabled", profile: [], avgColor: AtlasFile.averageColor(profile: []))
+        if !hasMetadataAtlas {
+            if fileScope == scope && customExtensions.utf8.elementsEqual(extensions.utf8) {
+                catalogEntries = visible
+            } else {
+                updateCatalogFilter()
+            }
         }
-        displayedFiles = files.filter { fileScope.includes($0.path, custom: customExtensions) }
     }
 
     private func openStartupFile() {
@@ -3272,7 +3237,7 @@ private struct AtlasPreparedProjectRefresh: Sendable {
         guard let predicate = try? requestedScope.searchScope(custom: requestedExtensions) else { return false }
         let revision = UUID()
         let currentCache = projectCache
-        let prepared: (entries: [AtlasProjectCatalog.Entry], layout: AtlasViewportLayout, cache: AtlasViewportCacheLease?)
+        let prepared: (entries: [AtlasProjectCatalog.Entry], layout: AtlasViewportLayout, bounds: CGRect, cache: AtlasViewportCacheLease?)
         do {
             prepared = try await atlasLayoutIO.perform(cancellation: cancellation,
                 keepingAlive: accessLease.map { [$0] } ?? []) {
@@ -3285,7 +3250,10 @@ private struct AtlasPreparedProjectRefresh: Sendable {
                 }
                 guard !cancellation.isCanceled else { throw AtlasProjectIOError.canceled }
                 let cache = AtlasViewportCacheLease.prepare(root: requestedRoot, reusing: currentCache)
-                return (entries: placed, layout: layout, cache: cache)
+                let bounds = placed.reduce(CGRect.null) { result, entry in
+                    result.union(CGRect(x: entry.x, y: entry.y, width: entry.width, height: entry.height))
+                }
+                return (entries: placed, layout: layout, bounds: bounds, cache: cache)
             }
         } catch {
             if !cancellation.isCanceled, atlasLayoutRequest == request, loadGeneration == project,
@@ -3344,9 +3312,7 @@ private struct AtlasPreparedProjectRefresh: Sendable {
         cityRefreshCamera = nil; cityPresentedCamera = nil
         atlasEntries = compacted
         atlasScopeLabel = scopeLabel
-        let bounds = compacted.reduce(CGRect.null) { result, entry in
-            result.union(CGRect(x: entry.x, y: entry.y, width: entry.width, height: entry.height))
-        }
+        let bounds = prepared.bounds
         contentBounds = bounds.isNull || bounds.isEmpty ? CGRect(x: 0, y: 0, width: 4096, height: 4096) : bounds
         camera.contentBounds = contentBounds
         camera.bindNavigation(to: revision)
@@ -3360,8 +3326,7 @@ private struct AtlasPreparedProjectRefresh: Sendable {
             fileScope = requestedScope; customExtensions = requestedExtensions
             if filterChanged { clearSearch() }
         }
-        updateAtlasFiles(catalog)
-        updateCatalogFilter()
+        catalogEntries = compacted
         refreshResidentSearchOverlay(rebindingCurrentReport: hadCurrentSearch)
         if folderMove != nil, !query.isEmpty { runSearch(debounce: true) }
         persistAtlasFolderNavigation()
@@ -3535,7 +3500,7 @@ private struct AtlasPreparedProjectRefresh: Sendable {
         clearSearch()
         if usesPagedReader, readerHistory.current != nil { presentWorkspaceReader() }
         else { selectedPath = nil; selectedSource = nil; selectedMatch = nil }
-        updateCatalogFilter()
+        if !hasMetadataAtlas { updateCatalogFilter() }
         if hasRetainedAtlas {
             if projectOpening.isPreparing { cancelAtlasLoad() }
             requestAtlasPreviews()
@@ -3572,7 +3537,7 @@ private struct AtlasPreparedProjectRefresh: Sendable {
         overlayLimited = false
         searchTitle = "Search project"
         searchSummary = "Enter text to search the project."
-        status = "\(hasRetainedAtlas ? "Earlier atlas: " : "")\(displayedFiles.count) of \(files.count) files shown. Search cleared."
+        status = "\(hasRetainedAtlas ? "Earlier atlas: " : "")\(catalogEntries.count) files shown. Search cleared."
     }
 
     private func prepareSearchOverlay(_ report: AtlasSearchReport, context: AtlasSearchContext,
@@ -4214,7 +4179,6 @@ struct AtlasCanvas: View {
     let selectedMatch: AtlasMatch?
     let searchRows: [CGRect]
     let scopeLabel: String
-    let files: [AtlasFile]
     let metadata: [AtlasProjectCatalog.Entry]
     let residency: AtlasViewportResidency
     let camera: AtlasCamera

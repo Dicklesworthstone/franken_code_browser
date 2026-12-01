@@ -82,3 +82,56 @@ import SwiftUI
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
+
+/// The sidebar uses the active catalog's raw identities and reader routes,
+/// including files that have no UTF-8 spelling or complete-capture preview.
+@MainActor struct AtlasCatalogFileList: View {
+    let entries: [AtlasProjectCatalog.Entry]
+    let earlier: Bool
+    let open: (AtlasProjectCatalog.Entry) -> Void
+    @State private var selectedPage = 1
+
+    var body: some View {
+        let size = AtlasCatalogNavigation.pageSize
+        let pageCount = max(1, (entries.count + size - 1) / size)
+        let page = min(max(1, selectedPage), pageCount)
+        let start = (page - 1) * size, end = min(start + size, entries.count)
+        VStack(spacing: 0) {
+            List {
+                Section("\(earlier ? "Earlier atlas files" : "Project files") · \(entries.count)") {
+                    ForEach(entries[start..<end]) { entry in
+                        let route = entry.readerRoute(captureLimit: AtlasReaderLimits.captureBytes)
+                        Button { open(entry) } label: {
+                            Text(verbatim: entry.displayPath)
+                                .font(.system(size: 11, design: .monospaced))
+                                .lineLimit(2)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(route == nil)
+                        .accessibilityLabel("Open " + entry.displayPath)
+                        .help(route == .observed ? "Read the current file in bounded ranges"
+                            : "Open a retained source capture")
+                    }
+                }
+            }.listStyle(.sidebar).id(page)
+            if pageCount > 1 {
+                HStack {
+                    Button { selectedPage = page - 1 } label: { Image(systemName: "chevron.left") }
+                        .disabled(page == 1).accessibilityLabel("Previous file page")
+                    Spacer()
+                    Text("Page")
+                    TextField("Page", value: Binding(get: { page }, set: { selectedPage = min(max(1, $0), pageCount) }),
+                        format: .number.grouping(.never))
+                        .frame(width: 42).multilineTextAlignment(.trailing)
+                        .accessibilityLabel("File page number")
+                    Text("of \(pageCount)")
+                    Spacer()
+                    Button { selectedPage = page + 1 } label: { Image(systemName: "chevron.right") }
+                        .disabled(page == pageCount).accessibilityLabel("Next file page")
+                }.font(.caption).controlSize(.small).padding(8)
+            }
+        }
+    }
+}
