@@ -293,6 +293,10 @@ private final class TextSelectionFixture: @unchecked Sendable {
         check(model.source === source && model.navigation == navigation && fixture.calls.opened == 1,
             "cursor query navigated or recaptured its source")
 
+        check(model.selectOriginalBytes(start: 0, end: 5), "byte selection was refused")
+        model.clearOriginalByteSelection()
+        check(!model.canQueryIdentifierAtCaret, "programmatic native selection reset retained an old caret")
+        model.updateCaret(source: source, navigation: navigation, location: 7)
         fixture.blockNext()
         model.queryIdentifierAtCaret(.occurrences) { _ in preconditionFailure("old caret delivered") }
         await wait("identifier lookup did not enter") { fixture.calls.blocked == 1 }

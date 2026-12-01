@@ -235,6 +235,7 @@ import Observation
         guard canSelectOriginalBytes, let page,
               let selected = try? AtlasReaderByteSelection(identity: page.identity, start: start, end: end) else { return false }
         clearTextSelection()
+        caretIntent = nil
         comparisonSelection = nil
         bracketSelection = nil
         byteSelection = selected
