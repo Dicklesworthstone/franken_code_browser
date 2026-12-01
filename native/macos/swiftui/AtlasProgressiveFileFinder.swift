@@ -719,7 +719,7 @@ private final class AtlasProgressiveFileSession: @unchecked Sendable {
         perform { model, flag in
             // The finder revision authorizes this handoff only while the same raw
             // row and typed location remain selected, including after a size refusal.
-            func stillSelected() -> Bool {
+            @MainActor func stillSelected() -> Bool {
                 model.accepts(lease, ticket: ticket) && !flag.isCanceled && model.selected == id &&
                     model.report?.revision == report.revision && model.report?.row(id)?.matches(row) == true &&
                     !model.destination.invalidPosition && model.destination.position == position

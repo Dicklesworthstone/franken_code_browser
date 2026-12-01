@@ -187,7 +187,7 @@ private final class ProjectBrowserFixture: @unchecked Sendable {
     /// unchanged; neither the fixture nor native model implements a Markdown
     /// parser. Rust's real parser/receipt integration has its separate tests.
     private func document(_ owner: UInt64, command: String, generation: UInt64,
-        width newWidth: UInt64? = nil, first: UInt64 = 0) -> String? {
+        width newWidth: UInt64? = nil, first: UInt64 = 0, anchor: UInt64? = nil) -> String? {
         precondition(!Thread.isMainThread)
         return locked {
             guard let raw = readers[owner] else { return nil }
@@ -201,7 +201,8 @@ private final class ProjectBrowserFixture: @unchecked Sendable {
             out["source_mapping"] = "enclosing-regions-not-glyph-exact"
             out["width_columns"] = String(accepted.width); out["parser_source_base"] = "0"
             out["total_flow_lines"] = "1"; out["total_headings"] = "0"; out["rendered_utf8_bytes"] = "8"
-            if command == "document-prepare" || command == "document-window" {
+            if command == "document-prepare" || command == "document-window" || command == "document-from-source" {
+                if let anchor { out["original_anchor"] = String(anchor) }
                 precondition(first == 0)
                 out["first_flow_line"] = "0"; out["next_flow_line"] = NSNull(); out["whole_document_visible"] = true
                 out["flow_lines"] = [["flow_line": "0", "text": "captured",
@@ -233,7 +234,10 @@ private final class ProjectBrowserFixture: @unchecked Sendable {
             precondition(count == 64)
             return document(owner, command: "document-window", generation: generation, first: first)
         }, headings: { _, _, _, _ in nil }, heading: { _, _, _, _ in nil },
-        fromSource: { _, _, _, _ in nil }, source: { _, _, _, _, _ in nil }, copy: { _, _, _, _, _ in nil },
+        fromSource: { [self] owner, generation, offset, count in
+            precondition(count == 64)
+            return document(owner, command: "document-from-source", generation: generation, anchor: offset)
+        }, source: { _, _, _, _, _ in nil }, copy: { _, _, _, _, _ in nil },
         prepareLinks: { [self] owner, generation, limit in
             precondition(limit == 4096)
             return document(owner, command: "document-links-prepare", generation: generation)

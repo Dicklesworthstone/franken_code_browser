@@ -640,7 +640,7 @@ private final class ProgressiveFinderFixture: @unchecked Sendable {
     }
     @MainActor private static func largeFilesOpenInRanges() async {
         let fixture = ProgressiveFinderFixture(scopeAware: true), model = await started(fixture)
-        func refuseCapture(_ code: String, expectPath: [UInt8], grant: Bool) async {
+        @MainActor func refuseCapture(_ code: String, expectPath: [UInt8], grant: Bool) async {
             fixture.corrupt(code)
             var attempts = 0
             let selected = model.selected, revision = model.report?.revision
