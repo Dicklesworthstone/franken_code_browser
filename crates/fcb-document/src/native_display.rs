@@ -74,6 +74,7 @@ pub struct NativeDocumentDisplay {
     source_encoding: DocumentSourceEncoding,
     source_ranges_qualified: bool,
     qualified_spans: Vec<SourceSpan>,
+    first_items: Vec<Option<usize>>,
     display: DisplayList,
     fonts: BundledFlowFonts,
     font_ids: Vec<FontId>,
@@ -118,6 +119,7 @@ impl NativeDocumentDisplay {
         // source pin and the upstream immutable bundled-font registry envelope.
         // It is managed admission, not a process-footprint or cache-eviction claim.
         let retained_charge = (24 * 1024 * 1024_usize).checked_add(source.len())
+            .and_then(|n| n.checked_add(document.options().max_blocks * std::mem::size_of::<Option<usize>>()))
             .and_then(|n| n.checked_add(document.source_encoding().retained_charge()))
             .ok_or(NativeDisplayError::ResourceDenied)?;
         let charge = parse_charge.checked_add(glyph_limit * 256)
@@ -181,6 +183,7 @@ impl NativeDocumentDisplay {
         let mut candidate = Self { capture: capture.clone(), generation: document.generation(),
             width_points, source_encoding: document.source_encoding().clone(),
             source_ranges_qualified: qualified_spans.is_some(),
+            first_items: vec![None; qualified_spans.as_ref().map_or(0, Vec::len)],
             qualified_spans: qualified_spans.unwrap_or_default(), display, fonts,
             font_ids: Vec::with_capacity(6), unresolved_images: 0, glyph_count: 0, _lease: lease };
         candidate.validate(item_limit, glyph_limit, &mut canceled)?;
@@ -274,17 +277,13 @@ impl NativeDocumentDisplay {
         check(&mut canceled)?;
         if !self.source_ranges_qualified { return Err(NativeDisplayError::InvalidOutput); }
         let offset = usize::try_from(offset).map_err(|_| NativeDisplayError::InvalidRange)?;
-        self.source_encoding.validate_original_offset(self.capture.bytes(), offset)
+        let decoded = self.source_encoding.decoded_offset(self.capture.bytes(), offset)
             .map_err(|_| NativeDisplayError::InvalidRange)?;
         if offset == self.capture.bytes().len() { return Ok(self.display.items().len()); }
-        for index in 0..self.display.items().len() {
-            if index.is_multiple_of(256) { check(&mut canceled)?; }
-            if let Some(range) = self.original_range(index)?
-                && range.start().get() <= offset as u64 && (offset as u64) < range.end().get() {
-                return Ok(index);
-            }
-        }
-        Err(NativeDisplayError::InvalidRange)
+        // Qualification proves that these enclosing blocks are sorted and disjoint.
+        let index = self.qualified_spans.partition_point(|span| span.end <= decoded);
+        self.qualified_spans.get(index).filter(|span| span.start <= decoded)
+            .and_then(|_| self.first_items[index]).ok_or(NativeDisplayError::InvalidRange)
     }
 
     fn validate(&mut self, item_limit: usize, glyph_limit: usize,
@@ -296,7 +295,7 @@ impl NativeDocumentDisplay {
             .map_err(|_| NativeDisplayError::InvalidOutput)?;
         let mut text_bytes = 0_usize;
         let mut font_bytes = 0_usize;
-        for item in self.display.items() {
+        for (item_index, item) in self.display.items().iter().enumerate() {
             check(canceled)?;
             let bounds = item.bounds();
             valid_rect(bounds)?;
@@ -310,10 +309,12 @@ impl NativeDocumentDisplay {
             // BlockMeta.span unchanged to every primitive. Audit the retained
             // packet as well: foreign spans disable all source actions instead
             // of promoting a plausible UTF-8 range to proven correspondence.
-            if span.start != span.end && self.source_ranges_qualified
-                && self.qualified_spans.binary_search_by_key(&(span.start, span.end),
-                    |known| (known.start, known.end)).is_err() {
-                self.source_ranges_qualified = false;
+            if span.start != span.end && self.source_ranges_qualified {
+                match self.qualified_spans.binary_search_by_key(&(span.start, span.end),
+                    |known| (known.start, known.end)) {
+                    Ok(block) => { self.first_items[block].get_or_insert(item_index); }
+                    Err(_) => self.source_ranges_qualified = false,
+                }
             }
             match item {
                 DisplayItem::Text(text) => {

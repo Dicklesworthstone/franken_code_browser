@@ -508,3 +508,30 @@ fn large_utf16_styled_source_preserves_original_bom_and_tail_offsets() {
         assert!(budget.accounting().peak_reserved().get() <= 768 * 1024 * 1024);
     }
 }
+
+#[test]
+fn indexed_block_navigation_matches_first_painted_item_for_every_source_byte() {
+    let text = "\n# Café\n\nFirst **bold** block.\n\n## Last\n\nA second paragraph.\n";
+    let utf8 = [b"\xef\xbb\xbf".as_slice(), text.as_bytes()].concat();
+    let utf16: Vec<_> = std::iter::once(0xfeffu16).chain(text.encode_utf16())
+        .flat_map(u16::to_le_bytes).collect();
+    for bytes in [utf8, utf16] {
+        let source = capture(&bytes);
+        let budget = budget();
+        let reader = read(&source, &budget);
+        let display = display(&reader, &budget, 320);
+        assert!(display.source_ranges_qualified());
+        let count = display.display().items().len();
+        let ranges: Vec<_> = (0..count).map(|i| display.original_range(i).unwrap()).collect();
+        for offset in 0..=bytes.len() as u64 {
+            let expected = if offset == bytes.len() as u64 {
+                Some(count)
+            } else if reader.validate_source_offset(fcb_core::ByteOffset::new(offset)).is_ok() {
+                ranges.iter().position(|r| r.is_some_and(|r| r.start().get() <= offset && offset < r.end().get()))
+            } else {
+                None
+            };
+            assert_eq!(display.first_item_at_source(offset, || false).ok(), expected, "offset {offset}");
+        }
+    }
+}

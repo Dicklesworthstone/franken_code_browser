@@ -211,7 +211,7 @@ impl<'capture> DocumentReader<'capture> {
     /// cannot become fallback navigation, even when the layout is unqualified.
     pub fn validate_source_offset(&self, original: ByteOffset) -> Result<(), DocumentReadError> {
         let offset = usize::try_from(original.get()).map_err(|_| DocumentReadError::InvalidRange)?;
-        self.source_encoding.validate_original_offset(self.capture.bytes(), offset)
+        self.source_encoding.decoded_offset(self.capture.bytes(), offset).map(|_| ())
     }
     /// Zero-based logical flow rows, not original source line numbers. EOF is a
     /// valid empty window. No prefix materialization is done by this operation.

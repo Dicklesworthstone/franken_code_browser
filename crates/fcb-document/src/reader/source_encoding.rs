@@ -62,7 +62,7 @@ impl DocumentSourceEncoding {
 
     pub(crate) fn original_span(&self, original: &[u8], span: SourceSpan)
         -> Result<ByteRange, DocumentReadError> {
-        if self.text(original)?.get(span.start..span.end).is_none() {
+        if span.start > span.end {
             return Err(DocumentReadError::InvalidOutput);
         }
         let (start, end) = if let Some(map) = &self.decoded {
@@ -74,6 +74,9 @@ impl DocumentSourceEncoding {
         } else {
             let start = span.start.checked_add(self.source_base).ok_or(DocumentReadError::InvalidRange)?;
             let end = span.end.checked_add(self.source_base).ok_or(DocumentReadError::InvalidRange)?;
+            if !utf8_boundary(original, start) || !utf8_boundary(original, end) {
+                return Err(DocumentReadError::InvalidOutput);
+            }
             (ByteOffset::new(start as u64), ByteOffset::new(end as u64))
         };
         ByteRange::new(start, end).map_err(|_| DocumentReadError::InvalidRange)
@@ -82,8 +85,8 @@ impl DocumentSourceEncoding {
     /// BOM interiors, UTF-8 interiors, odd UTF-16 positions and the middle of a
     /// surrogate pair cannot become source-navigation anchors. Require a full
     /// round trip as well as the decoder's checked conversion.
-    pub(crate) fn validate_original_offset(&self, original: &[u8], offset: usize)
-        -> Result<(), DocumentReadError> {
+    pub(crate) fn decoded_offset(&self, original: &[u8], offset: usize)
+        -> Result<usize, DocumentReadError> {
         if offset < self.source_base || offset > original.len() {
             return Err(DocumentReadError::InvalidRange);
         }
@@ -94,9 +97,17 @@ impl DocumentSourceEncoding {
             if map.decoded_utf8_to_byte_offset(decoded).map_err(|_| DocumentReadError::InvalidRange)? != raw {
                 return Err(DocumentReadError::InvalidRange);
             }
-        } else if !self.text(original)?.is_char_boundary(offset - self.source_base) {
-            return Err(DocumentReadError::InvalidRange);
+            usize::try_from(decoded.get()).map_err(|_| DocumentReadError::InvalidRange)
+        } else if utf8_boundary(original, offset) {
+            Ok(offset - self.source_base)
+        } else {
+            Err(DocumentReadError::InvalidRange)
         }
-        Ok(())
     }
+}
+
+// build() validated this immutable UTF-8 capture. Boundary checks for each
+// flow row or display item only need the byte at the requested endpoint.
+fn utf8_boundary(source: &[u8], offset: usize) -> bool {
+    offset == source.len() || source.get(offset).is_some_and(|&byte| byte & 0xc0 != 0x80)
 }
