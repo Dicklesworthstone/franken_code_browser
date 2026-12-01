@@ -118,7 +118,7 @@ struct AtlasRetainedView: NSViewRepresentable {
 /// Counters are inspectable by native regression/profiling programs, not source logs.
 struct AtlasRetainedMetrics {
     var installs = 0, overviewAssignments = 0, transformUpdates = 0
-    var metadataInstalls = 0, metadataParcels = 0
+    var metadataInstalls = 0, metadataParcels = 0, directoryLayersCreated = 0
     var metadataCaptionVisits = 0, metadataMarkerBuilds = 0
     var contentNotificationsScheduled = 0, contentNotificationsDelivered = 0
     var detailRasters = 0, detailHits = 0, detailEvictions = 0, detailFailures = 0
@@ -236,6 +236,11 @@ final class AtlasRetainedSurface: NSView {
     private var largeTiles: [Int] = []
     private var outlines: [String: CALayer] = [:]
     private var outlineGutters: [String: Double] = [:]
+    // This subtree belongs to parcel geometry. Source arrivals can replace
+    // tile-indexed layers without rebuilding the accepted catalog's boundaries.
+    private let directoryLayer = CALayer()
+    private var directoryViewport = CGRect.null
+    private var directoryScale = 0.0
     private var directories: [String: CAShapeLayer] = [:]
     private var directoryGutters: [String: Double] = [:]
     private var revision: UUID?
@@ -331,6 +336,9 @@ final class AtlasRetainedSurface: NSView {
                 }
             }
         }
+        directoryLayer.anchorPoint = .zero
+        directoryLayer.position = .zero
+        directoryLayer.zPosition = 2.2
         world.zPosition = 1
         layer?.addSublayer(world)
         transition.anchorPoint = .zero
@@ -471,29 +479,36 @@ final class AtlasRetainedSurface: NSView {
     private func applyFrame(tiles next: [AtlasTextTile], revision nextRevision: UUID, scale: Double,
                 offset: CGPoint, selectedPath: String?, hitPaths: Set<String>, matchRows: [CGRect], scene: SceneSnapshot) {
         CATransaction.begin(); CATransaction.setDisableActions(true)
-        if metadataRevision != scene.identity.layout { installMetadata(scene) }
-        if revision != nextRevision {
+        let layoutChanged = metadataRevision != scene.identity.layout
+        let tilesChanged = revision != nextRevision
+        if layoutChanged { installMetadata(scene) }
+        if tilesChanged {
             transitionGeneration &+= 1
             stopClock()
             world.sublayers = nil
             clearTransition()
             world.addSublayer(transition)
+            world.addSublayer(directoryLayer)
             if !metadataParcels.isEmpty {
                 world.addSublayer(metadataHits); world.addSublayer(metadataSelection)
             }
-            for caption in captions.values { caption.layer.removeFromSuperlayer() }
-            captions.removeAll(keepingCapacity: true); captionFrames.removeAll(keepingCapacity: true)
-            pendingCaptions.removeAll(keepingCapacity: true); metrics.captionBytes = 0
+            // Catalog caption keys are response-local to the layout. An
+            // unindexed scene derives its labels and bounds from the tiles.
+            let rebuildAnnotations = layoutChanged || metadataParcels.isEmpty
+            if rebuildAnnotations {
+                for caption in captions.values { caption.layer.removeFromSuperlayer() }
+                captions.removeAll(keepingCapacity: true); captionFrames.removeAll(keepingCapacity: true)
+                pendingCaptions.removeAll(keepingCapacity: true); metrics.captionBytes = 0
+            }
             tiles = next; revision = nextRevision
             overview.removeAll(keepingCapacity: true); spatial.removeAll(keepingCapacity: true)
             outlines.removeAll(keepingCapacity: true); outlineGutters.removeAll(keepingCapacity: true)
-            directories.removeAll(keepingCapacity: true); directoryGutters.removeAll(keepingCapacity: true)
             largeTiles.removeAll(keepingCapacity: true)
             for highlight in matchLayers { highlight.removeFromSuperlayer() }
             matchLayers.removeAll(keepingCapacity: true); self.matchRows = []
             patches.removeAll(keepingCapacity: true); pending.removeAll(keepingCapacity: true)
             required.removeAll(keepingCapacity: true); metrics.detailBytes = 0
-            selected = nil; hits = []; lastViewport = .null
+            lastViewport = .null
             for (index, tile) in tiles.enumerated() {
                 let image = CALayer()
                 image.anchorPoint = .zero
@@ -529,30 +544,7 @@ final class AtlasRetainedSurface: NSView {
                     }
                 }
             }
-            // The Rust treemap packs each directory contiguously. The union of
-            // its descendant leaf parcels recovers its exact directory rectangle;
-            // this is a projection of that layout, not a second layout algorithm.
-            var directoryRects = metadataDirectoryRects
-            directoryGutters = metadataDirectoryGutters
-            for tile in tiles where tile.parcelFirst && metadataParcels.isEmpty {
-                guard let parcel = tile.parcelRect else { continue }
-                let gutter = outlineGutters[tile.path] ?? 0
-                var directory = (tile.path as NSString).deletingLastPathComponent
-                while !directory.isEmpty && directory != "." && directory != "/" {
-                    directoryRects[directory] = directoryRects[directory].map { $0.union(parcel) } ?? parcel
-                    directoryGutters[directory] = min(directoryGutters[directory] ?? gutter, gutter)
-                    directory = (directory as NSString).deletingLastPathComponent
-                }
-            }
-            for (path, rect) in directoryRects {
-                let boundary = CAShapeLayer()
-                boundary.anchorPoint = .zero
-                boundary.frame = rect; boundary.zPosition = 2.2
-                boundary.strokeColor = Self.directoryColor(path, palette: palette)
-                boundary.fillColor = nil
-                boundary.lineJoin = .round
-                world.addSublayer(boundary); directories[path] = boundary
-            }
+            if rebuildAnnotations { installDirectories() }
             metrics.installs += 1
         }
         self.scale = scale; self.offset = offset
@@ -579,7 +571,7 @@ final class AtlasRetainedSurface: NSView {
         let selectedBytes = selected.map { Array($0.utf8) }
         let nextSelectedBytes = selectedPath.map { Array($0.utf8) }
         let markersChanged = selectedBytes != nextSelectedBytes || hits != hitPaths
-        if markersChanged {
+        if markersChanged || tilesChanged {
             selected = selectedPath; hits = hitPaths
             for (path, outline) in outlines {
                 let marked = path == selectedPath || hitPaths.contains(path)
@@ -595,6 +587,37 @@ final class AtlasRetainedSurface: NSView {
         refreshDetail()
         onPresentedFrame?(scene.identity.layout, scale, offset)
         enqueueContentReceipt(scene: scene, scale: scale, offset: offset)
+    }
+
+    private func installDirectories() {
+        directoryViewport = .null
+        directoryLayer.sublayers = nil
+        directories.removeAll(keepingCapacity: true)
+        // The Rust treemap packs each directory contiguously. The union of
+        // its descendant leaf parcels recovers its exact directory rectangle;
+        // this is a projection of that layout, not a second layout algorithm.
+        var directoryRects = metadataDirectoryRects
+        directoryGutters = metadataDirectoryGutters
+        for tile in tiles where metadataParcels.isEmpty && tile.parcelFirst {
+            guard let parcel = tile.parcelRect else { continue }
+            let gutter = outlineGutters[tile.path] ?? 0
+            var directory = (tile.path as NSString).deletingLastPathComponent
+            while !directory.isEmpty && directory != "." && directory != "/" {
+                directoryRects[directory] = directoryRects[directory].map { $0.union(parcel) } ?? parcel
+                directoryGutters[directory] = min(directoryGutters[directory] ?? gutter, gutter)
+                directory = (directory as NSString).deletingLastPathComponent
+            }
+        }
+        for (path, rect) in directoryRects {
+            let boundary = CAShapeLayer()
+            boundary.anchorPoint = .zero
+            boundary.frame = rect
+            boundary.strokeColor = Self.directoryColor(path, palette: palette)
+            boundary.fillColor = nil
+            boundary.lineJoin = .round
+            directoryLayer.addSublayer(boundary); directories[path] = boundary
+            metrics.directoryLayersCreated += 1
+        }
     }
 
     /// SwiftUI's updateNSView can synchronously take the CPU acceptance path.
@@ -764,7 +787,6 @@ final class AtlasRetainedSurface: NSView {
         if level == -1 || preparedDensity > pow(2, Double(level)) || preparedDensity < pow(2, Double(level)) * 0.45 {
             level = max(-16, min(16, Int(ceil(log2(min(65536, max(1.0 / 65536, preparedDensity)))))))
         }
-        let strokesChanged = lastViewport.isNull || desired != lastDesiredPixelsPerWorld || lastLevel == Int.min
         lastViewport = viewport; lastLevel = level; lastDesiredPixelsPerWorld = desired
         transitionGeneration &+= 1
         serial &+= 1
@@ -802,28 +824,7 @@ final class AtlasRetainedSurface: NSView {
                     scale: scale, gutter: outlineGutters[tile.path] ?? 0)
             }
         }
-        for (path, boundary) in directories {
-            let hidden = !boundary.frame.intersects(viewport) ||
-                min(boundary.frame.width, boundary.frame.height) * scale < 12
-            // Hidden geometry is unobservable. Refresh it before re-entry even
-            // when a pure pan leaves the zoom and stroke density unchanged.
-            if !hidden && (strokesChanged || boundary.isHidden) {
-                let depth = path.split(separator: "/").count
-                let gutter = directoryGutters[path] ?? 0
-                let width = Self.safeStrokeWidth(depth <= 2 ? 2.0 : 1.25,
-                    scale: scale, gutter: gutter)
-                // Directory bounds are unions of file parcels. A screen-space
-                // inset grows into source text during zoom-out; keep the entire
-                // stroke inside the actual text-free parcel gutter instead.
-                let inset = min((1 + Double(depth) * 1.75) / scale,
-                    max(0, gutter - width),
-                    min(boundary.frame.width, boundary.frame.height) * 0.25)
-                boundary.path = CGPath(rect: CGRect(origin: .zero, size: boundary.frame.size)
-                    .insetBy(dx: inset, dy: inset), transform: nil)
-                boundary.lineWidth = width
-            }
-            boundary.isHidden = hidden
-        }
+        refreshDirectories(in: viewport)
         CATransaction.commit()
         var requests: [Request] = []
         // Center-first admission bounds work even for very large displays.
@@ -915,6 +916,35 @@ final class AtlasRetainedSurface: NSView {
         prepareTransition(ordered: ordered, viewport: viewport)
         CATransaction.commit()
         if hasPendingCPUDetail { startClock() } else { stopClock() }
+    }
+
+    private func refreshDirectories(in viewport: CGRect) {
+        guard viewport != directoryViewport || scale != directoryScale else { return }
+        let strokesChanged = directoryViewport.isNull || scale != directoryScale
+        directoryViewport = viewport
+        directoryScale = scale
+        for (path, boundary) in directories {
+            let hidden = !boundary.frame.intersects(viewport) ||
+                min(boundary.frame.width, boundary.frame.height) * scale < 12
+            // Hidden geometry is unobservable. Refresh it before re-entry even
+            // when a pure pan leaves the zoom and stroke density unchanged.
+            if !hidden && (strokesChanged || boundary.isHidden) {
+                let depth = path.split(separator: "/").count
+                let gutter = directoryGutters[path] ?? 0
+                let width = Self.safeStrokeWidth(depth <= 2 ? 2.0 : 1.25,
+                    scale: scale, gutter: gutter)
+                // Directory bounds are unions of file parcels. A screen-space
+                // inset grows into source text during zoom-out; keep the entire
+                // stroke inside the actual text-free parcel gutter instead.
+                let inset = min((1 + Double(depth) * 1.75) / scale,
+                    max(0, gutter - width),
+                    min(boundary.frame.width, boundary.frame.height) * 0.25)
+                boundary.path = CGPath(rect: CGRect(origin: .zero, size: boundary.frame.size)
+                    .insetBy(dx: inset, dy: inset), transform: nil)
+                boundary.lineWidth = width
+            }
+            boundary.isHidden = hidden
+        }
     }
 
     private func clearTransition() {

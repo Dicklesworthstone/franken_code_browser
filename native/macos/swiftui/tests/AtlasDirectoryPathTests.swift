@@ -180,6 +180,11 @@ import QuartzCore
         tile.parcelRect = CGRect(x: 0, y: 0, width: 150, height: 120)
         tile.rect = tile.parcelRect!.insetBy(dx: 4, dy: 4); tile.parcelFirst = true
         let metadataPath = surface.retainedMetadataPath
+        // Real caption bitmaps, including the two different native spellings.
+        for _ in 0..<32 where surface.hasPendingCPUDetail { surface.prepareDetailPass() }
+        let images = Dictionary(uniqueKeysWithValues: surface.retainedCaptionImages.map { ($0.path, $0.image) })
+        precondition(images.count == 3 && surface.retainedDirectoryDrawnPaths == ["src"])
+        let directoryLayers = surface.metrics.directoryLayersCreated
         let camera = CGPoint(x: 17, y: -9)
         surface.update(tiles: [tile], revision: layout, scale: 1.5, offset: camera,
             selectedPath: composed, hitPaths: [], metadata: metadata, contentRevision: hot)
@@ -188,6 +193,11 @@ import QuartzCore
                      "source arrival does not rebuild or move the metadata map")
         precondition(receipts.last?.0 == layout && receipts.last?.1 == hot &&
                      receipts.last?.2 == 1.5 && receipts.last?.3 == camera)
+        precondition(surface.retainedCaptionImages.count == images.count &&
+            surface.retainedCaptionImages.allSatisfy { images[$0.path] === $0.image },
+            "streaming a source must preserve previously drawn catalog filename images")
+        precondition(surface.metrics.directoryLayersCreated == directoryLayers &&
+            surface.retainedDirectoryDrawnPaths == ["src"], "directory geometry survived source arrival")
         surface.prepareDetailPass()
         surface.update(tiles: [], revision: layout, scale: 1.5, offset: camera,
             selectedPath: nil, hitPaths: [], metadata: metadata, contentRevision: evicted)
@@ -195,6 +205,11 @@ import QuartzCore
         precondition(surface.retainedDetailImages.isEmpty && surface.retainedOverviewImages.isEmpty,
                      "content eviction clears caches keyed by old tile array slots")
         precondition(surface.metrics.metadataInstalls == 1 && surface.retainedMetadataRects.count == 3)
+        precondition(surface.metrics.directoryLayersCreated == directoryLayers &&
+            surface.retainedCaptionImages.count == images.count &&
+            surface.retainedCaptionImages.allSatisfy { images[$0.path] === $0.image },
+            "evicting tiles keeps layout-qualified directory layers and filename images")
+        precondition(surface.retainedMetadataSelectionPath == nil, "eviction cannot leave a cleared selection marked")
         precondition(receipts.last?.1 == evicted && legacyLayouts.allSatisfy { $0 == layout },
                      "content receipts advance independently of navigation history")
 
@@ -211,6 +226,8 @@ import QuartzCore
         precondition(surface.retainedMetadataPath!.contains(CGPoint(x: 1995, y: 995)),
                      "the last cold file is present without any source preparation")
         precondition(surface.metrics.metadataCaptionVisits <= AtlasRetainedSurface.maximumMetadataCaptionVisits)
+        precondition(surface.retainedCaptionImages.isEmpty && surface.retainedDirectoryRects.isEmpty,
+                     "response-local caption and directory identities must retire on layout replacement")
         precondition(surface.metrics.captionRasters == rasters && surface.metrics.requestedCaptions == 0,
                      "an overview never shapes the complete metadata catalog")
         surface.update(tiles: [], revision: UUID(), scale: 1, offset: .zero,
