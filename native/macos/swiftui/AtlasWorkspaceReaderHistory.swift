@@ -40,6 +40,7 @@ import Observation
     private var pending: Request?
     private(set) var requestedLabel: String?
     @ObservationIgnored private var requestID = UUID()
+    @ObservationIgnored private var reopening = false
 
     @MainActor private final class Request {
         let id = UUID()
@@ -114,6 +115,15 @@ import Observation
         }, discard: {}))
     }
 
+    /// Rediscovery and verification stage an independent candidate. Existing
+    /// source history changes only after the candidate has reached its saved page.
+    func reopen(root: String, label: String, accessLease: AnyObject?,
+                load: @escaping @MainActor () async throws -> AtlasWorkspaceReaderCapture) {
+        bind(root: root, accessIdentity: accessLease.map(ObjectIdentifier.init))
+        guard history.bound else { return }
+        submit(Request(label: label, open: load, discard: {}), reopening: true)
+    }
+
     /// Quick Open has already verified and opened the raw filename. Adopt that
     /// exact owner, including non-UTF-8 names, without a pathname round-trip.
     func adopt(root: String, relativePath: [UInt8], label: String,
@@ -130,6 +140,9 @@ import Observation
 
     func back() { history.back() }
     func forward() { history.forward() }
+    func cancelReopen() {
+        if reopening && requestedLabel != nil { cancel() }
+    }
     func cancel() {
         discardPending()
         requestID = UUID()
@@ -149,7 +162,8 @@ import Observation
         history.close()
     }
 
-    private func submit(_ request: Request) {
+    private func submit(_ request: Request, reopening: Bool = false) {
+        self.reopening = reopening
         requestedLabel = request.label
         requestID = request.id
         if history.busy {

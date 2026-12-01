@@ -711,7 +711,10 @@ private struct AtlasPreparedProjectRefresh: Sendable {
             }
             .keyboardShortcut("f", modifiers: .command)
             .help("Find in the focused source reader, or show search and projects (⌘F)")
-            Button { showsFileFinder = true } label: {
+            Button {
+                readerHistory.cancelReopen()
+                showsFileFinder = true
+            } label: {
                 Label("Quick Open", systemImage: "doc.text.magnifyingglass")
             }
             .keyboardShortcut("p", modifiers: .command)
@@ -744,6 +747,7 @@ private struct AtlasPreparedProjectRefresh: Sendable {
             } label: { Label(fileScope.rawValue, systemImage: "line.3.horizontal.decrease.circle") }
             .help("Choose file types for the atlas and workspace search")
             Button {
+                if showsReader { readerHistory.cancelReopen() }
                 showsReader.toggle()
             } label: {
                 Label("Source Reader", systemImage: "doc.text")
@@ -1476,6 +1480,15 @@ private struct AtlasPreparedProjectRefresh: Sendable {
     private var projectPicker: some View {
         Menu {
             Button("Choose Folder…") { chooseProject() }
+            if let place = atlasFolderNavigation.readingPlace {
+                Button("Resume \(place.file.display) at byte \(place.offset)") { resumeSavedReadingPlace(place) }
+                    .disabled(!canUseReadingPlace)
+                Button("Forget saved reading place") {
+                    guard canUseReadingPlace, atlasFolderPersistence.canSave else { return }
+                    atlasFolderNavigation.readingPlace = nil
+                    atlasFolderPersistence.saveReadingPlace(nil)
+                }.disabled(!canUseReadingPlace || !atlasFolderPersistence.canSave)
+            }
             if !Engine.recents.isEmpty { Divider() }
             ForEach(Engine.recents, id: \.self) { recent in
 #if FCB_APP_STORE
@@ -2397,6 +2410,17 @@ private struct AtlasPreparedProjectRefresh: Sendable {
                         .lineLimit(1)
                         .truncationMode(.middle)
                     Spacer()
+                    if let place = currentReadingPlace {
+                        Button("Save reading place") {
+                            guard canUseReadingPlace, atlasFolderPersistence.canSave,
+                                  currentReadingPlace == place else { return }
+                            atlasFolderNavigation.readingPlace = place
+                            atlasFolderPersistence.saveReadingPlace(place)
+                        }
+                        .controlSize(.small)
+                        .disabled(!canUseReadingPlace || !atlasFolderPersistence.canSave)
+                        .help("Save this source page on this Mac. Resume it from the project menu.")
+                    }
                     if let source = workspaceReaderAtlasNavigation {
                         Menu("Locate") {
                             Button("Focus file in atlas") { focusReaderInAtlas(source, containingFolder: false) }
@@ -2633,6 +2657,54 @@ private struct AtlasPreparedProjectRefresh: Sendable {
         }
         showsReader = true
         status = "Opening \(path). The retained reader stays available until the new source is ready."
+    }
+
+    private var canUseReadingPlace: Bool {
+        projectViewActive && !loadingProject && !projectRefresh.isRefreshing && !readerHistory.busy
+            && projectOpening.canBrowse && !projectBrowser.closed && browserProject == loadGeneration
+            && projectBrowser.root.utf8.elementsEqual(root.utf8) && atlasFolderViewsReady
+            && atlasDeferredSavedViews == nil
+            && atlasFolderPersistence.matches(root: root, policy: projectBrowser.discoveryPolicy.rawValue)
+    }
+
+    private var currentReadingPlace: AtlasSavedReadingPlace? {
+        guard let captured = workspaceReader, captured.root.utf8.elementsEqual(root.utf8),
+              !captured.reader.busy, let page = captured.reader.page,
+              let digest = captured.reader.retainedCaptureSHA256 else { return nil }
+        return try? AtlasSavedReadingPlace(rawPath: captured.relativePath, captureSHA256: digest, offset: page.start)
+    }
+
+    private func resumeSavedReadingPlace(_ place: AtlasSavedReadingPlace) {
+        guard canUseReadingPlace, atlasFolderNavigation.readingPlace == place else { return }
+        let requestedRoot = root, policy = projectBrowser.discoveryPolicy
+        let lease: AnyObject?
+#if FCB_APP_STORE
+        guard !rootAccessLoader.isLoading, let access = rootAccess,
+              projectBrowser.rootAccessIdentity == ObjectIdentifier(access),
+              access.url.path.utf8.elementsEqual(root.utf8) else {
+            status = "Choose the project folder again to resume reading."; return
+        }
+        lease = access
+#else
+        lease = nil
+#endif
+        cancelSourceLoad(); selectedHit = nil
+        readerHistory.reopen(root: requestedRoot, label: place.file.display, accessLease: lease) {
+            let browser = AtlasProjectBrowserModel(transport: .native)
+            defer { browser.close() }
+            try await browser.open(root: requestedRoot, accessLease: lease, discoveryPolicy: policy,
+                directory: place.file.directory)
+            let (file, page) = try await browser.locateSavedFile(place.file.rawPath)
+            let opened = try await browser.openFile(file, from: page, readerTransport: .native,
+                search: .native, outline: .native, document: .native)
+            do {
+                try await opened.reader.restoreReadingPlace(digest: place.captureSHA256, offset: place.offset)
+                return try AtlasWorkspaceReaderCapture(root: requestedRoot, relativePath: file.rawPath,
+                    label: file.display, reader: opened.reader)
+            } catch { opened.reader.close(); throw error }
+        }
+        showsReader = true
+        status = "Locating the saved page in \(place.file.display)…"
     }
 
     private func presentWorkspaceReader() {
@@ -4102,6 +4174,7 @@ private struct AtlasPreparedProjectRefresh: Sendable {
     private func requestRootAccess(_ request: AtlasRootAccessRequest, ifCurrent ticket: UUID? = nil,
         keepingAlive leases: [AnyObject] = []) {
         if let ticket, !rootAccessLoader.accepts(ticket) { return }
+        readerHistory.cancelReopen()
         status = "Opening project access…"
         rootAccessLoader.open(request, ifCurrent: ticket, keepingAlive: leases) { result in
             switch result {
@@ -4140,6 +4213,7 @@ private struct AtlasPreparedProjectRefresh: Sendable {
 
     private func openNativeItem(_ urls: [URL], origin: AtlasNativeOpenOrigin, ifCurrent ticket: UUID? = nil) {
         guard projectViewActive, ticket == nil || nativeOpen.accepts(ticket!) else { return }
+        readerHistory.cancelReopen()
 #if FCB_APP_STORE
         rootAccessLoader.cancel()
 #endif

@@ -121,6 +121,18 @@ struct AtlasFolderViewStore: Sendable {
         let current: Place?
         let previous, following: [Place]
         let landmarks: [Landmark]
+        var readingPlace: ReadingPlace?
+    }
+    private struct ReadingPlace: Codable {
+        let file: Data
+        let digest: String
+        let offset: UInt64
+        init(_ place: AtlasSavedReadingPlace) {
+            file = Data(place.file.rawPath); digest = place.captureSHA256; offset = place.offset
+        }
+        func validated() throws -> AtlasSavedReadingPlace {
+            try AtlasSavedReadingPlace(rawPath: Array(file), captureSHA256: digest, offset: offset)
+        }
     }
     private struct Landmark: Codable {
         let id: UUID
@@ -190,10 +202,11 @@ struct AtlasFolderViewStore: Sendable {
         // Old readers refuse version 2 instead of silently widening a saved
         // file to its parent. Folder-only records stay compatible with v1.
         let version = destinations.contains(where: { $0.catalogTarget.file != nil }) ? 2 : 1
-        let record = Record(version: version, root: Data(context.root.utf8), policy: context.policy, revision: revision,
+        let record = Record(version: snapshot.readingPlace == nil ? version : 3, root: Data(context.root.utf8), policy: context.policy, revision: revision,
             current: snapshot.history.current.map(Place.init),
             previous: snapshot.history.previous.map(Place.init), following: snapshot.history.following.map(Place.init),
-            landmarks: snapshot.landmarks.map { Landmark(id: $0.id, label: $0.label, destination: Place($0.destination)) })
+            landmarks: snapshot.landmarks.map { Landmark(id: $0.id, label: $0.label, destination: Place($0.destination)) },
+            readingPlace: snapshot.readingPlace.map(ReadingPlace.init))
         // Bound aggregate input before JSON/base64 growth. Existing navigation
         // remains usable when unusually long paths exceed persistence admission.
         try validateSize(record)
@@ -215,7 +228,7 @@ struct AtlasFolderViewStore: Sendable {
                 throw AtlasFolderPersistenceError.corrupt
             }
             let record = try decoder.decode(Record.self, from: seal.body)
-            guard (record.version == 1 || record.version == 2),
+            guard (1...3).contains(record.version), (record.version == 3) == (record.readingPlace != nil),
                   record.root == Data(context.root.utf8), record.policy == context.policy else {
                 throw AtlasFolderPersistenceError.corrupt
             }
@@ -231,7 +244,7 @@ struct AtlasFolderViewStore: Sendable {
                     following: try record.following.map { try $0.destination() }),
                 landmarks: try record.landmarks.map {
                     .init(id: $0.id, label: $0.label, destination: try $0.destination.destination())
-                })
+                }, readingPlace: try record.readingPlace?.validated())
             var check = AtlasFolderNavigation()
             try check.restore(snapshot)
             return AtlasFolderPersistenceReceipt(revision: record.revision, snapshot: snapshot, synchronizationConfirmed: true)
@@ -246,6 +259,7 @@ struct AtlasFolderViewStore: Sendable {
             + (record.current.map { [$0] } ?? [])
         let bytes = places.reduce(record.root.count) { $0 + $1.rawBytes }
             + record.landmarks.reduce(0) { $0 + $1.label.utf8.count }
+            + (record.readingPlace?.file.count ?? 0)
         guard bytes <= 512 * 1024 else { throw AtlasFolderPersistenceError.limit }
     }
 
@@ -496,6 +510,15 @@ struct AtlasFolderViewStore: Sendable {
         }
         isSaving = true
         notice = "Saving atlas views…"
+    }
+
+    /// Save a page even while the visible map still represents an older
+    /// catalog. Keep the latest accepted or queued map for this context.
+    func saveReadingPlace(_ place: AtlasSavedReadingPlace?) {
+        guard canSave else { return }
+        var snapshot = desired ?? confirmed ?? AtlasFolderNavigation().snapshot()
+        snapshot.readingPlace = place
+        save(snapshot)
     }
 
     func retrySave() {

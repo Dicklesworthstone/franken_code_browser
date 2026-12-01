@@ -27,6 +27,9 @@ enum AtlasReaderError: Error, Sendable {
         case .canceled: return "Reader operation canceled. In-flight work may still be draining."
         case .engine(let code):
             switch code {
+            case "SAVED_READER_CHANGED": return "The current file has different bytes. Open its current version from Project Files. Your saved place remains available."
+            case "SAVED_READER_UNAVAILABLE": return "The saved file was not found under this folder’s current discovery policy."
+            case "SAVED_READER_SCAN_LIMIT": return "Folder discovery ended before it could locate the saved file."
             case "REFERENCE_INVALID_NAME":
                 return "Place the cursor within or immediately after one identifier of at most 1024 UTF-8 bytes, or select an exact name."
             case "REFERENCE_UNSUPPORTED_ENCODING":

@@ -44,6 +44,23 @@ struct AtlasFolderDestination: Equatable, Sendable {
     }
 }
 
+/// A saved page can be reopened under the current grant after checking the new capture.
+struct AtlasSavedReadingPlace: Equatable, Sendable {
+    enum ValidationError: Error { case invalidDigest }
+    let file: AtlasFileFocus
+    let captureSHA256: String
+    let offset: UInt64
+
+    init(rawPath: [UInt8], captureSHA256: String, offset: UInt64) throws {
+        file = try AtlasFileFocus(rawPath: rawPath)
+        guard captureSHA256.utf8.count == 64, captureSHA256.utf8.allSatisfy({
+            (48...57).contains($0) || (97...102).contains($0)
+        }) else { throw ValidationError.invalidDigest }
+        self.captureSHA256 = captureSHA256
+        self.offset = offset
+    }
+}
+
 /// Transactional semantic navigation. Preparing a move stages the latest camera
 /// origin in a copy; canceled/failed work cannot consume Back or discard Forward.
 /// Only the owner of the accepted root, catalog and layout may commit a proposal.
@@ -62,12 +79,14 @@ struct AtlasFolderNavigation {
     struct Snapshot: Equatable, Sendable {
         let history: AtlasNavigationHistory<AtlasFolderDestination>.Snapshot
         let landmarks: [Landmark]
+        var readingPlace: AtlasSavedReadingPlace? = nil
     }
     enum LandmarkError: Error { case invalidLabel, limit, missing }
     static let maximumLandmarks = 32
     static let maximumLabelBytes = 128
 
     private var history: AtlasNavigationHistory<AtlasFolderDestination>
+    var readingPlace: AtlasSavedReadingPlace?
     private var revision = UUID()
     private let landmarkCapacity: Int
     private(set) var landmarks: [Landmark] = []
@@ -82,7 +101,7 @@ struct AtlasFolderNavigation {
     }
 
     func snapshot(current: AtlasFolderDestination? = nil) -> Snapshot {
-        Snapshot(history: history.snapshot(current: current), landmarks: landmarks)
+        Snapshot(history: history.snapshot(current: current), landmarks: landmarks, readingPlace: readingPlace)
     }
 
     /// A decoded personal view grants no source authority. The host must open
@@ -99,7 +118,7 @@ struct AtlasFolderNavigation {
         }
         var restored = history
         try restored.restore(snapshot.history)
-        history = restored; landmarks = snapshot.landmarks
+        history = restored; landmarks = snapshot.landmarks; readingPlace = snapshot.readingPlace
         revision = UUID()
     }
 
@@ -149,6 +168,7 @@ struct AtlasFolderNavigation {
     mutating func reset(to destination: AtlasFolderDestination? = nil) {
         history.reset(to: destination)
         landmarks.removeAll(keepingCapacity: true)
+        readingPlace = nil
         revision = UUID()
     }
 

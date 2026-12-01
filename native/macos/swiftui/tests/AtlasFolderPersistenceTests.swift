@@ -60,6 +60,38 @@ import CryptoKit
             && revived.landmarks == original.landmarks)
     }
 
+    static func readingPlaceRoundTripAndMigration() throws {
+        let store = store(), context = try AtlasFolderPersistenceContext(root: "/project", policy: 0)
+        let old = try snapshot("Map")
+        let first = try store.save(old, context: context, expecting: nil)
+        var navigation = AtlasFolderNavigation()
+        try navigation.restore(store.load(context).snapshot!)
+        check(navigation.readingPlace == nil)
+        let raw: [UInt8] = [255, 47, 97]
+        let place = try AtlasSavedReadingPlace(rawPath: raw, captureSHA256: String(repeating: "a", count: 64), offset: 517)
+        navigation.readingPlace = place
+        let saved = try store.save(navigation.snapshot(), context: context, expecting: first.revision)
+        var reopened = AtlasFolderNavigation()
+        try reopened.restore(store.load(context).snapshot!)
+        check(reopened.readingPlace == place && reopened.current == navigation.current)
+        let record = try data(store, context)
+        for invalid in ["digest", "file", "version"] {
+            let changed = try rewriting(record) { body in
+                var stored = body["readingPlace"] as! [String: Any]
+                if invalid == "digest" { stored["digest"] = "invalid" }
+                if invalid == "file" { stored["file"] = Data("../other".utf8).base64EncodedString() }
+                if invalid == "version" { body["version"] = 1 }
+                body["readingPlace"] = stored
+            }
+            try changed.write(to: store.directory.appendingPathComponent(context.filename))
+            expect(.corrupt) { _ = try store.load(context) }
+        }
+        try record.write(to: store.directory.appendingPathComponent(context.filename))
+        reopened.readingPlace = nil
+        _ = try store.save(reopened.snapshot(), context: context, expecting: saved.revision)
+        try check(store.load(context).snapshot == old)
+    }
+
     static func conflictAndPreviousGeneration() throws {
         let store = store(), context = try AtlasFolderPersistenceContext(root: "/Project", policy: 0)
         let first = try snapshot("First")
@@ -305,6 +337,7 @@ import CryptoKit
 
     @MainActor static func main() async throws {
         try exactFileTargetsRoundTripWithoutWidening()
+        try readingPlaceRoundTripAndMigration()
         try roundTripRawIdentityAndPolicy()
         try conflictAndPreviousGeneration()
         try corruptRecordsRemainUntouched()
@@ -312,6 +345,6 @@ import CryptoKit
         try await staleLoadsCannotPublish()
         try await latestSaveDrainsAcrossRootClose()
         try await acceptedLoadMayImmediatelySave()
-        print("8 durable atlas-view regression groups passed")
+        print("9 durable atlas-view regression groups passed")
     }
 }

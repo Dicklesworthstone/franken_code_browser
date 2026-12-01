@@ -690,6 +690,7 @@ private final class ProjectBrowserDirectoryFixture: @unchecked Sendable {
         try await refreshRejectsCatalogPolicyMismatch()
         try await repositoryRuleFailuresKeepRowsAndDirtyHints()
         try await canceledInitialDiscoveryRejectsLatePage()
+        try await savedReadingPlaceUsesRediscoveredBytes()
         try await emptyPagesLostRepliesPauseAndEviction()
         try await workspaceTransferKeepsCapturedIdentityAndProjectGrant()
         try await exactRawFileCaptureAndForgedReceipts()
@@ -1490,6 +1491,43 @@ private final class ProjectBrowserDirectoryFixture: @unchecked Sendable {
         precondition(model.closed && !model.busy && model.info == nil && model.page == nil)
         precondition(!fixture.calls.contains("info:40"), "lost-reply recovery revived a canceled open")
     }
+    @MainActor private static func savedReadingPlaceUsesRediscoveredBytes() async throws {
+        let fixture = ProjectBrowserFixture(emptyFirst: true)
+        let catalog = AtlasProjectBrowserModel(transport: fixture.transport)
+        try await catalog.open(root: "/repo", accessLease: nil)
+        let (file, page) = try await catalog.locateSavedFile(fixture.raw(2))
+        precondition(page.id == 2 && file.rawPath == [255, 46, 114, 115] && !catalog.busy)
+        let source = try await catalog.openFile(file, from: page, readerTransport: fixture.readerTransport)
+        catalog.close()
+        await refuse("changed content authorized a persisted offset") {
+            try await source.reader.restoreReadingPlace(digest: String(repeating: "0", count: 64), offset: 3)
+        }
+        precondition(source.reader.page?.start == 0)
+        try await source.reader.restoreReadingPlace(digest: fixture.digest, offset: 3)
+        precondition(source.reader.page?.start == 3 && source.reader.page?.text == "tured\n")
+        precondition(!fixture.calls.contains("LABEL-OPEN"))
+        source.reader.close()
+
+        let emptyFixture = ProjectBrowserFixture(emptyFirst: true, completeFirst: true)
+        let empty = AtlasProjectBrowserModel(transport: emptyFixture.transport)
+        try await empty.open(root: "/repo", accessLease: nil)
+        await refuse("missing path reopened from its old label") { _ = try await empty.locateSavedFile(file.rawPath) }
+        precondition(!emptyFixture.calls.contains(where: { $0.hasPrefix("reader-create:") }))
+        empty.close()
+
+        let nested = ProjectBrowserDirectoryFixture()
+        let scoped = AtlasProjectBrowserModel(transport: nested.transport)
+        let nestedPath = nested.base.raw(1)
+        let parent = try AtlasDirectoryFocus.containingFile(rawPath: nestedPath)
+        try await scoped.open(root: "/repo", accessLease: nil, discoveryPolicy: .repositoryRules, directory: parent)
+        let (nestedFile, nestedPage) = try await scoped.locateSavedFile(nestedPath)
+        precondition(nestedFile.rawPath == nestedPath && nestedPage.info.scope.directory == parent)
+        await refuse("a folder-scoped restore admitted a file outside its parent") {
+            _ = try await scoped.locateSavedFile(file.rawPath)
+        }
+        scoped.close()
+    }
+
     @MainActor private static func emptyPagesLostRepliesPauseAndEviction() async throws {
         let failed = ProjectBrowserFixture(), recovered = AtlasProjectBrowserModel(transport: failed.transport)
         failed.corrupt("open-recovery-lost")

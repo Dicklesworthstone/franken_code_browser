@@ -1127,6 +1127,26 @@ import Observation
         guard canGoForward, let move = history.forward() else { return }
         navigate(move.target, historyMove: move)
     }
+    /// Validate and position a freshly captured candidate before publication.
+    func restoreReadingPlace(digest: String, offset: UInt64) async throws {
+        try Task.checkCancellation()
+        guard !busy, let first = page else { throw AtlasReaderError.unavailable }
+        guard retainedCaptureSHA256 == digest else { throw AtlasReaderError.engine("SAVED_READER_CHANGED") }
+        let request = AtlasReaderRequest.window(offset: offset, bytes: AtlasReaderLimits.pageBytes)
+        try request.validate(capturedBytes: first.identity.capturedBytes)
+        if offset != first.start {
+            let ticket = begin()
+            do {
+                let next = try await coordinator.read(request)
+                try Task.checkCancellation()
+                guard operation == ticket, first.identity.matches(next.identity) else { throw AtlasReaderError.canceled }
+                install(next, request: request)
+                finish(ticket)
+            } catch { if operation == ticket { finish(ticket) }; throw error }
+        }
+        notice = "Restored the saved page after verifying the current capture."
+    }
+
     func goToByte() {
         guard let offset = Self.number(offsetInput) else { notice = AtlasReaderError.invalidInput.message; return }
         navigate(.window(offset: offset, bytes: AtlasReaderLimits.pageBytes))

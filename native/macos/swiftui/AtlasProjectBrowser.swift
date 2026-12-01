@@ -1029,6 +1029,35 @@ struct AtlasProjectBrowserBreadcrumb: Identifiable, Sendable {
         }
     }
 
+    /// A private catalog for restoring a place can discard pages as it walks.
+    /// It uses the same raw filenames and retained-row admission as Project Files.
+    func locateSavedFile(_ rawPath: [UInt8]) async throws -> (AtlasProjectBrowserFile, AtlasProjectBrowserPage) {
+        guard canOperate, let lease = session, directory.containsFile(rawPath) else { throw AtlasProjectBrowserError.stale }
+        let flag = AtlasSearchCancellation()
+        self.flag = flag; busy = true
+        defer { finish() }
+        return try await withTaskCancellationHandler(operation: {
+            for step in 0..<256 {
+                try Task.checkCancellation()
+                guard !closed, !flag.isCanceled, session === lease, let current = page else {
+                    throw AtlasProjectBrowserError.canceled
+                }
+                if let file = current.files.first(where: { $0.rawPath == rawPath }) { return (file, current) }
+                guard current.info.more else {
+                    throw AtlasReaderError.engine(current.info.complete && current.info.omissionCount == 0
+                        ? "SAVED_READER_UNAVAILABLE" : "SAVED_READER_SCAN_LIMIT")
+                }
+                guard step < 255, current.info.latest < UInt64.max else { break }
+                let next = try await readPage(lease, .advance(after: current.info.latest),
+                    expected: current.info.latest + 1, flag: flag)
+                try lease.validate(next.info, expected: current.info)
+                guard !closed, !flag.isCanceled, session === lease else { throw AtlasProjectBrowserError.canceled }
+                accept(next)
+            }
+            throw AtlasReaderError.engine("SAVED_READER_SCAN_LIMIT")
+        }, onCancel: { flag.cancel(); lease.cancel() })
+    }
+
     func openFile(_ file: AtlasProjectBrowserFile, from page: AtlasProjectBrowserPage,
         readerTransport: AtlasReaderTransport, search: AtlasReaderSearchTransport? = nil,
         outline: AtlasReaderOutlineTransport? = nil, document: AtlasReaderDocumentTransport? = nil) async throws -> AtlasProjectBrowserCapture {
