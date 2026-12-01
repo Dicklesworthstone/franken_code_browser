@@ -15,25 +15,28 @@ private final class ProgressiveFinderFixture: @unchecked Sendable {
     let firstMatchStep: UInt64
     let completeStep: UInt64
     let repositoryRules: Bool
-    let policyAware: Bool
+    let policyAware, scopeAware: Bool
     let source = Array("captured\n".utf8)
     let digest = "af9f5d825b4a9e493a23ea438db355287c4320107eb98c3542879fef26b82628"
     private let lock = NSLock()
     private var sessions: [UInt64: Session] = [:], readers: [UInt64: [UInt8]] = [:]
     private var policies: [UInt64: AtlasDiscoveryPolicy] = [:]
     private var policyOverride: AtlasDiscoveryPolicy?
+    private var scopes: [UInt64: AtlasProgressiveFileScope] = [:]
+    private var scopeOverride: AtlasProgressiveFileScope?
     private var nextOwner: UInt64 = 40, nextReader: UInt64 = 100
     private var fault: String?, blocked = false, evicts = false
     private var log: [String] = []
     init(firstMatchStep: UInt64 = 1, completeStep: UInt64 = 8, repositoryRules: Bool = false,
-        policyAware: Bool = false) {
+        policyAware: Bool = false, scopeAware: Bool = false) {
         self.firstMatchStep = firstMatchStep; self.completeStep = completeStep; self.repositoryRules = repositoryRules
-        self.policyAware = policyAware
+        self.policyAware = policyAware; self.scopeAware = scopeAware
     }
     private func locked<T>(_ work: () -> T) -> T { lock.lock(); defer { lock.unlock() }; return work() }
     var calls: [String] { locked { log } }
     func corrupt(_ value: String) { locked { fault = value } }
     func blockNext() { locked { blocked = true } }
+    func overrideScope(_ scope: AtlasProgressiveFileScope?) { locked { scopeOverride = scope } }
     func overridePolicy(_ policy: AtlasDiscoveryPolicy?) { locked { policyOverride = policy } }
     func evictSelected() { locked { evicts = true } }
     func json(_ value: [String: Any]) -> String {
@@ -43,19 +46,26 @@ private final class ProgressiveFinderFixture: @unchecked Sendable {
     func path(_ bytes: [UInt8]) -> [String: Any] {
         ["encoding": "unix-bytes", "hex": hex(bytes), "display": String(bytes: bytes, encoding: .utf8) ?? "\\xff.rs"]
     }
-    func raw(_ id: UInt64) -> [UInt8] {
-        id == 3 || id == 20_001 ? [255, 46, 114, 115] : Array("src/file-\(id).rs".utf8)
+    func raw(_ id: UInt64, owner: UInt64? = nil) -> [UInt8] {
+        if let owner, let scope = scopes[owner] {
+            switch scope {
+            case .directory(let raw): return raw + Array("/file.rs".utf8)
+            case .file(let raw): return raw
+            case .workspace: break
+            }
+        }
+        return id == 3 || id == 20_001 ? [255, 46, 114, 115] : Array("src/file-\(id).rs".utf8)
     }
     func fileID(_ session: Session) -> UInt64 { (firstMatchStep >= 6 ? 20_001 : 3) + (evicts ? 1 : 0) }
-    func row(_ id: UInt64) -> [String: Any] {
-        ["file_id": String(id), "path": path(raw(id)), "match_kind": "filename-subsequence"]
+    func row(_ id: UInt64, owner: UInt64? = nil) -> [String: Any] {
+        ["file_id": String(id), "path": path(raw(id, owner: owner)), "match_kind": "filename-subsequence"]
     }
     func header(_ session: Session, owner: UInt64 = 40, command: String = "page") -> [String: Any] {
         let processed = session.revision - 1, step = processed / 16
         let searched = processed * 256, catalogued = searched + (processed == 0 ? 256 : 0)
         let terminal = step >= completeStep, found = step >= firstMatchStep
         let ids: [UInt64] = found ? (evicts ? Array(fileID(session)...(fileID(session) + 255)) : [fileID(session)]) : []
-        let hits = ids.map(row)
+        let hits = ids.map { row($0, owner: owner) }
         let matches = found ? UInt64(evicts ? 257 : 1) : 0
         var out: [String: Any] = ["schema": "fcb.file-finder-session/1", "status": "ok", "command": command, "owner": String(owner),
             "query_generation": String(session.generation), "revision": String(session.revision),
@@ -71,7 +81,7 @@ private final class ProgressiveFinderFixture: @unchecked Sendable {
             "searched_files": String(searched), "matches_seen": String(matches),
             "files_examined": String(searched), "candidates_examined": String(searched),
             "work_units": String(searched * 10), "retained_hits": String(hits.count),
-            "retained_path_bytes": String(ids.reduce(0) { $0 + raw($1).count }),
+            "retained_path_bytes": String(ids.reduce(0) { $0 + raw($1, owner: owner).count }),
             "processed_batches": String(processed),
             "replay_after_revision": session.replay.map { String($0) as Any } ?? NSNull(),
             "limits": ["max_results": "256", "max_path_bytes": "2048", "max_retained_path_bytes": "524288",
@@ -80,6 +90,15 @@ private final class ProgressiveFinderFixture: @unchecked Sendable {
                 "excluded_entries": "0", "symlinks_not_followed": "0", "special_objects": "0", "unavailable": "0",
                 "cycles": "0", "path_limited": "0", "depth_limited": "0", "queue_refused": "0"],
             "hits": hits]
+        if let scoped = scopes[owner] {
+            out["path_basis"] = "project-root"
+            out["discovery_file"] = NSNull(); out["discovery_directory"] = NSNull()
+            switch scopeOverride ?? scoped {
+            case .workspace: out["discovery_scope"] = "workspace"
+            case .directory(let raw): out["discovery_scope"] = "directory"; out["discovery_directory"] = path(raw)
+            case .file(let raw): out["discovery_scope"] = "file"; out["discovery_file"] = path(raw)
+            }
+        }
         if repositoryRules {
             out["policy"] = "repository-rules-v1"; out["rule_files_enabled"] = true
             out["rule_policy"] = ruleEvidence(complete: terminal)
@@ -130,6 +149,13 @@ private final class ProgressiveFinderFixture: @unchecked Sendable {
         guard policyAware else { return nil }
         return { [self] owner, root, generation, query, policy in
             locked { policies[owner] = policy; log.append("policy:\(owner):\(policy.rawValue)") }
+            return transport.run(owner, .open(root: root, generation: generation, query: query))
+        }
+    }
+    private var scopedOpen: AtlasProgressiveFileTransport.OpenScoped? {
+        guard scopeAware else { return nil }
+        return { [self] owner, root, generation, query, policy, scope in
+            locked { policies[owner] = policy; scopes[owner] = scope }
             return transport.run(owner, .open(root: root, generation: generation, query: query))
         }
     }
@@ -187,10 +213,10 @@ private final class ProgressiveFinderFixture: @unchecked Sendable {
                     guard let session = sessions[owner], session.generation == generation, session.revision == revision,
                           file == fileID(session), bytes == AtlasReaderLimits.captureBytes else { return nil }
                     log.append("capture:\(owner):\(revision):\(file)")
-                    let raw = raw(file); readers[reader] = raw
+                    let raw = raw(file, owner: owner); readers[reader] = raw
                     var out = header(session, owner: owner, command: "open-reader")
                     out.removeValue(forKey: "hits")
-                    out["selection"] = row(file); out["reader_owner"] = String(reader)
+                    out["selection"] = row(file, owner: owner); out["reader_owner"] = String(reader)
                     out["source_observation"] = "new-capture-after-metadata-selection"
                     out["source_bytes_read"] = String(source.count); out["source_read_calls"] = "1"
                     var nested = readerInfo(reader, raw: raw)
@@ -221,7 +247,7 @@ private final class ProgressiveFinderFixture: @unchecked Sendable {
             }
         }, cancel: { [self] owner in locked { log.append("cancel:\(owner)") }; return true },
         close: { [self] owner in locked { sessions.removeValue(forKey: owner); log.append("close:\(owner)") }; return true },
-        retirementFailed: { fatalError("finder retirement failed") }, readerDomain: domain, openWithPolicy: policyOpen)
+        retirementFailed: { fatalError("finder retirement failed") }, readerDomain: domain, openWithPolicy: policyOpen, openScoped: scopedOpen)
     }
     var readerTransport: AtlasReaderTransport {
         AtlasReaderTransport(create: { [self] in locked {
@@ -240,7 +266,11 @@ private final class ProgressiveFinderFixture: @unchecked Sendable {
         } }, cancel: { _ in true },
         close: { [self] owner in locked { readers.removeValue(forKey: owner); log.append("reader-close:\(owner)") }; return true },
         retirementFailed: { fatalError("reader retirement failed") },
-        comparison: .init(domain: domain, compare: { _, _, _, _, _ in nil }))
+        fork: { [self] source, destination in locked {
+            guard source != destination, let raw = readers[source], readers[destination] == nil else { return nil }
+            readers[destination] = raw
+            return json(readerInfo(destination, raw: raw))
+        } }, comparison: .init(domain: domain, compare: { _, _, _, _, _ in nil }))
     }
 }
 
@@ -265,6 +295,7 @@ private final class ProgressiveFinderFixture: @unchecked Sendable {
         try await autoProgressStopRecoveryAndSelection()
         await editsCoalesceAndRevokeOldRows()
         await discoveryPolicyReplacesAndRecovers()
+        try await scopeReplacesAndVerifiesRawResults()
         await pastedPositionsReuseDiscoveryAndNavigateCapturedBytes()
         await exactRawCaptureAndForgedReceipts()
         await ruleAwareCaptureReceipts()
@@ -470,6 +501,63 @@ private final class ProgressiveFinderFixture: @unchecked Sendable {
             && legacyFixture.calls.filter { $0.hasPrefix("open:") }.count == 1)
         legacy.close()
     }
+    @MainActor private static func scopeReplacesAndVerifiesRawResults() async throws {
+        let fixture = ProgressiveFinderFixture(scopeAware: true), model = await started(fixture)
+        let original = model.selected
+        fixture.blockNext(); model.continueSearch()
+        await wait("workspace discovery did not enter") { fixture.entered.wait(timeout: .now()) == .success }
+        model.folder = "./src/"; model.area = .folder
+        precondition(model.selected == nil && !model.canOpen)
+        fixture.resume.signal()
+        await wait("folder search did not replace workspace") { !model.busy }
+        let directory = AtlasProgressiveFileScope.directory(Array("src".utf8))
+        precondition(model.report?.scope == directory && model.report?.rows.first?.path == "src/file.rs"
+            && model.selected != original && model.canOpen)
+        precondition(!directory.contains(Array("src-old/file.rs".utf8)) && !directory.contains(Array("src".utf8)))
+
+        // Same basename and needle, but a different raw path creates a new session.
+        model.area = .project
+        let prefix = String(repeating: "folder/", count: 50)
+        model.text = "/repo/" + prefix + "one/file.rs:1:3"
+        await wait("long diagnostic did not open scoped discovery") { !model.busy }
+        let first = model.selected
+        precondition(model.report?.query.text == "file.rs" && model.report?.query.mode == .exact &&
+            model.report?.scope == .file(Array((prefix + "one/file.rs").utf8)))
+        model.text = "/repo/" + prefix + "two/file.rs:1:3"
+        await wait("same-basename diagnostic did not replace scope") { !model.busy }
+        let path = Array((prefix + "two/file.rs").utf8)
+        precondition(first != model.selected && model.report?.scope == .file(path) && model.canOpen)
+        let calls = fixture.calls
+        model.text = "/repo/" + prefix + "two/file.rs:1:4"
+        precondition(model.canOpen && fixture.calls == calls)
+        fixture.overrideScope(.workspace)
+        model.openSelected(readerTransport: fixture.readerTransport) { _ in preconditionFailure("foreign-scope capture delivered") }
+        await wait("scope-mismatched reader did not drain") { !model.busy }
+        model.reload(); await wait("scope-mismatched reload did not drain") { !model.busy }
+        precondition(model.report == nil && !model.canOpen)
+        fixture.overrideScope(nil)
+        model.reload(); await wait("correct scope did not recover") { !model.busy }
+        guard let report = model.report, let row = report.rows.first else {
+            preconditionFailure("correct scope failed to restore its result")
+        }
+        model.selected = report.selection(row.id)
+        var capture: AtlasProgressiveFileCapture?
+        model.openSelected(readerTransport: fixture.readerTransport) { capture = $0 }
+        await wait("scoped capture failed") { !model.busy && capture?.reader.busy == false }
+        precondition(capture?.reader.page?.identity.pathBytes == path &&
+            capture?.reader.page?.position?.originalOffset == 3)
+        guard let reader = capture?.reader else { preconditionFailure("scoped reader unavailable") }
+        let pinned = try await reader.fork()
+        reader.close()
+        precondition(pinned.page?.identity.pathBytes == path && pinned.page?.position?.originalOffset == 3)
+        pinned.close()
+        model.area = .file
+        model.text = "../outside.rs"
+        await wait("invalid exact path did not drain") { !model.busy }
+        precondition(!model.canOpen && model.report == nil)
+        model.close()
+    }
+
     @MainActor private static func pastedPositionsReuseDiscoveryAndNavigateCapturedBytes() async {
         let nested = AtlasQuickOpenInput("dir:one/file:18446744073709551615:3", literal: false, root: "/repo")
         precondition(nested.filename == "dir:one/file" && nested.position == .init(line: UInt64.max, column: 3))

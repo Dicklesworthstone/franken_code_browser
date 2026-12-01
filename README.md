@@ -91,6 +91,12 @@ names the chosen catalog; a complete folder or file is not a complete project.
 See [relationship capture scopes](native/macos/README.md#relationship-capture-scopes).
 Executable and physical-Mac qualification remain pending.
 
+**Quick Open** can search inside a project folder or open one exact project
+path. Pick **Folder** to search filenames in a subtree, or **Exact path** when
+you know the file. Pasting a diagnostic such as `src/parser.rs:48:7` in
+**Project** mode goes directly to that file. Ignore rules apply to its ancestor
+folders, and the reader uses the selected file for the line and column jump.
+
 **Project Files** can start progressive discovery directly in a folder under the
 open project. Enter its project-relative path or choose **Browse containing
 folder**, then use **Back**, **Forward**, **Up**, or **Whole project**. Each change

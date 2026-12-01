@@ -18,12 +18,23 @@ import SwiftUI
                 Label("Quick Open", systemImage: "doc.text.magnifyingglass").font(.headline)
                 Spacer()
                 Button("Restart search") { model.submit() }.disabled(model.text.isEmpty)
-                    .help("Start a fresh filename search from the project root")
+                    .help("Start a fresh filename search in the selected scope")
                 Button("Done") { model.close(); dismiss() }.keyboardShortcut(.cancelAction)
             }
             Text(verbatim: root).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+            if model.supportsScope {
+                HStack {
+                    Picker("Search in", selection: $model.area) {
+                        ForEach(AtlasQuickOpenSearchArea.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                    }.pickerStyle(.segmented).frame(width: 340)
+                    if model.area == .folder {
+                        TextField("Project-relative folder", text: $model.folder)
+                            .textFieldStyle(.roundedBorder).accessibilityLabel("Folder to search within this project")
+                    }
+                }
+            }
             HStack {
-                TextField("Filename, path, or path:line:column…", text: $model.text)
+                TextField(model.area == .file ? "Exact project path, optionally with line and column…" : "Filename, path, or path:line:column…", text: $model.text)
                     .textFieldStyle(.roundedBorder).focused($queryFocused)
                     .accessibilityLabel("Filename or path to find in the project")
                     .onSubmit { if model.canOpen { activate() } else if !model.busy && !model.destination.invalidPosition { model.submit() } }
@@ -35,15 +46,17 @@ import SwiftUI
                     Button(model.opening ? "Cancel opening" : "Stop", action: model.stop)
                 }
             }
-            HStack {
-                Picker("Match", selection: $model.mode) {
-                    ForEach(AtlasFileFindMode.allCases, id: \.self) { Text($0.label).tag($0) }
+            if model.targetsExactFile {
+                Text("Matching the exact project-relative path").font(.caption).foregroundStyle(.secondary)
+            } else {
+                HStack {
+                    Picker("Match", selection: $model.mode) {
+                        ForEach(AtlasFileFindMode.allCases, id: \.self) { Text($0.label).tag($0) }
+                    }
+                    .pickerStyle(.segmented).frame(width: 240)
+                    Toggle("Match case", isOn: $model.matchCase).toggleStyle(.checkbox)
+                        .help("When off, uses Unicode lowercase mapping")
                 }
-                .pickerStyle(.segmented).frame(width: 240)
-                Toggle("Match case", isOn: $model.matchCase).toggleStyle(.checkbox)
-                    .help("When off, uses Unicode lowercase mapping, not full case folding or canonical normalization")
-                Spacer()
-                Text("Workspace filenames").font(.caption).foregroundStyle(.secondary)
             }
             HStack {
                 Toggle("Literal filename", isOn: $model.literalFilename).toggleStyle(.checkbox)

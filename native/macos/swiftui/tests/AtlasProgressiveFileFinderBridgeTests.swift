@@ -26,6 +26,9 @@ extension AtlasReaderTransport {
                 for policy: AtlasDiscoveryPolicy in [.repositoryRules, .includeExcluded] {
                     fixturePolicy(policy.rawValue)
                     precondition(transport.openWithPolicy!(handle, "/repo/é", generation, query, policy) == expected)
+                    for scope: AtlasProgressiveFileScope in [.workspace, .directory([115, 47, 255]), .file([115, 47, 255])] {
+                        precondition(transport.openScoped!(handle, "/repo/é", generation, query, policy, scope) == expected)
+                    }
                 }
             }
         }

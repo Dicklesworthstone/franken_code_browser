@@ -43,6 +43,16 @@ char *fcb_file_finder_open_with_policy(uint64_t handle, const char *root, uint64
     assert(policy == expected_policy && policy <= 1);
     return fcb_file_finder_open(handle, root, generation, query, query_bytes, mode, match_case, max_results);
 }
+char *fcb_file_finder_open_scoped_with_policy(uint64_t handle, const char *root, uint64_t generation,
+    const uint8_t *query, uint64_t query_bytes, uint32_t mode, uint8_t match_case,
+    uint64_t max_results, uint64_t policy, uint64_t kind, const uint8_t *path, uint64_t length) {
+    const uint8_t raw[] = { 's', '/', 255 };
+    assert(kind <= 2);
+    if (kind == 0) assert(path == NULL && length == 0);
+    else assert(path != NULL && length == sizeof(raw) && memcmp(path, raw, sizeof(raw)) == 0);
+    return fcb_file_finder_open_with_policy(handle, root, generation, query, query_bytes, mode, match_case,
+        max_results, policy);
+}
 char *fcb_file_finder_info(uint64_t handle) { assert(handle == HANDLE); return answer("info"); }
 char *fcb_file_finder_page(uint64_t handle, uint64_t generation, uint64_t revision) {
     assert(handle == HANDLE && generation == GENERATION && revision == REVISION); return answer("page");

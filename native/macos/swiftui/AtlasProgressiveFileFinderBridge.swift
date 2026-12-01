@@ -9,6 +9,11 @@ private func openProgressiveFinder(_ handle: UInt64, _ root: UnsafePointer<CChar
 private func openProgressiveFinderWithPolicy(_ handle: UInt64, _ root: UnsafePointer<CChar>?, _ generation: UInt64,
     _ query: UnsafePointer<UInt8>?, _ queryBytes: UInt64, _ mode: UInt32, _ matchCase: UInt8,
     _ maximumResults: UInt64, _ policy: UInt64) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("fcb_file_finder_open_scoped_with_policy")
+private func openScopedProgressiveFinder(_ handle: UInt64, _ root: UnsafePointer<CChar>?, _ generation: UInt64,
+    _ query: UnsafePointer<UInt8>?, _ queryBytes: UInt64, _ mode: UInt32, _ matchCase: UInt8,
+    _ maximumResults: UInt64, _ policy: UInt64, _ scopeKind: UInt64,
+    _ scopePath: UnsafePointer<UInt8>?, _ scopePathBytes: UInt64) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("fcb_file_finder_info")
 private func progressiveFinderInfo(_ handle: UInt64) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("fcb_file_finder_page")
@@ -59,6 +64,18 @@ extension AtlasProgressiveFileTransport {
             bytes.withUnsafeBufferPointer {
                 take(openProgressiveFinderWithPolicy(handle, path, generation, $0.baseAddress, UInt64($0.count),
                     nativeMode(query.mode), query.matchCase ? 1 : 0, 256, policy.rawValue))
+            }
+        }
+    }, openScoped: { handle, root, generation, query, policy, scope in
+        guard root.hasPrefix("/"), root.utf8.count <= 16_384, !root.utf8.contains(0) else { return nil }
+        let bytes = Array(query.text.utf8)
+        return root.withCString { rootPath in
+            bytes.withUnsafeBufferPointer { needle in
+                scope.bytes.withUnsafeBufferPointer { path in
+                    take(openScopedProgressiveFinder(handle, rootPath, generation, needle.baseAddress,
+                        UInt64(needle.count), nativeMode(query.mode), query.matchCase ? 1 : 0, 256,
+                        policy.rawValue, scope.kind, path.isEmpty ? nil : path.baseAddress, UInt64(path.count)))
+                }
             }
         }
     })

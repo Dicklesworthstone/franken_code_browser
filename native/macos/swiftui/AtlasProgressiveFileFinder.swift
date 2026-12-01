@@ -24,8 +24,9 @@ struct AtlasQuickOpenInput {
             if tail.first == 47 { bytes = tail.dropFirst() }
         }
         if bytes.starts(with: [46, 47]) { bytes = bytes.dropFirst(2) }
-        // 256 filename bytes and two colon-prefixed u64 components.
-        guard bytes.prefix(299).count <= 298 else { filename = text; return }
+        // Direct file discovery carries the full catalog path separately from
+        // its bounded filename needle. Allow two colon-prefixed u64 components.
+        guard bytes.prefix(2091).count <= 2090 else { filename = text; return }
         guard let colon = bytes.lastIndex(of: 58) else {
             filename = String(decoding: bytes, as: UTF8.self); return
         }
@@ -55,10 +56,11 @@ struct AtlasQuickOpenInput {
 }
 
 enum AtlasProgressiveFileError: Error, Sendable {
-    case unavailable, invalidResponse, stale, canceled
+    case unavailable, invalidResponse, stale, canceled, invalidScope
     case engine(String)
     var message: String {
         switch self {
+        case .invalidScope: return "Enter a project-relative path of 1–2,048 UTF-8 bytes with no empty, dot or parent components."
         case .unavailable: return "File finding is unavailable. Reload accepted results or start this search again."
         case .invalidResponse: return "The file results could not be verified. Reload before opening a file."
         case .stale: return "This file result is no longer current. Select a current result before opening it."
@@ -97,6 +99,72 @@ private struct AtlasFinderPath: Decodable {
     private enum CodingKeys: CodingKey { case encoding, hex, display }
 }
 
+enum AtlasQuickOpenSearchArea: String, CaseIterable {
+    case project = "Project", folder = "Folder", file = "Exact path"
+}
+
+enum AtlasProgressiveFileScope: Equatable, Sendable {
+    case workspace
+    case directory([UInt8])
+    case file([UInt8])
+
+    var bytes: [UInt8] {
+        switch self { case .workspace: []; case .directory(let raw), .file(let raw): raw }
+    }
+    var kind: UInt64 { switch self { case .workspace: 0; case .directory: 1; case .file: 2 } }
+
+    func contains(_ path: [UInt8]) -> Bool {
+        switch self {
+        case .workspace: true
+        case .file(let raw): path == raw
+        case .directory(let raw): path.count > raw.count && path.starts(with: raw) && path[raw.count] == 47
+        }
+    }
+
+    static func validated(_ path: String) throws -> [UInt8] {
+        let utf8 = path.utf8
+        guard !utf8.isEmpty, utf8.prefix(2049).count <= 2048, !utf8.contains(0),
+              !utf8.split(separator: 47, omittingEmptySubsequences: false).contains(where: {
+                  $0.isEmpty || $0.elementsEqual([46]) || $0.elementsEqual([46, 46])
+              }) else { throw AtlasProgressiveFileError.invalidScope }
+        return Array(utf8)
+    }
+}
+
+/// A missing scope is accepted only on an older unscoped workspace transport.
+/// Partial or contradictory receipts never qualify for that compatibility path.
+private struct AtlasFinderScopeReceipt: Decodable {
+    let value: AtlasProgressiveFileScope?
+    private enum Keys: String, CodingKey { case discovery_scope, discovery_directory, discovery_file, path_basis }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: Keys.self)
+        guard !c.allKeys.isEmpty else { value = nil; return }
+        guard try c.decode(String.self, forKey: .path_basis) == "project-root",
+              c.contains(.discovery_directory), c.contains(.discovery_file) else {
+            throw AtlasProgressiveFileError.invalidResponse
+        }
+        let dir = try c.decodeIfPresent(AtlasFinderPath.self, forKey: .discovery_directory)
+        let file = try c.decodeIfPresent(AtlasFinderPath.self, forKey: .discovery_file)
+        switch (try c.decode(String.self, forKey: .discovery_scope), dir, file) {
+        case ("workspace", nil, nil): value = .workspace
+        case ("directory", let dir?, nil): value = .directory(dir.raw)
+        case ("file", nil, let file?): value = .file(file.raw)
+        default: throw AtlasProgressiveFileError.invalidResponse
+        }
+    }
+}
+
+private struct AtlasFinderScopedWire<Body: Decodable>: Decodable {
+    let body: Body
+    let scope: AtlasProgressiveFileScope?
+
+    init(from decoder: Decoder) throws {
+        scope = try AtlasFinderScopeReceipt(from: decoder).value
+        body = try Body(from: decoder)
+    }
+}
+
 struct AtlasProgressiveFileRow: Decodable, Sendable, Identifiable {
     let id: UInt64
     let rawPath: [UInt8]
@@ -132,6 +200,7 @@ struct AtlasProgressiveFileReport: Sendable {
     let unavailable, cycles, pathLimited, depthLimited, queueRefused: UInt64
     let excluded, symlinks, special: UInt64
     let policy: AtlasRepositoryPolicy
+    let scope: AtlasProgressiveFileScope?
     let rows: [AtlasProgressiveFileRow]
     var omissionCount: UInt64 {
         [unavailable, cycles, pathLimited, depthLimited, queueRefused].reduce(0) {
@@ -159,7 +228,8 @@ struct AtlasProgressiveFileReport: Sendable {
         command: String, revision expected: UInt64? = nil) throws -> Self {
         let data = try AtlasProgressiveFileWire.admit(json, owner: owner, command: command)
         do {
-            let w = try JSONDecoder().decode(Wire.self, from: data)
+            let scoped = try JSONDecoder().decode(AtlasFinderScopedWire<Wire>.self, from: data)
+            let w = scoped.body, scope = scoped.scope
             let revision = w.revision.value, searched = w.searched_files.value, retained = w.retained_hits.value
             let complete = w.search_complete
             let policy = try AtlasRepositoryPolicy.admit(name: w.policy, enabled: w.rule_files_enabled,
@@ -196,7 +266,7 @@ struct AtlasProgressiveFileReport: Sendable {
             }
             var ids = Set<UInt64>(), paths = Set<[UInt8]>(), bytes = 0
             for row in w.hits {
-                guard row.id <= w.catalogued_files.value, ids.insert(row.id).inserted,
+                guard scope?.contains(row.rawPath) != false, row.id <= w.catalogued_files.value, ids.insert(row.id).inserted,
                       paths.insert(row.rawPath).inserted else { throw AtlasProgressiveFileError.invalidResponse }
                 bytes += row.rawPath.count
             }
@@ -212,7 +282,7 @@ struct AtlasProgressiveFileReport: Sendable {
                 pathLimited: w.discovery.path_limited.value, depthLimited: w.discovery.depth_limited.value,
                 queueRefused: w.discovery.queue_refused.value, excluded: w.discovery.excluded_entries.value,
                 symlinks: w.discovery.symlinks_not_followed.value, special: w.discovery.special_objects.value,
-                policy: policy, rows: w.hits)
+                policy: policy, scope: scope, rows: w.hits)
         } catch let error as AtlasProgressiveFileError { throw error }
         catch { throw AtlasProgressiveFileError.invalidResponse }
     }
@@ -300,6 +370,7 @@ enum AtlasProgressiveFileRequest: Sendable {
 }
 struct AtlasProgressiveFileTransport: Sendable {
     typealias OpenWithPolicy = @Sendable (UInt64, String, UInt64, AtlasFileQuery, AtlasDiscoveryPolicy) -> String?
+    typealias OpenScoped = @Sendable (UInt64, String, UInt64, AtlasFileQuery, AtlasDiscoveryPolicy, AtlasProgressiveFileScope) -> String?
     let create: @Sendable () -> UInt64
     let run: @Sendable (UInt64, AtlasProgressiveFileRequest) -> String?
     let cancel: @Sendable (UInt64) -> Bool
@@ -307,14 +378,15 @@ struct AtlasProgressiveFileTransport: Sendable {
     let retirementFailed: @Sendable () -> Void
     let readerDomain: UUID?
     let openWithPolicy: OpenWithPolicy?
+    let openScoped: OpenScoped?
     init(create: @escaping @Sendable () -> UInt64,
          run: @escaping @Sendable (UInt64, AtlasProgressiveFileRequest) -> String?,
          cancel: @escaping @Sendable (UInt64) -> Bool, close: @escaping @Sendable (UInt64) -> Bool,
          retirementFailed: @escaping @Sendable () -> Void, readerDomain: UUID?,
-         openWithPolicy: OpenWithPolicy? = nil) {
+         openWithPolicy: OpenWithPolicy? = nil, openScoped: OpenScoped? = nil) {
         self.create = create; self.run = run; self.cancel = cancel; self.close = close
         self.retirementFailed = retirementFailed; self.readerDomain = readerDomain
-        self.openWithPolicy = openWithPolicy
+        self.openWithPolicy = openWithPolicy; self.openScoped = openScoped
     }
 }
 
@@ -348,7 +420,11 @@ private struct AtlasProgressiveFileReceipt: Sendable {
                     case caseMode = "case"
                 }
             }
-            let selected = try JSONDecoder().decode(Selection.self, from: data)
+            let scoped = try JSONDecoder().decode(AtlasFinderScopedWire<Selection>.self, from: data)
+            let selected = scoped.body
+            guard scoped.scope == report.scope else {
+                throw AtlasProgressiveFileError.invalidResponse
+            }
             let policy = try AtlasRepositoryPolicy.admit(name: selected.policy, enabled: selected.rule_files_enabled,
                 evidence: selected.rule_policy, discoveryComplete: report.discoveryComplete)
             guard selected.query_generation.value == report.generation, selected.revision.value == report.revision,
@@ -428,22 +504,25 @@ private final class AtlasProgressiveFileSession: @unchecked Sendable {
     let generation: UInt64 = 1
     let query: AtlasFileQuery
     let discoveryPolicy: AtlasDiscoveryPolicy
+    let scope: AtlasProgressiveFileScope
     let transport: AtlasProgressiveFileTransport
     private let access: AtlasProgressiveFileAccess
     private static let retirement = DispatchQueue(label: "dev.frankencode.browser.progressive-finder-retirement", qos: .utility)
-    init(query: AtlasFileQuery, discoveryPolicy: AtlasDiscoveryPolicy,
+    init(query: AtlasFileQuery, discoveryPolicy: AtlasDiscoveryPolicy, scope: AtlasProgressiveFileScope,
          transport: AtlasProgressiveFileTransport, access: AnyObject?) throws {
-        guard discoveryPolicy == .repositoryRules || transport.openWithPolicy != nil else {
+        guard (scope == .workspace || transport.openScoped != nil),
+              discoveryPolicy == .repositoryRules || transport.openWithPolicy != nil || transport.openScoped != nil else {
             throw AtlasProgressiveFileError.unavailable
         }
         let owner = transport.create()
         guard owner != 0 else { throw AtlasProgressiveFileError.unavailable }
         self.owner = owner; self.query = query; self.transport = transport; self.access = AtlasProgressiveFileAccess(access)
-        self.discoveryPolicy = discoveryPolicy
+        self.discoveryPolicy = discoveryPolicy; self.scope = scope
     }
     func validate(_ report: AtlasProgressiveFileReport) throws {
-        guard report.owner == owner,
-              discoveryPolicy.admits(report.policy.name, legacyDefault: transport.openWithPolicy == nil) else {
+        let legacy = transport.openScoped == nil && scope == .workspace
+        guard report.owner == owner, report.scope == scope || (legacy && report.scope == nil),
+              discoveryPolicy.admits(report.policy.name, legacyDefault: legacy && transport.openWithPolicy == nil) else {
             throw AtlasProgressiveFileError.invalidResponse
         }
     }
@@ -477,6 +556,10 @@ private final class AtlasProgressiveFileSession: @unchecked Sendable {
         } }
     }
     var destination: AtlasQuickOpenInput { AtlasQuickOpenInput(text, literal: literalFilename, root: root) }
+    var area: AtlasQuickOpenSearchArea = .project { didSet { if oldValue != area { submit() } } }
+    var folder = "" {
+        didSet { if area == .folder && !oldValue.utf8.elementsEqual(folder.utf8) { submit(debounce: true) } }
+    }
     var mode: AtlasFileFindMode = .fuzzy { didSet { if oldValue != mode { submit(debounce: true) } } }
     var matchCase = false { didSet { if oldValue != matchCase { submit(debounce: true) } } }
     var discoveryPolicy: AtlasDiscoveryPolicy = .repositoryRules {
@@ -499,22 +582,39 @@ private final class AtlasProgressiveFileSession: @unchecked Sendable {
     @ObservationIgnored private var task: Task<Void, Never>?
     @ObservationIgnored private var version = UUID()
     @ObservationIgnored private var debouncing = false
-    @ObservationIgnored private var pending: (version: UUID, query: AtlasFileQuery, policy: AtlasDiscoveryPolicy, debounce: Bool)?
+    @ObservationIgnored private var pending: (version: UUID, query: AtlasFileQuery, policy: AtlasDiscoveryPolicy, scope: AtlasProgressiveFileScope, debounce: Bool)?
     @ObservationIgnored private var stopRequested = false
     @ObservationIgnored private var hasPresentedHits = false
 
     init(transport: AtlasProgressiveFileTransport) { self.transport = transport }
-    var supportsDiscoveryPolicy: Bool { transport.openWithPolicy != nil }
+    var supportsScope: Bool { transport.openScoped != nil }
+    var supportsDiscoveryPolicy: Bool { transport.openWithPolicy != nil || supportsScope }
+    var targetsExactFile: Bool { targetsExactFile(destination) }
+    private func targetsExactFile(_ input: AtlasQuickOpenInput) -> Bool {
+        supportsScope && (area == .file ||
+            (area == .project && input.position != nil && input.filename.utf8.contains(47)))
+    }
+    private func scope(for input: AtlasQuickOpenInput) throws -> AtlasProgressiveFileScope {
+        if targetsExactFile(input) { return .file(try AtlasProgressiveFileScope.validated(input.filename)) }
+        if area == .folder {
+            var relative = folder[...]
+            if relative.hasPrefix("./") { relative = relative.dropFirst(2) }
+            if relative.last == "/" { relative = relative.dropLast() }
+            return .directory(try AtlasProgressiveFileScope.validated(String(relative)))
+        }
+        guard area == .project else { throw AtlasProgressiveFileError.unavailable }
+        return .workspace
+    }
     var isCurrent: Bool {
         guard !closed, let report, let session, let query = try? input() else { return false }
         return report.owner == session.owner && report.generation == session.generation
             && report.query == query && session.query == query
-            && session.discoveryPolicy == discoveryPolicy
+            && session.discoveryPolicy == discoveryPolicy && session.scope == (try? scope(for: destination))
     }
     var canOpen: Bool { !busy && isCurrent && !destination.invalidPosition && selected.flatMap { report?.row($0) } != nil }
     var canContinue: Bool { !busy && isCurrent && report?.more == true }
     var canReload: Bool { !busy && !closed && session != nil && session?.query == (try? input())
-        && session?.discoveryPolicy == discoveryPolicy }
+        && session?.discoveryPolicy == discoveryPolicy && session?.scope == (try? scope(for: destination)) }
     func bind(root: String, accessLease: AnyObject?) {
         guard self.root.isEmpty, !closed, root.hasPrefix("/"), root.utf8.count <= 16_384,
               !root.utf8.contains(0) else { notice = AtlasProgressiveFileError.unavailable.message; return }
@@ -532,7 +632,7 @@ private final class AtlasProgressiveFileSession: @unchecked Sendable {
             if !busy { session = nil }
             return
         }
-        do { pending = (version, try input(), discoveryPolicy, debounce) }
+        do { pending = (version, try input(), discoveryPolicy, try scope(for: destination), debounce) }
         catch { notice = Self.message(error); if !busy { session = nil }; return }
         notice = busy ? "Replacing the previous search after entered work drains…" : "Finding project files…"
         if !busy { session = nil; startPending() }
@@ -637,7 +737,7 @@ private final class AtlasProgressiveFileSession: @unchecked Sendable {
     }
     private func edited(from previous: AtlasQuickOpenInput) {
         let current = destination
-        if !previous.filename.utf8.elementsEqual(current.filename.utf8) {
+        if !previous.filename.utf8.elementsEqual(current.filename.utf8) || targetsExactFile(previous) != targetsExactFile(current) {
             submit(debounce: true)
         } else if opening && (previous.position != current.position || previous.invalidPosition != current.invalidPosition) {
             flag?.cancel()
@@ -645,11 +745,19 @@ private final class AtlasProgressiveFileSession: @unchecked Sendable {
         }
     }
     private func input() throws -> AtlasFileQuery {
-        try .init(text: destination.filename, mode: mode, matchCase: matchCase)
+        let parsed = destination
+        if case .file(let path) = try scope(for: parsed) {
+            let leaf = path.suffix(from: (path.lastIndex(of: 47) ?? -1) + 1)
+            var prefix = leaf.prefix(256)
+            while !prefix.isEmpty && String(bytes: prefix, encoding: .utf8) == nil { prefix = prefix.dropLast() }
+            return try .init(text: String(decoding: prefix, as: UTF8.self),
+                mode: prefix.count == leaf.count ? .exact : .prefix, matchCase: true)
+        }
+        return try .init(text: parsed.filename, mode: mode, matchCase: matchCase)
     }
     private func accepts(_ lease: AtlasProgressiveFileSession, ticket: UUID) -> Bool {
         !closed && version == ticket && session === lease && (try? input()) == lease.query
-            && discoveryPolicy == lease.discoveryPolicy
+            && discoveryPolicy == lease.discoveryPolicy && (try? scope(for: destination)) == lease.scope
     }
     private func startPending() {
         guard !busy, !closed, let request = pending else { return }
@@ -661,7 +769,7 @@ private final class AtlasProgressiveFileSession: @unchecked Sendable {
                 if request.debounce { try await Task.sleep(nanoseconds: 150_000_000) }
                 guard !closed, version == request.version, !flag.isCanceled else { return }
                 debouncing = false
-                let lease = try AtlasProgressiveFileSession(query: request.query, discoveryPolicy: request.policy,
+                let lease = try AtlasProgressiveFileSession(query: request.query, discoveryPolicy: request.policy, scope: request.scope,
                     transport: transport, access: access)
                 session = lease
                 do {
@@ -751,8 +859,13 @@ private final class AtlasProgressiveFileSession: @unchecked Sendable {
     private func run(_ lease: AtlasProgressiveFileSession, _ request: AtlasProgressiveFileRequest,
         flag: AtlasSearchCancellation) async throws -> String? {
         try await io.perform(cancellation: flag, keepingAlive: [lease]) {
-            if case .open(let root, let generation, let query) = request, let open = lease.transport.openWithPolicy {
-                return open(lease.owner, root, generation, query, lease.discoveryPolicy)
+            if case .open(let root, let generation, let query) = request {
+                if let open = lease.transport.openScoped {
+                    return open(lease.owner, root, generation, query, lease.discoveryPolicy, lease.scope)
+                }
+                if let open = lease.transport.openWithPolicy {
+                    return open(lease.owner, root, generation, query, lease.discoveryPolicy)
+                }
             }
             return lease.transport.run(lease.owner, request)
         }
@@ -771,7 +884,7 @@ private final class AtlasProgressiveFileSession: @unchecked Sendable {
         busy = false; opening = false; debouncing = false; flag = nil; task = nil
         if closed { session = nil; access = nil }
         else if pending != nil { session = nil; startPending() }
-        else if session?.query != (try? input()) || session?.discoveryPolicy != discoveryPolicy { session = nil; stopRequested = false }
+        else if session?.query != (try? input()) || session?.discoveryPolicy != discoveryPolicy || session?.scope != (try? scope(for: destination)) { session = nil; stopRequested = false }
         else if stopRequested { stopRequested = false; pause() }
     }
     private static func message(_ error: Error) -> String {
