@@ -306,6 +306,10 @@ pub(crate) struct TreeNode {
     pub(crate) kind: NodeKind,
     pub(crate) observed_bytes: Option<u64>,
     pub(crate) children: BTreeMap<Vec<u8>, TreeNode>,
+    // Frozen once after membership is complete. Rewalking a subtree whenever
+    // an ancestor is packed makes nested workspaces repeatedly evaluate the
+    // same leaf weights (including their logarithms).
+    weight: f64,
 }
 
 impl TreeNode {
@@ -315,17 +319,23 @@ impl TreeNode {
             kind,
             observed_bytes,
             children: BTreeMap::new(),
+            weight: 0.0,
         }
     }
 
-    pub(crate) fn weight(&self, metric: WeightMetric) -> f64 {
-        if self.children.is_empty() {
-            return bounded_weight(metric, self.kind, self.observed_bytes);
-        }
-        self.children
-            .values()
-            .map(|child| child.weight(metric))
-            .sum()
+    fn freeze_weight(&mut self, metric: WeightMetric) -> f64 {
+        self.weight = if self.children.is_empty() {
+            bounded_weight(metric, self.kind, self.observed_bytes)
+        } else {
+            // Keep the original raw-path child order and addition order, so
+            // retained weights do not perturb deterministic parcel geometry.
+            self.children.values_mut().map(|child| child.freeze_weight(metric)).sum()
+        };
+        self.weight
+    }
+
+    pub(crate) fn weight(&self) -> f64 {
+        self.weight
     }
 }
 
@@ -373,7 +383,7 @@ fn ensure_dir<'a>(root: &'a mut TreeNode, path: &[u8]) -> Result<&'a mut TreeNod
     Ok(cursor)
 }
 
-pub(crate) fn build_tree(spec: &HierarchySpec) -> Result<TreeNode, LayoutError> {
+pub(crate) fn build_tree(spec: &HierarchySpec, metric: WeightMetric) -> Result<TreeNode, LayoutError> {
     let mut root = TreeNode::new(Vec::new(), NodeKind::Directory, None);
     let mut seen: BTreeMap<Vec<u8>, NodeKind> = BTreeMap::new();
     seen.insert(Vec::new(), NodeKind::Directory);
@@ -409,6 +419,7 @@ pub(crate) fn build_tree(spec: &HierarchySpec) -> Result<TreeNode, LayoutError> 
             }
         }
     }
+    root.freeze_weight(metric);
     Ok(root)
 }
 
@@ -433,19 +444,41 @@ fn split_slack(rect: Rect2D, slack_fraction: f64) -> Result<(Rect2D, Option<Rect
     }
 }
 
-fn worst_row_aspect(row: &[f64], remaining_weight: f64, remaining_area: f64, side: f64) -> f64 {
-    let row_weight: f64 = row.iter().sum();
-    if row_weight <= 0.0 || remaining_weight <= 0.0 || side <= 0.0 || remaining_area <= 0.0 {
+#[derive(Clone, Copy)]
+struct RowWeights {
+    sum: f64,
+    min: f64,
+    max: f64,
+}
+
+impl RowWeights {
+    fn new(weight: f64) -> Self {
+        Self { sum: weight, min: weight, max: weight }
+    }
+
+    fn push(&mut self, weight: f64) {
+        self.sum += weight;
+        self.min = self.min.min(weight);
+        self.max = self.max.max(weight);
+    }
+}
+
+fn worst_row_aspect(row: RowWeights, remaining_weight: f64, remaining_area: f64, side: f64) -> f64 {
+    if row.sum <= 0.0 || remaining_weight <= 0.0 || side <= 0.0 || remaining_area <= 0.0 {
         return f64::INFINITY;
     }
-    let row_area = row_weight / remaining_weight * remaining_area;
+    let row_area = row.sum / remaining_weight * remaining_area;
     let thickness = row_area / side;
     if thickness <= 0.0 {
         return f64::INFINITY;
     }
-    row.iter()
+    // With positive weights, length is monotone in weight. The worst aspect
+    // is attained at one of the two extremes, including rounded/underflowed
+    // lengths. Preserve the old per-item arithmetic instead of algebraically
+    // simplifying it, since rounding can decide which row wins a near tie.
+    [row.min, row.max].into_iter()
         .map(|weight| {
-            let item_area = *weight / remaining_weight * remaining_area;
+            let item_area = weight / remaining_weight * remaining_area;
             let length = item_area / thickness;
             if length <= 0.0 {
                 f64::INFINITY
@@ -456,13 +489,13 @@ fn worst_row_aspect(row: &[f64], remaining_weight: f64, remaining_area: f64, sid
         .fold(0.0_f64, f64::max)
 }
 
-fn take_row<'a>(items: &'a [(Vec<u8>, f64)], remaining_weight: f64, remaining_area: f64, side: f64) -> usize {
+fn take_row(items: &[(Vec<u8>, f64)], remaining_weight: f64, remaining_area: f64, side: f64) -> usize {
     let mut count = 1;
-    let mut row = vec![items[0].1];
-    let mut worst = worst_row_aspect(&row, remaining_weight, remaining_area, side);
+    let mut row = RowWeights::new(items[0].1);
+    let mut worst = worst_row_aspect(row, remaining_weight, remaining_area, side);
     while count < items.len() {
         row.push(items[count].1);
-        let next_worst = worst_row_aspect(&row, remaining_weight, remaining_area, side);
+        let next_worst = worst_row_aspect(row, remaining_weight, remaining_area, side);
         if next_worst <= worst {
             worst = next_worst;
             count += 1;
@@ -594,7 +627,7 @@ pub(crate) fn emit_tree(
         path: tree.path.clone(),
         kind: tree.kind,
         parent_local,
-        weight: tree.weight(options.metric),
+        weight: tree.weight(),
         slack,
     });
     if tree.children.is_empty() {
@@ -603,7 +636,7 @@ pub(crate) fn emit_tree(
     let items: Vec<(Vec<u8>, f64)> = tree
         .children
         .values()
-        .map(|child| (child.path.clone(), child.weight(options.metric)))
+        .map(|child| (child.path.clone(), child.weight()))
         .collect();
     let packed = pack_ordered(usable, &items)?;
     let mut by_path: BTreeMap<Vec<u8>, Rect2D> = BTreeMap::new();
@@ -629,7 +662,7 @@ pub fn commit_layout(
         return Err(LayoutError::from(CoreError::InvalidGeometry));
     }
     let world_rect = Rect2D::new(Point2D::ORIGIN, world);
-    let tree = build_tree(spec)?;
+    let tree = build_tree(spec, options.metric)?;
     let mut nodes = Vec::new();
     emit_tree(&tree, world_rect, options, &mut nodes)?;
     Ok(PartitionLayout {
@@ -648,4 +681,109 @@ pub fn interiors_overlap(left: Rect2D, right: Rect2D) -> bool {
         && left.max_x() > right.min_x()
         && left.min_y() < right.max_y()
         && left.max_y() > right.min_y()
+}
+
+#[cfg(test)]
+mod packing_tests {
+    use super::*;
+
+    // Frozen scalar oracle from the original row selector. In particular, do
+    // not rewrite this with a closed-form squarify score: different floating
+    // point operation order can change a near-tied partition decision.
+    fn reference_worst(row: &[f64], total: f64, area: f64, side: f64) -> f64 {
+        let weight: f64 = row.iter().sum();
+        if weight <= 0.0 || total <= 0.0 || side <= 0.0 || area <= 0.0 {
+            return f64::INFINITY;
+        }
+        let thickness = (weight / total * area) / side;
+        if thickness <= 0.0 { return f64::INFINITY; }
+        row.iter().map(|weight| {
+            let length = (*weight / total * area) / thickness;
+            if length <= 0.0 { f64::INFINITY }
+            else { (thickness / length).max(length / thickness) }
+        }).fold(0.0_f64, f64::max)
+    }
+
+    fn reference_take(items: &[(Vec<u8>, f64)], total: f64, area: f64, side: f64) -> usize {
+        let mut row = vec![items[0].1];
+        let mut count = 1;
+        let mut worst = reference_worst(&row, total, area, side);
+        while count < items.len() {
+            row.push(items[count].1);
+            let next = reference_worst(&row, total, area, side);
+            if next > worst { break; }
+            worst = next;
+            count += 1;
+        }
+        count
+    }
+
+    #[test]
+    fn aggregate_row_selection_keeps_exact_reference_parcels() {
+        let mut seed = 0xc013_0001_u64;
+        for count in [1, 2, 3, 7, 16, 31, 64, 127, 256, 1024] {
+            for distribution in 0..4 {
+                let items: Vec<_> = (0..count).map(|i| {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    let bytes = match distribution {
+                        0 => 1,
+                        1 => if i % 17 == 0 { u64::MAX } else { 0 },
+                        2 => seed % 1_048_576,
+                        _ => seed % 4,
+                    };
+                    // Include directory aggregate weights as well as files.
+                    let multiplier = if distribution == 3 { 1 + i % 23 } else { 1 };
+                    (i.to_string().into_bytes(), bounded_weight(WeightMetric::CappedLogBytes,
+                        NodeKind::File, Some(bytes)) * multiplier as f64)
+                }).collect();
+                for (width, height) in [(800.0, 600.0), (1.0, 1.0), (1e-9, 1e3),
+                    (1e3, 1e-9), (1e-100, 1e-100), (1e100, 1e100)] {
+                    let world = Rect2D::from_xywh(0.0, 0.0, width, height).unwrap();
+                    let mut remaining = items.as_slice();
+                    let mut rect = world;
+                    let mut weight: f64 = items.iter().map(|i| i.1).sum();
+                    let mut expected = Vec::new();
+                    while remaining.len() > 1 {
+                        let side = rect.size().width().min(rect.size().height());
+                        let row = reference_take(remaining, weight, rect.size().area(), side);
+                        assert_eq!(take_row(remaining, weight, rect.size().area(), side), row);
+                        let (placed, rest) = pack_row(rect, &remaining[..row], weight).unwrap();
+                        weight -= remaining[..row].iter().map(|i| i.1).sum::<f64>();
+                        expected.extend(placed);
+                        remaining = &remaining[row..];
+                        rect = rest;
+                    }
+                    if let Some((path, _)) = remaining.first() { expected.push((path.clone(), rect)); }
+                    assert_eq!(pack_ordered(world, &items).unwrap(), expected,
+                        "count={count}, distribution={distribution}, width={width}, height={height}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn retained_weights_match_original_recursive_addition_order() {
+        let owner = ArenaOwnerId::new(0xc013).unwrap();
+        let mut files = Vec::new();
+        for depth in 1..=32 {
+            let directory = vec!["nested"; depth].join("/");
+            for leaf in 0..32 {
+                let kind = if leaf % 7 == 0 { NodeKind::Placeholder } else { NodeKind::File };
+                files.push(NodeSpec::new(format!("{directory}/{leaf:02}.rs").into_bytes(),
+                    kind, Some((depth * leaf * 7919) as u64)));
+            }
+        }
+        let spec = HierarchySpec::new(owner, RootId::new(owner, 1).unwrap(), files).unwrap();
+        let tree = build_tree(&spec, WeightMetric::CappedLogBytes).unwrap();
+        fn reference(node: &TreeNode) -> f64 {
+            if node.children.is_empty() {
+                bounded_weight(WeightMetric::CappedLogBytes, node.kind, node.observed_bytes)
+            } else { node.children.values().map(reference).sum() }
+        }
+        let mut pending = vec![&tree];
+        while let Some(node) = pending.pop() {
+            assert_eq!(node.weight().to_bits(), reference(node).to_bits());
+            pending.extend(node.children.values());
+        }
+    }
 }

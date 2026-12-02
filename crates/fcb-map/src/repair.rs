@@ -78,10 +78,10 @@ impl RepairReport {
     }
 }
 
-/// Restorable history of committed layout generations for one owner/root.
+/// Restorable history of committed, owner-qualified layout generations.
 #[derive(Clone, Debug, Default)]
 pub struct LayoutArchive {
-    generations: BTreeMap<u64, PartitionLayout>,
+    generations: BTreeMap<LayoutRevision, PartitionLayout>,
 }
 
 impl LayoutArchive {
@@ -92,12 +92,12 @@ impl LayoutArchive {
     }
 
     pub fn push(&mut self, layout: PartitionLayout) {
-        self.generations.insert(layout.revision.get(), layout);
+        self.generations.insert(layout.revision, layout);
     }
 
     pub fn restore(&self, revision: LayoutRevision) -> Result<&PartitionLayout, LayoutError> {
         self.generations
-            .get(&revision.get())
+            .get(&revision)
             .ok_or_else(|| LayoutError::from(fcb_core::CoreError::StaleLayoutRevision))
     }
 
@@ -131,7 +131,7 @@ impl PartitionLayout {
             return Err(LayoutError::from(fcb_core::CoreError::StaleLayoutRevision));
         }
 
-        let new_tree = build_tree(spec)?;
+        let new_tree = build_tree(spec, self.options.metric())?;
         let old_by_path: BTreeMap<Vec<u8>, &LaidOutNode> =
             self.nodes.iter().map(|node| (node.path.clone(), node)).collect();
 
@@ -189,6 +189,9 @@ impl PartitionLayout {
         spec: &HierarchySpec,
     ) -> Result<PartitionLayout, LayoutError> {
         next_revision.validate_for(self.owner)?;
+        if spec.root != self.root {
+            return Err(LayoutError::from(fcb_core::CoreError::OwnershipMismatch));
+        }
         if next_revision == self.revision {
             return Err(LayoutError::from(fcb_core::CoreError::StaleLayoutRevision));
         }
@@ -237,28 +240,24 @@ fn repair_existing(
         }
         let items: Vec<(Vec<u8>, f64)> = new_children
             .iter()
-            .map(|child| (child.path.clone(), child.weight(base.options.metric())))
+            .map(|child| (child.path.clone(), child.weight()))
             .collect();
         let packed = pack_ordered(slack_rect, &items)?;
         if packed.iter().any(|(_, rect)| rect.size().is_empty()) {
             return Err(LayoutError::RepairExceedsBudget);
         }
-        let mut leftover = slack_rect;
-        for (_, rect) in &packed {
-            leftover = subtract_packed_prefix(leftover, *rect)?;
-        }
-        slack = if leftover.size().is_empty() {
-            None
-        } else {
-            Some(leftover)
-        };
+        // Ordered packing partitions the entire supplied rectangle. A row
+        // with several cells cannot be subtracted one strip at a time: that
+        // used to retain occupied slack and allow the next repair to overlap
+        // those newcomers. Their own subtrees retain independent slack.
+        slack = None;
 
         let packed_map: BTreeMap<Vec<u8>, Rect2D> = packed.into_iter().collect();
         out.push(LaidOutNode {
             path: tree.path.clone(),
             kind: tree.kind,
             parent_local: old.parent_local,
-            weight: tree.weight(base.options.metric()),
+            weight: tree.weight(),
             slack,
         });
         for child in kept_children {
@@ -275,40 +274,13 @@ fn repair_existing(
         path: tree.path.clone(),
         kind: tree.kind,
         parent_local: old.parent_local,
-        weight: tree.weight(base.options.metric()),
+        weight: tree.weight(),
         slack,
     });
     for child in kept_children {
         repair_existing(base, child, old_by_path, out, inserted, preserved)?;
     }
     Ok(())
-}
-
-fn subtract_packed_prefix(slack: Rect2D, taken: Rect2D) -> Result<Rect2D, LayoutError> {
-    // Ordered packing carves a strip from the left or top of slack.
-    if (taken.min_x() - slack.min_x()).abs() <= 1e-9
-        && (taken.min_y() - slack.min_y()).abs() <= 1e-9
-        && (taken.size().height() - slack.size().height()).abs() <= 1e-9
-    {
-        let width = (slack.size().width() - taken.size().width()).max(0.0);
-        return Rect2D::from_xywh(taken.max_x(), slack.min_y(), width, slack.size().height())
-            .map_err(LayoutError::from);
-    }
-    if (taken.min_x() - slack.min_x()).abs() <= 1e-9
-        && (taken.min_y() - slack.min_y()).abs() <= 1e-9
-        && (taken.size().width() - slack.size().width()).abs() <= 1e-9
-    {
-        let height = (slack.size().height() - taken.size().height()).max(0.0);
-        return Rect2D::from_xywh(slack.min_x(), taken.max_y(), slack.size().width(), height)
-            .map_err(LayoutError::from);
-    }
-    // Non-strip leftover: keep the remaining slack bounding box minus a conservative
-    // empty result when the taken cell consumed the slack.
-    if taken.size().area() + 1e-9 >= slack.size().area() {
-        Rect2D::from_xywh(slack.max_x(), slack.max_y(), 0.0, 0.0).map_err(LayoutError::from)
-    } else {
-        Ok(slack)
-    }
 }
 
 fn emit_new_subtree(

@@ -584,6 +584,12 @@ prepared text and retains Metal glyph resources. Camera movement projects existi
 than reparsing files on every frame. Source and search operations have explicit admission limits,
 partial-result states and identity checks.
 
+Atlas construction now computes each subtree's weight once and evaluates packing rows from
+running aggregates, preserving the existing deterministic ordering and geometry. Local updates
+consume occupied slack once, so later additions cannot overlap those parcels; saved layout
+generations also retain their complete owner identity. Geometry and update regressions accompany
+these changes; executable verification and physical-Mac performance measurements remain pending.
+
 The live viewport worker now restores persistent prepared glyphs and fitted
 pixels for unchanged sources after reopening or eviction. It verifies the
 current source capture, fonts and layout dependencies before reuse and falls

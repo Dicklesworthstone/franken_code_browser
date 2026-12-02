@@ -263,6 +263,67 @@ fn explicit_repack_recomputes_global_layout_and_archives_previous() {
 }
 
 #[test]
+fn archive_keeps_equal_generation_counters_from_independent_owners_separate() {
+    let first = initial_layout(vec![NodeSpec::new(b"first.rs".to_vec(), NodeKind::File, Some(10))]);
+    let other = ArenaOwnerId::new(owner().get() + 1).unwrap();
+    let other_revision = LayoutRevision::new(other, 1).unwrap();
+    let other_spec = HierarchySpec::new(other, RootId::new(other, 1).unwrap(),
+        vec![NodeSpec::new(b"second.rs".to_vec(), NodeKind::File, Some(20))]).unwrap();
+    let second = commit_layout(other_revision, canvas(), &other_spec, LayoutOptions::modest()).unwrap();
+    let mut archive = LayoutArchive::new();
+    archive.push(first.clone());
+    assert!(archive.restore(other_revision).is_err(), "a matching counter does not grant another owner access");
+    archive.push(second.clone());
+    assert_eq!(archive.len(), 2);
+    assert_eq!(archive.restore(rev(1)).unwrap(), &first);
+    assert_eq!(archive.restore(other_revision).unwrap(), &second);
+}
+
+#[test]
+fn repack_and_local_repair_refuse_another_root_in_the_same_owner() {
+    let nodes = vec![NodeSpec::new(b"file.rs".to_vec(), NodeKind::File, Some(10))];
+    let base = initial_layout(nodes.clone());
+    let foreign = HierarchySpec::new(owner(), RootId::new(owner(), root().get() + 1).unwrap(), nodes).unwrap();
+    let error = base.repack(rev(2), &foreign).unwrap_err();
+    assert_eq!(error.code(), CoreError::OwnershipMismatch.code());
+    let error = base.local_repair(rev(2), &foreign, DisplacementBudget::freeze_neighborhoods()).unwrap_err();
+    assert_eq!(error.code(), CoreError::OwnershipMismatch.code());
+    assert_eq!(base.root(), root());
+    assert_eq!(base.revision(), rev(1));
+}
+
+#[test]
+fn multi_cell_insertion_consumes_slack_without_overlapping_the_next_repair() {
+    let mut nodes = vec![NodeSpec::new(b"original.rs".to_vec(), NodeKind::File, Some(10))];
+    let base = initial_layout(nodes.clone());
+    for i in 0..16 {
+        nodes.push(NodeSpec::new(format!("new-{i:02}.rs").into_bytes(), NodeKind::File, Some(10)));
+    }
+    let (repaired, report) = base.local_repair(rev(2), &spec(nodes.clone()),
+        DisplacementBudget::freeze_neighborhoods()).unwrap();
+    assert_eq!(report.inserted(), 16);
+    assert_eq!(repaired.node(b"original.rs").unwrap().parent_local(),
+        base.node(b"original.rs").unwrap().parent_local());
+    let parcels: Vec<_> = repaired.nodes().iter().filter(|n| n.kind() == NodeKind::File)
+        .map(|n| n.parent_local()).collect();
+    for (i, &parcel) in parcels.iter().enumerate() {
+        assert!(!parcel.size().is_empty());
+        for &earlier in &parcels[..i] { assert!(!interiors_overlap(parcel, earlier)); }
+    }
+    assert!(repaired.node(b"").unwrap().slack().is_none(), "all packed parent slack is occupied");
+
+    // A no-membership-change repair still succeeds with exhausted slack.
+    let (unchanged, _) = repaired.local_repair(rev(3), &spec(nodes.clone()),
+        DisplacementBudget::freeze_neighborhoods()).unwrap();
+    assert_eq!(unchanged.nodes(), repaired.nodes());
+    nodes.push(NodeSpec::new(b"later.rs".to_vec(), NodeKind::File, Some(10)));
+    let error = repaired.local_repair(rev(4), &spec(nodes),
+        DisplacementBudget::freeze_neighborhoods()).unwrap_err();
+    assert_eq!(error.code(), "LAYOUT_REPAIR_EXCEEDS_BUDGET");
+    assert!(repaired.node(b"later.rs").is_none());
+}
+
+#[test]
 fn containment_and_no_overlap_maintained_after_repair() {
     let nodes = vec![
         NodeSpec::new(b"root_dir".to_vec(), NodeKind::Directory, None),
