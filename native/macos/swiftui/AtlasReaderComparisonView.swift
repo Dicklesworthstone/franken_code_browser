@@ -9,6 +9,7 @@ import SwiftUI
     @Bindable var before: AtlasPagedReaderModel
     @Bindable var after: AtlasPagedReaderModel
     var project: AtlasProjectBrowserModel? = nil
+    var initialInput: AtlasReaderComparisonInput? = nil
     var title = "Compare pinned sources"
     var roleExplanation = "Before and after are the first and second pins. Open a range to select both sides. Byte ranges may split characters; each reader identifies the exact bytes shown."
     var canKeep: ((AtlasPagedReaderModel) -> Bool)? = nil
@@ -28,11 +29,14 @@ import SwiftUI
                 } else {
                     Button("Compare") { comparison.compare(before: before, after: after) }
                         .disabled(!before.canCompare || !after.canCompare)
+                    Button("Compare visible pages") { comparison.compareVisiblePages(before: before, after: after) }
+                        .disabled(!before.canCompareRanges || !after.canCompareRanges)
+                        .help("Compare only each reader’s currently displayed byte page, up to 1 MiB per side")
                     if let report = comparison.report, report.quality != "exact",
                        report.limits.editDistance < 512 || report.limits.work < 64 * 1024 * 1024 {
                         Button("Refine") { comparison.compare(before: before, after: after, refine: true) }
-                            .disabled(!before.canCompare || !after.canCompare)
-                            .help("Retry with the bounded larger edit and work allowance")
+                            .disabled(!comparison.canRefine(before: before, after: after))
+                            .help("Retry the same captures and input ranges with the larger edit and work allowance")
                     }
                 }
                 Button("Done") { comparison.close(); dismiss() }.keyboardShortcut(.cancelAction)
@@ -43,6 +47,12 @@ import SwiftUI
                     .font(.caption).foregroundStyle(.secondary)
                 if let report = comparison.report,
                    report.matches(before: before.page?.identity, after: after.page?.identity) {
+                    if let ranges = report.ranges {
+                        Text(ranges.label).font(.caption.weight(.semibold))
+                            .textSelection(.enabled)
+                    } else {
+                        Text("Compared both complete retained sources.").font(.caption).foregroundStyle(.secondary)
+                    }
                     HStack {
                         Button { comparison.moveChange(backwards: true, before: before, after: after) } label: {
                             Label("Previous change", systemImage: "chevron.up")
@@ -97,7 +107,10 @@ import SwiftUI
             }
         }
         .frame(minWidth: 900, idealWidth: 1120, minHeight: 620, idealHeight: 760)
-        .task { comparison.compare(before: before, after: after) }
+        .task {
+            if let initialInput { comparison.comparePassages(initialInput, before: before, after: after) }
+            else { comparison.compare(before: before, after: after) }
+        }
         .onChange(of: before.page?.identity) { _, _ in comparison.validate(before: before.page?.identity, after: after.page?.identity) }
         .onChange(of: after.page?.identity) { _, _ in comparison.validate(before: before.page?.identity, after: after.page?.identity) }
         .onDisappear { comparison.close() }

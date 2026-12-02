@@ -289,6 +289,11 @@ private final class AtlasReaderSession: @unchecked Sendable {
         return session?.transport.comparison != nil && info.captureSHA256 != nil
             && info.identity.capturedBytes <= AtlasReaderLimits.comparisonBytes
     }
+    var supportsRangeComparison: Bool {
+        guard let info else { return false }
+        return session?.transport.comparison?.compareRanges != nil && info.captureSHA256 != nil
+            && info.identity.capturedBytes <= AtlasReaderLimits.captureBytes
+    }
     var retainedRegistryDomain: UUID? { session?.transport.comparison?.domain }
     var retainedCaptureSHA256: String? { info?.captureSHA256 }
 
@@ -423,18 +428,25 @@ private final class AtlasReaderSession: @unchecked Sendable {
     /// lifetimes through return. Replacement, closure or cancellation of either
     /// reader rejects delivery; ordinary query/outline state is not transferred.
     func compare(with other: AtlasReaderCoordinator,
-                 limits: AtlasReaderComparisonLimits = .init()) async throws -> AtlasReaderComparisonReport {
+                 limits: AtlasReaderComparisonLimits = .init(),
+                 ranges: AtlasReaderComparisonRanges? = nil) async throws -> AtlasReaderComparisonReport {
         try Task.checkCancellation()
         try limits.validate()
         guard self !== other, let before = session, let after = other.session,
               let beforeInfo = info, let afterInfo = other.info,
-              beforeInfo.identity.capturedBytes <= AtlasReaderLimits.comparisonBytes,
-              afterInfo.identity.capturedBytes <= AtlasReaderLimits.comparisonBytes,
+              beforeInfo.identity.capturedBytes <= (ranges == nil ? AtlasReaderLimits.comparisonBytes : AtlasReaderLimits.captureBytes),
+              afterInfo.identity.capturedBytes <= (ranges == nil ? AtlasReaderLimits.comparisonBytes : AtlasReaderLimits.captureBytes),
               beforeInfo.captureSHA256 != nil, afterInfo.captureSHA256 != nil,
               let comparison = before.transport.comparison,
               comparison.domain == after.transport.comparison?.domain,
               beforeInfo.identity.owner != afterInfo.identity.owner,
               lastComparisonGeneration < UInt64.max else { throw AtlasReaderError.unavailable }
+        if let ranges {
+            guard comparison.compareRanges != nil else { throw AtlasReaderError.unavailable }
+            guard ranges.isValid(before: beforeInfo.identity, after: afterInfo.identity) else {
+                throw AtlasReaderError.invalidInput
+            }
+        }
         lastComparisonGeneration += 1
         let generation = lastComparisonGeneration
         cancel()
@@ -443,9 +455,14 @@ private final class AtlasReaderSession: @unchecked Sendable {
         do {
             let result = try await withTaskCancellationHandler(operation: {
                 try await io.perform(cancellation: flag, keepingAlive: [before, after]) {
-                    try AtlasReaderComparisonReport.decode(comparison.compare(before.handle, after.handle,
-                        generation, limits.editDistance, limits.work), before: beforeInfo, after: afterInfo,
-                        generation: generation, limits: limits)
+                    let json: String?
+                    if let ranges, let compare = comparison.compareRanges {
+                        json = compare(before.handle, after.handle, generation, ranges, limits.editDistance, limits.work)
+                    } else {
+                        json = comparison.compare(before.handle, after.handle, generation, limits.editDistance, limits.work)
+                    }
+                    return try AtlasReaderComparisonReport.decode(json, before: beforeInfo, after: afterInfo,
+                        generation: generation, limits: limits, ranges: ranges)
                 }
             }, onCancel: { flag.cancel(); before.cancel(); after.cancel() })
             try Task.checkCancellation()

@@ -8,6 +8,7 @@ extern "C" {
 #endif
 
 #define FCB_READER_MAX_COMPARISON_SOURCE_BYTES UINT64_C(4194304)
+#define FCB_READER_MAX_COMPARISON_RANGE_BYTES UINT64_C(1048576)
 
 /* Explicit comparison of two different retained reader handles in this loaded
  * library. Both source captures and their byte reservations survive the call;
@@ -36,6 +37,24 @@ extern "C" {
  * Every non-null result is released exactly once with fcb_free_string. */
 char *fcb_reader_compare(uint64_t before_handle, uint64_t after_handle,
     uint64_t generation, uint64_t max_edit_distance, uint64_t max_work);
+
+/* Additive bounded passage comparison. The whole-capture operation above keeps
+ * its 4 MiB limit. This operation accepts any retained capture size but each
+ * explicit [start,end) input is limited to 1 MiB and must lie inside its source.
+ * Empty intervals, including EOF points, are valid. Starts/ends are exact
+ * original-byte offsets and may split encoded characters.
+ *
+ * The generation, ownership, cancellation and response-freeing rules above also
+ * apply, across BOTH operations. command=compare-ranges additionally returns
+ * comparison_scope=explicit-original-ranges, before_input_range and
+ * after_input_range. Spans partition only those intervals in absolute source
+ * coordinates. comparison_complete/relation concern those intervals alone;
+ * bytes outside them are not compared. Both source descriptors/digests still
+ * identify the COMPLETE retained captures. No bytes are reopened or rehashed. */
+char *fcb_reader_compare_ranges(uint64_t before_handle, uint64_t after_handle,
+    uint64_t generation, uint64_t before_start, uint64_t before_end,
+    uint64_t after_start, uint64_t after_end,
+    uint64_t max_edit_distance, uint64_t max_work);
 
 #ifdef __cplusplus
 }

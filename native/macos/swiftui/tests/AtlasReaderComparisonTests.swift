@@ -137,26 +137,30 @@ private final class Driver: @unchecked Sendable {
         lock.lock(); calls.append("close:\(owner)"); captures[owner] = nil; lock.unlock(); return true
     }
     private func compare(_ before: UInt64, _ after: UInt64, _ generation: UInt64,
-                         _ edits: UInt64, _ work: UInt64) -> String? {
+                         _ edits: UInt64, _ work: UInt64,
+                         ranges: AtlasReaderComparisonRanges? = nil) -> String? {
         precondition(!Thread.isMainThread)
         lock.lock()
         let old = captures[before], new = captures[after]
         let pause = blocked, partial = limited, corrupt = corruption
         blocked = false; limited = false; corruption = nil
         calls.append("compare:\(before):\(after):\(generation)")
+        if let ranges {
+            calls.append("ranges:\(before):\(after):\(generation):\(ranges.before.start)-\(ranges.before.end):\(ranges.after.start)-\(ranges.after.end)")
+        }
         lock.unlock()
         if pause {
             entered.signal()
             precondition(gate.wait(timeout: .now() + .seconds(5)) == .success)
         }
         guard let old, let new else { return nil }
-        let incomplete = partial || work == 0 || edits < 13
+        var incomplete = partial || work == 0 || edits < 13
         func span(_ id: Int, _ kind: String, _ a: Int, _ b: Int, _ c: Int, _ d: Int) -> [String: Any] {
             ["span": String(id), "kind": kind,
              "before_range": ["start": String(a), "end": String(b)],
              "after_range": ["start": String(c), "end": String(d)]]
         }
-        let identical = !incomplete && old.bytes == new.bytes
+        var identical = !incomplete && old.bytes == new.bytes
         var spans = incomplete
             ? [span(0, "unresolved", 0, old.bytes.count, 0, new.bytes.count)]
             : identical ? [span(0, "equal", 0, old.bytes.count, 0, new.bytes.count)]
@@ -164,7 +168,38 @@ private final class Driver: @unchecked Sendable {
                span(2, "changed", 4, 6, 4, 5), span(3, "equal", 6, 7, 5, 6),
                span(4, "changed", 7, 8, 6, 8), span(5, "equal", 8, 9, 8, 9),
                span(6, "changed", 9, 10, 9, 9)]
-        var out = old.header(before, "compare")
+        var distance = identical ? 0 : 13
+        if let ranges {
+            let a = Int(ranges.before.start), b = Int(ranges.before.end)
+            let c = Int(ranges.after.start), d = Int(ranges.after.end)
+            var prefix = 0, suffix = 0
+            while prefix < min(b - a, d - c), old.bytes[a + prefix] == new.bytes[c + prefix] { prefix += 1 }
+            while suffix < min(b - a, d - c) - prefix,
+                  old.bytes[b - suffix - 1] == new.bytes[d - suffix - 1] { suffix += 1 }
+            let oldMiddle = b - a - prefix - suffix, newMiddle = d - c - prefix - suffix
+            distance = oldMiddle + newMiddle
+            // This fixture emits a valid bounded partition, not an alternate
+            // production diff. Rust tests verify shortest edit distance.
+            incomplete = b > a && d > c && (partial || work == 0
+                || (oldMiddle > 0 && newMiddle > 0 && UInt64(distance) > edits))
+            identical = !incomplete && distance == 0
+            spans = []
+            func append(_ kind: String, _ first: Int, _ last: Int, _ next: Int, _ end: Int) {
+                if first != last || next != end { spans.append(span(spans.count, kind, first, last, next, end)) }
+            }
+            if incomplete { append("unresolved", a, b, c, d) }
+            else {
+                append("equal", a, a + prefix, c, c + prefix)
+                append("changed", a + prefix, b - suffix, c + prefix, d - suffix)
+                append("equal", b - suffix, b, d - suffix, d)
+            }
+        }
+        var out = old.header(before, ranges == nil ? "compare" : "compare-ranges")
+        if let ranges {
+            out["comparison_scope"] = "explicit-original-ranges"
+            out["before_input_range"] = ["start": String(ranges.before.start), "end": String(ranges.before.end)]
+            out["after_input_range"] = ["start": String(ranges.after.start), "end": String(ranges.after.end)]
+        }
         out["comparison_owner"] = "1000"; out["comparison_generation"] = String(generation)
         out["comparison_quality"] = incomplete ? (edits < 13 && work != 0 ? "edit-limit" : "work-limit") : "exact"
         out["comparison_complete"] = !incomplete
@@ -172,10 +207,10 @@ private final class Driver: @unchecked Sendable {
         out["source_reopened"] = false
         out["coordinate_domain"] = "original-bytes-may-split-text"
         out["alignment_semantics"] = "deterministic-not-identity-proof"
-        out["max_source_bytes"] = String(AtlasReaderLimits.comparisonBytes)
+        out["max_source_bytes"] = String(ranges == nil ? AtlasReaderLimits.comparisonBytes : AtlasReaderComparisonRanges.maximumBytes)
         out["max_edit_distance"] = String(edits); out["max_work"] = String(work)
         out["work_units"] = String(incomplete ? work : min(32, work))
-        out["edit_distance"] = incomplete ? NSNull() as Any : identical ? "0" : "13"
+        out["edit_distance"] = incomplete ? NSNull() as Any : String(distance)
         out["before_source"] = old.header(before, "info")
         out["after_source"] = new.header(after, "info")
         switch corrupt {
@@ -186,7 +221,7 @@ private final class Driver: @unchecked Sendable {
             out["before_source"] = new.header(after, "info")
             out["after_source"] = old.header(before, "info")
         case "digest":
-            var source = new.header(after, "info"); source["capture_sha256"] = old.digest
+            var source = new.header(after, "info"); source["capture_sha256"] = String(repeating: "c", count: 64)
             out["after_source"] = source
         case "path":
             var source = new.header(after, "info")
@@ -199,6 +234,26 @@ private final class Driver: @unchecked Sendable {
         case "work": out["work_units"] = String(work + 1)
         case "limits": out["max_edit_distance"] = String(edits + 1)
         case "reopened": out["source_reopened"] = true
+        case "range-command": out["command"] = "compare"
+        case "range-scope": out["comparison_scope"] = "whole-captures"
+        case "range-missing": out.removeValue(forKey: "before_input_range")
+        case "range-start": out["before_input_range"] = ["start": "0", "end": String(ranges!.before.end)]
+        case "range-end": out["after_input_range"] = ["start": String(ranges!.after.start), "end": String(UInt64.max)]
+        case "range-swap":
+            let first = out["before_input_range"]; out["before_input_range"] = out["after_input_range"]
+            out["after_input_range"] = first
+        case "range-relative":
+            spans[0]["before_range"] = ["start": "0", "end": String(ranges!.before.length)]
+        case "range-outside":
+            spans[spans.count - 1]["after_range"] = ["start": String(ranges!.after.start),
+                "end": String(ranges!.after.end + 1)]
+        case "range-source":
+            var source = new.header(after, "info"); source["captured_bytes"] = String(ranges!.after.length)
+            out["after_source"] = source
+        case "whole-injected-range":
+            out["comparison_scope"] = "explicit-original-ranges"
+            out["before_input_range"] = ["start": "0", "end": String(old.bytes.count)]
+            out["after_input_range"] = ["start": "0", "end": String(new.bytes.count)]
         default: break
         }
         out["total_spans"] = String(spans.count + (corrupt == "count" ? 1 : 0))
@@ -206,11 +261,17 @@ private final class Driver: @unchecked Sendable {
         return json(out)
     }
     func transport(comparisonDomain: UUID? = nil, supportsComparison: Bool = true,
-                   supportsFork: Bool = true) -> AtlasReaderTransport {
+                   supportsFork: Bool = true, supportsRangeComparison: Bool = true) -> AtlasReaderTransport {
         let comparison: AtlasReaderComparisonTransport?
         if supportsComparison {
+            let selected: AtlasReaderComparisonTransport.CompareRanges?
+            if supportsRangeComparison {
+                selected = { [self] before, after, generation, ranges, edits, work in
+                    compare(before, after, generation, edits, work, ranges: ranges)
+                }
+            } else { selected = nil }
             comparison = AtlasReaderComparisonTransport(domain: comparisonDomain ?? domain,
-                compare: { [self] in compare($0, $1, $2, $3, $4) })
+                compare: { [self] in compare($0, $1, $2, $3, $4) }, compareRanges: selected)
         } else { comparison = nil }
         let copy: (@Sendable (UInt64, UInt64) -> String?)?
         if supportsFork { copy = { [self] in fork($0, $1) } }
@@ -241,29 +302,32 @@ private final class Driver: @unchecked Sendable {
         check(done, message)
     }
     private static func opened(_ driver: Driver, path: String, lease: AnyObject? = nil,
-                               domain: UUID? = nil, supported: Bool = true) -> AtlasPagedReaderModel {
+                               domain: UUID? = nil, supported: Bool = true,
+                               rangesSupported: Bool = true) -> AtlasPagedReaderModel {
         let model = AtlasPagedReaderModel(transport: driver.transport(
-            comparisonDomain: domain, supportsComparison: supported))
+            comparisonDomain: domain, supportsComparison: supported, supportsRangeComparison: rangesSupported))
         model.open(root: "/project", path: path, accessLease: lease)
         wait("reader opening did not finish") { !model.busy }
         check(model.page != nil, "reader opening failed")
         return model
     }
     private static func compared(_ before: AtlasPagedReaderModel, _ after: AtlasPagedReaderModel,
-                                 limits: AtlasReaderComparisonLimits = .init()) -> AtlasReaderComparisonReport {
+                                 limits: AtlasReaderComparisonLimits = .init(),
+                                 ranges: AtlasReaderComparisonRanges? = nil) -> AtlasReaderComparisonReport {
         var report: AtlasReaderComparisonReport?
         Task {
-            do { report = try await before.compare(with: after, limits: limits) }
+            do { report = try await before.compare(with: after, limits: limits, ranges: ranges) }
             catch { fatalError("comparison failed: \(error)") }
         }
         wait("comparison did not finish") { report != nil }
         return report!
     }
     private static func refused(_ before: AtlasPagedReaderModel, _ after: AtlasPagedReaderModel,
-                                limits: AtlasReaderComparisonLimits = .init()) {
+                                limits: AtlasReaderComparisonLimits = .init(),
+                                ranges: AtlasReaderComparisonRanges? = nil) {
         var failed = false
         Task {
-            do { _ = try await before.compare(with: after, limits: limits); fatalError("invalid comparison published") }
+            do { _ = try await before.compare(with: after, limits: limits, ranges: ranges); fatalError("invalid comparison published") }
             catch { failed = true }
         }
         wait("comparison did not refuse") { failed }
@@ -426,6 +490,9 @@ private final class Driver: @unchecked Sendable {
                   "comparison model kept a closed-source report")
             model.close(); before.close()
         }
+        testSelectedPassages()
+        testSelectedPassageAdmission()
+        testSelectedPassageLifetime()
         testPairedNavigation()
         testLargeRange()
         testAtomicNavigation()
@@ -434,6 +501,192 @@ private final class Driver: @unchecked Sendable {
         testCurrentFileRefusals()
         testCurrentFileCancellation()
         print("AtlasReaderComparisonTests: \(checks) assertions passed")
+    }
+
+    private static func testSelectedPassages() {
+        let count = Int(AtlasReaderLimits.comparisonBytes + 3 * AtlasReaderLimits.pageBytes + 1024)
+        let oldStart = AtlasReaderLimits.comparisonBytes + 90, newStart = AtlasReaderLimits.comparisonBytes + 170
+        let oldBytes = Array(repeating: UInt8(120), count: count)
+        var newBytes = oldBytes; newBytes[Int(newStart) + 5] = 121
+        let driver = Driver(bytes: oldBytes), before = opened(driver, path: "before")
+        driver.setLive(newBytes)
+        let after = opened(driver, path: "after")
+        check(!before.canCompare && !after.canCompare && before.canCompareRanges && after.canCompareRanges,
+              "large retained readers lost passage comparison or gained whole-file comparison")
+        before.offsetInput = String(oldStart); before.goToByte()
+        after.offsetInput = String(newStart); after.goToByte()
+        wait("far retained pages did not open") { !before.busy && !after.busy }
+        let input = AtlasReaderComparisonInput(before: before.page!, after: after.page!)
+        let opens = driver.log.filter { $0.hasPrefix("open:") }.count
+        let model = AtlasReaderComparisonModel()
+        driver.limitCompare()
+        model.compareVisiblePages(before: before, after: after)
+        wait("far page comparison did not finish") { !model.busy }
+        guard let first = model.report else { fatalError("far page report missing: " + model.notice) }
+        check(first.ranges == input.ranges && first.quality == "work-limit",
+              "passage comparison lost explicit scope or unresolved coverage")
+        check(first.before.capturedBytes == UInt64(count) && first.after.capturedBytes == UInt64(count)
+            && first.beforeSHA256 == String(repeating: "a", count: 64)
+            && first.afterSHA256 == String(repeating: "a", count: 64),
+              "range response substituted partial-source identity or digest")
+        check(first.ranges?.label.contains("Other source bytes were not compared") == true,
+              "selected coverage was presented as full-source coverage")
+
+        // Navigation changes displayed pages; Refine must keep the accepted
+        // far input ranges and both full capture identities.
+        before.offsetInput = "100"; before.goToByte()
+        after.offsetInput = "200"; after.goToByte()
+        wait("navigation before refinement did not finish") { !before.busy && !after.busy }
+        check(model.canRefine(before: before, after: after), "large-range refinement inherited the whole-file cap")
+        model.compare(before: before, after: after, refine: true)
+        wait("frozen passage refinement did not finish") { !model.busy }
+        guard let refined = model.report, let change = refined.changes.first else {
+            fatalError("refined far change missing: " + model.notice)
+        }
+        check(refined.ranges == input.ranges && refined.quality == "exact"
+            && refined.generation > first.generation && refined.changes.count == 1,
+              "refinement retargeted the currently displayed pages")
+        check(change.before == .init(start: oldStart + 5, end: oldStart + 6)
+            && change.after == .init(start: newStart + 5, end: newStart + 6),
+              "far correspondence used slice-relative offsets")
+        check(refined.summary.contains("selected passages"), "exact range comparison claimed complete captures")
+        check(driver.log.last(where: { $0.hasPrefix("ranges:") })?.hasSuffix(
+            ":\(input.ranges.before.start)-\(input.ranges.before.end):\(input.ranges.after.start)-\(input.ranges.after.end)") == true,
+              "refinement crossed native transport with changed ranges")
+
+        // Failure of the second staged page must not install the first one.
+        let oldPage = before.page!, newPage = after.page!
+        let oldNavigation = before.navigation, newNavigation = after.navigation
+        driver.failWindow(after.page!.identity.owner)
+        model.open(spanID: change.id, before: before, after: after)
+        wait("failed range pair did not finish") { !model.busy }
+        check(before.navigation == oldNavigation && after.navigation == newNavigation
+            && before.page?.start == oldPage.start && after.page?.start == newPage.start
+            && model.selectedSpanID == nil,
+              "failed passage navigation published half a pair")
+        model.open(spanID: change.id, before: before, after: after)
+        wait("far range pair did not open") { !model.busy }
+        check(before.currentComparisonSelection?.range == change.before
+            && after.currentComparisonSelection?.range == change.after,
+              "pair navigation lost absolute changed-range ends")
+        if let old = before.currentComparisonSelection, let new = after.currentComparisonSelection {
+            check(before.comparisonCopy(.shownText, selectionID: old.id) == "x"
+                && after.comparisonCopy(.shownText, selectionID: new.id) == "y",
+                  "far range copy included context or swapped sources")
+        } else { fatalError("far pair exact selections missing") }
+        check(driver.log.filter { $0.hasPrefix("open:") }.count == opens,
+              "passage comparison or navigation reopened a retained source")
+
+        // A sheet delayed until after source replacement must reject its
+        // previously frozen source identities before starting foreign work.
+        let frozen = AtlasReaderComparisonInput(before: before.page!, after: after.page!)
+        after.open(root: "/project", path: "after", accessLease: nil)
+        wait("replacement source did not finish") { !after.busy }
+        let comparisons = driver.log.filter { $0.hasPrefix("compare:") || $0.hasPrefix("ranges:") }
+        model.comparePassages(frozen, before: before, after: after)
+        check(!model.busy && model.notice.contains("no longer match")
+            && driver.log.filter { $0.hasPrefix("compare:") || $0.hasPrefix("ranges:") } == comparisons,
+              "frozen passage input silently retargeted a replacement source")
+        model.close(); before.close(); after.close()
+    }
+
+    private static func testSelectedPassageAdmission() {
+        let driver = Driver(), before = opened(driver, path: "before"), after = opened(driver, path: "after")
+        let intervals: [AtlasReaderComparisonRanges] = [
+            .init(before: .init(start: 10, end: 10), after: .init(start: 9, end: 9)),
+            .init(before: .init(start: 4, end: 4), after: .init(start: 1, end: 6)),
+            .init(before: .init(start: 1, end: 8), after: .init(start: 3, end: 3)),
+        ]
+        for ranges in intervals {
+            let report = compared(before, after, limits: .init(editDistance: 0, work: 0), ranges: ranges)
+            check(report.ranges == ranges && report.quality == "exact",
+                  "empty side incorrectly required refinement work or lost its point")
+            if ranges.before.length == 0 && ranges.after.length == 0 {
+                check(report.spans.isEmpty && report.relation == "identical"
+                    && report.summary.contains("selected passages"), "empty ranges claimed whole-source equality")
+            } else {
+                guard let span = report.changes.first else { fatalError("one-sided change disappeared") }
+                check(span.before == ranges.before && span.after == ranges.after,
+                      "insertion/deletion anchors shifted to source zero")
+                let model = AtlasReaderComparisonModel()
+                model.comparePassages(.init(before: before.page!.identity, after: after.page!.identity, ranges: ranges),
+                    before: before, after: after)
+                wait("point passage model did not finish") { !model.busy }
+                guard let accepted = model.report?.changes.first else { fatalError("point change model missing") }
+                model.open(spanID: accepted.id, before: before, after: after)
+                wait("point pair did not navigate") { !model.busy }
+                check(before.currentComparisonSelection?.range == ranges.before
+                    && after.currentComparisonSelection?.range == ranges.after,
+                      "pair navigation lost insertion/deletion point semantics")
+                model.close()
+            }
+        }
+        let ranges = AtlasReaderComparisonRanges(
+            before: .init(start: 1, end: 7), after: .init(start: 2, end: 8))
+        let beforeNavigation = before.navigation, afterNavigation = after.navigation
+        for kind in ["range-command", "range-scope", "range-missing", "range-start", "range-end",
+                     "range-swap", "range-relative", "range-outside", "range-source",
+                     "owner", "generation", "analysisdomain", "swap", "digest", "path",
+                     "work", "limits", "reopened", "count"] {
+            driver.corrupt(kind); refused(before, after, ranges: ranges)
+            check(before.navigation == beforeNavigation && after.navigation == afterNavigation,
+                  "malformed \(kind) changed an accepted reader")
+        }
+        driver.corrupt("whole-injected-range"); refused(before, after)
+        let calls = driver.log
+        for invalid in [
+            AtlasReaderComparisonRanges(before: .init(start: 3, end: 2), after: ranges.after),
+            .init(before: .init(start: UInt64.max, end: UInt64.max), after: ranges.after),
+            .init(before: ranges.before, after: .init(start: 0, end: AtlasReaderComparisonRanges.maximumBytes + 1)),
+        ] { refused(before, after, ranges: invalid) }
+        check(driver.log == calls, "invalid input bounds reached foreign comparison")
+        let legacy = opened(driver, path: "after", rangesSupported: false)
+        check(legacy.canCompare && !legacy.canCompareRanges, "legacy whole-file transport acquired range authority")
+        let foreign = opened(driver, path: "after", domain: UUID())
+        let supportedCalls = driver.log
+        refused(before, legacy, ranges: ranges); refused(before, foreign, ranges: ranges)
+        check(driver.log == supportedCalls, "missing range capability or foreign domain reached comparison")
+        before.close(); after.close(); legacy.close(); foreign.close()
+    }
+
+    private static func testSelectedPassageLifetime() {
+        for action in ["cancel", "replace-after", "close-before"] {
+            let driver = Driver()
+            var oldLease: Lease? = Lease(), newLease: Lease? = Lease()
+            weak var weakOld = oldLease
+            weak var weakNew = newLease
+            let before = opened(driver, path: "before", lease: oldLease)
+            let after = opened(driver, path: "after", lease: newLease)
+            oldLease = nil; newLease = nil
+            let ranges = AtlasReaderComparisonRanges(
+                before: .init(start: 1, end: 7), after: .init(start: 2, end: 8))
+            let originalAfter = after.page!.identity
+            driver.blockCompare()
+            var failed = false
+            let task = Task {
+                do { _ = try await before.compare(with: after, ranges: ranges); fatalError("obsolete range result published") }
+                catch { failed = true }
+            }
+            wait("range comparison did not enter worker") { driver.entered.wait(timeout: .now()) == .success }
+            if action == "cancel" { task.cancel() }
+            else if action == "close-before" { before.close() }
+            else {
+                after.open(root: "/project", path: "after", accessLease: nil)
+                wait("range source replacement did not finish") { !after.busy }
+                check(after.page?.identity.matches(originalAfter) == false, "replacement reused range source identity")
+            }
+            check(weakOld != nil && weakNew != nil && !failed, "range call released source lifetime before drain")
+            driver.gate.signal()
+            wait("revoked range comparison did not drain") { failed }
+            if action == "cancel" {
+                check(before.page != nil && after.page != nil
+                    && driver.log.contains("cancel:1") && driver.log.contains("cancel:2"),
+                      "range cancellation did not keep captures and cancel both handles")
+            } else if action == "close-before" { check(before.page == nil, "range response revived closed source") }
+            else { check(after.page?.identity.matches(originalAfter) == false, "range response replaced the new source") }
+            before.close(); after.close()
+            wait("range comparison retained a drained source grant") { weakOld == nil && weakNew == nil }
+        }
     }
 
     private static func readyComparison(_ before: AtlasPagedReaderModel,

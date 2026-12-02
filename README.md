@@ -53,6 +53,15 @@ a 4 MiB limit per complete source. Failed or canceled capture leaves the origina
 reader available. See [retained source comparisons](native/macos/README.md#comparing-retained-source-ranges).
 Executable/native qualification remains pending.
 
+**Compare visible pages** compares passages in two pinned retained sources,
+including captures larger than the complete-source comparison limit. It admits
+up to 1 MiB of original bytes per side, preserves each full capture's identity,
+and reports absolute byte ranges. **Refine** keeps those input ranges fixed even
+after navigating to a change. The comparison sheet identifies exactly which
+passages were compared; completion applies to those passages. See
+[retained source comparisons](native/macos/README.md#comparing-retained-source-ranges).
+Executable/native qualification remains pending.
+
 **Project relationships** also offers a bounded
 [Direct neighborhood map](native/macos/README.md#direct-relationship-neighborhoods)
 for the selected file's documentation links or import candidates. Follow a

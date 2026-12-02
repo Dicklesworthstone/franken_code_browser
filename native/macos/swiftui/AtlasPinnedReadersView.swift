@@ -13,6 +13,7 @@ import SwiftUI
         let id = UUID()
         let before: AtlasPinnedReaders<AtlasPagedReaderModel>.Entry
         let after: AtlasPinnedReaders<AtlasPagedReaderModel>.Entry
+        var input: AtlasReaderComparisonInput? = nil
     }
 
     var body: some View {
@@ -29,6 +30,14 @@ import SwiftUI
                     } label: { Label("Compare", systemImage: "arrow.left.arrow.right") }
                     .disabled(readers.busy || !readers.entries.allSatisfy { $0.reader.canCompare })
                     .help("Compare the first pin as before and the second pin as after, using their retained bytes")
+                    Button("Compare visible pages") {
+                        let before = readers.entries[0], after = readers.entries[1]
+                        if let old = before.reader.page, let new = after.reader.page {
+                            comparison = Pair(before: before, after: after, input: .init(before: old, after: new))
+                        }
+                    }
+                    .disabled(readers.busy || !readers.entries.allSatisfy { $0.reader.canCompareRanges })
+                    .help("Compare the displayed byte pages of the two pins, including pages in larger retained sources")
                 }
                 if readers.busy {
                     ProgressView().controlSize(.small).accessibilityLabel("Pinning source")
@@ -80,7 +89,7 @@ import SwiftUI
         .background(.background)
         .sheet(item: $comparison) { pair in
             AtlasReaderComparisonView(beforeLabel: pair.before.label, afterLabel: pair.after.label,
-                before: pair.before.reader, after: pair.after.reader, project: project,
+                before: pair.before.reader, after: pair.after.reader, project: project, initialInput: pair.input,
                 canKeep: { _ in canKeep }, keep: keep)
         }
         .onChange(of: readers.entries.map(\.id)) { _, ids in

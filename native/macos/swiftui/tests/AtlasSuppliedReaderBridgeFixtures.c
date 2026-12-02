@@ -67,6 +67,16 @@ static char *reference_reply(const char *json) {
     } else { result = strdup(mode == 5 ? "" : json); }
     assert(result); ++allocated; return result;
 }
+char *fcb_reader_compare_ranges(uint64_t before, uint64_t after, uint64_t generation,
+    uint64_t before_start, uint64_t before_end, uint64_t after_start, uint64_t after_end,
+    uint64_t edits, uint64_t work) {
+    /* Full-width transport checks intentionally exceed admitted source ranges. */
+    assert(before == fixture_handle && after == fixture_handle - 1 && generation == UINT64_MAX);
+    assert(before_start == UINT64_MAX - 10 && before_end == UINT64_MAX - 5);
+    assert(after_start == UINT64_MAX - 4 && after_end == UINT64_MAX);
+    assert(edits == 512 && work == UINT64_C(67108864));
+    return reference_reply("{\"range_comparison_fixture\":true}");
+}
 char *fcb_reader_matching_delimiter(uint64_t handle, uint64_t start, uint64_t end) {
     /* Check transport width independently of the retained source admission. */
     assert(handle == fixture_handle && start == UINT64_MAX - 2 && end == UINT64_MAX - 1);

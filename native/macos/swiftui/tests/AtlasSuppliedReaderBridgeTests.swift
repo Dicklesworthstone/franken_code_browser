@@ -129,6 +129,22 @@ import Foundation
             precondition(suppliedCalls() == before + 1 && suppliedLive() == 0,
                          "bracket ABI arguments or response ownership changed")
         }
+        guard let compareRanges = comparison.compareRanges else {
+            fatalError("native retained passage comparison capability missing")
+        }
+        let ranges = AtlasReaderComparisonRanges(
+            before: .init(start: UInt64.max - 10, end: UInt64.max - 5),
+            after: .init(start: UInt64.max - 4, end: UInt64.max))
+        for mode in [Int32(0), 2, 3, 4, 5] {
+            suppliedMode(mode)
+            let before = suppliedCalls()
+            let compared = await Task.detached {
+                compareRanges(handle, handle - 1, UInt64.max, ranges, 512, 64 * 1024 * 1024)
+            }.value
+            precondition(compared == (mode == 0 ? "{\"range_comparison_fixture\":true}" : nil))
+            precondition(suppliedCalls() == before + 1 && suppliedLive() == 0,
+                         "range comparison ABI lost full-width inputs or response ownership")
+        }
         precondition(AtlasReaderTransport.native.close(handle))
         print("AtlasSuppliedReaderBridgeTests: exact raw buffer, SHA, empty capture, limits, pair/position/occurrence/bracket arguments and allocation checks passed")
     }

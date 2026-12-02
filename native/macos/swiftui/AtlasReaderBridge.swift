@@ -29,6 +29,11 @@ private func fcb_reader_open_bytes(_ handle: UInt64, _ label: UnsafePointer<CCha
 private func fcb_reader_compare(_ before: UInt64, _ after: UInt64, _ generation: UInt64,
     _ edits: UInt64, _ work: UInt64) -> UnsafeMutablePointer<CChar>?
 
+@_silgen_name("fcb_reader_compare_ranges")
+private func fcb_reader_compare_ranges(_ before: UInt64, _ after: UInt64, _ generation: UInt64,
+    _ beforeStart: UInt64, _ beforeEnd: UInt64, _ afterStart: UInt64, _ afterEnd: UInt64,
+    _ edits: UInt64, _ work: UInt64) -> UnsafeMutablePointer<CChar>?
+
 extension AtlasReaderTransport {
     static let native = Self(
         create: { fcb_reader_create() },
@@ -62,6 +67,9 @@ extension AtlasReaderTransport {
             return SuppliedResponse(json: json, sha256: digest)
         }, comparison: AtlasReaderComparisonTransport(domain: UUID(), compare: {
             take(fcb_reader_compare($0, $1, $2, $3, $4))
+        }, compareRanges: { before, after, generation, ranges, edits, work in
+            take(fcb_reader_compare_ranges(before, after, generation, ranges.before.start,
+                ranges.before.end, ranges.after.start, ranges.after.end, edits, work))
         }), references: .native, textSelection: .native,
         matchingDelimiter: { take(fcb_reader_matching_delimiter($0, $1, $2)) })
 

@@ -1523,6 +1523,23 @@ contain up to 4 MiB for this comparison; the comparison uses their retained
 bytes without reopening either live file. Saved-capture **Compare file** uses
 the same reader controls.
 
+For larger retained sources, position each pin at the passage you want, then
+choose **Compare visible pages**. This action is also available inside the
+comparison sheet. It compares the two displayed original-byte pages, admitting
+up to **1 MiB per side** within complete retained captures of up to **32 MiB**.
+The before/after input ranges and both capture identities are frozen when the
+action starts. The sheet shows the exact input ranges, and an exact or identical
+result describes only those passages. Other source bytes are outside this
+comparison's scope. Whole-source **Compare** and **Compare with current file**
+keep their existing 4 MiB limit per complete capture.
+
+Range comparison uses retained source bytes and cached full-capture SHA-256
+witnesses. Its reported spans use absolute original-source offsets, so opening,
+copying or keeping a change reaches the same bytes in the original readers.
+**Refine** reuses the frozen input ranges even after either reader has navigated;
+choose **Compare visible pages** again to compare a different pair of pages.
+Replacing either capture makes a pending result stale.
+
 **Open pair** selects a reported range on both sides. **Previous change** and
 **Next change** skip equal ranges and include explicitly unresolved ranges;
 the selected row shows its position among the changes. **Show equal ranges**
@@ -1551,8 +1568,10 @@ automatic note relocation.
 The current-file preparation regression sources cover changed and unchanged
 files, exact old-source preservation, failed opens and pages, both capture-size
 checks, missing capabilities, cancellation while fork/open work drains, source
-replacement, and independently retained comparison lifetimes. Executable and
-physical-Mac qualification remain pending.
+replacement, and independently retained comparison lifetimes. Explicit-range
+regressions cover large captures with bounded inputs, absolute coordinates,
+empty sides, source identity and scope validation, and refinement after page
+navigation. Executable and physical-Mac qualification remain pending.
 
 ## Comparing saved project captures
 

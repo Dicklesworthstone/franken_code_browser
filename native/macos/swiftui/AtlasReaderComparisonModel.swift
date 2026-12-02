@@ -86,21 +86,58 @@ import Observation
     deinit { task?.cancel() }
 
     func compare(before: AtlasPagedReaderModel, after: AtlasPagedReaderModel, refine: Bool = false) {
-        guard !busy, before.canCompare, after.canCompare,
+        if refine {
+            guard canRefine(before: before, after: after), let report else { return }
+            let input = report.ranges.map { AtlasReaderComparisonInput(
+                before: report.before, after: report.after, ranges: $0) }
+            start(before: before, after: after, input: input,
+                limits: .init(editDistance: 512, work: 64 * 1024 * 1024))
+        } else { start(before: before, after: after, input: nil, limits: .init()) }
+    }
+
+    func compareVisiblePages(before: AtlasPagedReaderModel, after: AtlasPagedReaderModel) {
+        guard before.canCompareRanges, after.canCompareRanges, let old = before.page, let new = after.page else {
+            notice = "Wait for both retained pages to finish before comparing passages."
+            return
+        }
+        comparePassages(.init(before: old, after: new), before: before, after: after)
+    }
+
+    func comparePassages(_ input: AtlasReaderComparisonInput,
+                         before: AtlasPagedReaderModel, after: AtlasPagedReaderModel) {
+        start(before: before, after: after, input: input, limits: .init())
+    }
+
+    func canRefine(before: AtlasPagedReaderModel, after: AtlasPagedReaderModel) -> Bool {
+        guard !busy, let report, report.matches(before: before.page?.identity, after: after.page?.identity) else { return false }
+        return report.ranges == nil ? before.canCompare && after.canCompare
+            : before.canCompareRanges && after.canCompareRanges
+    }
+
+    private func start(before: AtlasPagedReaderModel, after: AtlasPagedReaderModel,
+                       input: AtlasReaderComparisonInput?, limits: AtlasReaderComparisonLimits) {
+        guard !busy, before !== after,
+              (input == nil ? before.canCompare && after.canCompare : before.canCompareRanges && after.canCompareRanges),
               let beforeIdentity = before.page?.identity, let afterIdentity = after.page?.identity else {
             notice = "Wait for both retained readers to finish before comparing."
             return
+        }
+        if let input {
+            guard input.matches(before: beforeIdentity, after: afterIdentity),
+                  input.ranges.isValid(before: beforeIdentity, after: afterIdentity) else {
+                notice = "The selected passages no longer match the retained sources."
+                return
+            }
         }
         task?.cancel()
         let ticket = UUID()
         operation = ticket
         sources = (beforeIdentity, afterIdentity)
         busy = true
-        notice = "Comparing the two retained captures…"
-        let limits = refine ? AtlasReaderComparisonLimits(editDistance: 512, work: 64 * 1024 * 1024) : .init()
+        notice = input == nil ? "Comparing the two retained captures…" : "Comparing the selected retained passages…"
         task = Task { [weak self] in
             do {
-                let result = try await before.compare(with: after, limits: limits)
+                let result = try await before.compare(with: after, limits: limits, ranges: input?.ranges)
                 guard let self, self.operation == ticket, !Task.isCancelled else { return }
                 guard result.matches(before: before.page?.identity, after: after.page?.identity) else {
                     throw AtlasReaderError.canceled

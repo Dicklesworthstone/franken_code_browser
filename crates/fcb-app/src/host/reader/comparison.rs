@@ -7,7 +7,9 @@
 //! No bytes are copied, rehashed, reopened, normalized, or inferred from paths.
 
 use fcb::analysis::comparison::{CaptureComparison, ComparisonError, ComparisonQuality,
-    ComparisonRelation, CorrespondenceKind, MAX_DIFF_EDITS, MAX_DIFF_SOURCE_BYTES, MAX_DIFF_WORK};
+    ComparisonRelation, CorrespondenceKind, MAX_DIFF_EDITS, MAX_DIFF_RANGE_BYTES,
+    MAX_DIFF_SOURCE_BYTES, MAX_DIFF_WORK};
+use fcb::ByteRange;
 pub use fcb::analysis::comparison::ComparisonLimits as ReaderComparisonLimits;
 use super::{ReaderSession, ReaderSessionError, ArenaOwnerId, FileId, SourceRevision,
     CaptureRequest, QueryGeneration, ResourceBudget, ResourceAllocationId, ByteLength,
@@ -26,16 +28,39 @@ impl ReaderSession {
     /// use original bytes and may split encoded text. They authorize navigation
     /// only while the host still retains the matching original reader identities.
     pub fn compare_retained(&mut self, after: &Self, analysis_owner: ArenaOwnerId,
-        generation: u64, limits: ReaderComparisonLimits, mut canceled: impl FnMut() -> bool)
+        generation: u64, limits: ReaderComparisonLimits, canceled: impl FnMut() -> bool)
+        -> Result<HostResponse, ReaderSessionError> {
+        self.compare_retained_selected(after, analysis_owner, generation, None, limits, canceled)
+    }
+    /// Compare only two explicit original-byte ranges (at most 1 MiB each) in
+    /// retained sources of any admitted capture size. Full capture identities
+    /// and SHA-256 receipts remain unchanged. Completeness and relation describe
+    /// the selected ranges; bytes outside them are deliberately not compared.
+    pub fn compare_retained_ranges(&mut self, after: &Self, analysis_owner: ArenaOwnerId,
+        generation: u64, before_range: ByteRange, after_range: ByteRange,
+        limits: ReaderComparisonLimits, canceled: impl FnMut() -> bool)
+        -> Result<HostResponse, ReaderSessionError> {
+        self.compare_retained_selected(after, analysis_owner, generation,
+            Some((before_range, after_range)), limits, canceled)
+    }
+    fn compare_retained_selected(&mut self, after: &Self, analysis_owner: ArenaOwnerId,
+        generation: u64, ranges: Option<(ByteRange, ByteRange)>,
+        limits: ReaderComparisonLimits, mut canceled: impl FnMut() -> bool)
         -> Result<HostResponse, ReaderSessionError> {
         if self.owner() == after.owner() || analysis_owner == self.owner()
             || analysis_owner == after.owner() { return Err(ComparisonError::OwnerMismatch.into()); }
         if generation == 0 || generation <= self.last_comparison_attempt {
             return Err(ComparisonError::Stale.into());
         }
-        if limits.max_source_bytes > MAX_DIFF_SOURCE_BYTES
-            || self.capture.bytes().len() > limits.max_source_bytes
-            || after.capture.bytes().len() > limits.max_source_bytes
+        let (before_bytes, after_bytes, maximum) = if let Some((before, target)) = ranges {
+            if before.end().get() > self.length() || target.end().get() > after.length() {
+                return Err(ComparisonError::InvalidRange.into());
+            }
+            (before.len().get(), target.len().get(), MAX_DIFF_RANGE_BYTES)
+        } else { (self.length(), after.length(), MAX_DIFF_SOURCE_BYTES) };
+        if limits.max_source_bytes > maximum
+            || before_bytes > limits.max_source_bytes as u64
+            || after_bytes > limits.max_source_bytes as u64
             || limits.max_edit_distance > MAX_DIFF_EDITS || limits.max_work > MAX_DIFF_WORK {
             return Err(ComparisonError::Limits.into());
         }
@@ -57,12 +82,23 @@ impl ReaderSession {
         let after_capture = after.capture.share_with_request(request(2)?)?;
         let query = QueryGeneration::new(analysis_owner, generation)
             .map_err(|_| ReaderSessionError::IdentityExhausted)?;
-        let comparison = CaptureComparison::build(&before_capture, &after_capture, query,
-            limits, &budget, ResourceAllocationId::new(1)
-                .map_err(|_| ReaderSessionError::IdentityExhausted)?, &mut canceled)?;
+        let allocation = ResourceAllocationId::new(1)
+            .map_err(|_| ReaderSessionError::IdentityExhausted)?;
+        let comparison = if let Some((before, target)) = ranges {
+            CaptureComparison::build_ranges(&before_capture, &after_capture, before, target,
+                query, limits, &budget, allocation, &mut canceled)?
+        } else {
+            CaptureComparison::build(&before_capture, &after_capture, query,
+                limits, &budget, allocation, &mut canceled)?
+        };
         let stats = comparison.stats();
         let exact = comparison.quality() == ComparisonQuality::Exact;
-        let mut out = self.output("compare")?;
+        let mut out = self.output(if ranges.is_some() { "compare-ranges" } else { "compare" })?;
+        if let Some((before, target)) = ranges {
+            out.literal(",\"comparison_scope\":\"explicit-original-ranges\",\"before_input_range\":")?;
+            out.range(before)?;
+            out.literal(",\"after_input_range\":")?; out.range(target)?;
+        }
         out.literal(",\"comparison_owner\":")?; out.integer(analysis_owner.get())?;
         out.literal(",\"comparison_generation\":")?; out.integer(generation)?;
         out.literal(",\"comparison_complete\":")?; out.boolean(exact)?;

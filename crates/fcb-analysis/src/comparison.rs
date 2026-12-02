@@ -18,6 +18,8 @@ use fcb_source::{CaptureRequest, CompleteCapture};
 
 pub const MAX_DIFF_EDITS: usize = 512;
 pub const MAX_DIFF_SOURCE_BYTES: usize = 16 * 1024 * 1024;
+/// An explicit subrange can be compared inside a larger complete capture.
+pub const MAX_DIFF_RANGE_BYTES: usize = 1024 * 1024;
 pub const MAX_DIFF_WORK: u64 = 64 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -76,12 +78,15 @@ pub struct ComparisonStats {
 }
 
 /// Owns only bounded correspondence/trace reservations; borrows exact source.
-/// Segments partition both captures completely, even when an interior is
-/// unresolved. Equal spans are always byte-verified, never a hash-only guess.
+/// Segments partition both selected input ranges completely, even when an
+/// interior is unresolved. Whole-capture comparison selects both full sources.
+/// Equal spans are always byte-verified, never a hash-only guess.
 pub struct CaptureComparison<'a> {
     before: &'a CompleteCapture,
     after: &'a CompleteCapture,
     generation: QueryGeneration,
+    before_range: ByteRange,
+    after_range: ByteRange,
     spans: Vec<Correspondence>,
     quality: ComparisonQuality,
     relation: ComparisonRelation,
@@ -91,12 +96,42 @@ pub struct CaptureComparison<'a> {
 impl<'a> CaptureComparison<'a> {
     pub fn build(before: &'a CompleteCapture, after: &'a CompleteCapture,
         generation: QueryGeneration, limits: ComparisonLimits, budget: &ResourceBudget,
+        allocation: ResourceAllocationId, canceled: impl FnMut() -> bool) -> Result<Self, ComparisonError> {
+        let before_range = ByteRange::new(ByteOffset::new(0), ByteOffset::new(before.bytes().len() as u64))
+            .map_err(|_| ComparisonError::InvalidRange)?;
+        let after_range = ByteRange::new(ByteOffset::new(0), ByteOffset::new(after.bytes().len() as u64))
+            .map_err(|_| ComparisonError::InvalidRange)?;
+        Self::build_selected(before, after, before_range, after_range, generation, limits,
+            budget, allocation, canceled)
+    }
+    /// Compare two explicit original-byte ranges while retaining the complete
+    /// source identities. Neither source is copied, reopened, decoded or relabeled
+    /// as a partial capture. Completeness/relation concern ONLY these ranges.
+    /// Returned spans and correspondence mappings use absolute original offsets.
+    pub fn build_ranges(before: &'a CompleteCapture, after: &'a CompleteCapture,
+        before_range: ByteRange, after_range: ByteRange,
+        generation: QueryGeneration, limits: ComparisonLimits, budget: &ResourceBudget,
+        allocation: ResourceAllocationId, canceled: impl FnMut() -> bool) -> Result<Self, ComparisonError> {
+        if limits.max_source_bytes > MAX_DIFF_RANGE_BYTES
+            || before_range.len().get() > MAX_DIFF_RANGE_BYTES as u64
+            || after_range.len().get() > MAX_DIFF_RANGE_BYTES as u64 {
+            return Err(ComparisonError::Limits);
+        }
+        Self::build_selected(before, after, before_range, after_range, generation, limits,
+            budget, allocation, canceled)
+    }
+    fn build_selected(before: &'a CompleteCapture, after: &'a CompleteCapture,
+        before_range: ByteRange, after_range: ByteRange,
+        generation: QueryGeneration, limits: ComparisonLimits, budget: &ResourceBudget,
         allocation: ResourceAllocationId, mut canceled: impl FnMut() -> bool) -> Result<Self, ComparisonError> {
         let owner = generation.owner();
         if before.request().file().owner() != owner || after.request().file().owner() != owner {
             return Err(ComparisonError::OwnerMismatch);
         }
-        let (a, b) = (before.bytes(), after.bytes());
+        let a_bounds = before_range.as_usize_bounds().map_err(|_| ComparisonError::InvalidRange)?;
+        let b_bounds = after_range.as_usize_bounds().map_err(|_| ComparisonError::InvalidRange)?;
+        let a = before.bytes().get(a_bounds.0..a_bounds.1).ok_or(ComparisonError::InvalidRange)?;
+        let b = after.bytes().get(b_bounds.0..b_bounds.1).ok_or(ComparisonError::InvalidRange)?;
         if limits.max_source_bytes > MAX_DIFF_SOURCE_BYTES || a.len() > limits.max_source_bytes
             || b.len() > limits.max_source_bytes || limits.max_edit_distance > MAX_DIFF_EDITS
             || limits.max_work > MAX_DIFF_WORK { return Err(ComparisonError::Limits); }
@@ -194,13 +229,22 @@ impl<'a> CaptureComparison<'a> {
         let relation = if quality == ComparisonQuality::Exact {
             if stats.edit_distance == Some(0) { ComparisonRelation::Identical } else { ComparisonRelation::Different }
         } else if different { ComparisonRelation::Different } else { ComparisonRelation::Undetermined };
+        // Translate exactly once, after the bounded algorithm. Full-source
+        // provenance and byte access stay bound to the original captures.
+        for item in &mut spans {
+            item.before = shifted(item.before, before_range.start())?;
+            item.after = shifted(item.after, after_range.start())?;
+        }
         // Trace and reverse buffers drop now; the lease conservatively retains
         // their admitted capacity until the result is released, with no copying.
-        Ok(Self { before, after, generation, spans, quality, relation, stats, _lease: lease })
+        Ok(Self { before, after, generation, before_range, after_range,
+            spans, quality, relation, stats, _lease: lease })
     }
     pub fn before(&self) -> &'a CompleteCapture { self.before }
     pub fn after(&self) -> &'a CompleteCapture { self.after }
     pub const fn generation(&self) -> QueryGeneration { self.generation }
+    pub const fn before_range(&self) -> ByteRange { self.before_range }
+    pub const fn after_range(&self) -> ByteRange { self.after_range }
     pub const fn quality(&self) -> ComparisonQuality { self.quality }
     pub const fn relation(&self) -> ComparisonRelation { self.relation }
     pub const fn stats(&self) -> ComparisonStats { self.stats }
@@ -227,9 +271,16 @@ impl<'a> CaptureComparison<'a> {
         if range.is_empty() { return None; }
         let item = self.spans.iter().find(|item| item.kind == CorrespondenceKind::Equal
             && item.before.start() <= range.start() && item.before.end() >= range.end())?;
-        let start = item.after.start().get() + range.start().get() - item.before.start().get();
-        ByteRange::new(ByteOffset::new(start), ByteOffset::new(start + range.len().get())).ok()
+        let offset = range.start().get().checked_sub(item.before.start().get())?;
+        let start = item.after.start().get().checked_add(offset)?;
+        ByteRange::new(ByteOffset::new(start), ByteOffset::new(start.checked_add(range.len().get())?)).ok()
     }
+}
+
+fn shifted(range: ByteRange, start: ByteOffset) -> Result<ByteRange, ComparisonError> {
+    let a = start.get().checked_add(range.start().get()).ok_or(ComparisonError::InvalidRange)?;
+    let b = start.get().checked_add(range.end().get()).ok_or(ComparisonError::InvalidRange)?;
+    ByteRange::new(ByteOffset::new(a), ByteOffset::new(b)).map_err(|_| ComparisonError::InvalidRange)
 }
 
 struct Work { used: u64, limit: u64 }
@@ -299,7 +350,7 @@ mod tests {
     fn budget() -> ResourceBudget { ResourceBudget::new(owner(), ByteLength::new(16 * 1024 * 1024)).unwrap() }
     fn allocation() -> ResourceAllocationId { ResourceAllocationId::new(1).unwrap() }
     fn verify(diff: &CaptureComparison<'_>) {
-        let (mut a, mut b) = (0, 0);
+        let (mut a, mut b) = (diff.before_range.start().get(), diff.after_range.start().get());
         let mut reconstructed = Vec::new();
         for (i, item) in diff.spans().iter().enumerate() {
             assert_eq!(item.before.start().get(), a); assert_eq!(item.after.start().get(), b);
@@ -309,8 +360,9 @@ mod tests {
             } else { reconstructed.extend_from_slice(diff.after_bytes(i).unwrap()); }
             a = item.before.end().get(); b = item.after.end().get();
         }
-        assert_eq!(a, diff.before.bytes().len() as u64); assert_eq!(b, diff.after.bytes().len() as u64);
-        assert_eq!(reconstructed, diff.after.bytes());
+        assert_eq!(a, diff.before_range.end().get()); assert_eq!(b, diff.after_range.end().get());
+        let (start, end) = diff.after_range.as_usize_bounds().unwrap();
+        assert_eq!(reconstructed, diff.after.bytes()[start..end]);
     }
     fn distance(a: &[u8], b: &[u8]) -> usize {
         let mut last = vec![0; b.len() + 1];
@@ -391,4 +443,69 @@ mod tests {
             || budget.accounting().reserved().get() > 0), Err(ComparisonError::Canceled)));
         assert_eq!(budget.accounting().reserved().get(), 0);
     }
+    fn selected(start: u64, end: u64) -> ByteRange {
+        ByteRange::new(ByteOffset::new(start), ByteOffset::new(end)).unwrap()
+    }
+    fn range_limits() -> ComparisonLimits {
+        ComparisonLimits { max_source_bytes: MAX_DIFF_RANGE_BYTES, ..Default::default() }
+    }
+    #[test]
+    fn selected_ranges_in_large_captures_partition_original_offsets_and_keep_full_identity() {
+        let start = MAX_DIFF_SOURCE_BYTES + 7;
+        let mut a = vec![b'a'; start]; a.extend_from_slice(b"head old tail"); a.extend_from_slice(b"outside");
+        let mut b = vec![b'b'; start + 5]; b.extend_from_slice(b"head new tail"); b.extend_from_slice(b"different outside");
+        let old = capture(1, &a); let new = capture(2, &b);
+        let budget = budget();
+        assert!(matches!(CaptureComparison::build(&old, &new, generation(), ComparisonLimits::default(),
+            &budget, allocation(), || false), Err(ComparisonError::Limits)));
+        let old_range = selected(start as u64, start as u64 + 13);
+        let new_range = selected(start as u64 + 5, start as u64 + 18);
+        let diff = CaptureComparison::build_ranges(&old, &new, old_range, new_range,
+            generation(), range_limits(), &budget, allocation(), || false).unwrap();
+        verify(&diff);
+        assert_eq!(diff.quality(), ComparisonQuality::Exact);
+        assert_eq!(diff.relation(), ComparisonRelation::Different);
+        assert_eq!(diff.stats().edit_distance, Some(6));
+        assert!(std::ptr::eq(diff.before(), &old)); assert!(std::ptr::eq(diff.after(), &new));
+        assert_eq!(diff.before_range(), old_range); assert_eq!(diff.after_range(), new_range);
+        assert_eq!(diff.corresponding_after(selected(start as u64, start as u64 + 4)),
+            Some(selected(start as u64 + 5, start as u64 + 9)));
+        assert!(diff.corresponding_after(selected(0, 1)).is_none());
+    }
+    #[test]
+    fn range_completeness_excludes_outside_bytes_and_supports_empty_and_split_encoding_edges() {
+        let old = capture(1, &[0xff, 0xfe, 0x61, 0, 0, 0xd8, 0, 0xdc, 0xff]);
+        let new = capture(2, &[9, 9, 9, 0x61, 0, 0, 0xd8, 0, 0xdc, 3]);
+        let budget = budget();
+        for (a, b) in [(selected(3, 7), selected(4, 8)),
+            (selected(9, 9), selected(10, 10)), (selected(3, 3), selected(4, 8)),
+            (selected(3, 7), selected(4, 4))] {
+            let diff = CaptureComparison::build_ranges(&old, &new, a, b,
+                generation(), range_limits(), &budget, allocation(), || false).unwrap();
+            verify(&diff); assert_eq!(diff.quality(), ComparisonQuality::Exact);
+            if a.len() == b.len() { assert_eq!(diff.relation(), ComparisonRelation::Identical); }
+            else { assert_eq!(diff.relation(), ComparisonRelation::Different); }
+        }
+    }
+    #[test]
+    fn bounded_range_refinement_keeps_absolute_unresolved_spans_and_refuses_invalid_inputs() {
+        let old = capture(1, b"outside same OLD tail"); let new = capture(2, b"other same NEW tail");
+        let budget = budget();
+        for max_work in 0..80 {
+            let diff = CaptureComparison::build_ranges(&old, &new, selected(8, 21), selected(6, 19),
+                generation(), ComparisonLimits { max_work, ..range_limits() },
+                &budget, allocation(), || false).unwrap();
+            verify(&diff); assert!(diff.stats().work_units <= max_work);
+            assert_ne!(diff.relation(), ComparisonRelation::Identical);
+        }
+        assert!(matches!(CaptureComparison::build_ranges(&old, &new, selected(0, 22), selected(0, 1),
+            generation(), range_limits(), &budget, allocation(), || false), Err(ComparisonError::InvalidRange)));
+        assert!(matches!(CaptureComparison::build_ranges(&old, &new, selected(u64::MAX, u64::MAX), selected(0, 1),
+            generation(), range_limits(), &budget, allocation(), || false), Err(ComparisonError::InvalidRange)));
+        assert!(matches!(CaptureComparison::build_ranges(&old, &new, selected(0, MAX_DIFF_RANGE_BYTES as u64 + 1),
+            selected(0, 1), generation(), range_limits(), &budget, allocation(), || false), Err(ComparisonError::Limits)));
+        assert!(matches!(CaptureComparison::build_ranges(&old, &new, selected(0, 1), selected(0, 1),
+            generation(), range_limits(), &budget, allocation(), || true), Err(ComparisonError::Canceled)));
+    }
+
 }

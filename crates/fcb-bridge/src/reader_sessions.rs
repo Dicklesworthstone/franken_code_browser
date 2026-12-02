@@ -14,7 +14,7 @@ use fcb_app::host::reader::{ReaderSession, ReaderSessionError, ReaderOutlineOpti
 use fcb::search::{SymbolError, SymbolNameMode};
 use fcb::search::symbols::ReferenceError;
 use fcb::document::reader::DocumentReadError;
-use fcb_core::{ArenaOwnerId, ByteLength, ResourceAllocationId, ResourceBudget, ResourceLease};
+use fcb_core::{ArenaOwnerId, ByteLength, ByteRange, ResourceAllocationId, ResourceBudget, ResourceLease};
 
 pub(super) const MAX_READER_SESSIONS: usize = 8;
 // Process/library-instance-local identities, not persistent file anchors. Value
@@ -245,6 +245,18 @@ impl ReaderSessions {
     /// Reciprocal calls return Busy rather than deadlocking. Closing/canceling
     /// either source aborts refinement and prevents delayed publication.
     pub(super) fn compare(&self, before: u64, after: u64, generation: u64,
+        limits: ReaderComparisonLimits, canceled: impl FnMut() -> bool)
+        -> Result<HostResponse, AccessError> {
+        self.compare_selected(before, after, generation, None, limits, canceled)
+    }
+    pub(super) fn compare_ranges(&self, before: u64, after: u64, generation: u64,
+        before_range: ByteRange, after_range: ByteRange,
+        limits: ReaderComparisonLimits, canceled: impl FnMut() -> bool)
+        -> Result<HostResponse, AccessError> {
+        self.compare_selected(before, after, generation, Some((before_range, after_range)), limits, canceled)
+    }
+    fn compare_selected(&self, before: u64, after: u64, generation: u64,
+        ranges: Option<(ByteRange, ByteRange)>,
         limits: ReaderComparisonLimits, mut canceled: impl FnMut() -> bool)
         -> Result<HostResponse, AccessError> {
         if before == after { return Err(AccessError::InvalidArgument); }
@@ -259,9 +271,11 @@ impl ReaderSessions {
         let before_reader = before_state.as_mut().ok_or(AccessError::NotOpen)?;
         let after_reader = after_state.as_ref().ok_or(AccessError::NotOpen)?;
         let owner = ArenaOwnerId::new(fresh_handle()?).map_err(|_| AccessError::IdentityExhausted)?;
-        let result = before_reader.compare_retained(after_reader, owner, generation, limits,
-            || before_cell.validate(before_epoch).is_err()
-                || after_cell.validate(after_epoch).is_err() || canceled());
+        let mut stop = || before_cell.validate(before_epoch).is_err()
+            || after_cell.validate(after_epoch).is_err() || canceled();
+        let result = if let Some((old, new)) = ranges {
+            before_reader.compare_retained_ranges(after_reader, owner, generation, old, new, limits, &mut stop)
+        } else { before_reader.compare_retained(after_reader, owner, generation, limits, &mut stop) };
         before_cell.validate(before_epoch)?;
         after_cell.validate(after_epoch)?;
         result.map_err(AccessError::from)

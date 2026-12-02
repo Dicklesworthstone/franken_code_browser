@@ -271,6 +271,11 @@ import Observation
         } catch { return false }
     }
     var canCompare: Bool { page != nil && !busy && !pinning && !documentPreview.busy && !resolvingTextSelection && coordinator.supportsComparison }
+    var canCompareRanges: Bool { page != nil && !busy && !pinning && !documentPreview.busy && !resolvingTextSelection && coordinator.supportsRangeComparison }
+    var comparisonPageRange: AtlasReaderComparisonReport.Range? {
+        guard canCompareRanges, let page else { return nil }
+        return .init(start: page.start, end: page.end)
+    }
     var retainedRegistryDomain: UUID? { coordinator.retainedRegistryDomain }
     var retainedCaptureSHA256: String? { coordinator.retainedCaptureSHA256 }
     /// Only a ready, currently displayed capture can authorize an export.
@@ -1181,11 +1186,14 @@ import Observation
     }
 
     func compare(with other: AtlasPagedReaderModel,
-                 limits: AtlasReaderComparisonLimits = .init()) async throws -> AtlasReaderComparisonReport {
-        guard canCompare, other.canCompare, self !== other, let before = page, let after = other.page else {
+                 limits: AtlasReaderComparisonLimits = .init(),
+                 ranges: AtlasReaderComparisonRanges? = nil) async throws -> AtlasReaderComparisonReport {
+        guard (ranges == nil ? canCompare : canCompareRanges),
+              (ranges == nil ? other.canCompare : other.canCompareRanges),
+              self !== other, let before = page, let after = other.page else {
             throw AtlasReaderError.unavailable
         }
-        let report = try await coordinator.compare(with: other.coordinator, limits: limits)
+        let report = try await coordinator.compare(with: other.coordinator, limits: limits, ranges: ranges)
         try Task.checkCancellation()
         guard report.matches(before: page?.identity, after: other.page?.identity),
               page?.identity.matches(before.identity) == true,

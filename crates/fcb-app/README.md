@@ -1062,6 +1062,31 @@ The general document defaults, link-collection bounds, atlas parcel profile and
 Desk session admission remain independent. Native retained readers request
 16,384 logical rows/items and 8,192 blocks, while page sizes stay bounded.
 
+## Comparing explicit retained ranges
+
+`ReaderSession::compare_retained_ranges` compares two explicit `ByteRange`
+intervals in independently retained readers. Set
+`ReaderComparisonLimits::max_source_bytes` to at most **1 MiB** for this route;
+the selected intervals must each fit that ceiling and their original captures.
+The source captures can exceed the whole-source comparison ceiling. The host
+borrows their existing backing and uses their cached full-capture SHA-256
+witnesses; it does not reread a source or turn a passage into a new capture.
+
+The response uses `command: "compare-ranges"`,
+`comparison_scope: "explicit-original-ranges"`, and `before_input_range` /
+`after_input_range`. Every correspondence span uses absolute original-byte
+coordinates and the spans partition exactly those two input intervals. Empty
+sides preserve insertion/deletion anchors, including at EOF. Exact completion,
+relation and edit distance describe the selected inputs only. Both complete
+source identities and digests remain in the response.
+
+Cancellation, generation checks and shared resource admission follow retained
+whole-source comparison. The existing `compare_retained` method and `compare`
+wire command retain their full-source semantics. The C bridge exposes the new
+route as `fcb_reader_compare_ranges`; the native **Compare visible pages** action
+uses it and keeps input ranges fixed across refinement. Executable/native
+qualification remains pending.
+
 ## Filesystem authority boundary
 
 Named-file/workspace commands support macOS and Linux x86-64/AArch64. Other ABIs
