@@ -11,29 +11,39 @@ private func hex(_ bytes: some Sequence<UInt8>) -> String {
 private func json(_ value: [String: Any]) -> String {
     String(data: try! JSONSerialization.data(withJSONObject: value), encoding: .utf8)!
 }
+private struct WindowFixture: Sendable {
+    let start: UInt64
+    let end: UInt64
+    let text: String
+}
 private struct Capture: Sendable {
     let path: String
     let bytes: [UInt8]
     let digest: String
     var origin = "regular-file-observation-not-atomic"
+    var encoding = "utf8"
+    var windows: [UInt64: WindowFixture] = [:]
     func header(_ owner: UInt64, _ command: String) -> [String: Any] {
         ["schema": "fcb.reader-session/1", "status": "ok", "command": command,
          "owner": String(owner), "file_id": "1", "source_revision": "1",
          "path": ["encoding": "unix-bytes", "hex": hex(path.utf8), "display": path],
-         "captured_bytes": String(bytes.count), "encoding": "utf8",
+         "captured_bytes": String(bytes.count), "encoding": encoding,
          "capture_origin": origin, "capture_sha256": digest,
          "additional_source_bytes_read": "0", "native_presented": false]
     }
     func window(_ owner: UInt64, offset: UInt64, limit: UInt64) -> [String: Any] {
-        let end = min(UInt64(bytes.count), offset + limit)
-        let raw = bytes[Int(offset)..<Int(end)]
+        let requestedEnd = min(UInt64(bytes.count), offset + limit)
+        let fixture = windows[offset]
+        let start = fixture?.start ?? offset, end = fixture?.end ?? requestedEnd
+        let raw = bytes[Int(start)..<Int(end)]
         var out = header(owner, "window")
         out["text_kind"] = "logical-captured-text-not-shaped"
-        out["requested_original_range"] = ["start": String(offset), "end": String(end)]
-        out["visible_range"] = ["start": String(offset), "end": String(end)]
-        out["range_limited"] = false; out["boundaries_adjusted"] = false
+        out["requested_original_range"] = ["start": String(offset), "end": String(requestedEnd)]
+        out["visible_range"] = ["start": String(start), "end": String(end)]
+        out["range_limited"] = false
+        out["boundaries_adjusted"] = start != offset || end != requestedEnd
         out["has_replacements"] = false
-        out["text"] = String(decoding: raw, as: UTF8.self); out["original_hex"] = hex(raw)
+        out["text"] = fixture?.text ?? String(decoding: raw, as: UTF8.self); out["original_hex"] = hex(raw)
         out["first_physical_line"] = NSNull(); out["selection"] = NSNull()
         out["next_offset"] = end < UInt64(bytes.count) ? String(end) as Any : NSNull()
         return out
@@ -50,8 +60,11 @@ private final class Driver: @unchecked Sendable {
     private var limited = false
     private var corruption: String?
     private var blockedWindow: UInt64?
+    private var blockedWindowOffset: UInt64?
     private var failedWindow: UInt64?
     private var liveBytes: [UInt8]?
+    private var liveEncoding = "utf8"
+    private var liveWindows: [UInt64: WindowFixture] = [:]
     private var blockedOpen = false
     private var blockedFork = false
     private var failedOpen = false
@@ -66,9 +79,13 @@ private final class Driver: @unchecked Sendable {
     func blockCompare() { lock.lock(); blocked = true; lock.unlock() }
     func limitCompare() { lock.lock(); limited = true; lock.unlock() }
     func corrupt(_ kind: String) { lock.lock(); corruption = kind; lock.unlock() }
-    func blockWindow(_ owner: UInt64) { lock.lock(); blockedWindow = owner; lock.unlock() }
+    func blockWindow(_ owner: UInt64, offset: UInt64? = nil) {
+        lock.lock(); blockedWindow = owner; blockedWindowOffset = offset; lock.unlock()
+    }
     func failWindow(_ owner: UInt64) { lock.lock(); failedWindow = owner; lock.unlock() }
-    func setLive(_ bytes: [UInt8]) { lock.lock(); liveBytes = bytes; lock.unlock() }
+    func setLive(_ bytes: [UInt8], encoding: String = "utf8", windows: [UInt64: WindowFixture] = [:]) {
+        lock.lock(); liveBytes = bytes; liveEncoding = encoding; liveWindows = windows; lock.unlock()
+    }
     func blockOpen() { lock.lock(); blockedOpen = true; lock.unlock() }
     func blockFork() { lock.lock(); blockedFork = true; lock.unlock() }
     func failOpen() { lock.lock(); failedOpen = true; lock.unlock() }
@@ -82,6 +99,7 @@ private final class Driver: @unchecked Sendable {
         precondition(!Thread.isMainThread)
         lock.lock()
         let bytes = liveBytes ?? sourceBytes ?? Array((path.hasSuffix("/after") ? "new after" : "old before").utf8)
+        let encoding = liveEncoding, windows = liveWindows
         let pause = blockedOpen, fail = failedOpen, forgedLength = forgedOpenLength
         blockedOpen = false; failedOpen = false; forgedOpenLength = nil
         calls.append("open:\(owner):\(path)"); calls.append("capture-limit:\(owner):\(limit)")
@@ -92,7 +110,8 @@ private final class Driver: @unchecked Sendable {
         }
         guard !fail, UInt64(bytes.count) <= limit else { return nil }
         let capture = Capture(path: path, bytes: bytes,
-            digest: String(repeating: bytes == Array("new after".utf8) ? "b" : "a", count: 64))
+            digest: String(repeating: bytes == Array("new after".utf8) ? "b" : "a", count: 64),
+            encoding: encoding, windows: windows)
         lock.lock(); captures[owner] = capture; lock.unlock()
         var info = capture.header(owner, "info")
         if let forgedLength { info["captured_bytes"] = String(forgedLength) }
@@ -117,8 +136,9 @@ private final class Driver: @unchecked Sendable {
     private func window(_ owner: UInt64, offset: UInt64, bytes: UInt64) -> String? {
         precondition(!Thread.isMainThread)
         lock.lock()
-        let capture = captures[owner], pause = blockedWindow == owner, fail = failedWindow == owner
-        if pause { blockedWindow = nil }
+        let capture = captures[owner], fail = failedWindow == owner
+        let pause = blockedWindow == owner && (blockedWindowOffset == nil || blockedWindowOffset == offset)
+        if pause { blockedWindow = nil; blockedWindowOffset = nil }
         if fail { failedWindow = nil }
         calls.append("window:\(owner):\(offset)")
         lock.unlock()
@@ -500,6 +520,9 @@ private final class Driver: @unchecked Sendable {
         testCurrentFileComparison()
         testCurrentFileRefusals()
         testCurrentFileCancellation()
+        testCurrentPageComparison()
+        testCurrentPageBounds()
+        testCurrentPageFailureAndCancellation()
         print("AtlasReaderComparisonTests: \(checks) assertions passed")
     }
 
@@ -698,9 +721,10 @@ private final class Driver: @unchecked Sendable {
         return model
     }
 
-    private static func currentPrepared(_ source: AtlasPagedReaderModel) -> AtlasReaderCurrentComparisonModel {
+    private static func currentPrepared(_ source: AtlasPagedReaderModel,
+                                        scope: AtlasReaderCurrentComparisonScope = .wholeFile) -> AtlasReaderCurrentComparisonModel {
         let model = AtlasReaderCurrentComparisonModel()
-        model.prepare(from: source)
+        model.prepare(from: source, scope: scope)
         wait("current-file comparison did not finish") { !model.busy }
         check(model.pair != nil, "current-file comparison lost its retained pair: " + model.notice)
         return model
@@ -710,6 +734,174 @@ private final class Driver: @unchecked Sendable {
         wait("current-file comparison leaked a reader handle") {
             driver.log.filter { $0.hasPrefix("create:") }.count == driver.log.filter { $0.hasPrefix("close:") }.count
         }
+    }
+
+    private static func testCurrentPageComparison() {
+        let offset = AtlasReaderLimits.comparisonBytes + 64
+        var bytes = Array(repeating: UInt8(120), count: Int(offset + 2 * AtlasReaderLimits.pageBytes))
+        let driver = Driver(bytes: bytes), source = opened(driver, path: "before")
+        check(!source.canCompareCurrentFile && source.canCompareCurrentPage,
+              "large source has no bounded current-page action")
+        source.offsetInput = String(offset); source.goToByte()
+        wait("large original page did not open") { !source.busy }
+        source.offsetInput = String(offset + 100); source.goToByte()
+        wait("large original next location did not open") { !source.busy }
+        source.back(); wait("large original Back did not finish") { !source.busy }
+        source.fileQuery = "retained query"
+        check(source.selectOriginalBytes(start: offset + 4, end: offset + 12), "original byte selection failed")
+        let original = source.page!, navigation = source.navigation, selection = source.currentByteSelection
+        let nativeSelection = source.nativeSelectionRange, notice = source.notice
+        check(source.canGoBack && source.canGoForward, "current-page fixture lost history directions")
+        bytes[Int(offset + 8)] = 121
+        driver.setLive(bytes)
+        let preparation = currentPrepared(source, scope: .currentPage), pair = preparation.pair!, input = pair.input!
+        check(preparation.scope == .currentPage && input.before.matches(pair.before.page!.identity)
+            && input.after.matches(pair.after.page!.identity)
+            && input.before.owner != original.identity.owner && input.before.owner != input.after.owner,
+              "page comparison did not freeze independently owned capture identities")
+        check(input.ranges.before == .init(start: original.start, end: original.end)
+            && input.ranges.after == input.ranges.before && pair.after.page!.start == offset,
+              "current passage silently substituted a first page or expanded the old interval")
+        check(!pair.before.canCompare && !pair.after.canCompare
+            && !pair.before.canRefresh && !pair.after.canRefresh
+            && !pair.before.canCompareCurrentPage && !pair.after.canCompareCurrentPage,
+              "bounded comparison claimed whole-source coverage or retained live authority")
+        check(driver.log.contains("capture-limit:\(input.after.owner):\(AtlasReaderLimits.captureBytes)"),
+              "large current page reused the whole-file 4 MiB capture limit")
+        let comparison = AtlasReaderComparisonModel()
+        driver.limitCompare()
+        comparison.comparePassages(input, before: pair.before, after: pair.after)
+        wait("current-page bounded comparison did not finish") { !comparison.busy }
+        check(comparison.report?.quality == "work-limit" && comparison.report?.ranges == input.ranges,
+              "current-page comparison lost explicit bounds or incomplete coverage")
+        pair.before.offsetInput = "0"; pair.before.goToByte()
+        pair.after.offsetInput = "0"; pair.after.goToByte()
+        wait("comparison readers did not navigate independently") { !pair.before.busy && !pair.after.busy }
+        comparison.compare(before: pair.before, after: pair.after, refine: true)
+        wait("current-page refinement did not finish") { !comparison.busy }
+        check(comparison.report?.quality == "exact" && comparison.report?.relation == "different"
+            && comparison.report?.ranges == input.ranges,
+              "refinement replaced frozen passages with newly visible pages")
+        check(source.page!.identity.matches(original.identity) && source.page!.originalHex == original.originalHex
+            && source.navigation == navigation && source.currentByteSelection?.id == selection?.id
+            && source.nativeSelectionRange == nativeSelection && source.fileQuery == "retained query"
+            && source.notice == notice && source.canGoBack && source.canGoForward,
+              "current-page comparison altered the original source, selection, Find or history")
+        check(driver.log.filter { $0.hasPrefix("open:") }.count == 2,
+              "current-page comparison or refinement reread a captured path")
+        comparison.close(); preparation.close(); source.close(); retired(driver)
+    }
+
+    private static func testCurrentPageBounds() {
+        for count in [0, 2, 12] {
+            let driver = Driver(bytes: Array("0123456789abcdef".utf8)), source = opened(driver, path: "before")
+            source.offsetInput = "10"; source.goToByte()
+            wait("truncation source page did not open") { !source.busy }
+            driver.setLive(Array(repeating: 121, count: count))
+            let preparation = currentPrepared(source, scope: .currentPage), pair = preparation.pair!, input = pair.input!
+            check(input.ranges.before == .init(start: 10, end: 16)
+                && input.ranges.after == .init(start: UInt64(min(10, count)), end: UInt64(count)),
+                  "shorter current file did not clip to its admitted end")
+            if count <= 10 {
+                check(pair.after.page!.text.isEmpty && pair.after.notice.contains("passage is empty"),
+                      "truncation substituted unrelated beginning text for an empty passage")
+            }
+            let report = compared(pair.before, pair.after, ranges: input.ranges)
+            check(report.ranges == input.ranges && report.relation == "different",
+                  "truncated or empty current passage did not produce a bounded difference")
+            preparation.close(); source.close(); retired(driver)
+        }
+        do {
+            let driver = Driver(bytes: []), source = opened(driver, path: "before")
+            driver.setLive(Array("newly written".utf8))
+            let preparation = currentPrepared(source, scope: .currentPage), pair = preparation.pair!, input = pair.input!
+            check(input.ranges.before == .init(start: 0, end: 0)
+                && input.ranges.after == .init(start: 0, end: 13),
+                  "empty old capture did not compare a bounded newly written page")
+            check(compared(pair.before, pair.after, ranges: input.ranges).relation == "different",
+                  "empty-before passage lost its inserted bytes")
+            preparation.close(); source.close(); retired(driver)
+        }
+        for encoding in ["utf8", "utf16le", "utf16be"] {
+            let driver = Driver(bytes: Array("0123456789".utf8)), source = opened(driver, path: "before")
+            let offset: UInt64 = encoding == "utf8" ? 2 : 3
+            source.offsetInput = String(offset); source.goToByte()
+            wait("encoding-boundary original page did not open") { !source.busy }
+            let expectedStart: UInt64
+            if encoding == "utf8" {
+                expectedStart = 1
+                driver.setLive(Array("aé😀z\r\n".utf8), windows: [
+                    2: .init(start: 1, end: 10, text: "é😀z\r\n")])
+            } else {
+                expectedStart = 2
+                let little = encoding == "utf16le"
+                let bom: [UInt8] = little ? [255, 254] : [254, 255]
+                let raw = bom + Array("a😀b\r\n".data(using: little ? .utf16LittleEndian : .utf16BigEndian)!)
+                driver.setLive(raw, encoding: encoding, windows: [
+                    0: .init(start: 0, end: 14, text: "a😀b\r\n"),
+                    3: .init(start: 2, end: 10, text: "a😀b")])
+            }
+            let preparation = currentPrepared(source, scope: .currentPage), pair = preparation.pair!, input = pair.input!
+            check(input.ranges.before == .init(start: offset, end: 10)
+                && input.ranges.after == .init(start: expectedStart, end: 10)
+                && input.after.encoding == encoding && pair.after.page!.boundariesAdjusted,
+                  "current-page comparison invented UTF-8 or UTF-16 byte boundaries")
+            check(compared(pair.before, pair.after, ranges: input.ranges).ranges == input.ranges,
+                  "decoded current passage lost its original byte coordinates")
+            preparation.close(); source.close(); retired(driver)
+        }
+    }
+
+    private static func testCurrentPageFailureAndCancellation() {
+        for fault in ["capture-limit", "page", "cancel", "navigate"] {
+            let driver = Driver(), source = opened(driver, path: "before")
+            source.offsetInput = "2"; source.goToByte()
+            wait("current-page failure source did not navigate") { !source.busy }
+            source.fileQuery = "preserved query"
+            check(source.selectOriginalBytes(start: 3, end: 5), "failure fixture selection failed")
+            let original = source.page!, navigation = source.navigation, selected = source.currentByteSelection
+            let preparation = AtlasReaderCurrentComparisonModel()
+            if fault == "capture-limit" { driver.forgeOpenLength(AtlasReaderLimits.captureBytes + 1) }
+            else if fault == "page" { driver.failWindow(3) }
+            else { driver.blockWindow(3, offset: 2) }
+            preparation.prepare(from: source, scope: .currentPage)
+            if fault == "cancel" || fault == "navigate" {
+                wait("current passage read did not enter") { driver.entered.wait(timeout: .now()) == .success }
+                if fault == "cancel" {
+                    preparation.cancel(); preparation.close()
+                    let creates = driver.log.filter { $0.hasPrefix("create:") }.count
+                    preparation.prepare(from: source, scope: .wholeFile)
+                    check(preparation.busy && preparation.canceling && preparation.scope == .currentPage
+                        && driver.log.filter { $0.hasPrefix("create:") }.count == creates,
+                          "canceled page request released its slot or changed scope before native drain")
+                } else {
+                    source.offsetInput = "4"; source.goToByte()
+                    wait("original reader could not navigate during current capture") { !source.busy }
+                }
+                driver.gate.signal()
+            }
+            wait("failed or canceled current-page preparation did not drain") { !preparation.busy }
+            check(preparation.pair == nil && source.page!.identity.matches(original.identity)
+                && source.fileQuery == "preserved query" && source.canCompareCurrentPage,
+                  "failed current passage published a pair or discarded its original source")
+            if fault != "navigate" {
+                check(source.page!.originalHex == original.originalHex && source.navigation == navigation
+                    && source.currentByteSelection?.id == selected?.id,
+                      "failed current passage changed original selection or history")
+            } else { check(source.page!.start == 4, "late current passage replaced newer navigation") }
+            preparation.prepare(from: source, scope: .currentPage)
+            wait("current-page retry did not finish") { !preparation.busy }
+            check(preparation.pair?.input != nil, "current-page failure poisoned a later explicit retry")
+            preparation.close(); source.close(); retired(driver)
+        }
+        let driver = Driver(), source = opened(driver, path: "before", rangesSupported: false)
+        check(source.canCompareCurrentFile && !source.canCompareCurrentPage,
+              "missing range transport admitted current-page comparison")
+        let calls = driver.log, preparation = AtlasReaderCurrentComparisonModel()
+        preparation.prepare(from: source, scope: .currentPage)
+        check(!preparation.busy && preparation.pair == nil && driver.log == calls,
+              "unsupported current-page action opened another capture")
+        source.close(); retired(driver)
     }
 
     private static func testCurrentFileComparison() {

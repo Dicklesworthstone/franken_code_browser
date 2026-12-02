@@ -1,6 +1,34 @@
 import Foundation
 import Observation
 
+enum AtlasReaderCurrentComparisonScope: Equatable, Sendable {
+    case wholeFile, currentPage
+
+    var title: String { self == .wholeFile ? "Compare with current file" : "Compare current page" }
+    var captureLimit: UInt64 {
+        self == .wholeFile ? AtlasReaderLimits.comparisonBytes : AtlasReaderLimits.captureBytes
+    }
+    var explanation: String {
+        switch self {
+        case .wholeFile:
+            return "Before is the source you were reading. After is one explicit observation of its current file. Both sides keep their captured bytes; your original reader and history are unchanged."
+        case .currentPage:
+            return "Before is the page you were reading. After starts at the same original byte offset in one new capture, with text boundaries adjusted by the reader. If that offset is at or past the current file's end, its passage is empty. These are bounded passages, not a whole-file comparison or an inferred matching location. Your original reader and history are unchanged."
+        }
+    }
+    var preparationExplanation: String {
+        switch self {
+        case .wholeFile:
+            return "The current file is read only for this action. Both complete captures must fit within 4 MiB."
+        case .currentPage:
+            return "The current file is captured once, up to 32 MiB. Only the retained page and a bounded current passage at the same byte offset are compared, at most 1 MiB per side. If that offset is past the current file's end, its passage is empty."
+        }
+    }
+    @MainActor func isAvailable(from source: AtlasPagedReaderModel) -> Bool {
+        self == .wholeFile ? source.canCompareCurrentFile : source.canCompareCurrentPage
+    }
+}
+
 /// Presentation state for one independently opened retained capture. It never
 /// treats workspace coordinates as native positions or promotes a page into
 /// atlas capture evidence. Only committed navigation changes the current page/history.
@@ -169,6 +197,11 @@ import Observation
     var canCompareCurrentFile: Bool {
         canPin && canCompare && refreshInput != nil
             && liveTransport.comparison?.domain == retainedRegistryDomain
+    }
+    var canCompareCurrentPage: Bool {
+        canPin && canCompareRanges && refreshInput != nil
+            && liveTransport.comparison?.domain == retainedRegistryDomain
+            && liveTransport.comparison?.compareRanges != nil
     }
     /// An explicitly admitted current-file capability, never the page's label.
     /// Forks carry this lease independently; retained-only imports have none.
@@ -767,9 +800,10 @@ import Observation
     /// current file. Both returned readers own immutable captures and have no
     /// refresh capability. Paths displayed by saved or supplied-only sources
     /// cannot grant this operation; only the existing refresh input and lease do.
-    func captureCurrentComparison() async throws -> (before: AtlasPagedReaderModel, after: AtlasPagedReaderModel) {
+    func captureCurrentComparison(scope: AtlasReaderCurrentComparisonScope = .wholeFile) async throws
+        -> (before: AtlasPagedReaderModel, after: AtlasPagedReaderModel, input: AtlasReaderComparisonInput?) {
         try Task.checkCancellation()
-        guard canCompareCurrentFile, let input = refreshInput, let original = page else {
+        guard scope.isAvailable(from: self), let input = refreshInput, let original = page else {
             throw AtlasReaderError.unavailable
         }
         let sourceOperation = operation, sourceNavigation = navigation
@@ -782,15 +816,45 @@ import Observation
             guard operation == sourceOperation, navigation == sourceNavigation,
                   page?.identity.matches(original.identity) == true else { throw AtlasReaderError.canceled }
             let replacement = try await after.coordinator.stageOpen(input: input,
-                accessLease: accessLease, maximumCaptureBytes: AtlasReaderLimits.comparisonBytes)
+                accessLease: accessLease, maximumCaptureBytes: scope.captureLimit)
             try Task.checkCancellation()
             guard operation == sourceOperation, navigation == sourceNavigation,
                   page?.identity.matches(original.identity) == true else { throw AtlasReaderError.canceled }
             let current = try after.coordinator.commitOpen(replacement)
             after.retainedOnly = true
-            after.install(current, request: .firstPage)
-            guard before.canCompare, after.canCompare,
-                  before.retainedRegistryDomain == after.retainedRegistryDomain else {
+            let comparisonInput: AtlasReaderComparisonInput?
+            if scope == .currentPage {
+                // The original page was frozen before any suspension. A fork
+                // may add decoding context, which must not enlarge its range.
+                // New bytes come from this one complete current capture, never
+                // from a second path observation or a guessed semantic match.
+                let offset = min(original.start, current.identity.capturedBytes)
+                let length = original.end - original.start
+                let bytes = length == 0 ? AtlasReaderLimits.pageBytes
+                    : max(4, min(AtlasReaderLimits.maximumPageBytes, length))
+                let request = AtlasReaderRequest.window(offset: offset, bytes: bytes)
+                let currentPage: AtlasReaderPage
+                if request == .firstPage { currentPage = current }
+                else { currentPage = try await after.coordinator.read(request) }
+                try Task.checkCancellation()
+                guard operation == sourceOperation, navigation == sourceNavigation,
+                      page?.identity.matches(original.identity) == true,
+                      let beforeIdentity = before.page?.identity else { throw AtlasReaderError.canceled }
+                after.install(currentPage, request: request)
+                let currentRange = offset == current.identity.capturedBytes
+                    ? AtlasReaderComparisonReport.Range(start: offset, end: offset)
+                    : .init(start: currentPage.start, end: currentPage.end)
+                let ranges = AtlasReaderComparisonRanges(
+                    before: .init(start: original.start, end: original.end), after: currentRange)
+                guard ranges.isValid(before: beforeIdentity, after: currentPage.identity),
+                      before.canCompareRanges, after.canCompareRanges else { throw AtlasReaderError.unavailable }
+                comparisonInput = .init(before: beforeIdentity, after: currentPage.identity, ranges: ranges)
+            } else {
+                after.install(current, request: .firstPage)
+                guard before.canCompare, after.canCompare else { throw AtlasReaderError.unavailable }
+                comparisonInput = nil
+            }
+            guard before.retainedRegistryDomain == after.retainedRegistryDomain else {
                 throw AtlasReaderError.unavailable
             }
             // The comparison owns two observations, not permission to reopen
@@ -800,8 +864,10 @@ import Observation
             before.refreshAccessLease = nil
             before.retainedOnly = true
             before.notice = "Retained source before the explicit current-file capture."
-            after.notice = "Current file captured for this comparison. Later edits do not change these bytes."
-            return (before, after)
+            after.notice = comparisonInput?.ranges.after.length == 0
+                ? "The current file ends at or before the retained page's starting byte. Its compared passage is empty. The complete current capture remains available."
+                : "Current file captured for this comparison. Later edits do not change these bytes."
+            return (before, after, comparisonInput)
         } catch {
             before.close(); after.close()
             if error is CancellationError { throw AtlasReaderError.canceled }

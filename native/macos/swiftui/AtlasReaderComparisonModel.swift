@@ -9,9 +9,11 @@ import Observation
         let id = UUID()
         let before: AtlasPagedReaderModel
         let after: AtlasPagedReaderModel
+        let input: AtlasReaderComparisonInput?
         func close() { before.close(); after.close() }
     }
     private(set) var pair: Pair?
+    private(set) var scope: AtlasReaderCurrentComparisonScope = .wholeFile
     private(set) var busy = false
     private(set) var canceling = false
     private(set) var notice = ""
@@ -20,10 +22,13 @@ import Observation
 
     deinit { task?.cancel() }
 
-    func prepare(from source: AtlasPagedReaderModel) {
+    func prepare(from source: AtlasPagedReaderModel, scope: AtlasReaderCurrentComparisonScope = .wholeFile) {
         guard !busy, pair == nil else { return }
-        guard source.canCompareCurrentFile else {
-            notice = "This source has no current-file comparison available. Both captures must fit within 4 MiB."
+        self.scope = scope
+        guard scope.isAvailable(from: source) else {
+            notice = scope == .wholeFile
+                ? "This source has no current-file comparison available. Both captures must fit within 4 MiB."
+                : "This source has no current-page comparison available. It needs an authorized current file and bounded passage comparison; each complete capture must fit within 32 MiB."
             return
         }
         let ticket = UUID()
@@ -38,12 +43,12 @@ import Observation
                 }
             }
             do {
-                let captured = try await source.captureCurrentComparison()
+                let captured = try await source.captureCurrentComparison(scope: scope)
                 guard let self, self.operation == ticket, !Task.isCancelled else {
                     captured.before.close(); captured.after.close()
                     return
                 }
-                self.pair = Pair(before: captured.before, after: captured.after)
+                self.pair = Pair(before: captured.before, after: captured.after, input: captured.input)
                 self.notice = "The two captured sources are ready. The original reader is unchanged."
             } catch {
                 guard let self, self.operation == ticket, !self.canceling else { return }

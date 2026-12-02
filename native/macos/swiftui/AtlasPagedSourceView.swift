@@ -573,22 +573,22 @@ import AppKit
             AtlasReaderComparisonView(beforeLabel: "Retained · " + (pair.before.page?.identity.displayPath ?? ""),
                 afterLabel: "Current file · " + (pair.after.page?.identity.displayPath ?? ""),
                 before: pair.before, after: pair.after,
-                title: "Compare with current file",
-                roleExplanation: "Before is the source you were reading. After is one explicit observation of its current file. Both sides keep their captured bytes; your original reader and history are unchanged.",
+                initialInput: pair.input, title: currentComparison.scope.title,
+                roleExplanation: currentComparison.scope.explanation,
                 canKeep: { canKeep && $0.canKeep }, keep: keep)
         } else {
             VStack(alignment: .leading, spacing: 14) {
-                Text("Compare with current file").font(.headline)
+                Text(currentComparison.scope.title).font(.headline)
                 Text(currentComparison.notice).textSelection(.enabled)
-                Text("The current file is read only for this action. Both complete captures must fit within 4 MiB.")
+                Text(currentComparison.scope.preparationExplanation)
                     .font(.caption).foregroundStyle(.secondary)
                 HStack {
                     if currentComparison.busy {
                         ProgressView().controlSize(.small)
                         Button("Cancel", action: currentComparison.cancel).disabled(currentComparison.canceling)
                     } else {
-                        Button("Try again") { currentComparison.prepare(from: model) }
-                            .disabled(!model.canCompareCurrentFile)
+                        Button("Try again") { currentComparison.prepare(from: model, scope: currentComparison.scope) }
+                            .disabled(!currentComparison.scope.isAvailable(from: model))
                     }
                     Spacer()
                     Button("Done") { currentComparison.close(); showsCurrentComparison = false }
@@ -709,6 +709,12 @@ import AppKit
                 }
                 .disabled(!model.canCompareCurrentFile || currentComparison.busy)
                 .help("Compare this retained source with a new capture of its authorized current file. The original selection, Find results and reader history stay available. Each source is limited to 4 MiB.")
+                Button("Compare current page") {
+                    currentComparison.prepare(from: model, scope: .currentPage)
+                    showsCurrentComparison = true
+                }
+                .disabled(!model.canCompareCurrentPage || currentComparison.busy)
+                .help("Compare the page you are reading with a bounded passage at the same byte offset in a new capture of the current file, up to 32 MiB. Text boundaries may adjust; an offset at or past the current file's end gives an empty passage. The original reader, selection, Find and history stay available.")
                 if model.busy {
                     ProgressView().controlSize(.small)
                         .accessibilityLabel(model.isRefreshing ? "Refreshing source capture" : "Reading source page")

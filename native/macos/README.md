@@ -1513,6 +1513,24 @@ The accepted comparison owns two independent retained readers, so later file
 edits or closing the original reader cannot change either side. Those comparison
 readers do not gain another current-file capture action.
 
+Choose **Compare current page** to use the same current-file capability with a
+complete retained source up to **32 MiB**. The current file is captured once,
+within that same 32 MiB limit. Before is the exact page visible when the action
+starts; After is a bounded decoded passage starting at the same original byte
+offset in the new capture. UTF-8 and UTF-16 boundaries may adjust the current
+passage, and the sheet reports the actual original-byte intervals. This does
+not infer a matching location after insertions or compare the entire file.
+
+If the current file ends at or before the old page's starting offset, After is
+an explicit empty interval at the new end of file. An empty old capture can be
+compared with the first page of newly written text. Both intervals admit at most
+**1 MiB**, retain their complete captures' identities and stay frozen during
+**Refine**, even after navigating either comparison reader. Failed capture,
+cancellation or a changed original navigation intent discards the prepared pair
+and preserves the original reader. The current-page regression cases cover large
+captures, truncation, Unicode boundaries and worker drain; executable/native
+qualification remains pending.
+
 This action requires the original reader's current-file capability. A saved,
 imported, or supplied-only source path is a label, not permission to reopen a
 live file. Readers without that capability can still use retained comparisons.
