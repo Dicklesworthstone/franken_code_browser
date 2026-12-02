@@ -40,6 +40,65 @@ fn utf16(text: &str, little: bool) -> Vec<u8> {
 }
 
 #[test]
+fn paused_revision_serves_exact_finalized_hits_and_resumes_the_unfinished_file() {
+    for (ordinal, mode) in [CatalogContentSearchMode::Text, CatalogContentSearchMode::Occurrences,
+        CatalogContentSearchMode::Expression].into_iter().enumerate() {
+        let root = fixture("pause-resume");
+        fs::write(root.join("one.rs"), b"").unwrap();
+        fs::write(root.join("two.rs"), b"").unwrap();
+        let options = CatalogContentSearchOptions { mode, ..counted() };
+        let query = if mode == CatalogContentSearchMode::Expression { "needle required" } else { "needle" };
+        let mut session = CatalogContentSearchSession::open(owner(78120 + ordinal as u64), &root,
+            7, query, options, || false).unwrap();
+        let initial = session.info(|| false).unwrap();
+        assert!(initial.as_str().contains("\"retained_selection_available\":false"));
+        // Use the discovered order rather than assuming filesystem ordering.
+        let files = &session.catalog.pages.back().unwrap().files;
+        assert_eq!(files.len(), 2);
+        let early = root.join(files[0].path.raw().to_path_buf());
+        let late = root.join(files[1].path.raw().to_path_buf());
+        fs::write(&early, b"needle required").unwrap();
+        let mut large = vec![b' '; 128 * 1024]; large.extend_from_slice(b"needle required");
+        fs::write(&late, &large).unwrap();
+        for _ in 0..100 {
+            session.advance(7, session.revision, 1, || false).unwrap();
+            if session.hits.len() == 1 && session.active.as_ref().is_some_and(|active|
+                active.search.stats().bytes_read > 0 && active.search.state() == StreamReadState::Pending) {
+                break;
+            }
+        }
+        assert_eq!(session.hits.len(), 1);
+        assert!(session.active.is_some(), "pause must retain the unfinished file");
+        assert!(session.more()); assert!(!session.complete());
+        let revision = session.revision;
+        let io = session.io;
+        let source = session.hits[0].file.request;
+        fs::write(&early, b"the live file changed after its finalized observation").unwrap();
+        let page = session.page(7, revision, 0, 32, || false).unwrap();
+        assert!(page.as_str().contains("\"terminal\":false"));
+        assert!(page.as_str().contains("\"selection_available\":false"), "preserve the legacy flag");
+        assert!(page.as_str().contains("\"retained_selection_available\":true"));
+        assert!(page.as_str().contains("\"search_complete\":false"));
+        let hit = session.hit(7, revision, 0, || false).unwrap();
+        assert!(hit.as_str().contains("\"original_hex\":\"6e6565646c65\""));
+        assert!(hit.as_str().contains("\"additional_source_bytes_read\":\"0\""));
+        {
+            let excerpt = session.retained_excerpt(7, revision, 0, || false).unwrap();
+            assert_eq!(excerpt.selection().start().get(), 0);
+        }
+        assert_eq!(session.io, io, "paging/selection must not consume or reread the paused input");
+        assert_eq!(session.revision, revision);
+        assert!(session.active.is_some());
+        finish(&mut session);
+        assert!(session.complete());
+        assert_eq!(session.matches_seen, 2);
+        assert_eq!(session.io.bytes_read, b"needle required".len() as u64 + large.len() as u64);
+        assert_eq!(session.hits[0].file.request, source, "resume must not reassign accepted source identity");
+        assert!(matches!(session.hit(7, revision, 0, || false), Err(CatalogContentSearchError::StaleRevision)));
+    }
+}
+
+#[test]
 fn discovers_a_match_after_twenty_thousand_files_without_retaining_the_visited_catalog() {
     let root = fixture("beyond-atlas-limit");
     for index in 0..20_600 { fs::write(root.join(format!("file-{index:05}.rs")), b"").unwrap(); }

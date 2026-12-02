@@ -51,6 +51,7 @@ private final class CatalogProgressCopies: @unchecked Sendable {
             "catalogued_files": files, "eligible_files": files, "excluded_files": "0", "pending_catalogued_files": "0",
             "discovery_complete": terminal, "discovery_more": !terminal,
             "more": !terminal, "terminal": terminal, "selection_available": terminal,
+            "retained_selection_available": terminal,
             "needle": needle, "search_complete": terminal, "count_all_matches": false, "match_count_complete": terminal,
             "truncated": false, "stop_reason": NSNull(), "files_examined": files, "files_unexamined": "0",
             "incomplete_files": "0", "unavailable_files": "0", "unsupported_files": "0", "failed_files": "0",
@@ -197,6 +198,48 @@ private final class CatalogProgressCopies: @unchecked Sendable {
             report: acceptedReport, root: root, target: choice)
         precondition(selected.originalHex == AtlasObservedReaderWire.hex(Array(needle.utf8)) && allocations() == frees())
         try json(fixture("info", terminal: false)).withCString { receipt(0, $0) }
+
+        // Individually scheduled native operations leave the active cursor in
+        // the registry. Paused pages/hits are read at exactly revision 2;
+        // continuing advances that same owner/generation without another open.
+        let incremental = catalogSearch.incremental!
+        let beforeOpen = count(0), beforeAdvance = count(1), beforeStop = count(4), beforeCancel = count(5)
+        let openedPage = try AtlasWorkspaceStreamPage.decodeCatalogStep(
+            incremental.open(owner, root, generation, request), command: "info", catalog: catalog, request: request)
+        precondition(openedPage.summary.revision == 1 && openedPage.hits.isEmpty)
+        var paused = early
+        paused["revision"] = "2"; paused["progress_sequence"] = "2"
+        paused["retained_selection_available"] = true
+        paused["command"] = "advance"; try json(paused).withCString { receipt(1, $0) }
+        let pausedStep = try AtlasWorkspaceStreamPage.decodeCatalogStep(
+            incremental.advance(owner, generation, 1, 16), command: "advance", catalog: catalog, request: request)
+        try AtlasWorkspaceStreamProgress.validateAdvance(from: openedPage, to: pausedStep)
+        paused["command"] = "page"; try json(paused).withCString { receipt(2, $0) }
+        let pausedPage = try AtlasWorkspaceStreamPage.decode(catalogSearch.page(owner, generation, 2, 0, 32),
+            catalog: catalog, root: root, request: request, previous: pausedStep.summary, allowPaused: true)
+        let pausedReport = try AtlasWorkspaceStreamReport(summary: pausedPage.summary, hits: pausedPage.hits)
+        var pausedHit = fixture("hit", terminal: true)
+        for (key, value) in paused where key != "command" && key != "hits" { pausedHit[key] = value }
+        try json(pausedHit).withCString { receipt(3, $0) }
+        let pausedTarget = pausedReport.target(for: pausedReport.hits[1])
+        _ = try AtlasWorkspaceStreamWitness.decode(catalogSearch.hit(owner, generation, 2, 1),
+            report: pausedReport, root: root, target: pausedTarget)
+        precondition(!pausedReport.summary.terminal && !pausedReport.summary.complete
+            && count(0) == beforeOpen + 1 && count(1) == beforeAdvance + 1
+            && count(4) == beforeStop && count(5) == beforeCancel)
+        var resumed = fixture("advance", terminal: true)
+        resumed["revision"] = "3"; resumed["progress_sequence"] = "3"
+        try json(resumed).withCString { receipt(1, $0) }
+        let resumedPage = try AtlasWorkspaceStreamPage.decodeCatalogStep(
+            incremental.advance(owner, generation, 2, 16), command: "advance", catalog: catalog, request: request)
+        try AtlasWorkspaceStreamProgress.validateAdvance(from: pausedStep, to: resumedPage)
+        precondition(resumedPage.summary.terminal && resumedPage.summary.complete
+            && resumedPage.summary.identity == pausedPage.summary.identity && resumedPage.hits == pausedPage.hits
+            && count(0) == beforeOpen + 1 && allocations() == frees())
+        for (kind, command, terminal) in [(UInt32(0), "info", false), (1, "advance", true),
+            (2, "page", true), (3, "hit", true), (4, "stop", true)] {
+            try json(fixture(command, terminal: terminal)).withCString { receipt(kind, $0) }
+        }
 
         let stop = AtlasWorkspaceStreamStop(), advances = count(1)
         _ = try catalogSearch.search(owner, root, generation, request, AtlasSearchCancellation(), stop) { _ in stop.requestStop() }

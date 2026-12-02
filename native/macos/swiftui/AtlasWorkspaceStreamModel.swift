@@ -231,6 +231,7 @@ private final class AtlasWorkspaceStreamProgressMailbox: @unchecked Sendable {
     private(set) var previewTarget: AtlasWorkspaceStreamTarget?
     private var previewWitness: AtlasWorkspaceStreamWitness?
     private(set) var searching = false
+    private(set) var pausing = false
     private(set) var stopping = false
     private(set) var witness: AtlasWorkspaceStreamWitness?
     private(set) var currentContext: AtlasObservedReaderPresentation?
@@ -304,10 +305,19 @@ private final class AtlasWorkspaceStreamProgressMailbox: @unchecked Sendable {
             catalogScope: transport.retainedCatalogScope)
     }
     var canRefresh: Bool { !closed && authority != nil }
-    var canStopAndKeep: Bool { !closed && busy && searching && !stopping && stopFlag != nil }
+    var canPause: Bool {
+        !closed && busy && searching && !pausing && !stopping && transport.catalogSearch?.incremental != nil
+    }
+    var canContinue: Bool {
+        canSelect && report?.summary.terminal == false && transport.catalogSearch?.incremental != nil
+    }
+    var canStopAndKeep: Bool {
+        !closed && !stopping && ((busy && searching && (stopFlag != nil || transport.catalogSearch?.incremental != nil))
+            || canContinue)
+    }
     var canSelect: Bool { !closed && !busy && reportAuthorized && session != nil && report != nil }
-    var canScanLater: Bool { canSelect && report?.summary.nextStartAfter != nil }
-    var canScanEarlier: Bool { canSelect && (report?.summary.request.pageStartAfter ?? 0) > 0 }
+    var canScanLater: Bool { canSelect && report?.summary.terminal == true && report?.summary.nextStartAfter != nil }
+    var canScanEarlier: Bool { canSelect && report?.summary.terminal == true && (report?.summary.request.pageStartAfter ?? 0) > 0 }
 
     var retentionDomain: UUID? { transport.domain }
     var witnessForRetention: AtlasWorkspaceStreamWitness? {
@@ -358,6 +368,8 @@ private final class AtlasWorkspaceStreamProgressMailbox: @unchecked Sendable {
         if let progress { return progress.coverage }
         guard let report else { return nil }
         return (reportAuthorized ? "" : "Previous results are read-only. Search again before selecting or opening a result. ")
+            + (reportAuthorized && !report.summary.terminal
+                ? "Paused. Continue resumes the same observation and unfinished file without rereading earlier input. " : "")
             + report.summary.coverage
     }
 
@@ -433,6 +445,10 @@ private final class AtlasWorkspaceStreamProgressMailbox: @unchecked Sendable {
         let request: AtlasWorkspaceStreamRequest
         do { request = try currentRequest(startAfter: startAfter) }
         catch { notice = message(error); return }
+        if transport.catalogSearch?.incremental != nil {
+            startIncremental(request)
+            return
+        }
         let session: AtlasWorkspaceStreamSession, catalog: AtlasWorkspaceStreamCatalog
         if transport.catalogSearch != nil {
             guard let authority else { return }
@@ -537,10 +553,19 @@ private final class AtlasWorkspaceStreamProgressMailbox: @unchecked Sendable {
     /// Stop preserves the current operation/generation. It neither cancels the
     /// task nor revokes the ticket, and waits for the verified retained result.
     func stopAndKeep() {
-        guard canStopAndKeep, let stopFlag else { return }
-        stopping = true; stopFlag.requestStop()
+        guard canStopAndKeep else { return }
+        if canContinue { resume(stopping: true); return }
+        pausing = false; stopping = true; stopFlag?.requestStop()
         notice = "Stopping and keeping matches from finalized files… The unfinished file's matches will be omitted."
     }
+
+    func pause() {
+        guard canPause else { return }
+        pausing = true
+        notice = "Pausing after this bounded read batch… The unfinished file and query will remain available to Continue."
+    }
+
+    func resume() { resume(stopping: false) }
 
     func select(_ target: AtlasWorkspaceStreamTarget) {
         if searching {
@@ -656,7 +681,7 @@ private final class AtlasWorkspaceStreamProgressMailbox: @unchecked Sendable {
         if previewTarget != nil { closeContext() }
         previewTarget = nil; previewWitness = nil
         progressMailbox?.close(); progressMailbox = nil; progress = nil
-        stopFlag = nil; searching = false; stopping = false
+        stopFlag = nil; searching = false; pausing = false; stopping = false
         operation = UUID(); flag?.cancel(); task?.cancel(); io.cancel()
         // Catalog queries are immutable and hard cancellation retires their
         // authority. Idle paging/selection must not cancel an accepted query.
@@ -671,7 +696,7 @@ private final class AtlasWorkspaceStreamProgressMailbox: @unchecked Sendable {
         guard operation == ticket else { return }
         previewTarget = nil; previewWitness = nil
         progressMailbox?.close(); progressMailbox = nil; progress = nil
-        stopFlag = nil; searching = false; stopping = false
+        stopFlag = nil; searching = false; pausing = false; stopping = false
         task = nil; flag = nil; pendingSession = nil; busy = false; opening = false
     }
     private func fail(_ error: Error, ticket: UUID) {
@@ -684,5 +709,141 @@ private final class AtlasWorkspaceStreamProgressMailbox: @unchecked Sendable {
         if let error = error as? AtlasWorkspaceStreamError { return error.message }
         if let error = error as? AtlasProjectIOError, case .canceled = error { return AtlasWorkspaceStreamError.canceled.message }
         return AtlasWorkspaceStreamError.invalidResponse.message
+    }
+}
+
+extension AtlasWorkspaceStreamModel {
+    /// Each foreign call is bounded by the engine's step budget. Pausing only
+    /// stops scheduling; it does not call stop/cancel or replace source identity.
+    private func startIncremental(_ request: AtlasWorkspaceStreamRequest) {
+        guard let authority, let incremental = transport.catalogSearch?.incremental,
+              lastGeneration < UInt64.max else { return }
+        let candidate: AtlasWorkspaceStreamSession
+        let catalog: AtlasWorkspaceStreamCatalog
+        do {
+            candidate = try .init(transport: transport, access: authority.access)
+            catalog = try .ready(owner: candidate.handle, root: authority.root)
+        } catch { notice = message(error); return }
+        revokeTargets(clearEvidence: false)
+        let (ticket, flag) = begin("Discovering and searching current project files…")
+        session = candidate; self.catalog = catalog; searching = true
+        let generation = lastGeneration + 1
+        task = Task {
+            do {
+                let page = try await io.perform(cancellation: flag, keepingAlive: [candidate]) {
+                    let page = try AtlasWorkspaceStreamPage.decodeCatalogStep(
+                        incremental.open(candidate.handle, catalog.root, generation, request),
+                        command: "info", catalog: catalog, request: request)
+                    guard page.summary.identity.generation == generation, page.summary.revision == 1,
+                          page.summary.retainedHits == 0, page.summary.payloadBytes == 0, page.summary.readCalls == 0 else {
+                        throw AtlasWorkspaceStreamError.invalidResponse
+                    }
+                    return page
+                }
+                guard accepts(ticket, flag), session === candidate else { return }
+                try await scanIncrementally(candidate, catalog: catalog, starting: page, ticket: ticket, flag: flag)
+            } catch { fail(error, ticket: ticket) }
+        }
+    }
+
+    private func resume(stopping: Bool) {
+        guard canContinue, let session, let catalog, let report else { return }
+        let summary = report.summary
+        let selected = witness?.target
+        let prefix = Array(report.hits.prefix(Int(AtlasWorkspaceStreamLimits.page)))
+        let page = AtlasWorkspaceStreamPage(summary: summary, offset: 0,
+            next: UInt64(prefix.count) < summary.retainedHits ? UInt64(prefix.count) : nil, hits: prefix)
+        let (ticket, flag) = begin(stopping ? "Stopping and keeping finalized matches…"
+            : "Continuing the same project observation…")
+        searching = true; self.stopping = stopping; reportAuthorized = false
+        previewTarget = selected
+        if let selected { previewWitness = .fromExcerpt(selected, summary: summary) }
+        task = Task {
+            do { try await scanIncrementally(session, catalog: catalog, starting: page,
+                retained: report, ticket: ticket, flag: flag) }
+            catch { fail(error, ticket: ticket) }
+        }
+    }
+
+    private func scanIncrementally(_ session: AtlasWorkspaceStreamSession,
+        catalog: AtlasWorkspaceStreamCatalog, starting: AtlasWorkspaceStreamPage,
+        retained: AtlasWorkspaceStreamReport? = nil,
+        ticket: UUID, flag: AtlasSearchCancellation) async throws {
+        guard let controls = session.transport.catalogSearch,
+              let incremental = controls.incremental else { throw AtlasWorkspaceStreamError.unavailable }
+        var accepted = starting
+        while true {
+            guard accepts(ticket, flag), self.session === session else { throw AtlasWorkspaceStreamError.canceled }
+            if !accepted.summary.terminal {
+                guard let sequence = accepted.summary.revision else { throw AtlasWorkspaceStreamError.invalidResponse }
+                progress = .init(sequence: sequence, page: accepted)
+                if !pausing && !stopping { notice = progress?.countLabel ?? accepted.summary.countLabel }
+            }
+            if accepted.summary.terminal || (pausing && !stopping) { break }
+            let previous = accepted, stop = stopping
+            accepted = try await io.perform(cancellation: flag, keepingAlive: [session]) {
+                guard let revision = previous.summary.revision else { throw AtlasWorkspaceStreamError.invalidResponse }
+                let response = try stop
+                    ? incremental.stop(session.handle, previous.summary.identity.generation)
+                    : incremental.advance(session.handle, previous.summary.identity.generation, revision, 16)
+                let page = try AtlasWorkspaceStreamPage.decodeCatalogStep(response,
+                    command: stop ? "stop" : "advance", catalog: catalog, request: previous.summary.request)
+                try AtlasWorkspaceStreamProgress.validateAdvance(from: previous, to: page)
+                guard !stop || page.summary.terminal else { throw AtlasWorkspaceStreamError.invalidResponse }
+                return page
+            }
+        }
+
+        // No advance runs while this immutable revision's remaining pages are
+        // loaded. At most 256 rows become actionable, independently of file count.
+        let first = accepted
+        let report = try await io.perform(cancellation: flag, keepingAlive: [session]) {
+            let summary = first.summary
+            guard let revision = summary.revision else { throw AtlasWorkspaceStreamError.invalidResponse }
+            var page = first, hits = first.hits
+            while let next = page.next {
+                guard !flag.isCanceled else { throw AtlasWorkspaceStreamError.canceled }
+                page = try AtlasWorkspaceStreamPage.decode(
+                    controls.page(session.handle, summary.identity.generation, revision, next, AtlasWorkspaceStreamLimits.page),
+                    catalog: catalog, root: catalog.root, request: summary.request, previous: summary,
+                    offset: next, requireTerminal: summary.terminal, allowPaused: !summary.terminal)
+                hits.append(contentsOf: page.hits)
+            }
+            return try AtlasWorkspaceStreamReport(summary: summary, hits: hits)
+        }
+        guard accepts(ticket, flag), self.session === session,
+              report.summary.request == (try? currentRequest(startAfter: report.summary.request.pageStartAfter)),
+              report.summary.identity.generation >= lastGeneration,
+              let root = String(bytes: report.summary.identity.root, encoding: .utf8) else {
+            throw AtlasWorkspaceStreamError.canceled
+        }
+        // The preview checks only the first page. A resumed observation must
+        // preserve every previously admitted row, including rows 33–256 that
+        // were selectable while paused, before granting new retained authority.
+        if let retained {
+            guard report.summary.identity == retained.summary.identity,
+                  report.summary.request == retained.summary.request,
+                  report.hits.count >= retained.hits.count,
+                  Array(report.hits.prefix(retained.hits.count)) == retained.hits else {
+                throw AtlasWorkspaceStreamError.invalidResponse
+            }
+        }
+        // Stop can arrive while the paused revision's remaining pages are
+        // loading. Honor it before publishing idle state; the next iteration
+        // performs exactly one stop, whose validated reply must be terminal.
+        if stopping && !report.summary.terminal {
+            try await scanIncrementally(session, catalog: catalog, starting: first,
+                retained: retained, ticket: ticket, flag: flag)
+            return
+        }
+        let selected = previewTarget
+        self.catalog = try .ready(owner: session.handle, root: root)
+        self.report = report; witness = nil; reportAuthorized = true
+        lastGeneration = report.summary.identity.generation
+        finish(ticket)
+        notice = report.summary.terminal
+            ? report.summary.countLabel
+            : "Paused. All \(report.summary.retainedHits) finalized matches are available to select or keep. Continue resumes the same observation."
+        if let selected, report.admits(selected) { fetchRetainedWitness(selected, preservingContext: true) }
     }
 }

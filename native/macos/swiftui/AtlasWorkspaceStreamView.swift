@@ -74,6 +74,21 @@ import AppKit
                 }
             }
             HStack(spacing: 8) {
+                if model.canPause || model.pausing {
+                    Button(model.pausing ? "Pausing…" : "Pause search", action: model.pause)
+                        .disabled(!model.canPause)
+                        .help("Keep the unfinished file and discovery cursor so Continue resumes without restarting the scan")
+                    Text("Pause to browse every retained match or keep an excerpt, then continue this search.")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else if model.canContinue {
+                    Button("Continue search", action: model.resume)
+                    Button("Stop and keep matches", action: model.stopAndKeep)
+                        .disabled(!model.canStopAndKeep)
+                    Text("Paused with the same query and unfinished file. Continue uses the remaining scan budget.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            HStack(spacing: 8) {
                 Toggle("Match case", isOn: Binding(get: { model.caseSensitive },
                     set: { model.caseSensitive = $0 })).toggleStyle(.checkbox)
                     .help("When off, use Unicode lowercase matching while retaining the original spelling and byte ranges")
@@ -211,7 +226,7 @@ import AppKit
                         }
                     }
                     if progress.summary.retainedHits > UInt64(progress.page.hits.count) {
-                        Text("Showing \(progress.page.hits.count) matches from this window. All \(progress.summary.retainedHits) retained matches become available when the scan stops.")
+                        Text("Showing \(progress.page.hits.count) matches from this window. All \(progress.summary.retainedHits) retained matches become available when the scan pauses or stops.")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 }
@@ -351,7 +366,7 @@ import AppKit
                 if let context = selected.hit.context {
                     Text(verbatim: context.originalHex).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
                 }
-                Text("The selected match will open when the scan finishes. Stop and keep matches to open it sooner.")
+                Text("The selected match will open when the scan pauses or finishes. Pause preserves the remaining search; stopping ends it.")
                     .font(.caption).foregroundStyle(.secondary)
                 Spacer(minLength: 0)
             } else {

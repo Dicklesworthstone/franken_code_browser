@@ -2632,10 +2632,21 @@ While the scan runs, select any of the first 32 matches from finalized file
 observations. You can inspect or copy the retained excerpt while the search
 continues. **Read current context** opens the working file under the project
 grant and verifies the original match bytes before highlighting. When the scan
-finishes or you stop it, the selected occurrence stays selected in the accepted
-results. A result without a usable excerpt can be selected for inspection as
-soon as the scan finishes. Matches in the unfinished file appear after that file
-observation finishes.
+finishes, pauses or stops, the selected occurrence stays selected in the accepted
+results. A result without a usable excerpt can be selected for inspection when
+that retained result is accepted. Matches in the unfinished file appear after
+that file observation finishes.
+
+For progressive workspace, folder and exact-file searches, **Pause** stops
+scheduling after the current bounded batch and makes all retained matches
+(up to 256) available for selection, exact copying, verified current-context
+reads and **Keep** in the Reading Desk. It preserves the unfinished file, its
+decoder and matcher state, and the discovery cursor. **Continue** resumes that
+same observation with the same query and source identities and the remaining
+I/O budget. Reading a paused result uses its retained bytes and does not advance
+the scan or reopen its source. Paused coverage remains explicitly incomplete;
+an unfinished file's provisional matches are not published. Frozen visible-atlas
+searches retain their existing preview and Stop workflow.
 
 For Text, Expression and Occurrences, **Scan later matches** and **Scan earlier matches**
 open another bounded result window when available. Each action scans current
@@ -2667,9 +2678,9 @@ Choose **Stop and keep matches** to accept the finalized-file results immediatel
 after the current scanner quantum drains. The unfinished file is abandoned and
 remains unexamined; bytes and read calls already spent remain counted. The
 accepted partial result makes all retained matches available for selection,
-copying and verified current-context reads. Preview rows become actionable only
-after that terminal result is accepted. If the search finishes before Stop is
-observed, its completed result is preserved.
+copying and verified current-context reads. Stop is also available while paused,
+and ends the resumable query. If the search finishes before Stop is observed,
+its completed result is preserved.
 
 **Cancel and discard**, query edits and replacement searches revoke the current
 attempt's delivery while entered work drains on the worker. They do not convert

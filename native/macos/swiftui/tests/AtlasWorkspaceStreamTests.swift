@@ -285,6 +285,7 @@ private enum CatalogStreamFixture {
         value["discovery_complete"] = terminal && !stopped
         value["search_complete"] = terminal && !stopped; value["match_count_complete"] = terminal && !stopped
         value["terminal"] = terminal; value["selection_available"] = terminal; value["more"] = !terminal
+        value["retained_selection_available"] = count > 0
         value["count_all_matches"] = request.countAllMatches
         value["retained_matching_files"] = count == 0 ? "0" : "1"
         value["stop_reason"] = stopped ? "user-stopped" as Any : NSNull()
@@ -305,6 +306,110 @@ private enum CatalogStreamFixture {
     }
     static func progress(_ value: [String: Any]) -> [String: Any] {
         var page = Self.page(value); page["command"] = "advance"; return page
+    }
+}
+
+/// Cursor fixture for the individually scheduled production model. The Rust
+/// regression owns actual file reads; this fixture checks host sequencing and
+/// exact revision/provenance validation, with one deliberately blocked batch.
+private final class StreamIncrementalProbe: @unchecked Sendable {
+    private let lock = NSLock()
+    private var next: UInt64 = 900
+    private var requests: [UInt64: AtlasWorkspaceStreamRequest] = [:]
+    private var reports: [UInt64: [String: Any]] = [:]
+    private var gate: ObservedReaderGate?
+    private var pageGate: ObservedReaderGate?
+    private var poisonRow: Int?
+    private var opens = 0, advances = 0, hits = 0, cancels = 0, stops = 0
+    private func locked<T>(_ work: () throws -> T) rethrows -> T {
+        lock.lock(); defer { lock.unlock() }; return try work()
+    }
+    var openCount: Int { locked { opens } }
+    var advanceCount: Int { locked { advances } }
+    var hitCount: Int { locked { hits } }
+    var cancelCount: Int { locked { cancels } }
+    var stopCount: Int { locked { stops } }
+    func blockNextAdvance(_ gate: ObservedReaderGate) { locked { self.gate = gate } }
+    func blockNextPage(_ gate: ObservedReaderGate) { locked { pageGate = gate } }
+    func poisonNextAdvance(at row: Int = 0) { locked { poisonRow = row } }
+    var transport: AtlasWorkspaceStreamTransport {
+        .init(create: { self.locked { self.next += 1; return self.next } },
+            open: { _, _, _ in nil }, search: { _, _, _ in nil }, page: { _, _, _, _ in nil },
+            hit: { _, _, _ in nil }, clear: { _ in nil },
+            cancel: { _ in self.locked { self.cancels += 1 }; return true }, close: { _ in true }, retirementFailed: {},
+            catalogSearch: .init(search: { _, _, _, _, _, _, _ in
+                preconditionFailure("Incremental UI reentered the whole-query worker")
+            }, page: { owner, generation, revision, offset, count in
+                let gate = self.locked { let gate = self.pageGate; self.pageGate = nil; return gate }
+                gate?.wait()
+                return try self.locked {
+                    let report = self.reports[owner]!
+                    precondition(report["query_generation"] as? String == String(generation)
+                        && report["revision"] as? String == String(revision) && count == 32)
+                    return try StreamFixture.json(CatalogStreamFixture.page(report, offset: Int(offset)))
+                }
+            }, hit: { owner, generation, revision, index in
+                try self.locked {
+                    let report = self.reports[owner]!
+                    precondition(report["query_generation"] as? String == String(generation)
+                        && report["revision"] as? String == String(revision))
+                    self.hits += 1
+                    return try StreamFixture.json(StreamFixture.witness(report, index: Int(index)))
+                }
+            }, incremental: .init(open: { owner, _, generation, request in
+                try self.locked {
+                    precondition(self.requests[owner] == nil)
+                    self.opens += 1; self.requests[owner] = request
+                    var report = CatalogStreamFixture.report(owner, generation, request, revision: 1,
+                        discovered: 0, terminal: false, count: 0)
+                    for key in ["payload_bytes_read", "scanned_input_bytes", "read_calls", "peak_input_buffer_bytes"] {
+                        report[key] = "0"
+                    }
+                    report = StreamFixture.withContext(report)
+                    self.reports[owner] = report
+                    var page = CatalogStreamFixture.page(report); page["command"] = "info"
+                    return try StreamFixture.json(page)
+                }
+            }, advance: { owner, generation, revision, steps in
+                precondition(!Thread.isMainThread && steps == 16)
+                let gate = self.locked { let gate = self.gate; self.gate = nil; self.advances += 1; return gate }
+                gate?.wait()
+                return try self.locked {
+                    precondition(self.reports[owner]?["revision"] as? String == String(revision))
+                    let request = self.requests[owner]!
+                    var report = CatalogStreamFixture.report(owner, generation, request, revision: revision + 1,
+                        discovered: revision == 1 ? 20_002 : 25_001, pending: revision == 1 ? 1 : 0,
+                        terminal: revision != 1)
+                    if let row = self.poisonRow {
+                        self.poisonRow = nil
+                        var rows = report["hits"] as! [[String: Any]]
+                        if row == 0 { rows[row]["source_revision"] = String(generation + 1) }
+                        else {
+                            let original = rows[row]["original_range"] as! [String: String]
+                            rows[row]["original_range"] = ObservedReaderFixture.range(
+                                UInt64(original["start"]!)! + 1, UInt64(original["end"]!)! + 1)
+                        }
+                        report["hits"] = rows
+                    }
+                    report = StreamFixture.withContext(report)
+                    self.reports[owner] = report
+                    var page = CatalogStreamFixture.page(report); page["command"] = "advance"
+                    return try StreamFixture.json(page)
+                }
+            }, stop: { owner, generation in
+                try self.locked {
+                    var report = self.reports[owner]!
+                    precondition(report["query_generation"] as? String == String(generation))
+                    self.stops += 1
+                    let revision = UInt64(report["revision"] as! String)! + 1
+                    report["revision"] = String(revision); report["progress_sequence"] = String(revision)
+                    report["terminal"] = true; report["selection_available"] = true; report["more"] = false
+                    report["stop_reason"] = "user-stopped"
+                    self.reports[owner] = report
+                    var page = CatalogStreamFixture.page(report); page["command"] = "stop"
+                    return try StreamFixture.json(page)
+                }
+            })))
     }
 }
 
@@ -659,6 +764,8 @@ private final class StreamContextProbe: @unchecked Sendable {
         try retainedCatalogScopeWireTests()
         try await retainedCatalogScopeModelTests()
         try await catalogModelTests()
+        try pausedCatalogWireTests()
+        try await pausedCatalogModelTests()
         try await discoveryPolicyModelTests()
         try await countedModelTests()
         try await lowercaseModelTests()
@@ -683,6 +790,167 @@ private final class StreamContextProbe: @unchecked Sendable {
             try await Task.sleep(for: .milliseconds(5))
         }
         preconditionFailure("Timed out: " + label)
+    }
+
+    private static func pausedCatalogWireTests() throws {
+        let request = try AtlasWorkspaceStreamRequest(needle: "old")
+        let catalog = try AtlasWorkspaceStreamCatalog.ready(owner: 901, root: StreamFixture.root)
+        let value = CatalogStreamFixture.report(901, 1, request, revision: 2,
+            discovered: 20_002, pending: 1, terminal: false)
+        let page = try AtlasWorkspaceStreamPage.decode(StreamFixture.json(CatalogStreamFixture.page(value)),
+            catalog: catalog, root: catalog.root, request: request, allowPaused: true)
+        precondition(!page.summary.terminal && !page.summary.complete && page.next == 32)
+        rejects("paused page used as terminal") {
+            _ = try AtlasWorkspaceStreamPage.decode(StreamFixture.json(CatalogStreamFixture.page(value)),
+                catalog: catalog, root: catalog.root, request: request, requireTerminal: true)
+        }
+        for defect in ["missing-capability", "false-capability", "false-terminal", "false-complete"] {
+            var bad = value
+            switch defect {
+            case "missing-capability": bad.removeValue(forKey: "retained_selection_available")
+            case "false-capability": bad["retained_selection_available"] = false
+            case "false-terminal": bad["terminal"] = true; bad["selection_available"] = true
+            default: bad["search_complete"] = true
+            }
+            rejects(defect) {
+                _ = try AtlasWorkspaceStreamPage.decode(StreamFixture.json(CatalogStreamFixture.page(bad)),
+                    catalog: catalog, root: catalog.root, request: request, allowPaused: true)
+            }
+        }
+        let later = try AtlasWorkspaceStreamPage.decode(StreamFixture.json(CatalogStreamFixture.page(value, offset: 32)),
+            catalog: catalog, root: catalog.root, request: request, previous: page.summary, offset: 32, allowPaused: true)
+        let report = try AtlasWorkspaceStreamReport(summary: page.summary, hits: page.hits + later.hits)
+        let target = report.target(for: report.hits[39])
+        _ = try AtlasWorkspaceStreamWitness.decode(StreamFixture.json(StreamFixture.witness(value, index: 39)),
+            report: report, root: catalog.root, target: target)
+        var stale = StreamFixture.witness(value, index: 39); stale["revision"] = "3"
+        rejects("paused hit from another revision") {
+            _ = try AtlasWorkspaceStreamWitness.decode(StreamFixture.json(stale), report: report,
+                root: catalog.root, target: target)
+        }
+        // Incremental previews must enforce cross-row evidence invariants before
+        // exposing even their first page, not only when retained paging finishes.
+        for defect in ["duplicate-occurrence", "changed-file-provenance"] {
+            var bad = value, rows = value["hits"] as! [[String: Any]]
+            if defect == "duplicate-occurrence" { rows[1]["occurrence_id"] = "1" }
+            else { rows[1]["source_revision"] = "2" }
+            bad["hits"] = rows
+            rejects(defect) {
+                _ = try AtlasWorkspaceStreamPage.decodeCatalogStep(
+                    StreamFixture.json(CatalogStreamFixture.progress(bad)), command: "advance",
+                    catalog: catalog, request: request)
+            }
+        }
+    }
+
+    @MainActor private static func pausedCatalogModelTests() async throws {
+        for mode in AtlasWorkspaceStreamMode.allCases {
+            let probe = StreamIncrementalProbe(), gate = ObservedReaderGate()
+            probe.blockNextAdvance(gate)
+            let model = AtlasWorkspaceStreamModel(transport: probe.transport,
+                query: mode == .expression ? "old required -excluded" : "old", mode: mode)
+            model.open(.init(root: StreamFixture.root, project: UUID(), browserOwner: 70, access: nil))
+            model.search()
+            try await wait("entered bounded batch") { probe.advanceCount == 1 }
+            precondition(model.canPause && model.busy)
+            model.pause(); gate.release()
+            try await wait("paused retained page") { !model.busy && model.canContinue }
+            let paused = model.report!
+            precondition(paused.hits.count == 40 && paused.summary.revision == 2 && !paused.summary.terminal
+                && !paused.summary.complete && probe.advanceCount == 1 && probe.stopCount == 0 && probe.cancelCount == 0)
+            // Rows beyond the preview's first 32 are actionable without ending
+            // the query; both selection and receiver work use its same revision.
+            let target = paused.target(for: paused.hits[39])
+            model.select(target)
+            try await wait("paused retained witness") { !model.busy && model.witnessForRetention?.target == target }
+            let handle = try await model.withRetainedWitness(target: target, revision: 2) { $0 }
+            precondition(handle == paused.summary.identity.owner && probe.advanceCount == 1
+                && probe.hitCount == 1 && probe.openCount == 1 && probe.cancelCount == 0)
+            model.resume()
+            try await wait("resumed query finished") { !model.busy && model.report?.summary.terminal == true }
+            precondition(model.report?.summary.identity == paused.summary.identity
+                && model.report?.summary.revision == 3 && model.report?.hits == paused.hits
+                && model.report?.summary.complete == true && !model.canContinue
+                && probe.openCount == 1 && probe.advanceCount == 2 && probe.stopCount == 0 && probe.cancelCount == 0)
+            model.close()
+        }
+
+        // Pausing before the first batch keeps the empty open revision resumable
+        // instead of declaring completion or constructing a replacement query.
+        do {
+            let probe = StreamIncrementalProbe()
+            let model = AtlasWorkspaceStreamModel(transport: probe.transport, query: "old")
+            model.open(.init(root: StreamFixture.root, project: UUID(), browserOwner: 73, access: nil))
+            model.search(); model.pause()
+            try await wait("paused before first batch") { !model.busy && model.canContinue }
+            let paused = model.report!
+            precondition(paused.hits.isEmpty && paused.summary.revision == 1
+                && !paused.summary.terminal && !paused.summary.complete
+                && probe.openCount == 1 && probe.advanceCount == 0 && probe.stopCount == 0)
+            model.resume()
+            try await wait("empty pause resumed") { !model.busy && model.report?.summary.terminal == true }
+            precondition(model.report?.summary.identity == paused.summary.identity
+                && model.report?.summary.complete == true && model.report?.hits.count == 40
+                && probe.openCount == 1 && probe.advanceCount == 2 && probe.cancelCount == 0)
+            model.close()
+        }
+
+        // Stop requested during pagination wins over the earlier pause. The
+        // engine stays at one revision until that explicit terminal mutation.
+        do {
+            let probe = StreamIncrementalProbe(), batch = ObservedReaderGate(), page = ObservedReaderGate()
+            probe.blockNextAdvance(batch); probe.blockNextPage(page)
+            let model = AtlasWorkspaceStreamModel(transport: probe.transport, query: "old")
+            model.open(.init(root: StreamFixture.root, project: UUID(), browserOwner: 72, access: nil)); model.search()
+            try await wait("batch before pagination stop") { probe.advanceCount == 1 }
+            model.pause(); batch.release()
+            try await wait("paused preview before last page") { model.progress?.summary.revision == 2 }
+            precondition(model.busy && model.canStopAndKeep)
+            model.stopAndKeep(); page.release()
+            try await wait("stop overtakes paused pagination") { !model.busy }
+            precondition(model.report?.summary.terminal == true && model.report?.summary.stop == "user-stopped"
+                && !model.canContinue && probe.stopCount == 1 && probe.advanceCount == 1 && probe.cancelCount == 0)
+            model.close()
+        }
+
+        // A resumed producer may not relabel a previously displayed source.
+        for action in ["poison", "poison-late-row", "cancel", "stop", "edit", "close"] {
+            let probe = StreamIncrementalProbe(), gate = ObservedReaderGate()
+            probe.blockNextAdvance(gate)
+            let model = AtlasWorkspaceStreamModel(transport: probe.transport, query: "old")
+            model.open(.init(root: StreamFixture.root, project: UUID(), browserOwner: 71, access: nil)); model.search()
+            try await wait("pending pause") { probe.advanceCount == 1 }
+            model.pause(); gate.release()
+            try await wait("idle paused query") { model.canContinue }
+            let original = model.report!
+            switch action {
+            case "poison", "poison-late-row":
+                probe.poisonNextAdvance(at: action == "poison" ? 0 : 39); model.resume()
+                try await wait("invalid resumed receipt rejected") { !model.busy }
+                precondition(!model.reportAuthorized && model.report?.summary == original.summary
+                    && model.report?.hits == original.hits && !model.canContinue)
+            case "cancel":
+                let late = ObservedReaderGate(); probe.blockNextAdvance(late); model.resume()
+                try await wait("entered resumed batch") { probe.advanceCount == 2 }
+                model.cancel(); late.release()
+                try await Task.sleep(for: .milliseconds(20))
+                precondition(!model.reportAuthorized && model.report?.summary == original.summary
+                    && !model.canContinue && probe.cancelCount == 1)
+            case "stop":
+                model.stopAndKeep()
+                try await wait("paused query stopped") { !model.busy }
+                precondition(model.reportAuthorized && model.report?.summary.terminal == true
+                    && model.report?.summary.stop == "user-stopped" && model.report?.summary.complete == false
+                    && probe.openCount == 1 && probe.advanceCount == 1 && probe.stopCount == 1)
+            case "edit":
+                model.queryText = "new"
+                precondition(!model.canContinue && !model.reportAuthorized && model.report == nil)
+            default:
+                model.close()
+                precondition(model.closed && !model.canContinue && model.report == nil)
+            }
+            model.close()
+        }
     }
 
 

@@ -133,10 +133,25 @@ struct AtlasWorkspaceStreamTransport: Sendable {
     /// Catalog searches create an immutable, separately owned query. The
     /// revision is required when paging or selecting retained evidence.
     struct CatalogSearch: Sendable {
+        /// Hosts schedule these bounded operations individually to pause without
+        /// ending the engine's observation or discarding its active file.
+        struct Incremental: Sendable {
+            let open: @Sendable (UInt64, String, UInt64, AtlasWorkspaceStreamRequest) throws -> String?
+            let advance: @Sendable (UInt64, UInt64, UInt64, UInt64) throws -> String?
+            let stop: @Sendable (UInt64, UInt64) throws -> String?
+        }
         let search: @Sendable (UInt64, String, UInt64, AtlasWorkspaceStreamRequest,
             AtlasSearchCancellation, AtlasWorkspaceStreamStop, @Sendable (String) -> Void) throws -> String?
         let page: @Sendable (UInt64, UInt64, UInt64, UInt64, UInt64) throws -> String?
         let hit: @Sendable (UInt64, UInt64, UInt64, UInt64) throws -> String?
+        let incremental: Incremental?
+        init(search: @escaping @Sendable (UInt64, String, UInt64, AtlasWorkspaceStreamRequest,
+                AtlasSearchCancellation, AtlasWorkspaceStreamStop, @Sendable (String) -> Void) throws -> String?,
+             page: @escaping @Sendable (UInt64, UInt64, UInt64, UInt64, UInt64) throws -> String?,
+             hit: @escaping @Sendable (UInt64, UInt64, UInt64, UInt64) throws -> String?,
+             incremental: Incremental? = nil) {
+            self.search = search; self.page = page; self.hit = hit; self.incremental = incremental
+        }
     }
     let catalogSearch: CatalogSearch?
     let supportsDiscoveryPolicy: Bool
@@ -251,6 +266,9 @@ struct AtlasWorkspaceStreamSummary: Equatable, Sendable {
     let primaryNeedle: String
     let expression: AtlasWorkspaceStreamExpression?
     let discoveryComplete, complete, matchCountComplete, truncated: Bool
+    /// Terminal scan and idle host are different: a paused observation keeps
+    /// its source cursor, limits and revision, with completeness still false.
+    let terminal: Bool
     let discoveryMore: Bool
     let pendingCataloguedFiles: UInt64
     let skippedMatches: UInt64
@@ -417,6 +435,7 @@ struct AtlasWorkspaceStreamSummary: Equatable, Sendable {
             primaryNeedle: primary, expression: expression,
             discoveryComplete: discovery, complete: complete,
             matchCountComplete: counting.complete, truncated: truncated,
+            terminal: terminal,
             discoveryMore: discoveryMore, pendingCataloguedFiles: pending,
             skippedMatches: window.skipped, pageHasMoreMatches: window.hasMore, stop: stop,
             discoveryPolicy: policy, excludedEntries: excluded,
@@ -531,13 +550,36 @@ struct AtlasWorkspaceStreamPage: Sendable {
     let hits: [AtlasWorkspaceStreamHit]
     static func decode(_ json: String?, catalog: AtlasWorkspaceStreamCatalog, root: String,
                        request: AtlasWorkspaceStreamRequest, previous: AtlasWorkspaceStreamSummary? = nil,
-                       offset: UInt64 = 0, requireTerminal: Bool = false) throws -> Self {
+                       offset: UInt64 = 0, requireTerminal: Bool = false,
+                       allowPaused: Bool = false) throws -> Self {
         let w = try AtlasWorkspaceStreamWire.read(json, owner: catalog.owner)
         do {
-            try w.terminalState(expected: true, required: requireTerminal || request.mode != .text)
+            let terminal = allowPaused && catalog.progressive ? try w.flag("terminal") : true
+            guard !allowPaused || catalog.progressive else { throw AtlasWorkspaceStreamError.invalidResponse }
+            try w.terminalState(expected: terminal, required: allowPaused || requireTerminal || request.mode != .text)
+            if !terminal { try w.retainedSelectionState() }
             return try decode(w, catalog: catalog, root: root, request: request,
                 command: catalog.progressive ? "page" : previous == nil ? "search" : "page",
-                terminal: true, previous: previous, offset: offset)
+                terminal: terminal, previous: previous, offset: offset)
+        } catch { throw AtlasWorkspaceStreamError.invalidResponse }
+    }
+
+    /// One individually scheduled engine operation. The host must stop advancing
+    /// before retaining the complete revision as an actionable paused report.
+    static func decodeCatalogStep(_ json: String?, command: String,
+        catalog: AtlasWorkspaceStreamCatalog, request: AtlasWorkspaceStreamRequest) throws -> Self {
+        let w = try AtlasWorkspaceStreamWire.read(json, owner: catalog.owner)
+        do {
+            guard catalog.progressive, ["info", "advance", "stop"].contains(command) else {
+                throw AtlasWorkspaceStreamError.invalidResponse
+            }
+            let terminal = try w.flag("terminal")
+            try w.terminalState(expected: terminal, required: true)
+            try w.retainedSelectionState()
+            let page = try decode(w, catalog: catalog, root: catalog.root, request: request,
+                command: command, terminal: terminal)
+            _ = try AtlasWorkspaceStreamReport.validatePrefix(page.hits, summary: page.summary)
+            return page
         } catch { throw AtlasWorkspaceStreamError.invalidResponse }
     }
 
@@ -618,7 +660,7 @@ struct AtlasWorkspaceStreamProgress: Sendable {
     func validateTerminal(_ terminal: AtlasWorkspaceStreamPage) throws {
         try Self.validateAdvance(from: page, to: terminal)
     }
-    private static func validateAdvance(from previous: AtlasWorkspaceStreamPage,
+    static func validateAdvance(from previous: AtlasWorkspaceStreamPage,
         to next: AtlasWorkspaceStreamPage) throws {
         let old = previous.summary, new = next.summary
         guard new.identity == old.identity, new.request == old.request,
@@ -775,6 +817,8 @@ struct AtlasWorkspaceStreamWitness: Sendable {
                 guard try w.number("revision") == report.summary.revision else {
                     throw AtlasWorkspaceStreamError.invalidResponse
                 }
+                try w.terminalState(expected: report.summary.terminal, required: true)
+                if !report.summary.terminal { try w.retainedSelectionState() }
             }
             return Self(target: target, text: text, originalHex: hex)
         } catch { throw AtlasWorkspaceStreamError.invalidResponse }
@@ -1015,6 +1059,13 @@ struct AtlasWorkspaceStreamWire: Decodable {
         if !required && !terminalPresent && !selectionPresent { return }
         guard terminalPresent, selectionPresent,
               try flag("terminal") == expected, try flag("selection_available") == expected else {
+            throw AtlasWorkspaceStreamError.invalidResponse
+        }
+    }
+    /// Additive capability for immutable finalized rows in a paused catalog
+    /// revision. Legacy hosts retain their terminal-only behavior unchanged.
+    func retainedSelectionState() throws {
+        guard try flag("retained_selection_available") == (number("retained_hits") > 0) else {
             throw AtlasWorkspaceStreamError.invalidResponse
         }
     }

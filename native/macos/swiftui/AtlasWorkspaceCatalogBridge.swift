@@ -36,19 +36,22 @@ extension AtlasWorkspaceStreamTransport {
             try catalogStreamSearch(owner: owner, root: root, generation: generation,
                 request: request, flag: flag, stop: stop, progress: progress)
         }, page: { try catalogStreamTake(catalogStreamPage($0, $1, $2, $3, $4)) },
-            hit: { try catalogStreamTake(catalogStreamHit($0, $1, $2, $3)) }), supportsDiscoveryPolicy: true, domain: nativeDomain)
+            hit: { try catalogStreamTake(catalogStreamHit($0, $1, $2, $3)) },
+            incremental: .init(open: { try catalogStreamOpen(owner: $0, root: $1, generation: $2, request: $3) },
+                advance: { try catalogStreamTake(catalogStreamAdvance($0, $1, $2, $3)) },
+                stop: { try catalogStreamTake(catalogStreamStop($0, $1)) })),
+        supportsDiscoveryPolicy: true, domain: nativeDomain)
 }
 
-/// Scheduling and bounded receipt copying only. Traversal, matching, scope
-/// admission, byte ranges and retained witnesses remain owned by the engine.
-private func catalogStreamSearch(owner: UInt64, root: String, generation: UInt64,
-    request: AtlasWorkspaceStreamRequest, flag: AtlasSearchCancellation,
-    stop: AtlasWorkspaceStreamStop, progress: @Sendable (String) -> Void) throws -> String? {
-    guard !flag.isCanceled else { throw AtlasWorkspaceStreamError.canceled }
-    defer { if flag.isCanceled { _ = catalogStreamCancel(owner) } }
+private func catalogStreamOpen(owner: UInt64, root: String, generation: UInt64,
+    request: AtlasWorkspaceStreamRequest) throws -> String? {
+    guard owner > 0, generation > 0, root.utf8.first == 47,
+          root.utf8.count <= AtlasObservedReaderLimits.maximumPathBytes, !root.utf8.contains(0) else {
+        throw AtlasWorkspaceStreamError.invalidInput
+    }
     let mode: UInt64 = request.mode == .text ? 0 : request.mode == .occurrences ? 1 : 2
     let bytes = Array(request.needle.utf8)
-    var response = try root.withCString { root in
+    return try root.withCString { root in
         try bytes.withUnsafeBufferPointer { query in
             try request.fileScope.withCStrings { extensions, filenames in
                 try request.pathScope.withCString { kind, path in
@@ -61,6 +64,16 @@ private func catalogStreamSearch(owner: UInt64, root: String, generation: UInt64
             }
         }
     }
+}
+
+/// Compatibility whole-search worker. Native UI callers use the same engine
+/// operations individually, allowing an idle paused cursor to serve hit pages.
+private func catalogStreamSearch(owner: UInt64, root: String, generation: UInt64,
+    request: AtlasWorkspaceStreamRequest, flag: AtlasSearchCancellation,
+    stop: AtlasWorkspaceStreamStop, progress: @Sendable (String) -> Void) throws -> String? {
+    guard !flag.isCanceled else { throw AtlasWorkspaceStreamError.canceled }
+    defer { if flag.isCanceled { _ = catalogStreamCancel(owner) } }
+    var response = try catalogStreamOpen(owner: owner, root: root, generation: generation, request: request)
     var command = "info", priorRevision: UInt64 = 0
     while true {
         guard !flag.isCanceled else { throw AtlasWorkspaceStreamError.canceled }

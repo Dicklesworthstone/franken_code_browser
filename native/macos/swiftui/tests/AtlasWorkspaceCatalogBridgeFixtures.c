@@ -79,20 +79,20 @@ char *fcb_catalog_stream_open_with_policy(uint64_t owner, const char *root, uint
         counted, start, extensions, filenames, path_kind, path, matches, bytes, calls);
 }
 char *fcb_catalog_stream_advance(uint64_t owner, uint64_t generation, uint64_t revision, uint64_t steps) {
-    assert(owner == owner_value && generation == generation_value && revision == 1 && steps == 16);
-    current_revision = 2; ++counts[ADVANCE]; return response(ADVANCE);
+    assert(owner == owner_value && generation == generation_value && revision == current_revision && steps == 16);
+    ++current_revision; ++counts[ADVANCE]; return response(ADVANCE);
 }
 char *fcb_catalog_stream_page(uint64_t owner, uint64_t generation, uint64_t revision, uint64_t start, uint64_t count) {
     assert(owner == owner_value && generation == generation_value && revision == current_revision && start == 0 && count == 32);
     ++counts[PAGE]; return response(PAGE);
 }
 char *fcb_catalog_stream_hit(uint64_t owner, uint64_t generation, uint64_t revision, uint64_t position) {
-    assert(owner == owner_value && generation == generation_value && revision == 2 && position == 1);
+    assert(owner == owner_value && generation == generation_value && revision == current_revision && position == 1);
     ++counts[HIT]; return response(HIT);
 }
 char *fcb_catalog_stream_stop(uint64_t owner, uint64_t generation) {
     assert(owner == owner_value && generation == generation_value);
-    current_revision = 2; ++counts[STOP]; return response(STOP);
+    ++current_revision; ++counts[STOP]; return response(STOP);
 }
 uint8_t fcb_catalog_stream_cancel(uint64_t owner) { assert(owner == owner_value); ++counts[CANCEL]; return 1; }
 uint8_t fcb_catalog_stream_close(uint64_t owner) { assert(owner == owner_value); ++counts[CLOSE]; return 1; }

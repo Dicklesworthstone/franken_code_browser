@@ -120,6 +120,10 @@ impl CatalogContentSearchSession {
         let complete = self.complete();
         let more = self.more();
         for (key, value) in [("more", more), ("terminal", !more), ("selection_available", !more),
+            // A host that pauses between advance calls may select this exact
+            // revision's finalized rows while discovery/an active file remain
+            // resumable. Preserve the legacy terminal-only selection flag.
+            ("retained_selection_available", !self.hits.is_empty()),
             ("discovery_more", self.catalog.discovery.is_some()), ("discovery_complete", self.catalog.complete),
             ("search_complete", complete), ("count_all_matches", self.options.count_all_matches),
             ("match_count_complete", complete),

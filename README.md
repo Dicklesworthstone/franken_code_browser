@@ -161,11 +161,15 @@ The current source also adds **Search large project files…** in the search sid
 It progressively discovers and streams UTF-8 or BOM-marked UTF-16 files beyond
 ordinary capture limits and the atlas's 20,000-file ceiling, with a selectable
 256 MiB–4 GiB total I/O budget,
-progressive finalized-file previews, **Stop and keep matches**, optional
+progressive finalized-file previews, **Pause** / **Continue** for the same scan,
+**Stop and keep matches**, optional
 **Count all matches** beyond the retained-result limit, explicit partial-coverage
 reporting, retained-match copying, and separately verified current-context reads.
 Workspace, folder and exact-file searches keep bounded discovery pages while
 visiting later files; visible-atlas searches retain their explicit map membership.
+Pausing a progressive query makes all retained results selectable and available
+to keep in the Reading Desk while preserving the unfinished file and remaining
+scan budget. Continuing keeps the query and source identities unchanged.
 Whole-identifier searches in this sheet and the Observed Range Reader support
 **Match case** or Unicode lowercase matching, retaining each original spelling
 and byte range. The CLI exposes the same option with
