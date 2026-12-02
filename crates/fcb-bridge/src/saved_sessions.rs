@@ -12,7 +12,7 @@ use fcb_app::host::saved_repository::relationships::{SavedRelationshipError, Rel
 use fcb_app::host::saved_repository::imports::{SavedImportError, SavedImportDirection, SavedImportSide};
 use fcb_app::host::saved_repository::trail::{SavedTrailError, SavedTrailWriteRequest, SavedTrailEditRequest, SavedTrailExportRequest, SavedTrailArchiveRequest};
 use fcb_app::host::saved_repository::paths::SavedPathOptions;
-use fcb_app::host::saved_repository::index_build::SavedIndexBuildLimits;
+use fcb_app::host::saved_repository::index_build::{SavedIndexBuildLimits, SavedIndexRefreshBase};
 use fcb_app::host::saved_repository::desk::SavedDeskError;
 use fcb_app::host::saved_repository::structure::{StructureMode, StructureScope, SymbolNameMode};
 use fcb_core::{ArenaOwnerId, ByteLength, ResourceAllocationId, ResourceBudget, ResourceLease};
@@ -319,6 +319,19 @@ impl SavedSessions {
         let session = state.as_mut().ok_or(AccessError::NotOpen)?;
         let mut stop = || cell.validate(epoch).is_err() || canceled();
         session.build_index(operation, destination, limits, &mut stop).map_err(AccessError::from)
+    }
+    /// Refresh shares the build operation/receipt slot. Keep both validated
+    /// inputs and write effects alive until the entered worker has drained.
+    pub(super) fn refresh_index(&self, handle: u64, operation: u64,
+        base: SavedIndexRefreshBase<'_>, destination: &Path, limits: SavedIndexBuildLimits,
+        mut canceled: impl FnMut() -> bool) -> Result<HostResponse, AccessError> {
+        let cell = self.get(handle)?;
+        let epoch = cell.epoch.load(Ordering::Acquire);
+        let mut state = lock(&cell.state)?;
+        cell.validate(epoch)?;
+        let session = state.as_mut().ok_or(AccessError::NotOpen)?;
+        let mut stop = || cell.validate(epoch).is_err() || canceled();
+        session.refresh_index(operation, base, destination, limits, &mut stop).map_err(AccessError::from)
     }
     /// A close/cancel may race create-only publication. Preserve the host's
     /// drained terminal receipt instead of suppressing its filesystem effect.

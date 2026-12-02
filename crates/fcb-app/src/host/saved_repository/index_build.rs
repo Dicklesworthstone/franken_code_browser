@@ -19,6 +19,9 @@ use fcb::search::snapshot_index::paged::{PagedIndexArtifact, MAX_PAGED_POSTINGS_
 use crate::{EXIT_CANCELED, EXIT_ERROR};
 use crate::host::desk::persistence::{publish_new_bytes, CheckpointIoError, CheckpointSaveEffect};
 
+mod refresh;
+pub use refresh::SavedIndexRefreshBase;
+
 pub const MAX_INDEX_BUILD_FILE_BYTES: usize = 256 * 1024;
 pub const MAX_INDEX_BUILD_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_INDEX_BUILD_GRAMS: usize = MAX_INDEX_GRAMS;
@@ -52,10 +55,15 @@ impl SavedIndexBuildLimits {
 }
 
 #[derive(Clone, Copy)]
-enum BuildFailure { Index(SnapshotIndexError), Encoding(PagedPostingError), Write(CheckpointIoError) }
+enum BuildFailure {
+    Input(AppError), Archive(PagedSnapshotError), Index(SnapshotIndexError),
+    Encoding(PagedPostingError), Write(CheckpointIoError),
+}
 impl BuildFailure {
     fn is_canceled(self) -> bool {
         match self {
+            Self::Input(e) => e.is_canceled(),
+            Self::Archive(PagedSnapshotError::Canceled) => true,
             Self::Index(e) | Self::Encoding(PagedPostingError::Index(e)) => matches!(e,
                 SnapshotIndexError::Canceled | SnapshotIndexError::Archive(PagedSnapshotError::Canceled)
                 | SnapshotIndexError::Build(IndexError::Canceled | IndexError::Query(QueryError::Canceled))),
@@ -66,6 +74,7 @@ impl BuildFailure {
         match self {
             // These branches can only occur BEFORE any publication. Formatting
             // their bounded engine codes cannot obscure a filesystem effect.
+            Self::Input(e) => Cow::Owned(e.to_string()), Self::Archive(e) => Cow::Owned(e.to_string()),
             Self::Index(e) => Cow::Owned(e.to_string()), Self::Encoding(e) => Cow::Owned(e.to_string()),
             // The writer's possible failures require no allocation after create.
             Self::Write(e) => Cow::Borrowed(match e {
@@ -78,8 +87,20 @@ impl BuildFailure {
         }
     }
 }
+impl From<AppError> for BuildFailure { fn from(e: AppError) -> Self { Self::Input(e) } }
+impl From<PagedSnapshotError> for BuildFailure { fn from(e: PagedSnapshotError) -> Self { Self::Archive(e) } }
 impl From<SnapshotIndexError> for BuildFailure { fn from(e: SnapshotIndexError) -> Self { Self::Index(e) } }
 impl From<PagedPostingError> for BuildFailure { fn from(e: PagedPostingError) -> Self { Self::Encoding(e) } }
+
+/// Both full construction and incremental refresh enter the same publication
+/// boundary with their complete receipt and response capacity already admitted.
+struct PreparedIndexBuild {
+    operation: u64,
+    destination: PathBuf,
+    receipt: Output,
+    reply: String,
+    reply_lease: ResourceLease,
+}
 
 /// The admitted encoder owns the complete immutable identity/destination/build
 /// prefix. Retaining the typed outcome BEFORE finishing its tail means even an
@@ -176,17 +197,25 @@ impl SavedRepositorySession {
             && s.uncovered_files == 0 && s.unavailable_files == 0);
         encode_build(&mut out, stats, built.as_ref().ok(), coverage_complete,
             after.bytes_read.saturating_sub(before.bytes_read), after.read_calls.saturating_sub(before.read_calls))?;
+        self.publish_index_build(PreparedIndexBuild { operation, destination, receipt: out, reply, reply_lease },
+            built, coverage_complete, &mut canceled)
+    }
+
+    fn publish_index_build(&mut self, prepared: PreparedIndexBuild,
+        built: Result<PagedIndexArtifact, BuildFailure>, coverage_complete: bool,
+        canceled: &mut impl FnMut() -> bool) -> Result<HostResponse, SavedRepositoryError> {
+        let PreparedIndexBuild { operation, destination, receipt, reply, reply_lease } = prepared;
         // A fixed outcome tail fits without growth. This explicit headroom gate
         // occurs before create, even if later fields are extended by a caller.
-        if out.remaining_bytes() < 4096 { return Err(AppError::Admission.into()); }
-        let tail_start = out.checkpoint();
-        let mut retained = RetainedIndexBuild { operation, receipt: out, tail_start, tail_complete: false,
+        if receipt.remaining_bytes() < 4096 { return Err(AppError::Admission.into()); }
+        let tail_start = receipt.checkpoint();
+        let mut retained = RetainedIndexBuild { operation, receipt, tail_start, tail_complete: false,
             effect: CheckpointSaveEffect::None, bytes_written: 0, complete_artifact: built.is_ok(),
             partial: !coverage_complete, failure: None };
         match built {
             Ok(artifact) => {
                 retained.failure = publish_new_bytes(&destination, artifact.bytes(), &mut retained.effect,
-                    &mut retained.bytes_written, &mut canceled).err().map(BuildFailure::Write);
+                    &mut retained.bytes_written, canceled).err().map(BuildFailure::Write);
             }
             Err(error) => retained.failure = Some(error),
         }

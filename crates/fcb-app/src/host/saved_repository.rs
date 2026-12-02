@@ -633,7 +633,7 @@ pub use trail::SavedTrailError;
 
 /// Explicit create-only FCBD construction and retained write-effect receipts.
 pub mod index_build;
-pub use index_build::SavedIndexBuildLimits;
+pub use index_build::{SavedIndexBuildLimits, SavedIndexRefreshBase};
 
 /// Bounded symbol, Markdown heading and whole-token searches of saved members.
 pub mod structure;

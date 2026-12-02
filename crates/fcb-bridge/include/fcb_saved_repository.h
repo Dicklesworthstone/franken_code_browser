@@ -344,6 +344,31 @@ char *fcb_saved_build_index_cancelable(uint64_t handle, uint64_t operation,
     uint64_t max_source_bytes, uint64_t max_grams,
     int32_t (*poll)(void *), void *context);
 char *fcb_saved_index_build_receipt(uint64_t handle, uint64_t operation);
+/* Incrementally refresh the retained target archive using a prior FCBS archive,
+ * its FCBD index, and the independently retained trusted 64-hex manifest pin.
+ * All paths are explicitly authorized absolute UTF-8 paths. Hold both input
+ * read grants and the destination write grant through worker drain. The target
+ * archive is not reopened. Prior archive validation and every posting page are
+ * verified before compatible unchanged member segments may be reused.
+ * max_page_bytes bounds total prior-page materialization work (<=25165824).
+ * The current session's archive limits also apply to the prior archive.
+ * This is bounded resident reuse, not an out-of-core merge or cheap archive open.
+ * A new destination is required; no input or existing output is overwritten.
+ * The same build operation counter and immutable index-build receipt are used.
+ * Refresh receipts add build_kind=incremental-refresh, exact base identities,
+ * verification I/O and nullable reuse statistics. Null means work not completed.
+ * Accepted index/query state stays unchanged; attach a completed output explicitly.
+ * The build cancellation, effect and receipt-recovery contract above also applies.
+ */
+char *fcb_saved_refresh_index(uint64_t handle, uint64_t operation,
+    const char *base_archive, const char *base_index, const char *base_pin,
+    uint64_t max_page_bytes, const char *destination, uint64_t max_file_bytes,
+    uint64_t max_source_bytes, uint64_t max_grams);
+char *fcb_saved_refresh_index_cancelable(uint64_t handle, uint64_t operation,
+    const char *base_archive, const char *base_index, const char *base_pin,
+    uint64_t max_page_bytes, const char *destination, uint64_t max_file_bytes,
+    uint64_t max_source_bytes, uint64_t max_grams,
+    int32_t (*poll)(void *), void *context);
 
 /* Case-sensitive decoded literal (1..1024 UTF-8 bytes), NOT query syntax.
  * max_matches 1..4096. Uses direct saved-source scanning without an index;
