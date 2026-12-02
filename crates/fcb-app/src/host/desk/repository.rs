@@ -18,7 +18,7 @@ use std::{mem::size_of, path::Path};
 use fcb::source::path::NormalizedPath;
 use super::{DeskSession, DeskSessionError, DeskChange, DeskError,
     ArenaOwnerId, FileId, SourceRevision, ByteRange,
-    ByteLength, ResourceAllocationId, ResourceBudget, ResourceLease, HostResponse};
+    ByteLength, ResourceAllocationId, ResourceLease, HostResponse};
 use crate::{AppError, EXIT_OK};
 use crate::host::atlas_session::{AtlasSession, AtlasSessionError, AtlasSessionOptions};
 use crate::host::atlas_search::{RetainedAtlasSearch, AtlasSearchError, AtlasSearchOptions, AtlasDeskError};
@@ -133,7 +133,7 @@ impl DeskRepository {
         options: AtlasSessionOptions, policy: CatalogDiscoveryPolicy,
         mut canceled: impl FnMut() -> bool) -> Result<Self, DeskRepositoryError> {
         check(&mut canceled)?;
-        let budget = ResourceBudget::new(owner, ByteLength::new((size_of::<Self>() + 4096) as u64))
+        let budget = crate::managed_budget(owner, ByteLength::new((size_of::<Self>() + 4096) as u64))
             .map_err(|_| AppError::Admission)?;
         let lease = budget.try_reserve_managed(owner,
             ResourceAllocationId::new(1).map_err(|_| AppError::Admission)?,

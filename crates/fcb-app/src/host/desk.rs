@@ -95,7 +95,7 @@ impl DeskSession {
         if limits.source_bytes == 0 || limits.source_bytes > MAX_HOST_TEXT_BYTES as u64 {
             return Err(DeskError::InvalidLimits.into());
         }
-        let budget = ResourceBudget::new(owner, ByteLength::new(MANAGED_BYTES)).map_err(|_| AppError::Admission)?;
+        let budget = crate::managed_budget(owner, ByteLength::new(MANAGED_BYTES)).map_err(|_| AppError::Admission)?;
         let lease = budget.try_reserve_managed(owner, allocation(1)?,
             ByteLength::new((size_of::<Self>() + 256 * 1024) as u64)).map_err(|_| AppError::Admission)?;
         let desk = ReadingDesk::new(owner, limits, &budget, allocation(2)?)?;

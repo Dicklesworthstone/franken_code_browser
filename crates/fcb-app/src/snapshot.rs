@@ -303,7 +303,7 @@ pub(crate) fn run(args: &[OsString], stdout: &mut impl Write, stderr: &mut impl 
     mut canceled: impl FnMut() -> bool) -> u8 {
     if args.first().is_some_and(|arg| arg == "index") { return index::run(&args[1..], stdout, stderr, canceled); }
     let json = wants_json(args);
-    let budget = match ResourceBudget::new(owner(), ByteLength::new(MANAGED_BYTES)) {
+    let budget = match crate::managed_budget(owner(), ByteLength::new(MANAGED_BYTES)) {
         Ok(budget) => budget, Err(_) => { let _ = stderr.write(b"SNAPSHOT_RESOURCE_DENIED\n"); return EXIT_ERROR; }
     };
     let mut out = match Output::new(owner(), MAX_RESPONSE_BYTES, &budget, allocation(100)) {

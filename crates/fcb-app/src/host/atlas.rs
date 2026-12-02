@@ -9,7 +9,7 @@ use std::{fs, path::Path};
 use fcb::{ByteLength, ByteOffset, SourceRevision};
 use fcb::map::{LayoutOptions, LayoutRevision, Size2D};
 use fcb::map::workspace::{AtlasScope, WorkspaceAtlas, WorkspaceAtlasError, WorkspaceAtlasLimits};
-use fcb::search::{CaptureRequest, RawPath, ResourceBudget, RootId, SearchManifestId};
+use fcb::search::{CaptureRequest, RawPath, RootId, SearchManifestId};
 use fcb::search::workspace::{RootGrant, WorkspaceCatalog, WorkspaceError, WorkspaceLimits, WorkspaceStage};
 use fcb::source::{CancelFlag, DetectedEncoding, SourceError};
 use fcb::source::ignore::repository::RuleLimits;
@@ -68,7 +68,7 @@ pub fn prepare(root: &Path, options: LegacyAtlasOptions, mut canceled: impl FnMu
         || options.max_profile_source_bytes > 64 * 1024 * 1024
         || options.max_profile_rows > MAX_PROFILE_ROWS { return Err(HostAtlasError::InvalidLimits); }
     if canceled() { return Err(AppError::Canceled.into()); }
-    let budget = ResourceBudget::new(owner(), ByteLength::new(ATLAS_MANAGED_BYTES)).map_err(|_| AppError::Admission)?;
+    let budget = crate::managed_budget(owner(), ByteLength::new(ATLAS_MANAGED_BYTES)).map_err(|_| AppError::Admission)?;
     // Covers compatibility String + native handoff + source/profile temporary
     // overlap. The catalog, layout, spatial index and encoder lease separately.
     let charge = 3 * MAX_ENCODED_BYTES + 8 * options.max_profile_file_bytes

@@ -269,7 +269,7 @@ impl RetainedAtlasStreamSearch {
         atlas.validate_active()?;
         let manifest = atlas.atlas().catalog().id();
         let grant = atlas.atlas().catalog().grant();
-        let budget = ResourceBudget::new(manifest.owner(), ByteLength::new(MANAGED_BYTES))
+        let budget = crate::managed_budget(manifest.owner(), ByteLength::new(MANAGED_BYTES))
             .map_err(|_| AppError::Admission)?;
         // Includes bounded root/path/display scratch, before native pathname
         // allocation. No source-sized reservation depends on file length.

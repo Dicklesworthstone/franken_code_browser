@@ -41,7 +41,8 @@ impl ReaderSession {
         }
         self.last_comparison_attempt = generation;
         check(&mut canceled)?;
-        let budget = ResourceBudget::new(analysis_owner, ByteLength::new(MANAGED_BYTES))
+        let pool = self.budget.pool().ok_or(ComparisonError::ResourceDenied)?;
+        let budget = ResourceBudget::new_in_pool(analysis_owner, ByteLength::new(MANAGED_BYTES), &pool)
             .map_err(|_| ComparisonError::ResourceDenied)?;
         let request = |id| -> Result<CaptureRequest, ReaderSessionError> {
             Ok(CaptureRequest::new(FileId::new(analysis_owner, id)

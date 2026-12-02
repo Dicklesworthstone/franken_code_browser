@@ -99,7 +99,7 @@ fn parse(args: &[OsString]) -> Result<Options, Failure> {
 pub(crate) fn run(args: &[OsString], stdout: &mut impl Write, stderr: &mut impl Write,
     mut canceled: impl FnMut() -> bool) -> u8 {
     let json = wants_json(args);
-    let budget = match ResourceBudget::new(owner(), ByteLength::new(MANAGED_BYTES)) {
+    let budget = match crate::managed_budget(owner(), ByteLength::new(MANAGED_BYTES)) {
         Ok(b) => b, Err(_) => { let _ = stderr.write(b"SNAPSHOT_DIFF_RESOURCE_DENIED\n"); return EXIT_ERROR; }
     };
     let mut out = match Output::new(owner(), MAX_RESPONSE_BYTES, &budget, allocation(200)) {

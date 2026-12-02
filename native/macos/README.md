@@ -3251,8 +3251,18 @@ Its ordinary operations retain their separate 256 MiB ledger. Reflow can be
 refused when the accepted layouts and replacement candidate exceed that shared
 allowance together; the retained reader keeps the accepted document. The document
 parser allows at most 256 MiB of conservatively charged workspace, while link
-parsing keeps its existing 128 MiB limit. These are managed admission ceilings,
-not measured resident-memory use or a process-wide memory limit.
+parsing keeps its existing 128 MiB limit. These per-reader ledgers now share a
+**6 GiB application guard** with the other Rust host services, source-loading
+scratch and native handle registries. Multiple readers cannot each consume
+an independent application allowance. Pinned source backing counts once and
+stays charged until its last owner releases it; old and candidate layouts count
+together before publication. A shared-capacity refusal preserves the accepted
+reader or document.
+
+This guard covers Rust managed reservations. Swift/AppKit/Metal allocations,
+allocator overhead and actual resident memory still require separate accounting
+and physical-Mac pressure qualification. It is not an OS-enforced process-memory
+limit.
 
 Source qualification charges its complete syntax tree once and adds only the
 currently inspected source slice's parser workspace. The host retires that

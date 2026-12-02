@@ -26,7 +26,7 @@ pub use crate::stream_context::RetainedSearchExcerpt;
 use std::{ffi::OsString, io::{self, Read, Write}, mem::size_of, path::Path};
 use fcb::{ByteLength, ByteOffset, ByteRange, SourceRevision};
 use fcb::search::{CaptureRequest, ExtentConsistency, ExtentReadState,
-    ExtentStepBudget, FileRangeReader, ResourceBudget};
+    ExtentStepBudget, FileRangeReader};
 use fcb_core::ResourceLease;
 use crate::{AppError, MANAGED_BYTES, allocation, file_id, input, owner};
 use crate::output::MAX_RESPONSE_BYTES;
@@ -97,7 +97,7 @@ fn read_bytes_with_limit(path: &Path, max_bytes: usize, admission_limit: usize,
     -> Result<HostBytes, HostError> {
     if max_bytes == 0 || max_bytes > admission_limit { return Err(AppError::InputLimit.into()); }
     if canceled() { return Err(AppError::Canceled.into()); }
-    let budget = ResourceBudget::new(owner(), ByteLength::new(MANAGED_BYTES)).map_err(|_| AppError::Admission)?;
+    let budget = crate::managed_budget(owner(), ByteLength::new(MANAGED_BYTES)).map_err(|_| AppError::Admission)?;
     // Original result + native handoff or retained capture overlap + path scratch.
     let charge = max_bytes.checked_mul(3).and_then(|n| n.checked_add(256 * 1024 + size_of::<HostText>()))
         .ok_or(AppError::Admission)?;
@@ -203,7 +203,7 @@ fn invoke(path: &Path, mut arguments: Vec<OsString>, canceled: impl FnMut() -> b
     -> Result<HostResponse, HostError> {
     if path.as_os_str().is_empty() || path.as_os_str().len() > 16_384 { return Err(AppError::InputLimit.into()); }
     arguments.extend(["--json".into(), "--".into(), path.as_os_str().to_owned()]);
-    let budget = ResourceBudget::new(owner(), ByteLength::new(MANAGED_BYTES)).map_err(|_| AppError::Admission)?;
+    let budget = crate::managed_budget(owner(), ByteLength::new(MANAGED_BYTES)).map_err(|_| AppError::Admission)?;
     let lease = budget.try_reserve_managed(owner(), allocation(92),
         ByteLength::new((3 * MAX_RESPONSE_BYTES + 256 * 1024) as u64)).map_err(|_| AppError::Admission)?;
     let mut stdout = Sink::new(MAX_RESPONSE_BYTES)?;

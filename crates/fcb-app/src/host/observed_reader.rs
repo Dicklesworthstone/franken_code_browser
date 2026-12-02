@@ -206,7 +206,7 @@ impl ObservedReaderSession {
     }
 
     fn admit(owner: ArenaOwnerId) -> Result<(ResourceBudget, ResourceLease), ObservedReaderError> {
-        let budget = ResourceBudget::new(owner, ByteLength::new(MANAGED_BYTES)).map_err(|_| AppError::Admission)?;
+        let budget = crate::managed_budget(owner, ByteLength::new(MANAGED_BYTES)).map_err(|_| AppError::Admission)?;
         // Admission includes temporary path/segment overlap, the retained path
         // and all fixed observation slots, before path allocation or native I/O.
         let lease = budget.try_reserve_managed(owner, allocation(1)?,

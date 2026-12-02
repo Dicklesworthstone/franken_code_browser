@@ -764,6 +764,22 @@ scope limits, output schema and qualification boundaries. `doctor` is a static c
 not a benchmark or repair command. On this development machine, Cargo builds use the configured
 remote-compilation lane and require disk-pressure preflight.
 
+## Shared managed-resource admission
+
+The application places its Rust host and CLI resource ledgers under one **6 GiB
+shared admission guard**. Readers, document reflows, searches, atlas state,
+source-loading scratch and native handle registries retain their existing local
+limits while competing for the same aggregate capacity. Opening another reader
+or window does not create another global allowance. Shared capture leases count
+once and remain charged until the final reader or retained output releases them.
+
+Embedding hosts can explicitly compose their own smaller `ResourcePool` through
+the public `fcb` facade; standalone `ResourceBudget::new` remains independent.
+The guard covers enrolled Rust managed reservations, not Swift/AppKit/Metal
+allocations, allocator overhead or measured resident memory. Concurrent admission,
+reconciliation, shared ownership and reader-lifetime regression sources are
+included; executable and native pressure qualification remain pending.
+
 ## Performance objectives
 
 The plan sets initial objectives for a qualified standard workload: roughly 100,000 files and

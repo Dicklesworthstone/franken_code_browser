@@ -23,7 +23,7 @@ use reading::ReadingCommands;
 
 use std::{ffi::OsString, io::{self, BufReader, Read, Write}, path::{Path, PathBuf}};
 use fcb::{ByteLength, ByteOffset, ByteRange, FileId, SourceRevision};
-use fcb::search::{LineNumber, ReadingTarget, ReadingWindowOptions, ResourceBudget};
+use fcb::search::{LineNumber, ReadingTarget, ReadingWindowOptions};
 use fcb::ui::reading_panes::desk::{MAX_ANNOTATION_BODY_BYTES, MAX_BOOKMARK_LABEL_BYTES};
 use crate::{EXIT_OK, EXIT_ERROR, EXIT_PARTIAL, EXIT_CANCELED, owner, allocation};
 use crate::host::{HostResponse, desk::{DeskSession, DeskSessionError, DeskLimits, DeskCommand, DeskError,
@@ -177,7 +177,7 @@ pub(crate) fn run(arguments: &[OsString], stdin: &mut impl Read, stdout: &mut im
     };
     // One reusable encoding reservation and bounded framing/derived descriptors.
     // Each actual index, layout and capture uses the desk's shared budget.
-    let budget = match ResourceBudget::new(owner(), ByteLength::new(32 * 1024 * 1024)) {
+    let budget = match crate::managed_budget(owner(), ByteLength::new(32 * 1024 * 1024)) {
         Ok(b) => b, Err(_) => return EXIT_ERROR,
     };
     let _frame_lease = match budget.try_reserve_managed(owner(), allocation(1),

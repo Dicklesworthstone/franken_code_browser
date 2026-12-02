@@ -121,7 +121,7 @@ impl ObservedReaderSessions {
     pub(super) fn new() -> Self {
         Self { cells: Mutex::new(std::array::from_fn(|_| None)),
             live: Arc::new(AtomicUsize::new(0)),
-            budget: ResourceBudget::new(ArenaOwnerId::new(1).expect("registry owner"),
+            budget: fcb_app::managed_budget(ArenaOwnerId::new(1).expect("registry owner"),
                 ByteLength::new(MAX_SESSIONS as u64 * CELL_CHARGE)).expect("bounded registry") }
     }
     pub(super) fn create(&self) -> Result<u64, AccessError> {

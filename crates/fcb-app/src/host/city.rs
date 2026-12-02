@@ -96,7 +96,7 @@ impl CitySession {
             return Err(CitySessionError::InvalidInput);
         }
         let layout = LayoutRevision::new(owner, layout).map_err(|_| CitySessionError::InvalidInput)?;
-        let budget = ResourceBudget::new(owner, ByteLength::new(MANAGED_BYTES))
+        let budget = crate::managed_budget(owner, ByteLength::new(MANAGED_BYTES))
             .map_err(|_| CitySessionError::Admission)?;
         let lease = budget.try_reserve_managed(owner, allocation(1)?,
             ByteLength::new((size_of::<Self>() + 4096) as u64)).map_err(|_| CitySessionError::Admission)?;

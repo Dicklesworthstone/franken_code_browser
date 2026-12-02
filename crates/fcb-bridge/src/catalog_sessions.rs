@@ -81,7 +81,7 @@ pub(super) struct CatalogSessions {
 impl CatalogSessions {
     pub(super) fn new() -> Self {
         Self { cells: Mutex::new(std::array::from_fn(|_| None)), live: Arc::new(AtomicUsize::new(0)),
-            budget: ResourceBudget::new(ArenaOwnerId::new(1).expect("nonzero registry owner"),
+            budget: fcb_app::managed_budget(ArenaOwnerId::new(1).expect("nonzero registry owner"),
                 ByteLength::new((MAX_CATALOG_SESSIONS * CATALOG_CELL_CHARGE) as u64))
                 .expect("constant registry admission") }
     }

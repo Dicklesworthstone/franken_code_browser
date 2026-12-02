@@ -254,7 +254,7 @@ impl RetainedAtlasSearch {
     pub fn new(atlas: &AtlasSession) -> Result<Self, AtlasSearchError> {
         atlas.validate_active()?;
         let manifest = atlas.atlas().catalog().id();
-        let budget = ResourceBudget::new(manifest.owner(), ByteLength::new(MANAGED_BYTES))
+        let budget = crate::managed_budget(manifest.owner(), ByteLength::new(MANAGED_BYTES))
             .map_err(|_| AppError::Admission)?;
         let grant = atlas.atlas().catalog().grant();
         let metadata_lease = budget.try_reserve_managed(manifest.owner(),

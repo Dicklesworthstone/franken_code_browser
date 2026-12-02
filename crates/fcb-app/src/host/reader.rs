@@ -53,7 +53,7 @@ use fcb::search::{CaptureRequest, CompleteCapture, DetectedEncoding, ExtentViewE
 use fcb::source::{SourceError, detect_encoding};
 use fcb::source::line_index::{LineNumber, LineWindowError, LineWindowScanner, LineWindowStatus};
 use fcb::store::{Sha256, Sha256Digest};
-use fcb_core::ResourceLease;
+use fcb_core::{ResourceLease, ResourcePool};
 use crate::{AppError, EXIT_OK, EXIT_PARTIAL, MANAGED_BYTES};
 use crate::output::{Output, OutputError, MAX_RESPONSE_BYTES};
 use super::{HostError, HostResponse};
@@ -64,7 +64,8 @@ use super::{HostError, HostResponse};
 pub const MAX_READER_SOURCE_BYTES: usize = 32 * 1024 * 1024;
 /// One shared document ledger covers accepted layouts, rich output, candidate
 /// reflows and provenance scratch. The independent general reader ledger stays
-/// at 256 MiB: the two ceilings sum to 1 GiB, not per-operation allowances.
+/// at 256 MiB. Both local ceilings also consume the same aggregate host pool;
+/// neither a new reader nor a reflow can mint another aggregate allowance.
 /// These are conservative managed reservations, not measured process memory.
 pub const MAX_READER_DOCUMENT_MANAGED_BYTES: u64 = 768 * 1024 * 1024;
 pub const MAX_READER_WINDOW_BYTES: usize = 256 * 1024;
@@ -232,13 +233,29 @@ impl ReaderSession {
     /// Explicit supplied-source route. Copies only the bounded supplied capture;
     /// does not inspect the path or acquire filesystem authority from its label.
     pub fn from_bytes(owner: ArenaOwnerId, path: &Path, bytes: &[u8],
-        mut canceled: impl FnMut() -> bool) -> Result<Self, ReaderSessionError> {
+        canceled: impl FnMut() -> bool) -> Result<Self, ReaderSessionError> {
+        let budget = crate::managed_budget(owner, ByteLength::new(MANAGED_BYTES)).map_err(|_| AppError::Admission)?;
+        Self::from_bytes_with_budget(owner, path, bytes, budget, canceled)
+    }
+
+    /// Admit supplied bytes under an explicit host-owned aggregate pool. The
+    /// local reader/document limits remain unchanged; forks and comparison
+    /// scratch inherit this pool. Only the supplied pool's capacity is consumed.
+    pub fn from_bytes_in_pool(owner: ArenaOwnerId, path: &Path, bytes: &[u8],
+        pool: &ResourcePool, canceled: impl FnMut() -> bool) -> Result<Self, ReaderSessionError> {
+        let budget = ResourceBudget::new_in_pool(owner, ByteLength::new(MANAGED_BYTES), pool)
+            .map_err(|_| AppError::Admission)?;
+        Self::from_bytes_with_budget(owner, path, bytes, budget, canceled)
+    }
+
+    fn from_bytes_with_budget(owner: ArenaOwnerId, path: &Path, bytes: &[u8],
+        budget: ResourceBudget, mut canceled: impl FnMut() -> bool) -> Result<Self, ReaderSessionError> {
         check(&mut canceled)?;
         if bytes.len() > MAX_READER_SOURCE_BYTES || path.as_os_str().is_empty()
             || path.as_os_str().len() > 16_384 { return Err(ReaderSessionError::InvalidLimits); }
-        let budget = ResourceBudget::new(owner, ByteLength::new(MANAGED_BYTES)).map_err(|_| AppError::Admission)?;
-        let document_budget = ResourceBudget::new(owner, ByteLength::new(MAX_READER_DOCUMENT_MANAGED_BYTES))
-            .map_err(|_| AppError::Admission)?;
+        let pool = budget.pool().ok_or(AppError::Admission)?;
+        let document_budget = ResourceBudget::new_in_pool(owner,
+            ByteLength::new(MAX_READER_DOCUMENT_MANAGED_BYTES), &pool).map_err(|_| AppError::Admission)?;
         // Preserve the conservative copy/overlap envelope once per supplied
         // source, not once per pin. Every reader separately admits private state
         // and path/checkpoint capacity before either allocation is constructed.
@@ -275,7 +292,8 @@ impl ReaderSession {
     /// Fork the exact retained bytes and native path into a fresh owner. This
     /// explicitly shares immutable backing and its accounting lease without
     /// copying or rehashing source bytes. It is not another file observation.
-    /// The new owner admits only its own state and subsequent work allocations.
+    /// The new owner admits only its own state and subsequent work allocations,
+    /// under the same aggregate pool as the source reader.
     /// Query hits, outlines, document selections and line checkpoints are not
     /// transferred; the destination earns its own authority through normal calls.
     /// The source reservation remains charged until the last retaining reader closes;
@@ -284,9 +302,11 @@ impl ReaderSession {
         -> Result<Self, ReaderSessionError> {
         if owner == self.owner() { return Err(ReaderSessionError::InvalidLimits); }
         check(&mut canceled)?;
-        let budget = ResourceBudget::new(owner, ByteLength::new(MANAGED_BYTES)).map_err(|_| AppError::Admission)?;
-        let document_budget = ResourceBudget::new(owner, ByteLength::new(MAX_READER_DOCUMENT_MANAGED_BYTES))
+        let pool = self.budget.pool().ok_or(AppError::Admission)?;
+        let budget = ResourceBudget::new_in_pool(owner, ByteLength::new(MANAGED_BYTES), &pool)
             .map_err(|_| AppError::Admission)?;
+        let document_budget = ResourceBudget::new_in_pool(owner,
+            ByteLength::new(MAX_READER_DOCUMENT_MANAGED_BYTES), &pool).map_err(|_| AppError::Admission)?;
         let state_lease = Self::reserve_state(owner, &budget)?;
         let request = CaptureRequest::new(FileId::new(owner, 1).map_err(|_| ReaderSessionError::IdentityExhausted)?,
             SourceRevision::new(owner, 1).map_err(|_| ReaderSessionError::IdentityExhausted)?)?;

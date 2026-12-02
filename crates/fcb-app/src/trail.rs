@@ -214,7 +214,7 @@ fn hex(text: &str) -> Result<Vec<u8>, Failure> {
 
 pub(crate) fn run(args: &[OsString], stdout: &mut impl Write, stderr: &mut impl Write, mut canceled: impl FnMut() -> bool) -> u8 {
     let json = wants_json(args);
-    let Ok(budget) = ResourceBudget::new(owner(), ByteLength::new(MANAGED_BYTES)) else { let _ = stderr.write(b"TRAIL_RESOURCE_DENIED\n"); return EXIT_ERROR; };
+    let Ok(budget) = crate::managed_budget(owner(), ByteLength::new(MANAGED_BYTES)) else { let _ = stderr.write(b"TRAIL_RESOURCE_DENIED\n"); return EXIT_ERROR; };
     let Ok(mut out) = Output::new(owner(), MAX_RESPONSE_BYTES, &budget, allocation(200)) else { let _ = stderr.write(b"TRAIL_OUTPUT_DENIED\n"); return EXIT_ERROR; };
     let mut effect = Effect::None;
     let result = parse(args).and_then(|s| execute(&s, &mut out, &budget, &mut effect, &mut canceled));

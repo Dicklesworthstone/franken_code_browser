@@ -221,7 +221,7 @@ impl CatalogSession {
             return Err(CatalogSessionError::InvalidLimits);
         }
         if !input::NATIVE_FILE_SUPPORTED { return Err(AppError::UnsupportedPlatform.into()); }
-        let budget = ResourceBudget::new(owner, ByteLength::new(MANAGED_BYTES)).map_err(|_| AppError::Admission)?;
+        let budget = crate::managed_budget(owner, ByteLength::new(MANAGED_BYTES)).map_err(|_| AppError::Admission)?;
         let lease = budget.try_reserve_managed(owner, allocation(1)?,
             ByteLength::new(STATE_BYTES + size_of::<Self>() as u64)).map_err(|_| AppError::Admission)?;
         // Share the existing raw Unix component admission with directory atlas

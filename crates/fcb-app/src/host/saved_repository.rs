@@ -135,7 +135,7 @@ impl SavedRepositorySession {
             || limits.max_file_bytes > MAX_READER_SOURCE_BYTES {
             return Err(SavedRepositoryError::InvalidLimits);
         }
-        let budget = ResourceBudget::new(owner, ByteLength::new(MANAGED_BYTES)).map_err(|_| AppError::Admission)?;
+        let budget = crate::managed_budget(owner, ByteLength::new(MANAGED_BYTES)).map_err(|_| AppError::Admission)?;
         let lease = budget.try_reserve_managed(owner, allocation(1)?,
             ByteLength::new((128 * 1024 + size_of::<Self>()) as u64)).map_err(|_| AppError::Admission)?;
         let path = input::absolute(path)?;

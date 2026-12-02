@@ -43,7 +43,7 @@ impl VisibleRegion {
         let owner = crate::owner();
         let limit = MAX_SEARCH_REGION_WIRE_BYTES + MAX_SEARCH_REGION_FILES * size_of::<Range<usize>>()
             + size_of::<Self>() + OVERHEAD_BYTES;
-        let budget = ResourceBudget::new(owner, ByteLength::new(limit as u64)).map_err(|_| AppError::Admission)?;
+        let budget = crate::managed_budget(owner, ByteLength::new(limit as u64)).map_err(|_| AppError::Admission)?;
         let allocation = ResourceAllocationId::new(1).map_err(|_| AppError::Admission)?;
         Self::retain(wire, shape, &budget, allocation)
     }

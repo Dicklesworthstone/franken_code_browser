@@ -82,7 +82,7 @@ impl SourceCache {
         regular_or_absent(&lock_path)?;
         let lock = private_options().read(true).write(true).create(true).truncate(false).open(lock_path).map_err(|_| CacheError::Root)?;
         lock.try_lock().map_err(|_| CacheError::Busy)?;
-        let budget = ResourceBudget::new(owner(), ByteLength::new(512 * 1024 * 1024)).map_err(|_| CacheError::Admission)?;
+        let budget = crate::managed_budget(owner(), ByteLength::new(512 * 1024 * 1024)).map_err(|_| CacheError::Admission)?;
         // Retained hot bytes plus bounded encoder/read/response overlap. The
         // envelope writer may grow geometrically; reserve that overlap too.
         let charge = limits.ram_bytes + 6 * (MAX_NATIVE_BYTES + OVERHEAD) + MAX_ENTRIES * 256;

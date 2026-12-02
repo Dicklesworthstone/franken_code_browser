@@ -8,6 +8,8 @@
 pub mod args;
 pub mod output;
 pub mod host;
+pub mod budget;
+pub use budget::{MAX_MANAGED_RESOURCE_BYTES, managed_budget, managed_resource_accounting};
 mod input;
 mod services;
 mod workspace;
@@ -183,7 +185,7 @@ pub fn run(arguments: &[OsString], stdin: &mut impl Read, stdout: &mut impl Writ
     let wants_stream = args::stream_requested(arguments);
     let wants_progressive = args::progressive_requested(arguments);
     let parsed = args::parse(arguments);
-    let budget = match ResourceBudget::new(owner(), ByteLength::new(MANAGED_BYTES)) {
+    let budget = match crate::managed_budget(owner(), ByteLength::new(MANAGED_BYTES)) {
         Ok(budget) => budget,
         Err(_) => { let _ = stderr.write(b"CLI_RESOURCE_DENIED\n"); return EXIT_ERROR; }
     };

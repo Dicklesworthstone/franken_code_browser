@@ -1035,9 +1035,27 @@ Retained `ReaderSession` document preparation, rich display and source
 qualification share a separate 768 MiB document ledger. Accepted logical and
 Styled layouts and their replacement candidates all charge that same document
 ledger; admission failure preserves the accepted layout. The reader's two
-ledgers have a combined 1 GiB ceiling. These are managed admission limits, not a
-total process/RSS limit; other sessions, OS internals, argv and allocator
-overhead require headroom.
+ledgers have a combined 1 GiB local ceiling. All production Rust application
+ledgers also join one shared **6 GiB** `ResourcePool`: retained and observed
+readers, document work, source-loading scratch, search, catalog/atlas state,
+saved repositories, the Desk, CLI operations and native handle registries.
+Local ceilings do not reserve capacity up front or grant a separate global
+allowance. Each real reservation must fit both its local and shared ceilings;
+failed admission preserves already accepted resources. Old/new construction
+overlap remains charged before publication.
+
+`fcb_app::managed_budget` creates an enrolled local budget, and
+`managed_resource_accounting` reports aggregate live and peak managed counters.
+Explicit embedding hosts use `ResourcePool` and `ResourceBudget::new_in_pool`
+with their chosen ceiling. `ReaderSession::from_bytes_in_pool` accepts supplied
+source within that domain, and its documents, forks and comparison scratch
+inherit it. Cloned source backing and leases count once; retained responses and
+in-flight owners keep their charges after the reader handle closes.
+
+These are managed admission limits, not a total process/RSS limit. Swift,
+AppKit, Metal, OS internals, argv and allocator overhead require separate
+accounting and measured headroom. The pool does not create a runtime, read
+configuration, reserve its maximum in RAM or change standalone library budgets.
 
 Retained readers can opt into 512 KiB of original and decoded document source.
 The general document defaults, link-collection bounds, atlas parcel profile and

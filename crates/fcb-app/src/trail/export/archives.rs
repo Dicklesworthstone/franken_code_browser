@@ -107,10 +107,18 @@ impl Archives {
         let primary_count = usize::from(self.primary.is_some());
         if paths.len() != self.supplied || paths.len() + primary_count > MAX_ARCHIVES
             || self.maximum > MAX_VALIDATION_BYTES { return Err(ArchiveSetError::ArchiveLimit); }
+        let pool = budget.pool();
+        // A pooled child charges its actual directory reservations directly to
+        // the parent's aggregate domain. Reserve only this adapter's state in
+        // the parent, rather than charging the directory ceiling a second time.
+        // Detached hosts keep the original fully backed child-ledger contract.
+        let parent_charge = if pool.is_some() { STATE_BYTES } else { MAX_DIRECTORY_BYTES + STATE_BYTES };
         self._reservation = Some(budget.try_reserve_managed(owner, reservation,
-            ByteLength::new(MAX_DIRECTORY_BYTES + STATE_BYTES)).map_err(|_| ArchiveSetError::DirectoryAdmission)?);
-        self.directory_budget = Some(ResourceBudget::new(owner, ByteLength::new(MAX_DIRECTORY_BYTES))
-            .map_err(|_| ArchiveSetError::DirectoryAdmission)?);
+            ByteLength::new(parent_charge)).map_err(|_| ArchiveSetError::DirectoryAdmission)?);
+        self.directory_budget = Some(match pool {
+            Some(pool) => ResourceBudget::new_in_pool(owner, ByteLength::new(MAX_DIRECTORY_BYTES), &pool),
+            None => ResourceBudget::new(owner, ByteLength::new(MAX_DIRECTORY_BYTES)),
+        }.map_err(|_| ArchiveSetError::DirectoryAdmission)?);
         let counters = Arc::new(ReadCounters::default());
         counters.validating.store(true, Ordering::Relaxed);
         self.counters = Some(Arc::clone(&counters));
@@ -183,5 +191,47 @@ impl Archives {
         out.quoted(if self.primary.is_some() { "explicit-supplemental-archive-envelopes" }
             else { "explicit-archive-envelopes" })?;
         out.literal("}")
+    }
+}
+
+
+#[cfg(test)]
+mod pool_tests {
+    use super::*;
+    use fcb_core::ResourcePool;
+
+    fn owner() -> ArenaOwnerId { ArenaOwnerId::new(9491).unwrap() }
+    fn allocation(value: u64) -> ResourceAllocationId { ResourceAllocationId::new(value).unwrap() }
+
+    #[test]
+    fn pooled_directory_child_charges_actual_capacity_once_and_inherits_the_parent_pool() {
+        let pool = ResourcePool::new(ByteLength::new(1024 * 1024)).unwrap();
+        let parent = ResourceBudget::new_in_pool(owner(), ByteLength::new(256 * 1024 * 1024), &pool).unwrap();
+        let mut archives = Archives::new(None, 0, 0);
+        archives.open_paths(&[], owner(), &parent, allocation(1), &mut || false).unwrap();
+        assert_eq!(parent.accounting().reserved().get(), STATE_BYTES);
+        assert_eq!(pool.accounting().reserved().get(), STATE_BYTES,
+            "an empty directory must not spend its entire child ceiling");
+        let directory = archives.directory_budget.as_ref().unwrap().try_reserve_managed(
+            owner(), allocation(1), ByteLength::new(128 * 1024)).unwrap();
+        assert_eq!(parent.accounting().reserved().get(), STATE_BYTES);
+        assert_eq!(pool.accounting().reserved().get(), STATE_BYTES + 128 * 1024,
+            "the child belongs to this explicit pool, not the global application pool");
+        drop(archives);
+        assert_eq!(pool.accounting().reserved().get(), 128 * 1024,
+            "a retained directory lease remains charged after its adapter closes");
+        drop(directory);
+        assert_eq!(pool.accounting().reserved().get(), 0);
+    }
+
+    #[test]
+    fn detached_directory_child_keeps_its_parent_backing_envelope() {
+        let parent = ResourceBudget::new(owner(), ByteLength::new(MAX_DIRECTORY_BYTES + STATE_BYTES)).unwrap();
+        let mut archives = Archives::new(None, 0, 0);
+        archives.open_paths(&[], owner(), &parent, allocation(1), &mut || false).unwrap();
+        assert_eq!(parent.accounting().reserved().get(), MAX_DIRECTORY_BYTES + STATE_BYTES);
+        assert!(archives.directory_budget.as_ref().unwrap().pool().is_none());
+        drop(archives);
+        assert_eq!(parent.accounting().reserved().get(), 0);
     }
 }

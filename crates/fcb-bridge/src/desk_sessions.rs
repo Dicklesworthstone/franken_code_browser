@@ -129,7 +129,7 @@ pub(super) struct DeskSessions {
 impl DeskSessions {
     pub(super) fn new() -> Self {
         Self { cells: Mutex::new(std::array::from_fn(|_| None)), live: Arc::new(AtomicUsize::new(0)),
-            budget: ResourceBudget::new(ArenaOwnerId::new(1).expect("registry owner"),
+            budget: fcb_app::managed_budget(ArenaOwnerId::new(1).expect("registry owner"),
                 ByteLength::new(64 * 1024)).expect("constant registry budget") }
     }
     /// Admit an empty slot without source I/O or desk construction. The global

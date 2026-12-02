@@ -219,7 +219,7 @@ impl AtlasSession {
             return Err(AtlasSessionError::InvalidLimits);
         }
         let display = display(owner, 1, options.width, options.height, options.scale)?;
-        let budget = ResourceBudget::new(owner, ByteLength::new(MANAGED_BYTES)).map_err(|_| AppError::Admission)?;
+        let budget = crate::managed_budget(owner, ByteLength::new(MANAGED_BYTES)).map_err(|_| AppError::Admission)?;
         let lease = budget.try_reserve_managed(owner, allocation(4)?,
             ByteLength::new((256 * 1024 + 2 * MAX_ATLAS_HISTORY * size_of::<Position>() + size_of::<Self>()) as u64))
             .map_err(|_| AppError::Admission)?;

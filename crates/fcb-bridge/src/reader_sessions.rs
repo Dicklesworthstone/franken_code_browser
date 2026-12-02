@@ -153,7 +153,7 @@ pub(super) struct ReaderSessions {
 impl ReaderSessions {
     pub(super) fn new() -> Self {
         Self { cells: Mutex::new(std::array::from_fn(|_| None)), live: Arc::new(AtomicUsize::new(0)),
-            budget: ResourceBudget::new(ArenaOwnerId::new(1).expect("nonzero registry owner"),
+            budget: fcb_app::managed_budget(ArenaOwnerId::new(1).expect("nonzero registry owner"),
                 ByteLength::new(64 * 1024)).expect("constant registry admission") }
     }
     /// Acquire a small empty handle before any source open, so another native

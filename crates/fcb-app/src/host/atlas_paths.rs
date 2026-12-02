@@ -88,7 +88,7 @@ impl RetainedAtlasPaths {
     pub fn new(atlas: &AtlasSession) -> Result<Self, AtlasPathError> {
         atlas.validate_active()?;
         let catalog = atlas.atlas().catalog();
-        let budget = ResourceBudget::new(catalog.id().owner(), ByteLength::new(MANAGED_BYTES))
+        let budget = crate::managed_budget(catalog.id().owner(), ByteLength::new(MANAGED_BYTES))
             .map_err(|_| AppError::Admission)?;
         let lease = budget.try_reserve_managed(catalog.id().owner(),
             ResourceAllocationId::new(1).map_err(|_| AppError::Admission)?,
