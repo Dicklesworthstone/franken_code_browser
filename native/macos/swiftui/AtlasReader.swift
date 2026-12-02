@@ -501,6 +501,9 @@ struct AtlasReaderPage: Sendable {
     let originalHex: String
     let firstPhysicalLine: UInt64?
     let rangeLimited: Bool
+    /// A bounded line scan can prove the page before locating the final
+    /// requested line's end. Older engines always resolved that full range.
+    let requestedRangeComplete: Bool
     let boundariesAdjusted: Bool
     let hasReplacements: Bool
     /// Absent in older transports. Missing metadata is an ordinary plain page.
@@ -529,10 +532,12 @@ struct AtlasReaderPage: Sendable {
          boundariesAdjusted: Bool, hasReplacements: Bool, highlight: AtlasReaderHighlight?,
          selection: AtlasReaderHitSelection?, symbolSelection: AtlasReaderSymbolSelection?,
          position: AtlasReaderPosition? = nil, referenceSelection: AtlasReaderReferenceSelection? = nil,
-         requestedFromStart: Bool = false, firstLineStartsHere: Bool = false) {
+         requestedFromStart: Bool = false, firstLineStartsHere: Bool = false,
+         requestedRangeComplete: Bool = true) {
         self.identity = identity; self.start = start; self.end = end; self.text = text
         self.originalHex = originalHex; self.firstPhysicalLine = firstPhysicalLine
         self.rangeLimited = rangeLimited; self.boundariesAdjusted = boundariesAdjusted
+        self.requestedRangeComplete = requestedRangeComplete
         self.hasReplacements = hasReplacements; self.highlight = highlight
         self.selection = selection; self.symbolSelection = symbolSelection; self.position = position
         self.referenceSelection = referenceSelection
@@ -577,6 +582,14 @@ struct AtlasReaderPage: Sendable {
             let firstLine = try wire.first_physical_line.map { text in
                 guard let value = AtlasReaderWire.integer(text), value > 0 else { throw AtlasReaderError.invalidResponse }
                 return value
+            }
+            if let complete = wire.requested_range_complete {
+                // Only line requests have an unresolved logical end. A prefix
+                // is necessarily byte-limited and stops before actual EOF.
+                guard case .lines = request,
+                      complete || (wire.range_limited && requested.end < identity.capturedBytes) else {
+                    throw AtlasReaderError.invalidResponse
+                }
             }
             // Older engines only report the start line for physical-line requests.
             let visibleStartLine = try wire.visible_start_line.map { text in
@@ -749,7 +762,8 @@ struct AtlasReaderPage: Sendable {
                 hasReplacements: wire.has_replacements, highlight: highlight,
                 selection: selection, symbolSelection: symbolSelection, position: position,
                 referenceSelection: referenceSelection, requestedFromStart: requested.start == 0,
-                firstLineStartsHere: firstLine != nil)
+                firstLineStartsHere: firstLine != nil,
+                requestedRangeComplete: wire.requested_range_complete ?? true)
         } catch let error as AtlasReaderError { throw error }
         catch { throw AtlasReaderError.invalidResponse }
     }
@@ -759,6 +773,7 @@ struct AtlasReaderPage: Sendable {
         let text_kind, text, original_hex: String
         let requested_original_range, visible_range: AtlasReaderWire.Range
         let range_limited, boundaries_adjusted, has_replacements: Bool
+        let requested_range_complete: Bool?
         let first_physical_line, visible_start_line, next_offset: String?
         let highlight: AtlasReaderHighlight.Wire?
         // A matching accepted search, outline or occurrence request admits its
@@ -781,7 +796,7 @@ struct AtlasReaderPage: Sendable {
         }
         enum CodingKeys: CodingKey {
             case text_kind, text, original_hex, requested_original_range, visible_range,
-                 range_limited, boundaries_adjusted, has_replacements, first_physical_line, visible_start_line, next_offset, selection, highlight, position
+                 range_limited, requested_range_complete, boundaries_adjusted, has_replacements, first_physical_line, visible_start_line, next_offset, selection, highlight, position
         }
         init(from decoder: Decoder) throws {
             header = try .init(from: decoder)
@@ -792,6 +807,7 @@ struct AtlasReaderPage: Sendable {
             requested_original_range = try c.decode(AtlasReaderWire.Range.self, forKey: .requested_original_range)
             visible_range = try c.decode(AtlasReaderWire.Range.self, forKey: .visible_range)
             range_limited = try c.decode(Bool.self, forKey: .range_limited)
+            requested_range_complete = try c.decodeIfPresent(Bool.self, forKey: .requested_range_complete)
             boundaries_adjusted = try c.decode(Bool.self, forKey: .boundaries_adjusted)
             has_replacements = try c.decode(Bool.self, forKey: .has_replacements)
             first_physical_line = try c.decodeIfPresent(String.self, forKey: .first_physical_line)

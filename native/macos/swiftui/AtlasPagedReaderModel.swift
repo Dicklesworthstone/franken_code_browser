@@ -692,7 +692,11 @@ import Observation
         if let label = symbolSelectionLabel { messages.append("\(label); heuristic candidate, not semantic resolution.") }
         if referenceHex != nil { messages.append("Whole-token text occurrence; comments and literals are included. No compiler reference resolution is claimed.") }
         if matchHex != nil { messages.append("Selection belongs to this retained file query, not a workspace search capture.") }
-        if page.rangeLimited { messages.append("Requested lines exceed the page byte limit. Next continues through the retained bytes.") }
+        if !page.requestedRangeComplete {
+            messages.append("Requested lines exceed this page. Their remaining extent has not been scanned; Next continues through the retained bytes.")
+        } else if page.rangeLimited {
+            messages.append("Requested lines exceed the page byte limit. Next continues through the retained bytes.")
+        }
         if page.boundariesAdjusted { messages.append("Page boundaries adjusted to complete source scalars or CRLF.") }
         if page.hasReplacements { messages.append("Display contains replacement characters. Original hex preserves the captured bytes.") }
         if let limitation = page.position?.caretLimitation { messages.append(limitation.message) }

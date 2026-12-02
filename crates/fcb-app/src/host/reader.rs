@@ -78,6 +78,7 @@ pub const MAX_READER_EXPRESSION_BYTES: usize = fcb::search::MAX_QUERY_LEN;
 pub const MAX_READER_CONTEXT_BYTES: usize = 16 * 1024;
 const LINE_SCAN_STEP: usize = 64 * 1024;
 const LINE_CHECKPOINTS: usize = MAX_READER_SOURCE_BYTES / LINE_SCAN_STEP + 1;
+const WINDOW_BOUNDARY_BYTES: u64 = 8;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ReaderSessionError {
@@ -162,6 +163,14 @@ struct AcceptedQuery {
 enum WindowTarget {
     Selection(SelectionIdentity, ByteRange),
     Position(position::ReaderPosition),
+}
+
+#[derive(Clone, Copy)]
+struct LineWindowMetadata {
+    first: u64,
+    /// A false value makes requested_original_range a proven prefix of the
+    /// requested lines, not a claim to know their final original-byte offset.
+    range_complete: bool,
 }
 
 /// The host supplies a fresh, non-reused owner for each session. No method swaps
@@ -336,7 +345,10 @@ impl ReaderSession {
     /// Physical CR/LF/CRLF source lines, not editor rows: empty source has no
     /// physical line and a final terminator adds no phantom row. This bounded
     /// worker scan retains bounded coarse checkpoints, not a per-line table,
-    /// and does not imply a native layout.
+    /// and does not imply a native layout. Once enough selected bytes exist for
+    /// the page and decoder context, a giant line's remainder is left unscanned.
+    /// `requested_range_complete:false` labels the returned requested range as
+    /// a proven prefix, rather than inventing the unresolved line-window end.
     pub fn read_lines(&mut self, first: u64, count: u64, max_bytes: usize,
         mut canceled: impl FnMut() -> bool) -> Result<HostResponse, ReaderSessionError> {
         window_limit(max_bytes)?;
@@ -347,22 +359,45 @@ impl ReaderSession {
             .max_by_key(|cursor| cursor.bytes_scanned())
             .map(|cursor| cursor.retarget(first_line, count))
             .unwrap_or_else(|| LineWindowScanner::new(first_line, count, self.encoding))?;
+        let length = self.length();
+        let utf16 = self.encoding.is_utf16();
+        let page_prefix_end = |cursor: &LineWindowScanner| {
+            cursor.selected_start().map(|start| {
+                // The complete capture and page are bounded well below u64.
+                // Finish a UTF-16 unit so a half-unit following a bare CR can
+                // never be mistaken for part of the selected line prefix.
+                let end = start.get() + max_bytes as u64 + WINDOW_BOUNDARY_BYTES;
+                (end + u64::from(utf16 && end % 2 != 0)).min(length)
+            })
+        };
         while !scan.is_finished() && scan.bytes_scanned() < self.length() {
             check(&mut canceled)?;
+            let prefix_end = page_prefix_end(&scan).unwrap_or(length);
+            if scan.bytes_scanned() >= prefix_end { break; }
             let at = scan.bytes_scanned() as usize; // Bounded capture length.
-            scan.step(ByteOffset::new(at as u64), &self.capture.bytes()[at..], LINE_SCAN_STEP)?;
-            if !scan.is_finished() && scan.lines_seen() < first {
-                let slot = scan.bytes_scanned() as usize / LINE_SCAN_STEP;
+            let step = (LINE_SCAN_STEP - at % LINE_SCAN_STEP).min((prefix_end - at as u64) as usize);
+            scan.step(ByteOffset::new(at as u64), &self.capture.bytes()[at..], step)?;
+            let scanned = scan.bytes_scanned() as usize;
+            if !scan.is_finished() && scanned.is_multiple_of(LINE_SCAN_STEP) {
+                // A checkpoint inside a giant selected line also accelerates
+                // subsequent requests for later lines in this same capture.
+                let slot = scanned / LINE_SCAN_STEP;
                 self.line_checkpoints[slot] = Some(scan.clone());
             }
         }
         check(&mut canceled)?;
-        if !scan.is_finished() { scan.finish()?; }
-        match scan.status() {
-            LineWindowStatus::Resolved { range, .. } =>
-                self.window("lines", range, max_bytes, None, Some(first), &mut canceled),
-            _ => Err(ReaderSessionError::MissingLine),
-        }
+        if !scan.is_finished() && scan.bytes_scanned() == length { scan.finish()?; }
+        let (requested, range_complete) = match scan.status() {
+            LineWindowStatus::Resolved { range, .. } => (range, true),
+            LineWindowStatus::Pending => {
+                let start = scan.selected_start().ok_or(ReaderSessionError::MissingLine)?;
+                let end = page_prefix_end(&scan).ok_or(ReaderSessionError::MissingLine)?;
+                (range(start.get(), end)?, false)
+            },
+            LineWindowStatus::Missing => return Err(ReaderSessionError::MissingLine),
+        };
+        self.window("lines", requested, max_bytes, None,
+            Some(LineWindowMetadata { first, range_complete }), &mut canceled)
     }
 
     /// A replacement query is accepted only after scanning and complete private
@@ -491,20 +526,21 @@ impl ReaderSession {
         Ok(scan.lines_seen())
     }
     fn window(&mut self, command: &str, requested: ByteRange, max_bytes: usize,
-        selected: Option<(SelectionIdentity, ByteRange)>, first_line: Option<u64>, canceled: &mut impl FnMut() -> bool)
+        selected: Option<(SelectionIdentity, ByteRange)>, lines: Option<LineWindowMetadata>, canceled: &mut impl FnMut() -> bool)
         -> Result<HostResponse, ReaderSessionError> {
         let target = selected.map(|(identity, range)| WindowTarget::Selection(identity, range));
-        self.window_with_target(command, requested, max_bytes, target, first_line, canceled)
+        self.window_with_target(command, requested, max_bytes, target, lines, canceled)
     }
     fn window_with_target(&mut self, command: &str, requested: ByteRange, max_bytes: usize,
-        target: Option<WindowTarget>, first_line: Option<u64>, canceled: &mut impl FnMut() -> bool)
+        target: Option<WindowTarget>, lines: Option<LineWindowMetadata>, canceled: &mut impl FnMut() -> bool)
         -> Result<HostResponse, ReaderSessionError> {
         check(canceled)?;
         self.prepare_highlight(canceled)?;
         let [extent_id, decode_id] = self.allocations()?;
         let end = requested.start().get().saturating_add(max_bytes as u64).min(requested.end().get());
         let visible = range(requested.start().get(), end)?;
-        let captured = range(visible.start().get().saturating_sub(8), end.saturating_add(8).min(self.length()))?;
+        let captured = range(visible.start().get().saturating_sub(WINDOW_BOUNDARY_BYTES),
+            end.saturating_add(WINDOW_BOUNDARY_BYTES).min(self.length()))?;
         let mut request = *self.capture.request();
         if !captured.is_empty() { request = request.with_range(captured)?; }
         let extent = ObservedExtent::from_bytes(request, ByteLength::new(self.length()),
@@ -516,7 +552,7 @@ impl ReaderSession {
             &self.budget, decode_id, &mut *canceled)?;
         // Older clients require first_physical_line to be null for byte and
         // selection windows. Supply their verified gutter base additively.
-        let visible_start_line = if first_line.is_none() && !text.range().is_empty() {
+        let visible_start_line = if lines.is_none() && !text.range().is_empty() {
             Some(self.physical_line_at(text.range().start(), canceled)?)
         } else { None };
         let limited = end < requested.end().get();
@@ -526,7 +562,10 @@ impl ReaderSession {
         out.literal(",\"range_limited\":")?; out.boolean(limited)?;
         out.literal(",\"boundaries_adjusted\":")?; out.boolean(visible != text.range())?;
         out.literal(",\"first_physical_line\":")?;
-        if let Some(line) = first_line { out.integer(line)?; } else { out.literal("null")?; }
+        if let Some(lines) = lines {
+            out.integer(lines.first)?;
+            out.literal(",\"requested_range_complete\":")?; out.boolean(lines.range_complete)?;
+        } else { out.literal("null")?; }
         if let Some(line) = visible_start_line {
             out.literal(",\"visible_start_line\":")?; out.integer(line)?;
         }

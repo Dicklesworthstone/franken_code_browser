@@ -226,6 +226,57 @@ private final class Driver: @unchecked Sendable {
         check(selected.selection?.target == target && selected.selection?.utf8Start == padding,
               "far original hit was confused with a page-local text offset")
     }
+    @MainActor private static func boundedLineRanges() throws {
+        let length: UInt64 = 8 * 1024 * 1024
+        let info = try AtlasReaderInfo.decode(json(header(length: length)), handle: 2, path: "/project/file")
+        let request = AtlasReaderRequest.lines(first: 1, count: 1, bytes: 64)
+        var prefix = window(raw: Array(repeating: UInt8(120), count: 64), command: "lines", first: 1)
+        prefix["captured_bytes"] = String(length)
+        prefix["requested_original_range"] = ["start": "0", "end": "72"]
+        prefix["range_limited"] = true
+        prefix["requested_range_complete"] = false
+        prefix["next_offset"] = "64"
+        let page = try AtlasReaderPage.decode(json(prefix), info: info, request: request)
+        check(!page.requestedRangeComplete && page.rangeLimited && page.nextOffset == 64,
+              "unscanned giant-line suffix was disguised as a fully located range")
+        check(page.firstPhysicalLine == 1 && page.originalHex == hex(Array(repeating: UInt8(120), count: 64)),
+              "bounded line prefix lost exact source coordinates")
+        var complete = prefix; complete["requested_range_complete"] = true
+        let resolved = try AtlasReaderPage.decode(json(complete), info: info, request: request)
+        check(resolved.requestedRangeComplete && resolved.rangeLimited,
+              "known line end and page byte limit must remain separate")
+        var legacy = prefix; legacy.removeValue(forKey: "requested_range_complete")
+        let old = try AtlasReaderPage.decode(json(legacy), info: info, request: request)
+        check(old.requestedRangeComplete, "legacy complete line-range response rejected")
+
+        var falseEOF = prefix
+        falseEOF["requested_original_range"] = ["start": "0", "end": String(length)]
+        rejects("actual EOF was labeled as an unscanned prefix") {
+            _ = try AtlasReaderPage.decode(json(falseEOF), info: info, request: request)
+        }
+        var trueEOF = falseEOF; trueEOF["requested_range_complete"] = true
+        let eof = try AtlasReaderPage.decode(json(trueEOF), info: info, request: request)
+        check(eof.requestedRangeComplete && eof.nextOffset == 64,
+              "a fully resolved EOF range must preserve paging through retained bytes")
+        var unlimited = prefix
+        unlimited["requested_original_range"] = ["start": "0", "end": "64"]
+        unlimited["range_limited"] = false
+        rejects("unbounded page borrowed incomplete-line status") {
+            _ = try AtlasReaderPage.decode(json(unlimited), info: info, request: request)
+        }
+        for value in [false, true, "false"] as [Any] {
+            var other = window(raw: Array(repeating: UInt8(120), count: 64))
+            other["captured_bytes"] = String(length)
+            other["requested_range_complete"] = value
+            rejects("byte request borrowed a line-range receipt") {
+                _ = try AtlasReaderPage.decode(json(other), info: info, request: .window(offset: 0, bytes: 64))
+            }
+        }
+        var malformed = prefix; malformed["requested_range_complete"] = "false"
+        rejects("non-boolean line-range completion accepted") {
+            _ = try AtlasReaderPage.decode(json(malformed), info: info, request: request)
+        }
+    }
     @MainActor private static func retainedHighlighting() throws {
         let chunks: [(String, String)] = [
             ("/*😀 e\u{301}\r\n*/", "comment"), (" ", "plain"), ("let", "keyword"),
@@ -382,6 +433,7 @@ private final class Driver: @unchecked Sendable {
     }
     @MainActor static func main() throws {
         try largeCaptureBoundaries()
+        try boundedLineRanges()
         // Lexical admission never trims/normalizes native identities or treats
         // catalog display labels as authority for an escaping relative path.
         let input = try AtlasReaderInput(root: "/project", path: "file")

@@ -3394,6 +3394,24 @@ changes preserve source identity, manual selection, and the viewport anchor;
 ordinary text copy and the separate original-byte hex actions keep their
 existing semantics.
 
+Line navigation within a retained capture locates the requested first line,
+then stops scanning once enough bytes are known for the page and decoding
+context. A giant physical line can therefore return a small page without
+locating its final terminator first. The coverage message labels the remaining
+extent as unscanned, and **Next** continues from the visible original-byte end.
+Coarse checkpoints also preserve progress when later lines are requested.
+UTF-16 code units, source scalars and CRLF boundaries retain their existing
+alignment rules; only actual EOF can resolve a shortened final line window.
+This bounds line-location work, while optional syntax preparation retains its
+existing separate admission limits.
+
+The additive `requested_range_complete` line-response field distinguishes a
+fully located original range from a proven prefix. Older responses retain their
+previous complete-range meaning. Rust retained-reader and native decoder
+regressions cover giant-line prefixes, warm checkpoints, original-byte
+continuity, true EOF and cancellation. Their execution remains pending the
+independent verification lane.
+
 These controls apply within the source reader's existing admission bounds,
 including retained and pinned pages. Native layout, scrolling, and copy
 regressions are included for the configured macOS verification lane;

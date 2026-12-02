@@ -178,6 +178,13 @@ See the [native search workflow](native/macos/README.md#searching-large-files-ac
 for discovery, I/O and result limits. This addition still requires executable and
 physical-Mac qualification; it is not a claim about an already released binary.
 
+Line navigation in a retained capture now bounds line-location work by the
+requested page and decoder context after finding the target line's start. A
+multi-megabyte line does not need to be scanned to its end before its first page
+can appear. The reader labels an unscanned remainder explicitly and continues
+from exact original-byte offsets. These changes include UTF-8/UTF-16 boundary
+and cancellation regressions; executable/native qualification remains pending.
+
 The large-file **Observed Range Reader** supports bounded line-number and exact
 line/column navigation, including columns deep inside a line too large to retain
 in full. Choose Unicode-scalar, UTF-16 or decoded UTF-8 columns. It scans the
