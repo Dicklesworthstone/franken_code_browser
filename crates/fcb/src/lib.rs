@@ -6,8 +6,10 @@ pub use fcb_core::{
     AcceptedLayoutIdentity, AcceptedLayoutSnapshot, ArenaOwnerId, ByteLength, ByteOffset, ByteRange,
     CameraGeneration, ClockDomainId, CoreError, DisplayGeneration, DisplayMetrics, FileId,
     InteractionGeneration, LayoutRevision, Point2D, PresentedFrameId, QueryGeneration, Rect2D, SceneGeneration,
-    SemanticNodeId, Size2D, SourceRevision,
+    ResourceAccounting, ResourceAllocationId, ResourceBudget, ResourceKind, ResourceLease,
+    ResourcePool, ResourceReservationClass, SemanticNodeId, Size2D, SourceRevision,
 };
+pub use fcb_core::resources::ResourceAdmissionError;
 pub use frame_plan::{
     FrameEvidenceEvent, FrameEvidenceRing, FramePlan, FrameTimestamps, InteractionResolution,
     PresentationMode, PresentedFrameTracker,

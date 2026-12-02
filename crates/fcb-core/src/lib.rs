@@ -27,7 +27,7 @@ pub use pending_range::{
 };
 pub use resources::{
     ResourceAccounting, ResourceAllocationId, ResourceBudget, ResourceKind, ResourceLease,
-    ResourceLeaseInfo, ResourceReservationClass,
+    ResourceLeaseInfo, ResourcePool, ResourceReservationClass,
 };
 pub use retirement::{
     BoundedRetirementQueue, PublicationOutcome, RetirementDrainReport,

@@ -340,6 +340,152 @@ impl ResourceAccounting {
     }
 }
 
+
+impl ResourceAccounting {
+    fn class_available(self, class: ResourceReservationClass) -> u64 {
+        match class {
+            ResourceReservationClass::Ordinary => self.ordinary_available().get(),
+            ResourceReservationClass::Terminal => self.terminal_available().get(),
+            ResourceReservationClass::Retirement => self.retirement_available().get(),
+        }
+    }
+
+    // Prepare pool changes on a copy while both locks are held. Commit only
+    // after local admission succeeds, including all peak/reference counters.
+    fn reserve_pool(
+        mut self,
+        kind: ResourceKind,
+        class: ResourceReservationClass,
+        bytes: ByteLength,
+    ) -> Result<Self, ResourceAdmissionError> {
+        let available = self.class_available(class);
+        if bytes.get() > available {
+            return Err(ResourceAdmissionError::CapacityExhausted {
+                class, requested: bytes, available: ByteLength::new(available),
+            });
+        }
+        self.active_allocations = self.active_allocations.checked_add(1)
+            .ok_or(ResourceAdmissionError::ArithmeticOverflow)?;
+        self = self.share_pool()?;
+        self.add_pool_bytes(kind, class, bytes.get())
+    }
+
+    fn share_pool(mut self) -> Result<Self, ResourceAdmissionError> {
+        self.active_leases = self.active_leases.checked_add(1)
+            .ok_or(ResourceAdmissionError::ArithmeticOverflow)?;
+        Ok(self)
+    }
+
+    fn add_pool_bytes(
+        mut self, kind: ResourceKind, class: ResourceReservationClass, bytes: u64,
+    ) -> Result<Self, ResourceAdmissionError> {
+        let add = |value: ByteLength| value.get().checked_add(bytes)
+            .map(ByteLength::new).ok_or(ResourceAdmissionError::ArithmeticOverflow);
+        self.reserved = add(self.reserved)?;
+        match kind {
+            ResourceKind::Managed => self.managed = add(self.managed)?,
+            ResourceKind::Queue => self.queue = add(self.queue)?,
+        }
+        match class {
+            ResourceReservationClass::Ordinary => {},
+            ResourceReservationClass::Terminal => self.terminal_reserved = add(self.terminal_reserved)?,
+            ResourceReservationClass::Retirement => self.retirement_reserved = add(self.retirement_reserved)?,
+        }
+        self.peak_reserved = ByteLength::new(self.peak_reserved.get().max(self.reserved.get()));
+        Ok(self)
+    }
+
+    fn subtract_pool_bytes(&mut self, kind: ResourceKind, class: ResourceReservationClass, bytes: u64) {
+        self.reserved = ByteLength::new(self.reserved.get() - bytes);
+        match kind {
+            ResourceKind::Managed => self.managed = ByteLength::new(self.managed.get() - bytes),
+            ResourceKind::Queue => self.queue = ByteLength::new(self.queue.get() - bytes),
+        }
+        match class {
+            ResourceReservationClass::Ordinary => {},
+            ResourceReservationClass::Terminal => {
+                self.terminal_reserved = ByteLength::new(self.terminal_reserved.get() - bytes);
+            },
+            ResourceReservationClass::Retirement => {
+                self.retirement_reserved = ByteLength::new(self.retirement_reserved.get() - bytes);
+            },
+        }
+    }
+
+    fn reconcile_pool(
+        mut self, kind: ResourceKind, class: ResourceReservationClass, reserved: u64, actual: ByteLength,
+    ) -> Result<Self, ResourceAdmissionError> {
+        if actual.get() > reserved {
+            let additional = actual.get() - reserved;
+            let available = self.class_available(class);
+            if additional > available {
+                return Err(ResourceAdmissionError::ReconciliationDenied {
+                    class, reserved: ByteLength::new(reserved), actual,
+                    available: ByteLength::new(available),
+                });
+            }
+            self.add_pool_bytes(kind, class, additional)
+        } else {
+            self.subtract_pool_bytes(kind, class, reserved - actual.get());
+            Ok(self)
+        }
+    }
+}
+
+/// An aggregate admission ceiling shared by otherwise independent budgets.
+///
+/// Local allocation keys and lease capabilities remain local to each
+/// [ResourceBudget]. This pool counts their admitted bytes, including old/new
+/// overlap, without merging their allocation namespaces. Cloning or sharing a
+/// lease never charges its backing allocation twice. The pool and its counters
+/// remain alive until the last budget or allocation lease releases them.
+#[derive(Clone)]
+pub struct ResourcePool {
+    accounting: Arc<Mutex<ResourceAccounting>>,
+}
+
+impl fmt::Debug for ResourcePool {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResourcePool").field("accounting", &self.accounting()).finish()
+    }
+}
+
+impl ResourcePool {
+    /// Create a shared hard ceiling with ordinary capacity only.
+    pub fn new(capacity: ByteLength) -> Result<Self, CoreError> {
+        Self::new_with_protected_capacity(capacity, ByteLength::new(0), ByteLength::new(0))
+    }
+
+    /// Protect terminal and retirement capacity at the aggregate level too.
+    ///
+    /// Each reservation must fit its class in BOTH the local budget and this
+    /// pool. Local protected capacity alone cannot guarantee aggregate
+    /// headroom, and ordinary work cannot borrow either protected pool.
+    pub fn new_with_protected_capacity(
+        capacity: ByteLength, terminal_capacity: ByteLength, retirement_capacity: ByteLength,
+    ) -> Result<Self, CoreError> {
+        if capacity.get() == 0 { return Err(CoreError::InvalidId); }
+        let protected = terminal_capacity.get().checked_add(retirement_capacity.get())
+            .ok_or(CoreError::ArithmeticOverflow)?;
+        if protected > capacity.get() { return Err(CoreError::LimitExceeded); }
+        Ok(Self { accounting: Arc::new(Mutex::new(ResourceAccounting {
+            capacity, terminal_capacity, retirement_capacity,
+            reserved: ByteLength::new(0), terminal_reserved: ByteLength::new(0),
+            retirement_reserved: ByteLength::new(0), managed: ByteLength::new(0),
+            queue: ByteLength::new(0), peak_reserved: ByteLength::new(0),
+            active_allocations: 0, active_leases: 0,
+        })) })
+    }
+
+    /// Read aggregate counters. Local accounting remains available separately;
+    /// the two views describe overlapping bytes and must not be added together.
+    pub fn accounting(&self) -> ResourceAccounting { *self.lock() }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, ResourceAccounting> {
+        self.accounting.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
 #[derive(Debug)]
 struct AllocationRecord {
     kind: ResourceKind,
@@ -623,6 +769,7 @@ impl ResourceLedger {
 #[derive(Clone)]
 pub struct ResourceBudget {
     ledger: Arc<Mutex<ResourceLedger>>,
+    pool: Option<ResourcePool>,
 }
 
 impl std::fmt::Debug for ResourceBudget {
@@ -637,6 +784,30 @@ impl ResourceBudget {
     /// Create a non-empty accounting domain with one shared hard ceiling.
     pub fn new(domain: ArenaOwnerId, capacity: ByteLength) -> Result<Self, CoreError> {
         Self::new_with_protected_capacity(domain, capacity, ByteLength::new(0), ByteLength::new(0))
+    }
+
+    /// Create an independent local allocation namespace under a shared ceiling.
+    ///
+    /// The local ceiling may exceed the pool ceiling; each reservation must fit
+    /// the currently available capacity in both. Creation reserves no bytes.
+    pub fn new_in_pool(
+        domain: ArenaOwnerId, capacity: ByteLength, pool: &ResourcePool,
+    ) -> Result<Self, CoreError> {
+        Self::new_in_pool_with_protected_capacity(
+            domain, capacity, ByteLength::new(0), ByteLength::new(0), pool,
+        )
+    }
+
+    /// Create a local protected budget governed by the same classes in a pool.
+    pub fn new_in_pool_with_protected_capacity(
+        domain: ArenaOwnerId, capacity: ByteLength, terminal_capacity: ByteLength,
+        retirement_capacity: ByteLength, pool: &ResourcePool,
+    ) -> Result<Self, CoreError> {
+        let mut budget = Self::new_with_protected_capacity(
+            domain, capacity, terminal_capacity, retirement_capacity,
+        )?;
+        budget.pool = Some(pool.clone());
+        Ok(budget)
     }
 
     /// Create a budget with independent terminal and retirement capacity.
@@ -675,8 +846,15 @@ impl ResourceBudget {
                 active_leases: 0,
                 allocations: BTreeMap::new(),
             })),
+            pool: None,
         })
     }
+
+    /// Return this budget's aggregate admission pool, if it has one.
+    ///
+    /// Hosts use this capability to create sibling budgets for forks or other
+    /// services without silently granting a separate aggregate allowance.
+    pub fn pool(&self) -> Option<ResourcePool> { self.pool.clone() }
 
     /// Return the host/accounting domain that owns this budget.
     pub fn domain(&self) -> ArenaOwnerId {
@@ -726,11 +904,15 @@ impl ResourceBudget {
             return Err(ResourceAdmissionError::InvalidBytes);
         }
 
+        // Every cross-ledger mutation acquires the aggregate pool first.
+        let mut pool = self.pool.as_ref().map(ResourcePool::lock);
         let mut ledger = self.lock();
         if ledger.allocations.contains_key(&allocation) {
             return Err(ResourceAdmissionError::AllocationConflict);
         }
-        let available = ledger.class_available(class);
+        let local_available = ledger.class_available(class);
+        let available = pool.as_ref().map_or(local_available,
+            |shared| local_available.min((**shared).class_available(class)));
         if bytes.get() > available {
             return Err(ResourceAdmissionError::CapacityExhausted {
                 class,
@@ -738,6 +920,7 @@ impl ResourceBudget {
                 available: ByteLength::new(available),
             });
         }
+        let next_pool = pool.as_ref().map(|shared| (**shared).reserve_pool(kind, class, bytes)).transpose()?;
         let next_active_leases = ledger
             .active_leases
             .checked_add(1)
@@ -765,6 +948,8 @@ impl ResourceBudget {
             },
         );
 
+        if let (Some(shared), Some(next)) = (pool.as_mut(), next_pool) { **shared = next; }
+
         Ok(ResourceLease {
             inner: Arc::new(LeaseInner {
                 domain: ledger.domain,
@@ -772,6 +957,7 @@ impl ResourceBudget {
                 allocation,
                 kind,
                 ledger: Arc::clone(&self.ledger),
+                pool: self.pool.clone(),
             }),
         })
     }
@@ -825,8 +1011,13 @@ impl ResourceBudget {
         }
         let allocation = source.inner.allocation;
         let kind = source.inner.kind;
+        let mut pool = self.pool.as_ref().map(ResourcePool::lock);
         let mut ledger = self.lock();
+        let next_pool = pool.as_ref().map(|shared| (**shared).share_pool()).transpose()
+            .map_err(ResourceAdmissionError::into_core_error)?;
         ledger.add_shared_reference(owner, allocation, kind)?;
+        if let (Some(shared), Some(next)) = (pool.as_mut(), next_pool) { **shared = next; }
+
         Ok(ResourceLease {
             inner: Arc::new(LeaseInner {
                 domain: ledger.domain,
@@ -834,6 +1025,7 @@ impl ResourceBudget {
                 allocation,
                 kind,
                 ledger: Arc::clone(&self.ledger),
+                pool: self.pool.clone(),
             }),
         })
     }
@@ -921,11 +1113,28 @@ impl ResourceLease {
     /// checked capacity in the same reservation class. A denied growth leaves
     /// both the lease and every accounting counter unchanged.
     pub fn reconcile(&self, actual: ByteLength) -> Result<(), ResourceAdmissionError> {
-        self.inner
-            .ledger
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .reconcile(self.inner.allocation, actual)
+        if actual.get() == 0 { return Err(ResourceAdmissionError::InvalidBytes); }
+        let mut pool = self.inner.pool.as_ref().map(ResourcePool::lock);
+        let mut ledger = self.inner.ledger.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let record = ledger.allocations.get(&self.inner.allocation)
+            .ok_or(ResourceAdmissionError::AllocationConflict)?;
+        let (kind, class, reserved) = (record.kind, record.class, record.bytes);
+        if actual.get() > reserved {
+            let local_available = ledger.class_available(class);
+            let available = pool.as_ref().map_or(local_available,
+                |shared| local_available.min((**shared).class_available(class)));
+            if actual.get() - reserved > available {
+                return Err(ResourceAdmissionError::ReconciliationDenied {
+                    class, reserved: ByteLength::new(reserved), actual,
+                    available: ByteLength::new(available),
+                });
+            }
+        }
+        let next_pool = pool.as_ref()
+            .map(|shared| (**shared).reconcile_pool(kind, class, reserved, actual)).transpose()?;
+        ledger.reconcile(self.inner.allocation, actual)?;
+        if let (Some(shared), Some(next)) = (pool.as_mut(), next_pool) { **shared = next; }
+        Ok(())
     }
 
     /// Explicitly release this handle. Other clones or owners remain charged.
@@ -940,14 +1149,26 @@ struct LeaseInner {
     allocation: ResourceAllocationId,
     kind: ResourceKind,
     ledger: Arc<Mutex<ResourceLedger>>,
+    pool: Option<ResourcePool>,
 }
 
 impl Drop for LeaseInner {
     fn drop(&mut self) {
+        let mut pool = self.pool.as_ref().map(ResourcePool::lock);
         let mut ledger = self
             .ledger
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let record = ledger.allocations.get(&self.allocation)
+            .expect("resource lease must correspond to an active allocation");
+        let released = (record.references == 1).then_some((record.kind, record.class, record.bytes));
         ledger.remove_reference(self.owner, self.allocation);
+        if let Some(shared) = pool.as_mut() {
+            shared.active_leases -= 1;
+            if let Some((kind, class, bytes)) = released {
+                shared.active_allocations -= 1;
+                shared.subtract_pool_bytes(kind, class, bytes);
+            }
+        }
     }
 }
