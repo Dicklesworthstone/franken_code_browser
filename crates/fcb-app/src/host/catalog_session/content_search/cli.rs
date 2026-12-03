@@ -106,8 +106,9 @@ impl CatalogContentSearchSession {
         out.literal("{")?;
         wire::encode_hit(out, hit, position)?;
         out.literal(",\"matched_text\":")?;
-        out.quoted(self.matched_text.get(hit.text_start..hit.text_start + hit.text_len)
-            .ok_or(CatalogContentSearchError::MissingHit)?)?;
+        if hit.file.raw_bytes { out.literal("null")?; }
+        else { out.quoted(self.matched_text.get(hit.text_start..hit.text_start + hit.text_len)
+            .ok_or(CatalogContentSearchError::MissingHit)?)?; }
         out.literal(",\"original_hex\":")?;
         out.hex(self.witnesses.get(hit.witness_start..hit.witness_start + hit.witness_len)
             .ok_or(CatalogContentSearchError::MissingHit)?)?;
@@ -123,8 +124,14 @@ impl CatalogContentSearchSession {
             out.literal(": bytes ")?; out.literal(&hit.range.start().get().to_string())?;
             out.literal("..")?; out.literal(&hit.range.end().get().to_string())?;
             out.literal("  ")?;
-            out.human_text(self.matched_text.get(hit.text_start..hit.text_start + hit.text_len)
-                .ok_or(CatalogContentSearchError::MissingHit)?)?;
+            if hit.file.raw_bytes {
+                out.literal("original bytes ")?;
+                for byte in self.witnesses.get(hit.witness_start..hit.witness_start + hit.witness_len)
+                    .ok_or(CatalogContentSearchError::MissingHit)? {
+                    out.literal(&format!("{byte:02x}"))?;
+                }
+            } else { out.human_text(self.matched_text.get(hit.text_start..hit.text_start + hit.text_len)
+                .ok_or(CatalogContentSearchError::MissingHit)?)?; }
             out.literal("\n")?;
             stream_context::human(out, self.retained_context(hit)?, &self.catalog.budget,
                 self.context_decode_ids, &mut || false)?;

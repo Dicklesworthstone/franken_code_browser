@@ -386,3 +386,183 @@ fn focused_discovery_ignores_unrelated_siblings_and_applies_ancestor_rules() {
     assert!(CatalogContentSearchSession::open(owner(78206), &root, 1, "needle",
         CatalogContentSearchOptions { scope, ..counted() }, || false).is_err());
 }
+
+
+fn raw_policy(response: &HostResponse, needle: &[u8]) {
+    let hex: String = needle.iter().map(|byte| format!("{byte:02x}")).collect();
+    for expected in ["\"mode\":\"exact-raw-bytes\"".to_owned(), "\"needle\":null".to_owned(),
+        format!("\"needle_hex\":\"{hex}\""), format!("\"needle_bytes\":\"{}\"", needle.len()),
+        "\"case_sensitive\":true".to_owned()] {
+        assert!(response.as_str().contains(&expected), "missing {expected}");
+    }
+}
+
+#[test]
+fn raw_catalog_oracle_preserves_binary_boms_partial_units_and_cross_chunk_hits() {
+    let root = fixture("raw-oracle");
+    let mut split = vec![b'x'; 16 * 1024 + 2];
+    split[16 * 1024 - 1..16 * 1024 + 2].copy_from_slice(b"\xff\0\x80");
+    let corpus: Vec<(&str, Vec<u8>)> = vec![("a.bin", b"\0\0\0\xff\0\x80".to_vec()),
+        ("b.txt", "\u{feff}aé𝄞".as_bytes().to_vec()), ("c.txt", b"\xff\xfe\x34\xd8\x1e\xdd".to_vec()),
+        ("d.txt", b"\xfe\xff".to_vec()), ("e.bin", split), ("f.txt", b"\xff\xfea".to_vec())];
+    for (path, bytes) in &corpus { fs::write(root.join(path), bytes).unwrap(); }
+    let needles: &[&[u8]] = &[b"\0\0", b"\xff\0\x80", b"\xa9", b"\xf0\x9d", b"\xff\xfe", b"\xd8\x1e", b"\xfe\xff", b"\xef\xbb", b"absent"];
+    for (number, &needle) in needles.iter().enumerate() {
+        let mut borrowed = needle.to_vec();
+        let mut session = CatalogContentSearchSession::open_raw(owner(78200 + number as u64), &root, 7,
+            &borrowed, counted(), || false).unwrap();
+        borrowed.fill(b'z');
+        raw_policy(&session.info(|| false).unwrap(), needle);
+        finish(&mut session);
+        assert!(session.complete()); assert_eq!(session.unsupported, 0);
+        assert_eq!(session.needle.raw_value(), Some(needle));
+        assert!(session.matched_text.is_empty());
+        let mut expected: Vec<_> = corpus.iter().flat_map(|(path, bytes)| bytes.windows(needle.len()).enumerate()
+            .filter(move |(_, window)| *window == needle)
+            .map(move |(offset, _)| ((*path).to_owned(), offset as u64))).collect();
+        expected.sort();
+        let mut actual: Vec<_> = session.hits.iter().map(|hit|
+            (hit.path.as_str().unwrap().to_owned(), hit.range.start().get())).collect();
+        actual.sort(); assert_eq!(actual, expected);
+        assert_eq!(session.matches_seen, expected.len() as u64);
+        for position in 0..session.hits.len() {
+            let hit = &session.hits[position];
+            assert!(hit.file.raw_bytes); assert_eq!(hit.file.encoding, None);
+            assert_eq!(hit.range.len().get(), needle.len() as u64);
+            assert_eq!(&session.witnesses[hit.witness_start..hit.witness_start + hit.witness_len], needle);
+            let source = &corpus.iter().find(|(path, _)| *path == hit.path.as_str().unwrap()).unwrap().1;
+            let (start, end) = hit.context_original.as_usize_bounds().unwrap();
+            assert_eq!(&session.contexts[hit.context_start..hit.context_start + hit.context_len], &source[start..end]);
+            let response = session.hit(7, session.revision, position, || false).unwrap();
+            raw_policy(&response, needle);
+            assert!(response.as_str().contains("\"encoding\":\"raw-bytes\""));
+            assert!(response.as_str().contains("\"text\":null"));
+            assert!(response.as_str().contains("\"text_unavailable_reason\":\"encoding-unavailable\""));
+            assert!(response.as_str().contains("\"additional_source_bytes_read\":\"0\""));
+            assert!(session.retained_excerpt(7, session.revision, position, || false).is_err(),
+                "raw evidence must not become a decoded Desk excerpt without decoder proof");
+        }
+    }
+    let mut text = CatalogContentSearchSession::open(owner(78209), &root, 1, "a", counted(), || false).unwrap();
+    finish(&mut text);
+    assert!(text.unsupported > 0); assert!(!text.complete(), "raw success must not weaken decoded coverage");
+}
+
+#[test]
+fn raw_catalog_windows_scopes_limits_and_old_witnesses_remain_exact() {
+    let root = fixture("raw-windows");
+    fs::create_dir(root.join("src")).unwrap(); fs::create_dir(root.join("src-other")).unwrap();
+    fs::write(root.join("src/a.bin"), b"\0\0\0\0\0\0").unwrap();
+    fs::write(root.join("src-other/a.bin"), b"\0\0\0").unwrap();
+    let scope = AtlasSearchScope::all().with_path(AtlasSearchPathKind::Directory, "src").unwrap();
+    let mut options = CatalogContentSearchOptions { scope, start_after: 2, ..counted() };
+    options.limits.max_matches = 2;
+    let mut session = CatalogContentSearchSession::open_raw(owner(78210), &root, 9, b"\0\0",
+        options.clone(), || false).unwrap();
+    finish(&mut session);
+    assert!(session.complete()); assert_eq!(session.matches_seen, 5);
+    assert_eq!(session.hits.len(), 2);
+    assert_eq!(session.hits.iter().map(|hit| (hit.occurrence, hit.range.start().get())).collect::<Vec<_>>(), [(3, 2), (4, 3)]);
+    assert!(session.hits.iter().all(|hit| hit.path.as_str().unwrap() == "src/a.bin"));
+    let io = session.io; let revision = session.revision;
+    fs::write(root.join("src/a.bin"), b"current bytes no longer match").unwrap();
+    let witness = session.hit(9, revision, 1, || false).unwrap();
+    assert!(witness.as_str().contains("\"original_hex\":\"0000\"")); raw_policy(&witness, b"\0\0");
+    assert_eq!(session.io, io);
+    let mut far_options = options.clone(); far_options.start_after = (1u64 << 53) + 11;
+    let mut far = CatalogContentSearchSession::open_raw(owner(78211), &root, 10, b"\0\0", far_options, || false).unwrap();
+    finish(&mut far); assert!(far.hits.is_empty());
+    assert!(far.info(|| false).unwrap().as_str().contains("\"page_start_after\":\"9007199254741003\""));
+
+    let oversized = vec![0xff; MAX_ATLAS_STREAM_SEARCH_NEEDLE_BYTES + 1];
+    for needle in [&[][..], oversized.as_slice()] {
+        assert!(matches!(CatalogContentSearchSession::open_raw(owner(78212), &root, 1, needle, counted(), || false),
+            Err(CatalogContentSearchError::InvalidLimits)));
+    }
+    let mut invalid = counted(); invalid.scope = invalid.scope.with_case_sensitive(false);
+    assert!(matches!(CatalogContentSearchSession::open_raw(owner(78212), &root, 1, b"\0", invalid, || false),
+        Err(CatalogContentSearchError::InvalidLimits)));
+    let mut invalid = counted(); invalid.mode = CatalogContentSearchMode::RawBytes;
+    assert!(matches!(CatalogContentSearchSession::open(owner(78212), &root, 1, "00", invalid, || false),
+        Err(CatalogContentSearchError::InvalidLimits)));
+
+    fs::write(root.join("partial.bin"), b"\xff\0\x80 more context").unwrap();
+    let mut limited = counted(); limited.scope = AtlasSearchScope::all().with_path(AtlasSearchPathKind::File, "partial.bin").unwrap();
+    limited.limits.max_scan_bytes = 3;
+    let mut limited = CatalogContentSearchSession::open_raw(owner(78213), &root, 1, b"\xff\0\x80", limited, || false).unwrap();
+    finish(&mut limited);
+    assert!(!limited.complete()); assert_eq!(limited.io.bytes_read, 3);
+    assert_eq!(limited.matches_seen, 1); assert_eq!(limited.stop_reason.unwrap().code(), "byte-limit");
+    assert_eq!(limited.contexts, b"\xff\0\x80");
+    assert!(limited.hits[0].context_original.end() < limited.hits[0].context_requested.end());
+}
+
+#[test]
+fn raw_catalog_pause_recovery_and_cancellation_preserve_frozen_policy() {
+    let root = fixture("raw-pause"); fs::write(root.join("one.bin"), b"").unwrap(); fs::write(root.join("two.bin"), b"").unwrap();
+    let mut session = CatalogContentSearchSession::open_raw(owner(78220), &root, 7, b"\xff\0\x80", counted(), || false).unwrap();
+    let files = &session.catalog.pages.back().unwrap().files;
+    let early = root.join(files[0].path.raw().to_path_buf()); let late = root.join(files[1].path.raw().to_path_buf());
+    fs::write(&early, b"\xff\0\x80").unwrap();
+    let mut large = vec![b'x'; 128 * 1024]; large.extend_from_slice(b"\xff\0\x80"); fs::write(&late, &large).unwrap();
+    for _ in 0..100 {
+        session.advance(7, session.revision, 1, || false).unwrap();
+        if session.hits.len() == 1 && session.active.as_ref().is_some_and(|active| active.search.stats().bytes_read > 0) { break; }
+    }
+    assert_eq!(session.hits.len(), 1); assert!(session.active.is_some()); assert!(session.more());
+    let revision = session.revision; let io = session.io;
+    fs::write(&early, b"changed source").unwrap();
+    let paused = session.hit(7, revision, 0, || false).unwrap(); raw_policy(&paused, b"\xff\0\x80");
+    assert!(paused.as_str().contains("\"original_hex\":\"ff0080\"")); assert_eq!(session.io, io);
+    assert!(matches!(session.advance(7, revision, 1, || true), Err(CatalogContentSearchError::Canceled)));
+    assert_eq!(session.revision, revision); assert_eq!(session.io, io);
+    let source = session.hits[0].file.request;
+    finish(&mut session);
+    assert!(session.complete()); assert_eq!(session.matches_seen, 2); assert_eq!(session.hits[0].file.request, source);
+    assert_eq!(session.io.bytes_read, 3 + large.len() as u64);
+    assert!(matches!(session.hit(7, revision, 0, || false), Err(CatalogContentSearchError::StaleRevision)));
+
+    let root = fixture("raw-lost-output");
+    for index in 0..600 { fs::write(root.join(format!("excluded-{index}.txt")), b"\xff\0\x80").unwrap(); }
+    let options = CatalogContentSearchOptions { scope: AtlasSearchScope::from_csv(Some("rs"), None).unwrap(), ..counted() };
+    let mut replay = CatalogContentSearchSession::open_raw(owner(78221), &root, 1, b"\xff\0\x80", options, || false).unwrap();
+    let id = replay.catalog.next_id().unwrap();
+    let available = crate::MANAGED_BYTES - replay.catalog.budget.accounting().reserved().get();
+    let pressure = replay.catalog.budget.try_reserve_managed(replay.owner(), id, ByteLength::new(available)).unwrap();
+    assert!(replay.advance(1, 1, 16, || false).is_err()); assert_eq!(replay.revision, 2); assert_eq!(replay.excluded, 16);
+    drop(pressure);
+    let response = replay.advance(1, 1, 16, || false).unwrap();
+    raw_policy(&response, b"\xff\0\x80"); assert_eq!(replay.excluded, 16); assert_eq!(replay.io.bytes_read, 0);
+    finish(&mut replay); assert!(replay.complete()); assert_eq!(replay.excluded, 600);
+}
+
+#[test]
+fn raw_catalog_reaches_later_files_after_atlas_ceiling_and_eviction() {
+    let root = fixture("raw-beyond-atlas");
+    for index in 0..20_100 { fs::write(root.join(format!("file-{index:05}.bin")), b"").unwrap(); }
+    let mut options = counted(); options.limits.max_matches = 4;
+    let mut session = CatalogContentSearchSession::open_raw(owner(78230), &root, 1, b"\xff\0\x80", options, || false).unwrap();
+    let early = session.catalog.pages.back().unwrap().files[0].path.raw().to_path_buf();
+    fs::write(root.join(&early), b"\xff\0\x80").unwrap();
+    for _ in 0..150_000 {
+        if session.catalog.catalogued_files > 20_000 { break; }
+        assert!(session.more()); session.step(&mut || false).unwrap();
+        assert!(session.catalog.pages.len() <= super::super::MAX_CATALOG_RETAINED_PAGES);
+    }
+    assert!(session.catalog.catalogued_files > 20_000);
+    let late = session.catalog.pages.back().unwrap().files.last().unwrap();
+    let late_id = late.id; let late_path = late.path.raw().to_path_buf();
+    assert!(late_id.get() > 20_000);
+    fs::write(root.join(&late_path), b"\xff\0\x80").unwrap();
+    finish(&mut session);
+    assert!(session.complete()); assert_eq!(session.examined, 20_100); assert_eq!(session.matches_seen, 2);
+    assert_eq!(session.hits[1].file.request.file(), late_id);
+    assert!(session.catalog.pages.front().unwrap().id > 1);
+    fs::write(root.join(&early), b"changed").unwrap(); fs::write(root.join(&late_path), b"changed").unwrap();
+    let io = session.io;
+    for position in 0..2 {
+        let receipt = session.hit(1, session.revision, position, || false).unwrap(); raw_policy(&receipt, b"\xff\0\x80");
+        assert!(receipt.as_str().contains("\"original_hex\":\"ff0080\""));
+    }
+    assert_eq!(session.io, io);
+}

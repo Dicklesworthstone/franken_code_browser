@@ -170,6 +170,12 @@ impl StreamingNeedle {
     pub fn text_value(&self) -> Option<&str> {
         (self.mode != StreamingMode::OriginalBytes).then(|| std::str::from_utf8(&self.utf8).ok()).flatten()
     }
+    /// The original-byte needle only for an explicitly selected raw query.
+    /// Text needles expose their declared Unicode value through `text_value`;
+    /// their UTF-8 storage must not be mistaken for a UTF-16 byte query.
+    pub fn raw_value(&self) -> Option<&[u8]> {
+        (self.mode == StreamingMode::OriginalBytes).then_some(self.utf8.as_slice())
+    }
     fn encoded(&self, encoding: Option<DetectedEncoding>) -> &[u8] {
         if self.mode == StreamingMode::OriginalBytes { return &self.utf8; }
         match encoding { Some(DetectedEncoding::Utf16Le) => &self.little,

@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Resumable whole-file text search over the SAME catalog as a retained atlas.
+//! Resumable whole-file text or original-byte search over the SAME retained atlas catalog.
 //! Hosts supply authorized open files; this module never resolves a pathname.
 //! One step opens at most one file and drives at most one existing FileSearch
 //! quantum. Source length is absent from retained-memory admission. Completed
@@ -166,9 +166,11 @@ impl<'atlas, 'catalog, 'worker, A: AtlasStreamSource> AtlasStreamSearch<'atlas, 
         budget: &'worker ResourceBudget, allocations: [ResourceAllocationId; 2])
         -> Result<Self, AtlasStreamError> {
         atlas.validate_active()?;
-        let text = needle.text_value().ok_or(AtlasStreamError::InvalidLimits)?;
+        let text = needle.text_value().unwrap_or("");
+        let raw = needle.raw_value().unwrap_or(&[]);
+        let needle_bytes = text.len().checked_add(raw.len()).ok_or(AtlasStreamError::InvalidLimits)?;
         let catalogued = atlas.catalog().entries().len();
-        if catalogued != atlas.file_count() || text.is_empty() || text.len() > MAX_ATLAS_STREAM_NEEDLE_BYTES
+        if catalogued != atlas.file_count() || needle_bytes == 0 || needle_bytes > MAX_ATLAS_STREAM_NEEDLE_BYTES
             || limits.max_matches > MAX_ATLAS_STREAM_MATCHES || limits.max_bytes > MAX_ATLAS_STREAM_BYTES
             || limits.max_read_calls > MAX_ATLAS_STREAM_CALLS || allocations[0] == allocations[1]
             || start_after.checked_add(limits.max_matches as u64).and_then(|n| n.checked_add(1)).is_none()
@@ -184,7 +186,7 @@ impl<'atlas, 'catalog, 'worker, A: AtlasStreamSource> AtlasStreamSearch<'atlas, 
         let projection_bytes = ordinals.map_or(0, <[usize]>::len).checked_mul(size_of::<usize>())
             .ok_or(AtlasStreamError::InvalidLimits)?;
         let witness_files = count.min(limits.max_matches);
-        let case_sensitive = matches!(needle.mode(), StreamingMode::ExactText | StreamingMode::Identifier);
+        let case_sensitive = matches!(needle.mode(), StreamingMode::OriginalBytes | StreamingMode::ExactText | StreamingMode::Identifier);
         // Exact hits share one encoded literal per file. Lowercase hits retain
         // their own spelling and byte witness, bounded by transformed query size.
         let witness_count = if case_sensitive { witness_files } else { limits.max_matches };
@@ -197,7 +199,7 @@ impl<'atlas, 'catalog, 'worker, A: AtlasStreamSource> AtlasStreamSearch<'atlas, 
             .and_then(|n| n.checked_add(witness_bytes))
             .and_then(|n| n.checked_add(text_bytes))
             .and_then(|n| n.checked_add(projection_bytes))
-            .and_then(|n| n.checked_add(text.len() + size_of::<Self>() + size_of::<AtlasStreamReport<'_, '_, A>>()))
+            .and_then(|n| n.checked_add(needle_bytes + size_of::<Self>() + size_of::<AtlasStreamReport<'_, '_, A>>()))
             .ok_or(AtlasStreamError::InvalidLimits)?;
         let lease = budget.try_reserve_managed(atlas.layout().owner(), allocations[0], ByteLength::new(charge as u64))
             .map_err(|_| AtlasStreamError::ResourceDenied)?;
@@ -205,6 +207,8 @@ impl<'atlas, 'catalog, 'worker, A: AtlasStreamSource> AtlasStreamSearch<'atlas, 
         literal.try_reserve_exact(text.len()).map_err(|_| AtlasStreamError::AllocationFailed)?;
         if literal.capacity() > text.len() { return Err(AtlasStreamError::ResourceDenied); }
         literal.push_str(text);
+        let mut raw_literal = reserve(raw.len())?;
+        raw_literal.extend_from_slice(raw);
         let mut matched_text = String::new();
         matched_text.try_reserve_exact(text_bytes).map_err(|_| AtlasStreamError::AllocationFailed)?;
         if matched_text.capacity() > text_bytes { return Err(AtlasStreamError::ResourceDenied); }
@@ -215,7 +219,7 @@ impl<'atlas, 'catalog, 'worker, A: AtlasStreamSource> AtlasStreamSearch<'atlas, 
         }).transpose()?;
         let report = AtlasStreamReport { atlas, generation, limits, count_all_matches, page_start_after: start_after, case_sensitive, mode: needle.mode(), files: reserve(count)?,
             hits: reserve(limits.max_matches)?, matched_files: reserve(witness_files)?,
-            witnesses: reserve(witness_bytes)?, matched_text, contexts: None, selected_ordinals, literal, stats: AtlasStreamStats::default(),
+            witnesses: reserve(witness_bytes)?, matched_text, contexts: None, selected_ordinals, literal, raw_literal, stats: AtlasStreamStats::default(),
             state: if count == 0 { AtlasStreamState::Finished } else { AtlasStreamState::Pending },
             stop: None, _lease: lease, _catalog: PhantomData };
         Ok(Self { report, needle, budget, worker_allocation: allocations[1], context_worker_allocation: None,
@@ -386,7 +390,8 @@ impl<'atlas, 'catalog, 'worker, A: AtlasStreamSource> AtlasStreamSearch<'atlas, 
         let first_hit = self.report.hits.len();
         for (ordinal, hit) in scan.hits().iter().enumerate() {
             let bytes = scan.witness_bytes(ordinal).map_err(FileSearchError::from)?;
-            let text = scan.matched_text(ordinal).map_err(FileSearchError::from)?;
+            let text = if self.report.mode == StreamingMode::OriginalBytes { "" }
+                else { scan.matched_text(ordinal).map_err(FileSearchError::from)? };
             if hit.original_range().len().get() != bytes.len() as u64 { return Err(AtlasStreamError::InvalidHit); }
             let witness_start = if self.report.case_sensitive { file_witness_start } else { self.report.witnesses.len() };
             if ordinal == 0 || !self.report.case_sensitive {

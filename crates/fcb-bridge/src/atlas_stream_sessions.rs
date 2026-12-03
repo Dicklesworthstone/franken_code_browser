@@ -15,10 +15,11 @@ pub(crate) enum StreamCommand<'a> {
     Clear,
 }
 
-enum ProgressMode {
-    Literal { count_all_matches: bool },
-    Occurrences { count_all_matches: bool },
-    Expression,
+enum ProgressMode<'a> {
+    Literal { needle: &'a str, count_all_matches: bool },
+    Occurrences { needle: &'a str, count_all_matches: bool },
+    Expression { expression: &'a str },
+    RawBytes { needle: &'a [u8], count_all_matches: bool },
 }
 
 impl AtlasSessions {
@@ -36,16 +37,16 @@ impl AtlasSessions {
         options: AtlasStreamSearchOptions, scope: &AtlasSearchScope, canceled: impl FnMut() -> bool,
         stopped: impl FnMut() -> bool, progress: impl FnMut(&HostResponse))
         -> Result<HostResponse, AccessError> {
-        self.execute_stream_progress_inner(handle, needle, options, scope, canceled, stopped, progress,
-            ProgressMode::Literal { count_all_matches: false }, 0)
+        self.execute_stream_progress_inner(handle, options, scope, canceled, stopped, progress,
+            ProgressMode::Literal { needle, count_all_matches: false }, 0)
     }
 
     pub(crate) fn execute_stream_scoped_counted_with_progress(&self, handle: u64, needle: &str,
         options: AtlasStreamSearchOptions, scope: &AtlasSearchScope, canceled: impl FnMut() -> bool,
         stopped: impl FnMut() -> bool, progress: impl FnMut(&HostResponse))
         -> Result<HostResponse, AccessError> {
-        self.execute_stream_progress_inner(handle, needle, options, scope, canceled, stopped, progress,
-            ProgressMode::Literal { count_all_matches: true }, 0)
+        self.execute_stream_progress_inner(handle, options, scope, canceled, stopped, progress,
+            ProgressMode::Literal { needle, count_all_matches: true }, 0)
     }
 
     /// The scope carries the immutable case policy. The host chooses the shared
@@ -54,16 +55,16 @@ impl AtlasSessions {
         options: AtlasStreamSearchOptions, scope: &AtlasSearchScope, count_all_matches: bool,
         canceled: impl FnMut() -> bool, stopped: impl FnMut() -> bool,
         progress: impl FnMut(&HostResponse)) -> Result<HostResponse, AccessError> {
-        self.execute_stream_progress_inner(handle, needle, options, scope, canceled, stopped, progress,
-            ProgressMode::Literal { count_all_matches }, 0)
+        self.execute_stream_progress_inner(handle, options, scope, canceled, stopped, progress,
+            ProgressMode::Literal { needle, count_all_matches }, 0)
     }
 
     pub(crate) fn execute_stream_scoped_occurrences_with_progress(&self, handle: u64, needle: &str,
         options: AtlasStreamSearchOptions, scope: &AtlasSearchScope, count_all_matches: bool,
         canceled: impl FnMut() -> bool, stopped: impl FnMut() -> bool,
         progress: impl FnMut(&HostResponse)) -> Result<HostResponse, AccessError> {
-        self.execute_stream_progress_inner(handle, needle, options, scope, canceled, stopped, progress,
-            ProgressMode::Occurrences { count_all_matches }, 0)
+        self.execute_stream_progress_inner(handle, options, scope, canceled, stopped, progress,
+            ProgressMode::Occurrences { needle, count_all_matches }, 0)
     }
 
     pub(crate) fn execute_stream_scoped_page_with_progress(&self, handle: u64, needle: &str,
@@ -71,10 +72,20 @@ impl AtlasSessions {
         count_all_matches: bool, occurrences: bool, canceled: impl FnMut() -> bool,
         stopped: impl FnMut() -> bool, progress: impl FnMut(&HostResponse))
         -> Result<HostResponse, AccessError> {
-        let mode = if occurrences { ProgressMode::Occurrences { count_all_matches } }
-            else { ProgressMode::Literal { count_all_matches } };
-        self.execute_stream_progress_inner(handle, needle, options, scope, canceled, stopped, progress,
+        let mode = if occurrences { ProgressMode::Occurrences { needle, count_all_matches } }
+            else { ProgressMode::Literal { needle, count_all_matches } };
+        self.execute_stream_progress_inner(handle, options, scope, canceled, stopped, progress,
             mode, start_after)
+    }
+
+    /// Byte matching uses the same owned generation and progress lifetime as
+    /// text, without interpreting the borrowed needle as a foreign string.
+    pub(crate) fn execute_stream_scoped_raw_page_with_progress(&self, handle: u64, needle: &[u8],
+        options: AtlasStreamSearchOptions, scope: &AtlasSearchScope, start_after: u64,
+        count_all_matches: bool, canceled: impl FnMut() -> bool, stopped: impl FnMut() -> bool,
+        progress: impl FnMut(&HostResponse)) -> Result<HostResponse, AccessError> {
+        self.execute_stream_progress_inner(handle, options, scope, canceled, stopped, progress,
+            ProgressMode::RawBytes { needle, count_all_matches }, start_after)
     }
 
     /// The host parses and evaluates every expression predicate over the same
@@ -91,13 +102,13 @@ impl AtlasSessions {
         options: AtlasStreamSearchOptions, scope: &AtlasSearchScope, start_after: u64,
         canceled: impl FnMut() -> bool, stopped: impl FnMut() -> bool,
         progress: impl FnMut(&HostResponse)) -> Result<HostResponse, AccessError> {
-        self.execute_stream_progress_inner(handle, expression, options, scope, canceled, stopped, progress,
-            ProgressMode::Expression, start_after)
+        self.execute_stream_progress_inner(handle, options, scope, canceled, stopped, progress,
+            ProgressMode::Expression { expression }, start_after)
     }
 
-    fn execute_stream_progress_inner(&self, handle: u64, needle: &str,
+    fn execute_stream_progress_inner(&self, handle: u64,
         options: AtlasStreamSearchOptions, scope: &AtlasSearchScope, mut canceled: impl FnMut() -> bool,
-        stopped: impl FnMut() -> bool, mut progress: impl FnMut(&HostResponse), mode: ProgressMode,
+        stopped: impl FnMut() -> bool, mut progress: impl FnMut(&HostResponse), mode: ProgressMode<'_>,
         start_after: u64)
         -> Result<HostResponse, AccessError> {
         let cell = self.get(handle)?;
@@ -112,15 +123,18 @@ impl AtlasSessions {
                 if cell.validate(epoch).is_ok() { progress(response); }
             };
             match mode {
-                ProgressMode::Expression =>
-                    session.stream.search_scoped_expression_page_with_progress(&session.atlas, needle, options, scope.clone(),
+                ProgressMode::Expression { expression } =>
+                    session.stream.search_scoped_expression_page_with_progress(&session.atlas, expression, options, scope.clone(),
                         start_after, &mut guarded_canceled, stopped, &mut guarded_progress),
-                ProgressMode::Occurrences { count_all_matches } =>
+                ProgressMode::Occurrences { needle, count_all_matches } =>
                     session.stream.search_scoped_page_with_progress(&session.atlas, needle, options, scope.clone(),
                         start_after, count_all_matches, true, &mut guarded_canceled, stopped, &mut guarded_progress),
-                ProgressMode::Literal { count_all_matches } =>
+                ProgressMode::Literal { needle, count_all_matches } =>
                     session.stream.search_scoped_page_with_progress(&session.atlas, needle, options, scope.clone(),
                         start_after, count_all_matches, false, &mut guarded_canceled, stopped, &mut guarded_progress),
+                ProgressMode::RawBytes { needle, count_all_matches } =>
+                    session.stream.search_scoped_raw_page_with_progress(&session.atlas, needle, options, scope.clone(),
+                        start_after, count_all_matches, &mut guarded_canceled, stopped, &mut guarded_progress),
             }
         };
         if let Err(error) = cell.validate(epoch) {

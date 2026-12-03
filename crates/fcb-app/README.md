@@ -392,6 +392,45 @@ window offsets/byte counts, `--path` queries, `--max-file-bytes` or
 indexed route. Workspace discovery limits and static exclusions still apply.
 Use `--max-files` and `--include-excluded` with an explicit workspace as before.
 
+### Original-byte search in native host sessions
+
+The retained-atlas and progressive-catalog host services also accept exact
+original-byte queries. `RetainedAtlasStreamSearch::search_scoped_raw_page_with_progress`
+searches the frozen atlas membership; `CatalogContentSearchSession::open_raw`
+and `open_raw_with_policy` discover and search a project, folder or exact file
+incrementally. Both use the public `StreamingNeedle::raw` engine and admit
+1–1024 bytes, including NUL, malformed text, BOMs and partial UTF-16 units.
+The raw host entry points require an exact, case-sensitive scope.
+
+C consumers use `fcb_atlas_stream_search_scoped_raw_page_progress` or
+`fcb_catalog_stream_open_raw[_with_policy]`. These take a binary pointer and
+length, not hexadecimal text or a C string. The existing page, hit, progress,
+Stop and cancellation APIs retain their ownership rules. Catalog advances can
+pause between bounded operations and resume the same observation. Ordinal
+result windows begin fresh live observations, so a later window may observe
+changed source or discovery order.
+
+Raw receipts identify `mode: "exact-raw-bytes"`, `needle: null`, canonical
+lowercase `needle_hex` and decimal-string `needle_bytes`. A selected hit has
+`encoding: "raw-bytes"`, `text: null`, its exact original range and
+`original_hex`. Bounded same-observation context retains original bytes and
+reports `encoding-unavailable` for its text projection. These receipts prove
+the observed extents, not an immutable whole file or an atomic workspace
+snapshot. Replaying a retained hit reads no current source; later file changes
+cannot replace its original bytes.
+
+File types, location predicates, discovery policy, byte/read-call budgets,
+overlapping matches, counted omissions and retained-row limits have the same
+meaning as in text search. Raw queries do not classify malformed text as
+unsupported decoding. Unavailable files, interrupted or changed observations
+and incomplete discovery still prevent a complete-coverage claim. The decoded
+Reading Desk excerpt importer continues to require verified text and does not
+reinterpret raw-only context as text.
+
+Focused library, host and C-boundary regression sources accompany this
+integration. Executable Rust/Swift verification and physical-Mac qualification
+remain pending.
+
 ### Progressive discovery and content search
 
 Use **`--progressive`** to interleave repository discovery and whole-file search

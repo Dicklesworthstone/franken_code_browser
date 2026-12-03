@@ -121,6 +121,7 @@ pub struct AtlasStreamReport<'atlas, 'catalog, A: AtlasStreamSource = WorkspaceA
     /// duplicate universe. Some(empty) is an explicit empty query scope.
     pub(super) selected_ordinals: Option<Vec<usize>>,
     pub(super) literal: String,
+    pub(super) raw_literal: Vec<u8>,
     pub(super) stats: AtlasStreamStats,
     pub(super) state: AtlasStreamState,
     pub(super) stop: Option<AtlasStreamStop>,
@@ -155,7 +156,12 @@ impl<'atlas, 'catalog, A: AtlasStreamSource> AtlasStreamReport<'atlas, 'catalog,
     pub const fn stats(&self) -> AtlasStreamStats { self.stats }
     pub fn files(&self) -> &[AtlasStreamFile] { &self.files }
     pub fn hits(&self) -> &[AtlasStreamHit] { &self.hits }
+    /// Decoded query text, or empty for an explicitly selected OriginalBytes
+    /// query. Use `raw_literal` for raw input; no byte sequence is decoded here.
     pub fn literal(&self) -> &str { &self.literal }
+    pub fn raw_literal(&self) -> Option<&[u8]> {
+        (self.mode == StreamingMode::OriginalBytes).then_some(self.raw_literal.as_slice())
+    }
     pub fn eligible_files(&self) -> usize {
         self.selected_ordinals.as_ref().map_or(self.atlas.file_count(), Vec::len)
     }
@@ -198,7 +204,7 @@ impl<'atlas, 'catalog, A: AtlasStreamSource> AtlasStreamReport<'atlas, 'catalog,
             self.matched_text.get(hit.text_start..hit.text_start + hit.text_len).ok_or(AtlasStreamError::InvalidHit)?
         };
         let context = self.contexts.as_ref().map(|contexts| contexts.get(position, hit.original_range)).transpose()?;
-        Ok(AtlasStreamSelection { hit, file, original_bytes: bytes, text, context })
+        Ok(AtlasStreamSelection { hit, file, original_bytes: bytes, text, mode: self.mode, context })
     }
     /// Preserve ONLY the selected literal in the existing exact extent reader.
     /// The native consistency remains on this report; extent backing is the
@@ -268,13 +274,20 @@ pub struct AtlasStreamSelection<'a> {
     file: &'a AtlasStreamFile,
     original_bytes: &'a [u8],
     text: &'a str,
+    mode: StreamingMode,
     context: Option<AtlasStreamContext<'a>>,
 }
 impl<'a> AtlasStreamSelection<'a> {
     pub fn hit(&self) -> &'a AtlasStreamHit { self.hit }
     pub fn file_report(&self) -> &'a AtlasStreamFile { self.file }
     pub fn original_bytes(&self) -> &'a [u8] { self.original_bytes }
+    /// Exact decoded spelling, or empty for OriginalBytes. Call
+    /// `decoded_text` when absence of a text interpretation matters.
     pub fn matched_text(&self) -> &'a str { self.text }
+    pub fn decoded_text(&self) -> Option<&'a str> {
+        (self.mode != StreamingMode::OriginalBytes).then_some(self.text)
+    }
+    pub const fn mode(&self) -> StreamingMode { self.mode }
     pub const fn context(&self) -> Option<AtlasStreamContext<'a>> { self.context }
 }
 fn subtree_compare(path: &[u8], dir: &[u8]) -> Ordering {

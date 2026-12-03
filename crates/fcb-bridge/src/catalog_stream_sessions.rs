@@ -76,6 +76,7 @@ pub(super) enum Command {
     Hit { generation: u64, revision: u64, position: usize },
     Stop { generation: u64 },
 }
+enum Query<'a> { Text(&'a str), RawBytes(&'a [u8]) }
 struct Permit(Arc<AtomicUsize>);
 impl Drop for Permit { fn drop(&mut self) { self.0.fetch_sub(1, Ordering::AcqRel); } }
 struct Cell {
@@ -128,6 +129,18 @@ impl CatalogStreamSessions {
     }
     pub(super) fn open_with_policy(&self, handle: u64, root: &Path, generation: u64, query: &str,
         options: CatalogContentSearchOptions, policy: CatalogDiscoveryPolicy,
+        canceled: impl FnMut() -> bool)
+        -> Result<HostResponse, AccessError> {
+        self.open_query(handle, root, generation, Query::Text(query), options, policy, canceled)
+    }
+    pub(super) fn open_raw_with_policy(&self, handle: u64, root: &Path, generation: u64, query: &[u8],
+        options: CatalogContentSearchOptions, policy: CatalogDiscoveryPolicy,
+        canceled: impl FnMut() -> bool)
+        -> Result<HostResponse, AccessError> {
+        self.open_query(handle, root, generation, Query::RawBytes(query), options, policy, canceled)
+    }
+    fn open_query(&self, handle: u64, root: &Path, generation: u64, query: Query<'_>,
+        options: CatalogContentSearchOptions, policy: CatalogDiscoveryPolicy,
         mut canceled: impl FnMut() -> bool)
         -> Result<HostResponse, AccessError> {
         let cell = self.get(handle)?;
@@ -138,7 +151,12 @@ impl CatalogStreamSessions {
         let mut stop = || cell.validate(epoch).is_err() || canceled();
         let result = (|| {
             let owner = ArenaOwnerId::new(handle).map_err(|_| AccessError::InvalidArgument)?;
-            let candidate = CatalogContentSearchSession::open_with_policy(owner, root, generation, query, options, policy, &mut stop)?;
+            let candidate = match query {
+                Query::Text(query) => CatalogContentSearchSession::open_with_policy(
+                    owner, root, generation, query, options, policy, &mut stop)?,
+                Query::RawBytes(query) => CatalogContentSearchSession::open_raw_with_policy(
+                    owner, root, generation, query, options, policy, &mut stop)?,
+            };
             // Installation precedes fallible reply delivery. The metadata batch
             // and immutable query stay recoverable through info after a lost reply.
             *state = Some(candidate);

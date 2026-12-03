@@ -43,7 +43,7 @@ const MAX_DIAGNOSTICS: usize = 32;
 const STATE_BYTES: u64 = 40 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum CatalogContentSearchMode { Text, Occurrences, Expression }
+pub enum CatalogContentSearchMode { Text, Occurrences, Expression, RawBytes }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CatalogContentSearchOptions {
@@ -109,6 +109,7 @@ struct Receipt {
     state: StreamReadState,
     unavailable: Option<SourceError>,
     encoding: Option<DetectedEncoding>,
+    raw_bytes: bool,
     length: Option<ByteLength>,
     final_length: Option<ByteLength>,
     consistency: Option<ExtentConsistency>,
@@ -197,17 +198,51 @@ impl CatalogContentSearchSession {
     /// streaming limits and exact witnesses. Policy is immutable for the query;
     /// it does not read ignore configuration or expand native root authority.
     pub fn open_with_policy(owner: ArenaOwnerId, root: &Path, generation: u64, query: &str,
+        options: CatalogContentSearchOptions, policy: CatalogDiscoveryPolicy,
+        canceled: impl FnMut() -> bool)
+        -> Result<Self, CatalogContentSearchError> {
+        // The text entrypoint never reinterprets its UTF-8 representation as a
+        // byte query. Raw input has a distinct slice-based public operation.
+        if options.mode == CatalogContentSearchMode::RawBytes {
+            return Err(CatalogContentSearchError::InvalidLimits);
+        }
+        Self::open_inner(owner, root, generation, query.as_bytes(), options, policy, canceled)
+    }
+
+    pub fn open_raw(owner: ArenaOwnerId, root: &Path, generation: u64, needle: &[u8],
+        options: CatalogContentSearchOptions, canceled: impl FnMut() -> bool)
+        -> Result<Self, CatalogContentSearchError> {
+        Self::open_raw_with_policy(owner, root, generation, needle, options,
+            CatalogDiscoveryPolicy::RepositoryRules, canceled)
+    }
+
+    /// Discover and stream exact original bytes without decoding or retaining
+    /// whole source files. The borrowed needle is copied before this call
+    /// returns; all progress/results retain that byte policy and bounded scope.
+    /// Raw queries require a case-sensitive scope and admit every byte offset.
+    pub fn open_raw_with_policy(owner: ArenaOwnerId, root: &Path, generation: u64, needle: &[u8],
+        mut options: CatalogContentSearchOptions, policy: CatalogDiscoveryPolicy,
+        canceled: impl FnMut() -> bool)
+        -> Result<Self, CatalogContentSearchError> {
+        options.mode = CatalogContentSearchMode::RawBytes;
+        Self::open_inner(owner, root, generation, needle, options, policy, canceled)
+    }
+
+    fn open_inner(owner: ArenaOwnerId, root: &Path, generation: u64, query: &[u8],
         mut options: CatalogContentSearchOptions, policy: CatalogDiscoveryPolicy,
         mut canceled: impl FnMut() -> bool)
         -> Result<Self, CatalogContentSearchError> {
         let limits = options.limits;
         if query.is_empty() || query.len() > MAX_ATLAS_STREAM_SEARCH_NEEDLE_BYTES
+            || (options.mode == CatalogContentSearchMode::RawBytes && !options.scope.case_sensitive())
             || !(1..=MAX_ATLAS_STREAM_SEARCH_HITS).contains(&limits.max_matches)
             || !(1..=MAX_ATLAS_STREAM_SEARCH_SCAN_BYTES).contains(&limits.max_scan_bytes)
             || !(1..=MAX_ATLAS_STREAM_SEARCH_READ_CALLS).contains(&limits.max_read_calls)
             || options.start_after.checked_add(limits.max_matches as u64).and_then(|n| n.checked_add(1)).is_none() {
             return Err(CatalogContentSearchError::InvalidLimits);
         }
+        let text = if options.mode == CatalogContentSearchMode::RawBytes { "" }
+            else { std::str::from_utf8(query).map_err(|_| CatalogContentSearchError::InvalidLimits)? };
         let generation = QueryGeneration::new(owner, generation).map_err(|_| CatalogContentSearchError::StaleQuery)?;
         check(&mut canceled)?;
         let mut catalog = CatalogSession::open_for_search(owner, root, policy, &options.scope, &mut canceled)?;
@@ -218,15 +253,17 @@ impl CatalogContentSearchSession {
         // the same parser/oracle as captured and atlas-streaming search.
         let expression = if options.mode == CatalogContentSearchMode::Expression {
             options.count_all_matches = true;
-            Some(ParsedQuery::parse(query).map_err(|_| CatalogContentSearchError::InvalidExpression)?)
+            Some(ParsedQuery::parse(text).map_err(|_| CatalogContentSearchError::InvalidExpression)?)
         } else { None };
         let id = catalog.next_id()?;
-        let needle = Arc::new(if let Some(expression) = &expression {
+        let needle = Arc::new(if options.mode == CatalogContentSearchMode::RawBytes {
+            StreamingNeedle::raw(owner, query, &catalog.budget, id)?
+        } else if let Some(expression) = &expression {
             StreamingNeedle::expression(owner, expression, options.scope.case_sensitive(), &catalog.budget, id)?
         } else if options.mode == CatalogContentSearchMode::Occurrences {
-            StreamingNeedle::identifier_matching(owner, query, options.scope.case_sensitive(), &catalog.budget, id)?
+            StreamingNeedle::identifier_matching(owner, text, options.scope.case_sensitive(), &catalog.budget, id)?
         } else {
-            StreamingNeedle::text_matching(owner, query, options.scope.case_sensitive(), &catalog.budget, id)?
+            StreamingNeedle::text_matching(owner, text, options.scope.case_sensitive(), &catalog.budget, id)?
         });
         let bytes = limits.max_matches.checked_mul(needle.max_witness_bytes()).ok_or(AppError::Admission)?;
         let mut matched_text = String::new();
@@ -438,6 +475,7 @@ impl CatalogContentSearchSession {
             Ok(file) => file,
             Err(error) => {
                 let receipt = Receipt { request, state: StreamReadState::Failed(StreamReadError::Io), unavailable: Some(error),
+                    raw_bytes: self.options.mode == CatalogContentSearchMode::RawBytes,
                     encoding: None, length: None, final_length: None, consistency: None, unsupported_at: None, complete: false };
                 self.record_receipt(receipt)?;
                 self.candidate = None;
@@ -463,7 +501,8 @@ impl CatalogContentSearchSession {
     fn accept_finished(&mut self) -> Result<(), CatalogContentSearchError> {
         let finished = self.finished.as_ref().ok_or(CatalogContentSearchError::MissingHit)?;
         let report = finished.report.search();
-        let receipt = Receipt { request: report.request(), state: report.state(), unavailable: None,
+        let raw_bytes = self.options.mode == CatalogContentSearchMode::RawBytes;
+        let receipt = Receipt { request: report.request(), state: report.state(), unavailable: None, raw_bytes,
             encoding: report.encoding(), length: Some(report.observed_length()), final_length: finished.report.final_length(),
             consistency: Some(finished.report.consistency()), unsupported_at: report.unsupported_at(), complete: finished.report.is_complete() };
         let matches = add(self.matches_seen, report.matches_seen())?;
@@ -475,7 +514,7 @@ impl CatalogContentSearchSession {
         let shared_exact = self.options.scope.case_sensitive();
         for (ordinal, hit) in report.hits().iter().enumerate() {
             let original = report.witness_bytes(ordinal)?;
-            let text = report.matched_text(ordinal)?;
+            let text = if raw_bytes { "" } else { report.matched_text(ordinal)? };
             let context = report.context(ordinal)?.ok_or(CatalogContentSearchError::MissingHit)?;
             if context.match_range() != hit.original_range() || context.original_range().len().get() != context.bytes().len() as u64 {
                 return Err(CatalogContentSearchError::MissingHit);
@@ -502,7 +541,7 @@ impl CatalogContentSearchSession {
                 shared
             } else {
                 let original = report.witness_bytes(ordinal).expect("validated original witness");
-                let text = report.matched_text(ordinal).expect("validated matched text");
+                let text = if raw_bytes { "" } else { report.matched_text(ordinal).expect("validated matched text") };
                 let witness_start = self.witnesses.len();
                 let text_start = self.matched_text.len();
                 self.witnesses.extend_from_slice(original);

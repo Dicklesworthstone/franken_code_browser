@@ -59,8 +59,9 @@ impl CatalogContentSearchSession {
         let hit = &self.hits[position];
         out.literal(",\"hit\":{")?; encode_hit(&mut out, hit, position)?;
         out.literal(",\"text\":")?;
-        out.quoted(self.matched_text.get(hit.text_start..hit.text_start + hit.text_len)
-            .ok_or(CatalogContentSearchError::MissingHit)?)?;
+        if hit.file.raw_bytes { out.literal("null")?; }
+        else { out.quoted(self.matched_text.get(hit.text_start..hit.text_start + hit.text_len)
+            .ok_or(CatalogContentSearchError::MissingHit)?)?; }
         out.literal(",\"original_hex\":")?;
         out.hex(self.witnesses.get(hit.witness_start..hit.witness_start + hit.witness_len)
             .ok_or(CatalogContentSearchError::MissingHit)?)?;
@@ -94,13 +95,17 @@ impl CatalogContentSearchSession {
         self.options.scope.encode(out)?;
         out.literal(",\"mode\":")?;
         out.quoted(match self.options.mode {
+            CatalogContentSearchMode::RawBytes => "exact-raw-bytes",
             CatalogContentSearchMode::Expression => "decoded-text-expression",
             CatalogContentSearchMode::Occurrences => "whole-token-occurrences",
             CatalogContentSearchMode::Text if self.options.scope.case_sensitive() => "exact-decoded-literal",
             CatalogContentSearchMode::Text => "unicode-lowercase-literal",
         })?;
         out.literal(",\"needle\":")?;
-        out.quoted(self.needle.text_value().ok_or(CatalogContentSearchError::InvalidLimits)?)?;
+        if let Some(bytes) = self.needle.raw_value() {
+            out.literal("null,\"needle_hex\":")?; out.hex(bytes)?;
+            integer(out, "needle_bytes", bytes.len() as u64)?;
+        } else { out.quoted(self.needle.text_value().ok_or(CatalogContentSearchError::InvalidLimits)?)?; }
         if let Some(expression) = &self.expression {
             out.literal(",\"expression\":")?; out.quoted(&expression.raw_query)?;
             out.literal(",\"primary_needle\":")?; out.quoted(&expression.primary_needle)?;
@@ -228,6 +233,7 @@ fn encode_receipt(out: &mut Output, receipt: Receipt) -> Result<(), CatalogConte
     else { out.literal("null")?; }
     out.literal(",\"encoding\":")?;
     match receipt.encoding {
+        None if receipt.raw_bytes && receipt.length.is_some() => out.quoted("raw-bytes")?,
         Some(DetectedEncoding::Utf8 { .. }) => out.quoted("utf8")?,
         Some(DetectedEncoding::Utf16Le) => out.quoted("utf16le")?,
         Some(DetectedEncoding::Utf16Be) => out.quoted("utf16be")?,

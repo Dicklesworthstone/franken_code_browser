@@ -5,7 +5,8 @@
 
 use std::ffi::{c_char, c_void};
 use fcb_app::host::atlas_stream_search::{AtlasStreamSearchOptions,
-    MAX_ATLAS_STREAM_SEARCH_NEEDLE_BYTES};
+    MAX_ATLAS_STREAM_SEARCH_HITS, MAX_ATLAS_STREAM_SEARCH_NEEDLE_BYTES,
+    MAX_ATLAS_STREAM_SEARCH_READ_CALLS, MAX_ATLAS_STREAM_SEARCH_SCAN_BYTES};
 use fcb_app::host::atlas_search::{AtlasSearchPathKind, AtlasSearchScope,
     MAX_SEARCH_SCOPE_LIST_BYTES};
 use crate::SearchCancellationCallback;
@@ -401,6 +402,58 @@ pub unsafe extern "C" fn fcb_atlas_stream_search_scoped_page_progress(handle: u6
     }))
 }
 
+/// Search exact original bytes over a frozen file/path scope. NUL and invalid
+/// text sequences are ordinary needle bytes; no decoder or case folding runs.
+/// Counts, fresh ordinal windows, Stop-and-keep and cancellation have the same
+/// ownership semantics as the text page route. All callbacks are optional.
+/// # Safety
+/// For valid scalar inputs, needle is non-null and readable for needle_bytes
+/// (1..1024), and scope strings obey the scoped text entry point's contract.
+/// Foreign inputs remain stable until return. Callback and returned-string
+/// ownership follow fcb_atlas_stream_search_scoped_progress. Invalid scalar
+/// values are rejected before dereferencing any foreign pointer or callback.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fcb_atlas_stream_search_scoped_raw_page_progress(handle: u64,
+    needle: *const u8, needle_bytes: u64, max_matches: u64, max_scan_bytes: u64,
+    max_read_calls: u64, extensions: *const c_char, filenames: *const c_char,
+    path_kind: u64, path: *const c_char, count_all_matches: u64, start_after: u64,
+    poll: Option<SearchCancellationCallback>, stop: Option<SearchCancellationCallback>,
+    progress: Option<AtlasStreamProgressCallback>, context: *mut c_void) -> *mut c_char {
+    reply(|| answer(handle, |atlases| {
+        let length = number(needle_bytes)?;
+        if needle.is_null() || length == 0 || length > MAX_ATLAS_STREAM_SEARCH_NEEDLE_BYTES
+            || !(1..=MAX_ATLAS_STREAM_SEARCH_HITS as u64).contains(&max_matches)
+            || !(1..=MAX_ATLAS_STREAM_SEARCH_SCAN_BYTES).contains(&max_scan_bytes)
+            || !(1..=MAX_ATLAS_STREAM_SEARCH_READ_CALLS).contains(&max_read_calls)
+            || count_all_matches > 1 || path_kind > 3
+            || start_after.checked_add(max_matches).is_none_or(|end| end == u64::MAX) {
+            return Err(AccessError::InvalidArgument);
+        }
+        let cancellation_seen = std::cell::Cell::new(false);
+        let canceled = || {
+            let requested = cancellation_seen.get()
+                || poll.is_some_and(|poll| unsafe { poll(context) != 0 });
+            cancellation_seen.set(requested);
+            requested
+        };
+        if canceled() { return Err(AccessError::Canceled); }
+        let needle = unsafe { std::slice::from_raw_parts(needle, length) };
+        let scope = unsafe { bounded_scope(extensions, filenames, path_kind, path) }?
+            .with_case_sensitive(true);
+        let options = AtlasStreamSearchOptions { max_matches: number(max_matches)?, max_scan_bytes, max_read_calls };
+        atlases.execute_stream_scoped_raw_page_with_progress(handle, needle, options, &scope,
+            start_after, count_all_matches == 1, &canceled,
+            || stop.is_some_and(|stop| unsafe { stop(context) != 0 }),
+            |response| {
+                if canceled() { return; }
+                if let Some(progress) = progress {
+                    let bytes = response.as_str().as_bytes();
+                    unsafe { progress(bytes.as_ptr(), bytes.len() as u64, context) };
+                }
+            })
+    }))
+}
+
 /// Page at most 32 retained rows, without source I/O. A missing or replaced
 /// generation is an error, never an empty successful result set.
 #[unsafe(no_mangle)]
@@ -470,3 +523,7 @@ unsafe fn bounded_optional<'a>(pointer: *const c_char, limit: usize) -> Result<O
 #[cfg(all(test, unix))]
 #[path = "atlas_stream_ffi_tests.rs"]
 mod tests;
+
+#[cfg(all(test, unix))]
+#[path = "atlas_stream_raw_ffi_tests.rs"]
+mod raw_tests;

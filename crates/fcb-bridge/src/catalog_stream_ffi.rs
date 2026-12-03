@@ -103,6 +103,67 @@ pub unsafe extern "C" fn fcb_catalog_stream_open_with_policy(handle: u64, root: 
     }))
 }
 
+/// Open an exact original-byte query using repository discovery rules. The
+/// needle is length-delimited binary data, including NUL and malformed text.
+/// # Safety
+/// Foreign scope/root inputs and return ownership obey fcb_catalog_stream_open.
+/// For valid scalars, query is readable for query_bytes (1..1024); no text or
+/// terminating-NUL requirement applies to it. Inputs remain stable until return.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fcb_catalog_stream_open_raw(handle: u64, root: *const c_char,
+    generation: u64, query: *const u8, query_bytes: u64, count_all: u64,
+    start_after: u64, extensions: *const c_char, filenames: *const c_char,
+    path_kind: u64, path: *const c_char, max_matches: u64, max_scan_bytes: u64,
+    max_read_calls: u64) -> *mut c_char {
+    unsafe { fcb_catalog_stream_open_raw_with_policy(handle, root, generation, query, query_bytes,
+        count_all, start_after, extensions, filenames, path_kind, path, max_matches,
+        max_scan_bytes, max_read_calls, 0) }
+}
+
+/// Exact original-byte query with an immutable explicit discovery policy.
+/// Matching is always case-sensitive and bypasses decoding. Existing progress,
+/// paging, hit, Stop and cancellation calls operate on the resulting handle.
+/// # Safety
+/// Pointer lifetimes match fcb_catalog_stream_open_raw. Every scalar, including
+/// the result-window addition, is checked before reading any foreign pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fcb_catalog_stream_open_raw_with_policy(handle: u64, root: *const c_char,
+    generation: u64, query: *const u8, query_bytes: u64, count_all: u64,
+    start_after: u64, extensions: *const c_char, filenames: *const c_char,
+    path_kind: u64, path: *const c_char, max_matches: u64, max_scan_bytes: u64,
+    max_read_calls: u64, discovery_policy: u64) -> *mut c_char {
+    reply(|| answer(handle, |streams| {
+        let policy = match discovery_policy {
+            0 => CatalogDiscoveryPolicy::RepositoryRules,
+            1 => CatalogDiscoveryPolicy::IncludeExcluded,
+            _ => return Err(AccessError::InvalidArgument),
+        };
+        let length = number(query_bytes)?;
+        if generation == 0 || query.is_null() || length == 0
+            || length > MAX_ATLAS_STREAM_SEARCH_NEEDLE_BYTES
+            || !(1..=MAX_ATLAS_STREAM_SEARCH_HITS as u64).contains(&max_matches)
+            || !(1..=MAX_ATLAS_STREAM_SEARCH_SCAN_BYTES).contains(&max_scan_bytes)
+            || !(1..=MAX_ATLAS_STREAM_SEARCH_READ_CALLS).contains(&max_read_calls)
+            || start_after.checked_add(max_matches).is_none_or(|end| end == u64::MAX) {
+            return Err(AccessError::InvalidArgument);
+        }
+        let count_all_matches = boolean(count_all)?;
+        let kind = match path_kind {
+            0 => AtlasSearchPathKind::Workspace, 1 => AtlasSearchPathKind::Directory,
+            2 => AtlasSearchPathKind::File, 3 => AtlasSearchPathKind::Visible,
+            _ => return Err(AccessError::InvalidArgument),
+        };
+        let query = unsafe { std::slice::from_raw_parts(query, length) };
+        let scope = unsafe { bounded_scope(extensions, filenames, kind, path) }?
+            .with_case_sensitive(true);
+        let root = unsafe { cstr(root) }.ok_or(AccessError::InvalidArgument)?;
+        let options = CatalogContentSearchOptions { mode: CatalogContentSearchMode::RawBytes,
+            count_all_matches, start_after, scope, limits: AtlasStreamSearchOptions {
+                max_matches: number(max_matches)?, max_scan_bytes, max_read_calls } };
+        streams.open_raw_with_policy(handle, Path::new(root), generation, query, options, policy, || false)
+    }))
+}
+
 /// Return retained query progress without discovery or source reads.
 #[unsafe(no_mangle)]
 pub extern "C" fn fcb_catalog_stream_info(handle: u64) -> *mut c_char {
@@ -184,3 +245,7 @@ unsafe fn bounded_optional<'a>(pointer: *const c_char, limit: usize) -> Result<O
 #[cfg(all(test, unix))]
 #[path = "catalog_stream_ffi_tests.rs"]
 mod tests;
+
+#[cfg(all(test, unix))]
+#[path = "catalog_stream_raw_ffi_tests.rs"]
+mod raw_tests;

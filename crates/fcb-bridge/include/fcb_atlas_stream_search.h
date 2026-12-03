@@ -266,6 +266,30 @@ char *fcb_atlas_stream_search_scoped_page_progress(uint64_t handle, const char *
     int32_t (*poll)(void *context), int32_t (*stop)(void *context),
     fcb_atlas_stream_progress_callback progress, void *context);
 
+/* Exact original-byte matching over the same frozen catalog and scopes.
+ * needle is 1..1024 readable bytes, with no NUL terminator or UTF-8 requirement.
+ * All byte values, including NUL, are meaningful. Matching is case-sensitive;
+ * no decoder, normalization or text boundary is imposed on the needle/hit.
+ * max_matches, scan/read budgets, result-window arithmetic and scope limits are
+ * unchanged. count_all_matches is exactly 0 or 1. Scalar admission precedes
+ * pointer/callback reads. Callbacks are optional and follow the above contract.
+ *
+ * Raw responses use mode=exact-raw-bytes, needle=null, canonical needle_hex and
+ * decimal needle_bytes. Hits use encoding=raw-bytes, text=null and exact
+ * original_hex; surrounding retained context also remains original-byte data.
+ * The retained extent is an observed-stream witness, not a whole-file capture.
+ * Page/hit perform no source I/O and retain the original query/matching policy.
+ * Opening current source creates a new observation; unchanged bytes must be
+ * verified explicitly before highlighting an earlier match in that observation.
+ */
+char *fcb_atlas_stream_search_scoped_raw_page_progress(uint64_t handle,
+    const uint8_t *needle, uint64_t needle_bytes, uint64_t max_matches,
+    uint64_t max_scan_bytes, uint64_t max_read_calls, const char *extensions,
+    const char *filenames, uint64_t path_kind, const char *path,
+    uint64_t count_all_matches, uint64_t start_after,
+    int32_t (*poll)(void *context), int32_t (*stop)(void *context),
+    fcb_atlas_stream_progress_callback progress, void *context);
+
 /* No source I/O. generation must identify the accepted report; start is a
  * zero-based retained-row position and count is 1..32. next_offset=null means
  * the end of the terminal retained rows, not proof of full source coverage.

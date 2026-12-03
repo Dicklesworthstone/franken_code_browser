@@ -68,6 +68,33 @@ char *fcb_catalog_stream_open_with_policy(uint64_t handle, const char *root,
     const char *path, uint64_t max_matches, uint64_t max_scan_bytes,
     uint64_t max_read_calls, uint64_t discovery_policy);
 
+/* Exact original-byte variants. query is 1..1024 arbitrary readable bytes;
+ * embedded NUL, malformed text, BOMs and partial code units are valid needles.
+ * Matching is always case-sensitive and has no decoder/normalization contract.
+ * All other scopes, quotas, discovery policies and fresh ordinal-window rules
+ * above remain effective. No source content is read until advance. Invalid
+ * scalars (including start_after + max_matches + 1 overflow) refuse before any
+ * foreign input is read. The ordinary raw entry selects discovery_policy=0.
+ *
+ * Responses identify mode=exact-raw-bytes, needle=null, canonical needle_hex
+ * and decimal needle_bytes. Hit witnesses use encoding=raw-bytes, text=null
+ * and exact original_hex; bounded context retains bytes without guessing text.
+ * Info/advance/page/hit/stop/cancel/close reuse the same immutable query owner.
+ * A retained witness proves its observed extent, never an atomic whole file or
+ * workspace snapshot. Discovery coverage and source/count coverage are separate.
+ */
+char *fcb_catalog_stream_open_raw(uint64_t handle, const char *root,
+    uint64_t generation, const uint8_t *query, uint64_t query_bytes,
+    uint64_t count_all, uint64_t start_after, const char *extensions,
+    const char *filenames, uint64_t path_kind, const char *path,
+    uint64_t max_matches, uint64_t max_scan_bytes, uint64_t max_read_calls);
+char *fcb_catalog_stream_open_raw_with_policy(uint64_t handle, const char *root,
+    uint64_t generation, const uint8_t *query, uint64_t query_bytes,
+    uint64_t count_all, uint64_t start_after, const char *extensions,
+    const char *filenames, uint64_t path_kind, const char *path,
+    uint64_t max_matches, uint64_t max_scan_bytes, uint64_t max_read_calls,
+    uint64_t discovery_policy);
+
 /* Info, page and hit do not advance discovery or reopen source. Page/hit require
  * the current query generation and revision. Pages contain at most 32 rows.
  * Retained witnesses survive discovery-page eviction and later file mutation.
