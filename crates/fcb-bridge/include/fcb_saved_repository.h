@@ -514,6 +514,42 @@ char *fcb_saved_search_scoped_page(uint64_t handle, uint64_t generation,
     const char *needle, uint64_t case_sensitive, uint64_t count_all_matches,
     uint64_t max_matches, uint64_t skip_matches, uint64_t scope_kind,
     const uint8_t *path, uint64_t path_bytes);
+/* Exact original-byte search, independent of source encoding. needle is a
+ * borrowed 1..1024-byte buffer, not a C string: NUL, BOM bytes, malformed text
+ * and partial UTF-8/UTF-16 units are valid query data. No decoding, case folding
+ * or normalization is performed. count_all_matches is exactly 0 or 1;
+ * max_matches is 0..4096 when counting, 1..4096 otherwise. Overlapping matches
+ * count separately. skip_matches has the same verified-occurrence semantics as
+ * the text window route, with a fresh increasing query generation per request.
+ *
+ * Text and byte queries share results/clear/open_hit_reader and one generation
+ * namespace. Raw search/results freeze mode:"exact-raw-bytes", case_sensitive:
+ * true, needle:null, lowercase needle_hex, and decimal-string needle_bytes.
+ * Existing scope, coverage, count, window and index proofs retain their meaning.
+ * Compatible byte postings only eliminate proven negatives; short/uncovered or
+ * incompatible members retain the exact original-byte scan fallback.
+ *
+ * Raw open-hit selections carry text:null and needle_hex == original_hex,
+ * alongside the exact source range and query-time index generation/pin/policy.
+ * These bytes are verified against the retained member before an independent
+ * reader is published. A byte match need not align to a text scalar or appear
+ * wholly inside the adjusted decoded context window (for example, a BOM).
+ * Do not turn this raw witness into an invented decoded-text selection.
+ *
+ * Work and cancellation follow the ordinary saved worker API. Failed/canceled
+ * candidates preserve the accepted query. All foreign buffers are borrowed
+ * only until return; owned replies and retained readers have separate lifetimes.
+ */
+char *fcb_saved_search_raw_page(uint64_t handle, uint64_t generation,
+    const uint8_t *needle, uint64_t needle_bytes, uint64_t count_all_matches,
+    uint64_t max_matches, uint64_t skip_matches);
+/* Raw query with the exact same scope_kind/path framing as text scoped search.
+ * The member/directory selector is applied before source or posting-page reads.
+ */
+char *fcb_saved_search_raw_scoped_page(uint64_t handle, uint64_t generation,
+    const uint8_t *needle, uint64_t needle_bytes, uint64_t count_all_matches,
+    uint64_t max_matches, uint64_t skip_matches, uint64_t scope_kind,
+    const uint8_t *path, uint64_t path_bytes);
 char *fcb_saved_results(uint64_t handle, uint64_t generation,
     uint64_t start, uint64_t limit);
 char *fcb_saved_clear_results(uint64_t handle, uint64_t generation);

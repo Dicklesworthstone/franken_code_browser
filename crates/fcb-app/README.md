@@ -1663,8 +1663,9 @@ discovery was complete. Unavailable or unsupported selected members and query
 work limits retain their existing partial-result behavior. Expression metadata
 filters may establish that an unavailable selected member cannot qualify.
 
-Rust hosts can use `SavedRepositorySession::search_scoped_page` and
-`expression_search_scoped_page` with the shared `SnapshotScope`. Accepted
+Rust hosts can use `SavedRepositorySession::search_scoped_page`,
+`search_raw_scoped_page` and `expression_search_scoped_page` with the shared
+`SnapshotScope`. Accepted
 generations retain their own admitted copy of the raw scope; result pages and
 hit-reader receipts echo it after index attachment, detachment or a failed
 replacement query. Existing host methods keep their whole-archive behavior.
@@ -1672,6 +1673,63 @@ The public engine exposes scoped direct, per-member-index, postings and paged
 postings constructors, with identical original-byte witnesses across routes.
 Scoped host and CLI regression fixtures have been added; independent executable
 verification remains pending.
+
+## Search exact bytes through a saved-session host
+
+`SavedRepositorySession::search_raw_page` and `search_raw_scoped_page` expose
+the existing original-byte matcher through the retained saved host. A needle
+contains **1–1,024 actual bytes**, including NUL, BOM bytes, malformed UTF-8 or
+part of a UTF-16 code unit. It is not decoded, case-folded or normalized.
+Ordinary text methods retain their decoded-text semantics.
+
+```rust
+let response = session.search_raw_scoped_page(
+    generation, &[0x00, 0xff], 128, true, 0,
+    SnapshotScope::Directory(b"src"), || false,
+)?;
+```
+
+The arguments after the needle are the retained-hit limit, count-all choice and
+verified-occurrence offset. Counts include overlapping matches. Up to 4,096
+hits can be retained; zero is allowed for count-only requests. The raw route
+uses the same closed scope, result windows, monotonic query generations,
+`results`, `clear_results` and `open_hit_reader` as text search. A rejected or
+canceled candidate preserves the preceding accepted query.
+
+Search and results receipts explicitly carry `mode: "exact-raw-bytes"`,
+`case_sensitive: true`, `needle: null`, canonical lowercase `needle_hex` and a
+decimal-string `needle_bytes`. The existing completeness, unavailable-member,
+count, scope and index fields remain separate. An attached FCBD index is used
+through `IndexedNeedle::raw`; compatible postings eliminate proven negatives,
+while short, uncovered or incompatible cases retain exact byte scanning.
+
+Activating a raw hit verifies its member digest and exact original bytes before
+publishing an independent reader. Its selection contains `text: null`,
+`needle_hex`, `original_hex`, the original byte range and the query-time index
+generation, pin and policy. The two hex witnesses must agree. BOM matches and
+byte fragments need not lie wholly inside the reader's adjusted decoded context
+window, and they do not establish a decoded-text selection. Original-byte copy
+remains available. A retained reader survives query replacement, index changes
+and archive closure; newly opening a hit still rejects changed backing bytes.
+
+The C ABI adds `fcb_saved_search_raw_page` and
+`fcb_saved_search_raw_scoped_page` in `fcb_saved_repository.h`. Both borrow a
+`uint8_t` pointer plus its explicit length, so embedded NUL is never treated as
+a terminator. Scope pointers follow the existing scoped-search framing.
+Cancellation, owned response buffers and retained-reader lifetimes use the
+existing saved registry.
+
+The corresponding CLI route remains `snapshot search --raw-hex`, including
+scopes, result windows and separately trusted saved indexes. For example:
+
+```sh
+fcb snapshot search saved.fcbs --raw-hex 00ff --directory src --count-all --json
+```
+
+Production-host and C ABI regression sources cover binary overlaps, raw paths,
+scopes, indexed/direct equivalence, BOM and partial-code-unit activation,
+cancellation and changed-member rejection. These additions are code-first;
+independent strict-RCH compilation and execution remain pending.
 
 ## Accelerate saved expressions with a pinned substring index
 

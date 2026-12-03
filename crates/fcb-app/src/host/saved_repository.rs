@@ -89,11 +89,57 @@ impl From<StructureError> for SavedRepositoryError { fn from(e: StructureError) 
 impl From<OutputError> for SavedRepositoryError { fn from(e: OutputError) -> Self { Self::App(e.into()) } }
 
 struct AcceptedIndex { generation: u64, pin: Sha256Digest, pages: PagedPostings<File> }
+/// The original query domain survives result paging and source activation.
+/// Hex is a wire/display representation, never the pattern searched as text.
+enum AcceptedNeedle {
+    Text { value: String, case_sensitive: bool },
+    Raw(Vec<u8>),
+}
+#[derive(Clone, Copy)]
+enum SavedNeedle<'a> {
+    Text { value: &'a str, case_sensitive: bool },
+    Raw(&'a [u8]),
+}
+impl SavedNeedle<'_> {
+    fn len(self) -> usize {
+        match self { Self::Text { value, .. } => value.len(), Self::Raw(value) => value.len() }
+    }
+    fn retain(self) -> Result<AcceptedNeedle, SavedRepositoryError> {
+        match self {
+            Self::Text { value, case_sensitive } =>
+                Ok(AcceptedNeedle::Text { value: copy_text(value)?, case_sensitive }),
+            Self::Raw(value) => {
+                let mut copy = Vec::new();
+                copy.try_reserve_exact(value.len()).map_err(|_| AppError::Admission)?;
+                if copy.capacity() > value.len() { return Err(AppError::Admission.into()); }
+                copy.extend_from_slice(value); Ok(AcceptedNeedle::Raw(copy))
+            }
+        }
+    }
+}
+impl AcceptedNeedle {
+    fn case_sensitive(&self) -> bool {
+        match self { Self::Text { case_sensitive, .. } => *case_sensitive, Self::Raw(_) => true }
+    }
+    fn encode_matching(&self, out: &mut Output) -> Result<(), OutputError> {
+        match self {
+            Self::Text { case_sensitive, .. } => encode_matching(out, *case_sensitive),
+            Self::Raw(_) => out.literal(",\"case_sensitive\":true,\"mode\":\"exact-raw-bytes\""),
+        }
+    }
+}
 struct AcceptedQuery {
-    generation: u64, needle: String, case_sensitive: bool, report: PagedReport,
+    generation: u64, needle: AcceptedNeedle, report: PagedReport,
     scope_label: &'static str, scope_path: Vec<u8>,
     index_generation: Option<u64>, index_pin: Option<Sha256Digest>,
     member_bytes_read: u64, member_read_calls: u64, _label_lease: ResourceLease,
+}
+impl AcceptedQuery {
+    fn index_policy(&self) -> &'static str {
+        if self.index_generation.is_none() { "direct-verified-member-scan" }
+        else if self.needle.case_sensitive() { "exact-compatible-postings" }
+        else { "ascii-case-variants-with-source-fallback" }
+    }
 }
 
 /// One explicitly opened archive, never rebound using its pathname. Index
@@ -331,17 +377,46 @@ impl SavedRepositorySession {
     #[allow(clippy::too_many_arguments)]
     pub fn search_scoped_page(&mut self, generation: u64, needle: &str, max_matches: usize,
         case_sensitive: bool, count_all_matches: bool, skip_matches: u64, scope: SnapshotScope<'_>,
+        canceled: impl FnMut() -> bool) -> Result<HostResponse, SavedRepositoryError> {
+        self.search_needle_page(generation, SavedNeedle::Text { value: needle, case_sensitive },
+            max_matches, count_all_matches, skip_matches, scope, canceled)
+    }
+
+    /// Search exact original bytes, including NUL, malformed text and byte
+    /// sequences inside a UTF-8 scalar or UTF-16 code unit. No decoding, case
+    /// conversion or normalization is applied. Counts include overlaps.
+    pub fn search_raw_page(&mut self, generation: u64, needle: &[u8], max_matches: usize,
+        count_all_matches: bool, skip_matches: u64, canceled: impl FnMut() -> bool)
+        -> Result<HostResponse, SavedRepositoryError> {
+        self.search_raw_scoped_page(generation, needle, max_matches, count_all_matches,
+            skip_matches, SnapshotScope::Archive, canceled)
+    }
+
+    /// Raw-byte queries share the accepted query namespace with text queries.
+    /// A compatible attached index can reject only proven negatives; short
+    /// needles and uncovered members retain digest-verified source scans.
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_raw_scoped_page(&mut self, generation: u64, needle: &[u8], max_matches: usize,
+        count_all_matches: bool, skip_matches: u64, scope: SnapshotScope<'_>,
+        canceled: impl FnMut() -> bool) -> Result<HostResponse, SavedRepositoryError> {
+        self.search_needle_page(generation, SavedNeedle::Raw(needle), max_matches,
+            count_all_matches, skip_matches, scope, canceled)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn search_needle_page(&mut self, generation: u64, needle: SavedNeedle<'_>, max_matches: usize,
+        count_all_matches: bool, skip_matches: u64, scope: SnapshotScope<'_>,
         mut canceled: impl FnMut() -> bool) -> Result<HostResponse, SavedRepositoryError> {
         query_attempt(&mut self.last_query_attempt, generation)?; check(&mut canceled)?;
         scope.validate()?;
-        if needle.is_empty() || needle.len() > MAX_SAVED_NEEDLE_BYTES
+        if needle.len() == 0 || needle.len() > MAX_SAVED_NEEDLE_BYTES
             || max_matches > MAX_SAVED_HITS || (!count_all_matches && max_matches == 0) {
             return Err(SavedRepositoryError::InvalidLimits);
         }
         let [label_id, pattern_id, result_id, member_id, scan_id] = self.allocations()?;
         let lease = self.budget.try_reserve_managed(self.owner(), label_id,
             ByteLength::new((needle.len() + scope.path().len() + size_of::<AcceptedQuery>()) as u64)).map_err(|_| AppError::Admission)?;
-        let label = copy_text(needle)?;
+        let label = needle.retain()?;
         let scope_path = copy_scope_path(scope)?;
         let owner = self.owner();
         let qgen = QueryGeneration::new(owner, generation).map_err(|_| SavedRepositoryError::IdentityExhausted)?;
@@ -352,14 +427,20 @@ impl SavedRepositorySession {
         let ids = [result_id, member_id, scan_id];
         let used_index = self.index.is_some();
         let report = if let Some(index) = self.index.as_mut() {
-            let pattern = IndexedNeedle::text_matching(owner, needle, case_sensitive, &self.budget, pattern_id)
-                .map_err(PagedSearchError::from)?;
+            let pattern = match needle {
+                SavedNeedle::Text { value, case_sensitive } =>
+                    IndexedNeedle::text_matching(owner, value, case_sensitive, &self.budget, pattern_id),
+                SavedNeedle::Raw(value) => IndexedNeedle::raw(owner, value, &self.budget, pattern_id),
+            }.map_err(PagedSearchError::from)?;
             let query = PagedQuery::new_paged_scoped_page(&mut self.archive, &pattern, &mut index.pages,
                 opts, scope, skip_matches, count_all_matches, &self.budget, ids)?;
             finish_query(query, qgen, &self.budget, &mut canceled)?
         } else {
-            let pattern = StreamingNeedle::text_matching(owner, needle, case_sensitive, &self.budget, pattern_id)
-                .map_err(PagedSearchError::from)?;
+            let pattern = match needle {
+                SavedNeedle::Text { value, case_sensitive } =>
+                    StreamingNeedle::text_matching(owner, value, case_sensitive, &self.budget, pattern_id),
+                SavedNeedle::Raw(value) => StreamingNeedle::raw(owner, value, &self.budget, pattern_id),
+            }.map_err(PagedSearchError::from)?;
             let query = PagedQuery::new_scoped_page(&mut self.archive, &pattern, opts,
                 scope, skip_matches, count_all_matches, &self.budget, ids)?;
             finish_query(query, qgen, &self.budget, &mut canceled)?
@@ -367,7 +448,7 @@ impl SavedRepositorySession {
         check(&mut canceled)?;
         report.validate_delivery(self.archive_digest(), qgen)?;
         let after = self.archive.load_stats();
-        let candidate = AcceptedQuery { generation, needle: label, case_sensitive, report,
+        let candidate = AcceptedQuery { generation, needle: label, report,
             scope_label: scope.label(), scope_path,
             index_generation: self.index_generation().filter(|_| used_index),
             index_pin: self.index.as_ref().filter(|_| used_index).map(|i| i.pin),
@@ -448,33 +529,54 @@ impl SavedRepositorySession {
         }
         out.literal(",\"selection\":")?;
         if let Some((id, hit)) = selected {
-            let case_sensitive = self.accepted(hit.generation().get())?.case_sensitive;
             let original = capture.hit_bytes(hit)?;
             if original.len() > MAX_SAVED_MATCHED_TEXT_BYTES {
                 return Err(SavedRepositoryError::MissingHit);
             }
-            // Decode the verified original span, not the normalized needle.
-            // Mapping starts at its original offset so an interior BOM stays text.
-            let [text_id] = self.allocations()?;
-            let text_lease = self.budget.try_reserve_managed(self.owner(), text_id,
-                ByteLength::new((original.len().max(4) * 256 + 4096) as u64))
-                .map_err(|_| AppError::Admission)?;
-            let text = CaptureEncodingMap::build_with_base_offset(original,
-                detect_encoding(capture.bytes()), hit.original_range().start().get(), 0, 0, 0)
-                .map_err(|_| SavedRepositoryError::MissingHit)?;
-            if text.decoded_text().is_empty() || text.decoded_text().len() > MAX_SAVED_MATCHED_TEXT_BYTES
-                || text.spans().iter().any(|span|
-                    matches!(span.kind, SpanKind::ReplacementMalformed | SpanKind::EscapedByte)) {
-                return Err(SavedRepositoryError::MissingHit);
+            let query = self.accepted(hit.generation().get())?;
+            if let AcceptedNeedle::Raw(needle) = &query.needle {
+                // Raw matches may include a BOM or split a decoded source unit.
+                // Their exact byte witness is independent of the scalar-aware
+                // context window, which may omit or adjust those same bytes.
+                if original != needle.as_slice() { return Err(SavedRepositoryError::MissingHit); }
+                check(canceled)?;
+                out.literal("{\"query_generation\":")?; out.integer(hit.generation().get())?;
+                out.literal(",\"hit_id\":")?; out.integer(id)?;
+                query.needle.encode_matching(&mut out)?;
+                out.literal(",\"domain\":\"original-source-bytes\",\"original_range\":")?;
+                out.range(hit.original_range())?;
+                out.literal(",\"text\":null,\"needle_hex\":")?; out.hex(needle)?;
+                out.literal(",\"original_hex\":")?; out.hex(original)?;
+                out.literal(",\"index_generation\":")?; optional(&mut out, query.index_generation)?;
+                out.literal(",\"index_pin\":")?;
+                if let Some(pin) = query.index_pin { out.quoted(&pin.to_hex())?; } else { out.literal("null")?; }
+                out.literal(",\"index_policy\":")?; out.quoted(query.index_policy())?;
+                out.literal("}")?;
+            } else {
+                let case_sensitive = query.needle.case_sensitive();
+                // Decode the verified original span, not the normalized needle.
+                // Mapping starts at its original offset so an interior BOM stays text.
+                let [text_id] = self.allocations()?;
+                let text_lease = self.budget.try_reserve_managed(self.owner(), text_id,
+                    ByteLength::new((original.len().max(4) * 256 + 4096) as u64))
+                    .map_err(|_| AppError::Admission)?;
+                let text = CaptureEncodingMap::build_with_base_offset(original,
+                    detect_encoding(capture.bytes()), hit.original_range().start().get(), 0, 0, 0)
+                    .map_err(|_| SavedRepositoryError::MissingHit)?;
+                if text.decoded_text().is_empty() || text.decoded_text().len() > MAX_SAVED_MATCHED_TEXT_BYTES
+                    || text.spans().iter().any(|span|
+                        matches!(span.kind, SpanKind::ReplacementMalformed | SpanKind::EscapedByte)) {
+                    return Err(SavedRepositoryError::MissingHit);
+                }
+                check(canceled)?;
+                out.literal("{\"query_generation\":")?; out.integer(hit.generation().get())?;
+                out.literal(",\"hit_id\":")?; out.integer(id)?;
+                encode_matching(&mut out, case_sensitive)?;
+                out.literal(",\"domain\":\"original-source-bytes\",\"original_range\":")?; out.range(hit.original_range())?;
+                out.literal(",\"text\":")?; out.quoted(text.decoded_text())?;
+                out.literal(",\"original_hex\":")?; out.hex(original)?; out.literal("}")?;
+                drop(text); drop(text_lease);
             }
-            check(canceled)?;
-            out.literal("{\"query_generation\":")?; out.integer(hit.generation().get())?;
-            out.literal(",\"hit_id\":")?; out.integer(id)?;
-            encode_matching(&mut out, case_sensitive)?;
-            out.literal(",\"domain\":\"original-source-bytes\",\"original_range\":")?; out.range(hit.original_range())?;
-            out.literal(",\"text\":")?; out.quoted(text.decoded_text())?;
-            out.literal(",\"original_hex\":")?; out.hex(original)?; out.literal("}")?;
-            drop(text); drop(text_lease);
         } else { out.literal("null")?; }
         out.literal(",\"reader\":")?; out.literal(info.as_str())?;
         out.literal(",\"window\":")?; out.literal(window.as_str())?; out.literal("}\n")?;
@@ -494,16 +596,21 @@ impl SavedRepositorySession {
         out.literal(",\"query_generation\":")?; out.integer(query.generation)?;
         scope_fields(out, query.scope_label, &query.scope_path, report.selected_members(),
             report.captured_members(), report.membership_complete())?;
-        out.literal(",\"needle\":")?; out.quoted(&query.needle)?;
+        out.literal(",\"needle\":")?;
+        match &query.needle {
+            AcceptedNeedle::Text { value, .. } => out.quoted(value)?,
+            AcceptedNeedle::Raw(value) => {
+                out.literal("null,\"needle_hex\":")?; out.hex(value)?;
+                out.literal(",\"needle_bytes\":")?; out.integer(value.len() as u64)?;
+            }
+        }
         out.literal(",\"index_generation\":")?; optional(out, query.index_generation)?;
         out.literal(",\"index_pin\":")?;
         if let Some(pin) = query.index_pin { out.quoted(&pin.to_hex())?; } else { out.literal("null")?; }
-        encode_matching(out, query.case_sensitive)?;
+        query.needle.encode_matching(out)?;
         out.literal(",\"index_used\":")?; out.boolean(query.index_generation.is_some())?;
         out.literal(",\"index_policy\":")?;
-        out.quoted(if query.index_generation.is_none() { "direct-verified-member-scan" }
-            else if query.case_sensitive { "exact-compatible-postings" }
-            else { "ascii-case-variants-with-source-fallback" })?;
+        out.quoted(query.index_policy())?;
         out.literal(",\"search_complete\":")?; out.boolean(report.is_complete())?;
         out.literal(",\"count_all_matches\":")?; out.boolean(report.count_all_matches())?;
         out.literal(",\"matches_seen_exact\":")?; out.boolean(report.is_complete())?;
