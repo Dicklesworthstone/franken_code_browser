@@ -315,6 +315,37 @@ extension AtlasReaderTransport {
         precondition(count(28) == pathCalls + 5 && count(6) == releasedPaths + 4,
             "Path endpoints, null replies and rejected owned buffers preserve the existing bridge contract")
 
-        print("AtlasSavedIndexBridgeTests: public-header signatures, publication/import/path/matching/window requests, native bytes, full-width IDs and offsets, and buffer ownership passed")
+        let refreshBase = AtlasSavedIndexRefreshBase(archive: "/prior-e\u{301}.fcbs",
+            index: "/prior-e\u{301}.fcbd", pin: pin)
+        let refresh: AtlasSavedRequest = .refreshIndex(operation: generation, base: refreshBase,
+            destination: path, limits: .standard)
+        let releasedRefresh = count(6)
+        mode(0)
+        precondition(transport.run(owner, refresh) == "{}" && count(29) == 1)
+        let badRefresh: [AtlasSavedRequest] = [
+            .refreshIndex(operation: 0, base: refreshBase, destination: path, limits: .standard),
+            .refreshIndex(operation: generation, base: refreshBase, destination: refreshBase.archive, limits: .standard),
+            .refreshIndex(operation: generation, base: refreshBase, destination: refreshBase.index, limits: .standard),
+            .refreshIndex(operation: generation, base: refreshBase, destination: "relative.fcbd", limits: .standard),
+            .refreshIndex(operation: generation, base: .init(archive: refreshBase.archive, index: refreshBase.index,
+                pin: String(repeating: "A", count: 64)), destination: path, limits: .standard),
+            .refreshIndex(operation: generation, base: .init(archive: refreshBase.archive, index: refreshBase.index,
+                pin: pin, maxPageBytes: 25_165_825), destination: path, limits: .standard),
+            .refreshIndex(operation: generation, base: .init(archive: "/bad\0.fcbs", index: refreshBase.index,
+                pin: pin), destination: path, limits: .standard),
+            .refreshIndex(operation: generation, base: refreshBase, destination: path,
+                limits: .init(fileBytes: 262_145, sourceBytes: 1, grams: 1))
+        ]
+        for request in badRefresh { precondition(transport.run(owner, request) == nil) }
+        precondition(count(29) == 1 && count(6) == releasedRefresh + 1,
+            "invalid refresh inputs must not cross the foreign boundary")
+        for invalid in [Int32(1), 2, 3, 4] {
+            mode(invalid)
+            precondition(transport.run(owner, refresh) == nil)
+        }
+        precondition(count(29) == 5 && count(6) == releasedRefresh + 4,
+            "refresh responses must release every rejected owned buffer exactly once")
+
+        print("AtlasSavedIndexBridgeTests: public-header signatures, publication/refresh/import/path/matching/window requests, native bytes, full-width IDs and offsets, and buffer ownership passed")
     }
 }

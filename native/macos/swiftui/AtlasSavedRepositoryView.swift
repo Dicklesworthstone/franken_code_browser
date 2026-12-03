@@ -37,6 +37,15 @@ private final class AtlasSavedTrailArchiveAccess {
     init(_ files: [AtlasSavedFileAccess]) { self.files = files }
 }
 
+/// Prior inputs are held only for the entered refresh worker. The destination
+/// has a separate lease retained for optional attachment after publication.
+private final class AtlasSavedIndexRefreshAccess {
+    let archive, index: AtlasSavedFileAccess
+    init(archive: AtlasSavedFileAccess, index: AtlasSavedFileAccess) {
+        self.archive = archive; self.index = index
+    }
+}
+
 /// The panel grants exactly one chosen archive; the expected digest identifies
 /// its required saved contents and never substitutes for the native grant.
 @MainActor private func chooseSavedTrailArchive(for entry: AtlasSavedTrailEntry) -> AtlasSavedFileAccess? {
@@ -59,6 +68,7 @@ private final class AtlasSavedTrailArchiveAccess {
     var currentSource: @MainActor () -> AtlasSnapshotExportSource? = { nil }
     @Environment(\.dismiss) private var dismiss
     @State private var panelNotice = ""
+    @State private var priorIndexPinInput = ""
     @State private var exportProfile: AtlasSnapshotExportProfile = .standard
     @State private var section: Section = .text
     private enum Section: String, CaseIterable, Identifiable {
@@ -710,6 +720,16 @@ private final class AtlasSavedTrailArchiveAccess {
                         .disabled(!model.canOperate)
                 }
             }.controlSize(.small)
+            HStack {
+                TextField("Trusted SHA-256 from the prior index receipt", text: $priorIndexPinInput)
+                    .font(.caption.monospaced()).textFieldStyle(.roundedBorder)
+                    .accessibilityLabel("Prior index trusted page-manifest SHA-256")
+                Button("Refresh from prior index…", action: refreshIndex)
+                    .disabled(!model.canBuildIndex || readerTask != nil || !AtlasSavedWire.digest(priorIndexPinInput))
+                    .help("Choose the prior archive and its index, reuse verified unchanged members, and save a new index for this archive")
+            }.controlSize(.small)
+            Text("Refresh verifies the entire prior archive and index before reuse. It can reuse unchanged members even after a move; changed or incompatible members are rebuilt within the limits.")
+                .font(.caption2).foregroundStyle(.secondary)
             if model.info?.indexBuildStateKnown == false {
                 Text("This saved-repository service does not expose index publication. Existing trusted indexes can still be attached below.")
                     .font(.caption2).foregroundStyle(.secondary)
@@ -724,6 +744,14 @@ private final class AtlasSavedTrailArchiveAccess {
                     .textSelection(.enabled)
             }
             if let receipt = model.indexBuildReceipt {
+                if let refresh = receipt.refresh, let reuse = refresh.reuse {
+                    Text("\(reuse.files) reused · \(reuse.rebuiltFiles) rebuilt · \(reuse.sourceBytes) source bytes reused · \(reuse.loadedSourceBytes) new source bytes loaded")
+                        .font(.caption2).foregroundStyle(.secondary)
+                    if let archiveBytes = refresh.archiveValidationBytes, let pageBytes = refresh.verifiedPageBytes {
+                        Text("Prior input verification read \(archiveBytes) archive bytes and \(pageBytes) posting-page bytes.")
+                            .font(.caption2).foregroundStyle(.secondary)
+                    }
+                }
                 if let coverage = receipt.coverage {
                     Text("\(coverage.indexed) indexed · \(coverage.uncovered) uncovered · \(coverage.unavailable) unavailable · \(receipt.bytesWritten) bytes written")
                         .font(.caption2).foregroundStyle(.secondary)
@@ -1461,6 +1489,55 @@ private final class AtlasSavedTrailArchiveAccess {
             return
         }
         panelNotice = ""; model.buildIndex(destination: path, accessLease: access)
+    }
+    private func refreshIndex() {
+        guard model.canBuildIndex, readerTask == nil, let identity = model.info?.identity,
+              AtlasSavedWire.digest(priorIndexPinInput) else { return }
+        let pin = priorIndexPinInput
+        func stillCurrent() -> Bool {
+            guard model.canBuildIndex, readerTask == nil, model.info?.identity == identity else {
+                panelNotice = "The opened archive changed while choosing refresh inputs. Review it and choose Refresh again."
+                return false
+            }
+            return true
+        }
+        let archivePanel = NSOpenPanel()
+        archivePanel.title = "Choose the prior saved archive"
+        archivePanel.prompt = "Choose archive"
+        archivePanel.message = "Select the FCBS archive that the prior index was built from. Its complete contents will be verified before unchanged member postings are reused for the currently opened archive."
+        archivePanel.canChooseFiles = true; archivePanel.canChooseDirectories = false
+        archivePanel.allowsMultipleSelection = false
+        guard archivePanel.runModal() == .OK, let archiveURL = archivePanel.url, stillCurrent() else { return }
+        let archive = AtlasSavedFileAccess(selectedURL: archiveURL)
+        let indexPanel = NSOpenPanel()
+        indexPanel.title = "Choose the prior search index"
+        indexPanel.prompt = "Choose index"
+        indexPanel.message = "Select the FCBD index for that prior archive. Its manifest must match the trusted SHA-256 you entered, and every posting page will be verified."
+        indexPanel.canChooseFiles = true; indexPanel.canChooseDirectories = false
+        indexPanel.allowsMultipleSelection = false
+        guard indexPanel.runModal() == .OK, let indexURL = indexPanel.url, stillCurrent() else { return }
+        let index = AtlasSavedFileAccess(selectedURL: indexURL)
+        guard let archivePath = archive.nativePath, let indexPath = index.nativePath else {
+            panelNotice = "The prior input filenames cannot be represented exactly by the native open interface."; return
+        }
+        let base = AtlasSavedIndexRefreshBase(archive: archivePath, index: indexPath, pin: pin)
+        guard base.isValid else {
+            panelNotice = "Choose distinct prior archive and index files and a valid trusted index SHA-256."; return
+        }
+        let panel = NSSavePanel()
+        panel.title = "Save the refreshed search index"
+        panel.prompt = "Refresh and save"
+        panel.nameFieldStringValue = "Repository-refreshed.fcbd"
+        panel.message = "Creates a new unencrypted FCBD file for the currently opened archive. Verified unchanged members may reuse postings. Choose a new filename; existing files are never overwritten. Attach the new index when ready."
+        panel.canCreateDirectories = true
+        guard panel.runModal() == .OK, let url = panel.url, stillCurrent() else { return }
+        let output = AtlasSavedFileAccess(selectedURL: url)
+        guard let destination = output.nativePath else {
+            panelNotice = "The selected destination cannot be represented exactly by the native save interface."; return
+        }
+        panelNotice = ""
+        model.refreshIndex(base: base, destination: destination, accessLease: output,
+            baseAccessLease: AtlasSavedIndexRefreshAccess(archive: archive, index: index))
     }
     private func openTrail(_ entry: AtlasSavedTrailEntry, from page: AtlasSavedTrailPage) {
         if entry.readiness == .otherArchive {

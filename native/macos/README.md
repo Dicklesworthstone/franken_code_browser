@@ -1215,6 +1215,35 @@ outside the build quotas remain explicitly uncovered and can still be searched
 by exact source scanning. The receipt shows indexed, uncovered and unavailable
 counts and retains the archive's historical discovery completeness.
 
+To update an index for a newer saved capture, first open that **target archive**
+in Saved Repository. In **Saved search index**, paste the trusted page-manifest
+SHA-256 from the **prior** index's build receipt, then choose **Refresh from prior
+index…**. The panels select the prior FCBS archive, its FCBD index, and a new
+output destination. The prior pin is separate from the pin used to attach an
+index to the current archive. Refresh requires the original trusted pin; it does
+not manufacture one by hashing the selected index.
+
+Refresh fully validates the prior archive and verifies every prior posting page
+before reusing compatible complete segments. Unchanged content can be reused
+after a rename or move, and eligible changed/new members use the existing bounded
+builder. Source length, digest and encoding semantics determine reuse. The
+target is the archive descriptor already held by the app. Refresh leaves active
+searches, the accepted index, and captured readers intact, and creates a new FCBD
+artifact for that target. It does not overwrite either prior input or attach the
+new index automatically.
+
+The refresh receipt reports reused and rebuilt member counts, reused source
+bytes, newly loaded target source bytes, prior archive validation bytes and
+verified posting-page bytes. These measurements distinguish construction reuse
+from full prior-input validation. Prior page work is limited to **24 MiB**;
+archive validation inherits the open session's large-archive limits, and all
+retained inputs, outputs and current state share the existing **256 MiB** managed
+budget. Refresh uses bounded resident reconstruction; an admission refusal leaves
+the old state available. Both input grants are held until the worker drains and
+then released; the destination grant remains available for explicit attachment.
+Host, real C-ABI and native request/receipt/lifetime regression sources cover this
+workflow. Executable and physical-Mac qualification remain pending.
+
 When complete bytes have been written, choose **Attach built index**. This uses
 the trusted page-manifest pin returned by the build and revalidates the file and
 its exact archive binding. Building alone preserves the current attachment,

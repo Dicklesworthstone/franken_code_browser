@@ -8,6 +8,7 @@ private final class SavedIndexBuildFixture: @unchecked Sendable {
         let owner, operation: UInt64
         let destination: String
         let limits: AtlasSavedIndexBuildLimits
+        var refreshBase: AtlasSavedIndexRefreshBase? = nil
     }
     let base = SavedRepositoryFixture(searchVectors: true)
     let entered = DispatchSemaphore(value: 0), resume = DispatchSemaphore(value: 0)
@@ -54,7 +55,54 @@ private final class SavedIndexBuildFixture: @unchecked Sendable {
             "source_derived_sensitive": true, "encrypted": false, "overwritten": false, "power_loss_qualified": false,
             "error": succeeded ? NSNull() : ["code": "SAVED_INDEX_WRITE_CANCELED", "next_action": "Inspect the chosen destination before an explicit retry."]
         ]) { _, next in next }
+        if let prior = call.refreshBase {
+            out.merge([
+                "build_kind": "incremental-refresh",
+                "base_archive_path": base.path(Array(prior.archive.utf8), prior.archive),
+                "base_index_path": base.path(Array(prior.index.utf8), prior.index),
+                "base_index_pin": prior.pin, "max_index_page_bytes": String(prior.maxPageBytes),
+                "base_archive_digest": String(repeating: "b", count: 64),
+                "base_archive_validation_bytes": "2048", "base_archive_body_verified_on_open": true,
+                "base_index_all_pages_verified": true, "base_index_verified_page_bytes": "984",
+                "base_index_open_bytes_read": "512", "base_index_page_bytes_read": "984",
+                "base_index_page_loads": "1", "base_index_read_calls": "3",
+                "reused_files": hasStats ? "2" as Any : NSNull(),
+                "reused_source_bytes": hasStats ? "2000" as Any : NSNull(),
+                "reused_grams": hasStats ? "80" as Any : NSNull(),
+                "rebuilt_files": hasStats ? "1" as Any : NSNull(),
+                "attempted_files": hasStats ? "2" as Any : NSNull(),
+                "reuse_quota_refusals": hasStats ? "0" as Any : NSNull(),
+                "new_segment_source_bytes_loaded": hasStats ? "500" as Any : NSNull(),
+                "index_build_source_bytes": hasStats ? "500" as Any : NSNull(),
+                "member_bytes_read": hasStats ? "500" : "0"
+            ]) { _, next in next }
+        }
         return out
+    }
+    private func publish(_ call: Call) -> String? {
+        precondition(!Thread.isMainThread)
+        let owner = call.owner, operation = call.operation
+        let enteredState: (Bool, String?)? = locked {
+            guard operation > (attempts[owner] ?? 0) else { return nil }
+            attempts[owner] = operation; operations.append(call)
+            let value = (blocked, fault); blocked = false; fault = nil; return value
+        }
+        guard let (pause, kind) = enteredState else { return nil }
+        if pause {
+            entered.signal()
+            precondition(resume.wait(timeout: .now() + .seconds(5)) == .success)
+        }
+        let effect: AtlasSavedIndexBuildEffect = kind == "none" ? .none
+            : kind == "partial" ? .incomplete : kind == "unsynced" ? .fileSyncUnconfirmed : .fileAndParentSyncRequested
+        let terminal = receipt(call, effect: effect, succeeded: !["none", "partial", "unsynced"].contains(kind ?? ""))
+        let encoded = base.encode(terminal)
+        locked { receipts[owner] = (operation, encoded) }
+        if kind == "lost" { return nil }
+        if kind == "wrong-reply" {
+            var corrupted = terminal; corrupted["operation"] = String(operation + 1)
+            return base.encode(corrupted)
+        }
+        return encoded
     }
     var transport: AtlasSavedTransport {
         let saved = base.savedTransport
@@ -69,29 +117,10 @@ private final class SavedIndexBuildFixture: @unchecked Sendable {
                     return base.encode(out)
                 }
             case .buildIndex(let operation, let destination, let limits):
-                precondition(!Thread.isMainThread)
-                let call = Call(owner: owner, operation: operation, destination: destination, limits: limits)
-                let enteredState: (Bool, String?)? = locked {
-                    guard operation > (attempts[owner] ?? 0) else { return nil }
-                    attempts[owner] = operation; operations.append(call)
-                    let value = (blocked, fault); blocked = false; fault = nil; return value
-                }
-                guard let (pause, kind) = enteredState else { return nil }
-                if pause {
-                    entered.signal()
-                    precondition(resume.wait(timeout: .now() + .seconds(5)) == .success)
-                }
-                let effect: AtlasSavedIndexBuildEffect = kind == "none" ? .none
-                    : kind == "partial" ? .incomplete : kind == "unsynced" ? .fileSyncUnconfirmed : .fileAndParentSyncRequested
-                let terminal = receipt(call, effect: effect, succeeded: !["none", "partial", "unsynced"].contains(kind ?? ""))
-                let encoded = base.encode(terminal)
-                locked { receipts[owner] = (operation, encoded) }
-                if kind == "lost" { return nil }
-                if kind == "wrong-reply" {
-                    var corrupted = terminal; corrupted["operation"] = String(operation + 1)
-                    return base.encode(corrupted)
-                }
-                return encoded
+                return publish(Call(owner: owner, operation: operation, destination: destination, limits: limits))
+            case .refreshIndex(let operation, let prior, let destination, let limits):
+                return publish(Call(owner: owner, operation: operation, destination: destination,
+                    limits: limits, refreshBase: prior))
             case .indexBuildReceipt(let operation):
                 precondition(!Thread.isMainThread)
                 return locked {
@@ -294,6 +323,78 @@ private final class IndexBuildGrant {}
             !closed.busy && heldWhileClosing == nil && closing.base.calls.contains { $0.hasPrefix("saved-close:") }
         }
         precondition(closed.indexBuildReceipt == nil && closing.calls.count == 1 && closing.receiptReads.isEmpty)
-        print("AtlasSavedIndexBuildTests: qualified receipts, explicit attachment, lost/canceled outcomes and grant draining passed")
+        // A refresh receipt is bound to both prior inputs and cannot be accepted
+        // as a full build, nor replaced with plausible but unverified reuse counts.
+        let prior = AtlasSavedIndexRefreshBase(archive: "/prior-e\u{301}.fcbs", index: "/prior.fcbd",
+            pin: String(repeating: "a", count: 64))
+        let refreshRequest = try AtlasSavedIndexBuildRequest(identity: identity, operation: UInt64.max,
+            destination: destination, refreshBase: prior)
+        let refreshCall = SavedIndexBuildFixture.Call(owner: identity.owner, operation: UInt64.max,
+            destination: destination, limits: .standard, refreshBase: prior)
+        let refreshDecode: ([String: Any]) throws -> AtlasSavedIndexBuildReceipt = {
+            try AtlasSavedIndexBuildReceipt.decode(f.base.encode($0), request: refreshRequest)
+        }
+        let refreshed = try refreshDecode(f.receipt(refreshCall))
+        precondition(refreshed.refresh?.reuse?.files == 2 && refreshed.refresh?.reuse?.rebuiltFiles == 1)
+        precondition(refreshed.refresh?.reuse?.loadedSourceBytes == 500 && refreshed.attachEligible)
+        reject { _ = try decode(f.receipt(refreshCall)) }
+        reject { _ = try refreshDecode(f.receipt(call)) }
+        for (key, value) in [
+            ("build_kind", "full-build" as Any), ("base_index_pin", String(repeating: "b", count: 64)),
+            ("base_archive_path", f.base.path(Array("/other.fcbs".utf8), "/other.fcbs")),
+            ("base_index_path", f.base.path(Array("/other.fcbd".utf8), "/other.fcbd")),
+            ("base_archive_body_verified_on_open", false), ("base_archive_digest", NSNull()),
+            ("base_archive_validation_bytes", "0"), ("base_index_all_pages_verified", false),
+            ("base_index_verified_page_bytes", "985"), ("base_index_page_loads", "2"),
+            ("max_index_page_bytes", "25165825"), ("reused_files", "4"), ("reused_grams", "124"),
+            ("rebuilt_files", "2"), ("attempted_files", "3"), ("reuse_quota_refusals", "1"),
+            ("new_segment_source_bytes_loaded", "499")
+        ] {
+            var forged = f.receipt(refreshCall); forged[key] = value
+            reject { _ = try refreshDecode(forged) }
+        }
+        var earlyRefresh = f.receipt(refreshCall, effect: .none, succeeded: false, encoded: false, hasStats: false)
+        for key in ["base_archive_digest", "base_archive_validation_bytes", "base_index_verified_page_bytes",
+            "base_index_open_bytes_read", "base_index_page_bytes_read", "base_index_page_loads", "base_index_read_calls"] {
+            earlyRefresh[key] = NSNull()
+        }
+        earlyRefresh["base_archive_body_verified_on_open"] = false
+        earlyRefresh["base_index_all_pages_verified"] = false
+        let rejectedBase = try refreshDecode(earlyRefresh)
+        precondition(rejectedBase.refresh?.reuse == nil && !rejectedBase.attachEligible)
+        reject { _ = try AtlasSavedIndexBuildRequest(identity: identity, operation: 1,
+            destination: prior.index, refreshBase: prior) }
+
+        let rf = SavedIndexBuildFixture(), refreshing = AtlasSavedRepositoryModel(transport: rf.transport)
+        refreshing.open(path: "/saved/repository.fcbs", accessLease: nil)
+        await wait("refresh archive open") { !refreshing.busy }
+        refreshing.searchInput = "ana"; refreshing.search()
+        await wait("search before refresh") { !refreshing.busy }
+        let retainedSearch = refreshing.searchPage!.generation
+        rf.corruptNext("lost")
+        refreshing.refreshIndex(base: prior, destination: destination, accessLease: nil, baseAccessLease: nil)
+        await wait("refresh receipt recovered") { !refreshing.busy }
+        precondition(rf.calls.count == 1 && rf.calls[0].refreshBase == prior)
+        precondition(refreshing.canAttachBuiltIndex && refreshing.indexBuildReceipt?.refresh?.reuse?.files == 2)
+        precondition(refreshing.searchPage!.generation == retainedSearch && refreshing.index == nil)
+        precondition(rf.receiptReads == [1] && rf.base.calls.filter { $0.hasPrefix("open:") }.count == 1)
+
+        rf.blockNextBuild()
+        var inputGrant: IndexBuildGrant? = IndexBuildGrant(), outputGrant: IndexBuildGrant? = IndexBuildGrant()
+        weak var heldInput = inputGrant
+        weak var heldOutput = outputGrant
+        refreshing.refreshIndex(base: prior, destination: "/exports/refresh-canceled.fcbd",
+            accessLease: outputGrant, baseAccessLease: inputGrant)
+        inputGrant = nil; outputGrant = nil
+        await wait("refresh worker entered") { rf.entered.wait(timeout: .now()) == .success }
+        refreshing.cancel()
+        precondition(refreshing.busy && heldInput != nil && heldOutput != nil)
+        rf.resume.signal()
+        await wait("refresh worker drained") { !refreshing.busy && heldInput == nil }
+        precondition(heldOutput != nil && refreshing.canAttachBuiltIndex && rf.calls.count == 2)
+        precondition(refreshing.searchPage!.generation == retainedSearch && refreshing.index == nil)
+        refreshing.close()
+        await wait("refresh output authority released") { heldOutput == nil }
+        print("AtlasSavedIndexBuildTests: qualified build/refresh receipts, explicit attachment, lost/canceled outcomes and grant draining passed")
     }
 }

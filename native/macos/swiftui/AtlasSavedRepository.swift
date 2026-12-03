@@ -748,6 +748,7 @@ enum AtlasSavedRequest: Sendable {
     case attachIndex(generation: UInt64, path: String, pin: String)
     case detachIndex(generation: UInt64)
     case buildIndex(operation: UInt64, destination: String, limits: AtlasSavedIndexBuildLimits)
+    case refreshIndex(operation: UInt64, base: AtlasSavedIndexRefreshBase, destination: String, limits: AtlasSavedIndexBuildLimits)
     case indexBuildReceipt(operation: UInt64)
     case search(generation: UInt64, needle: String, matches: UInt64)
     case countedSearch(generation: UInt64, needle: String, matches: UInt64)

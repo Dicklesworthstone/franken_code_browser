@@ -315,14 +315,18 @@ Old indexes remain readable; malformed, unqualified, short and case-insensitive
 UTF-16 queries keep conservative fallback scans. Rebuilding enables the new
 coverage. Independent executable verification remains pending.
 
-**Native-built saved indexes can be refreshed incrementally.** The CLI now accepts
-demand-paged FCBD indexes from Saved Repository, verifies every prior posting
-page, and reuses complete unchanged source segments. It can publish any of the
-three existing index layouts, including a new FCBD artifact that attaches to the
-updated saved archive. The prior index stays unchanged; pins, source-read work,
+**Saved indexes can be refreshed incrementally in the Mac app.** In **Saved
+search index**, enter the trusted SHA-256 from the prior index receipt and choose
+**Refresh from prior index…**. Select its prior archive and FCBD index, then a new
+output filename. Refresh verifies the full prior archive and every posting page,
+reuses compatible unchanged content, and rebuilds eligible changed/new members
+for the archive already open. The receipt reports reuse, rebuild and verification
+work. Active searches and the previous attachment stay available; attaching the
+completed output is explicit. The CLI also accepts prior FCBD indexes and can
+publish any of the three existing index layouts. Pins, source-read work,
 page-verification work and memory remain separately bounded. See
 [incremental saved-index refresh](crates/fcb-app/SNAPSHOT_INDEX_REFRESH.md).
-Executable verification remains pending.
+Executable/native verification remains pending.
 
 **Saved text and expression searches now keep their selected folder or file.**
 The Saved Repository search scope applies to Literal, Expression, Symbols,

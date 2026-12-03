@@ -9,6 +9,10 @@ import Foundation
 @_silgen_name("fcb_saved_build_index") private func savedBuildIndex(_ h: UInt64, _ operation: UInt64,
     _ destination: UnsafePointer<CChar>?, _ fileBytes: UInt64, _ sourceBytes: UInt64, _ grams: UInt64) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("fcb_saved_index_build_receipt") private func savedIndexBuildReceipt(_ h: UInt64, _ operation: UInt64) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("fcb_saved_refresh_index") private func savedRefreshIndex(_ h: UInt64, _ operation: UInt64,
+    _ archive: UnsafePointer<CChar>?, _ index: UnsafePointer<CChar>?, _ pin: UnsafePointer<CChar>?,
+    _ pageBytes: UInt64, _ destination: UnsafePointer<CChar>?, _ fileBytes: UInt64,
+    _ sourceBytes: UInt64, _ grams: UInt64) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("fcb_saved_search") private func savedSearch(_ h: UInt64, _ generation: UInt64, _ needle: UnsafePointer<CChar>?, _ matches: UInt64) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("fcb_saved_search_counted") private func savedCountedSearch(_ h: UInt64, _ generation: UInt64, _ needle: UnsafePointer<CChar>?, _ matches: UInt64) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("fcb_saved_search_matching") private func savedMatchingSearch(_ h: UInt64, _ generation: UInt64,
@@ -118,6 +122,16 @@ extension AtlasSavedTransport {
         case .indexBuildReceipt(let operation):
             guard operation > 0 else { return nil }
             return take(savedIndexBuildReceipt(handle, operation))
+        case .refreshIndex(let operation, let base, let destination, let limits):
+            guard operation > 0, base.isValid, AtlasSavedIndexBuildRequest.validDestination(destination),
+                  limits.isValid, !destination.utf8.elementsEqual(base.archive.utf8),
+                  !destination.utf8.elementsEqual(base.index.utf8) else { return nil }
+            return base.archive.withCString { archive in base.index.withCString { index in
+                base.pin.withCString { pin in destination.withCString { output in
+                    take(savedRefreshIndex(handle, operation, archive, index, pin,
+                        base.maxPageBytes, output, limits.fileBytes, limits.sourceBytes, limits.grams))
+                } }
+            } }
         case .search(let generation, let needle, let matches):
             guard generation > 0, AtlasSavedSearchWire.validNeedle(needle),
                   (1...AtlasSavedSearchWire.maximumHits).contains(matches) else { return nil }

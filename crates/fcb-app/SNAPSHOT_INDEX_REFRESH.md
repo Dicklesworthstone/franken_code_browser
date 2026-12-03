@@ -58,10 +58,41 @@ stored pin is interpreted.
 
 Before reusing FCBD keys, refresh verifies every old posting page and checks each
 member's complete gram count. It materializes bounded per-file segments in memory,
-then uses the same content-reuse engine as resident indexes. It does not reread
-unchanged source payloads. This is bounded resident reconstruction, not an
-out-of-core merge or a new native refresh button. The resulting index can be
-attached to the target saved archive through the existing native index workflow.
+then uses the same content-reuse engine as resident indexes. It does not reload
+unchanged target source payloads during index construction. Archive validation
+is separate work and can still read the prior document. This is bounded resident
+reconstruction, not an out-of-core merge. The resulting index can be attached to
+the target saved archive through the native index workflow.
+
+## Native Saved Repository refresh
+
+The Mac app exposes **Refresh from prior index…** in **Saved search index**.
+Open the target archive, enter the trusted page-manifest SHA-256 from the prior
+index receipt, select the prior FCBS and FCBD files, and choose a new destination.
+The native action accepts FCBD as its prior and output layout; the CLI retains
+the format conversion choices above.
+
+`SavedRepositorySession::refresh_index` and `fcb_saved_refresh_index` compose the
+same production validators, page materializer, reuse kernel and create-only
+publisher. The base archive inherits the session's archive limits, is fully
+verified on open, and must match the pinned prior index. Every old posting page
+is verified before reuse. The target's retained descriptor is never reopened.
+Both input read grants and the output write grant survive cancellation until
+entered work drains. The native limits are 24 MiB of old page work, 256 KiB per
+newly indexed member, 64 MiB of newly loaded target source, 2,097,152 posting
+pairs, a 24 MiB output, and the existing shared 256 MiB managed session budget.
+
+Fresh build and refresh share one monotonic operation sequence and retained
+write-effect receipt. Refresh receipts keep `command: "index-build"` and add
+`build_kind: "incremental-refresh"`, exact prior paths/pin, validation/page I/O,
+and reuse/rebuild counts. Uncompleted stages report null counters. The app checks
+those fields against the frozen request, including a recovered receipt after a
+lost or canceled response. Recovery never repeats the write. Existing output
+files are never overwritten; the previous attachment, queries and readers are
+preserved, and attaching a complete result remains an explicit action.
+
+The native workflow and its host/ABI/Swift regression sources are code-first;
+executable verification, strict RCH and physical-Mac qualification are pending.
 
 ## What is reused
 

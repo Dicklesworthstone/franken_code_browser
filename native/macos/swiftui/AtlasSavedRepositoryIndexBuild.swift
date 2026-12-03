@@ -12,6 +12,19 @@ struct AtlasSavedIndexBuildLimits: Sendable, Equatable {
     }
 }
 
+/// Prior inputs are explicitly selected. The pin comes from a trusted receipt,
+/// never a checksum read from the index it is meant to authenticate.
+struct AtlasSavedIndexRefreshBase: Sendable, Equatable {
+    let archive, index, pin: String
+    var maxPageBytes: UInt64 = 24 * 1024 * 1024
+    var isValid: Bool {
+        AtlasSavedIndexBuildRequest.validDestination(archive)
+            && AtlasSavedIndexBuildRequest.validDestination(index)
+            && !archive.utf8.elementsEqual(index.utf8)
+            && AtlasSavedWire.digest(pin) && maxPageBytes <= 24 * 1024 * 1024
+    }
+}
+
 /// The save panel supplies destination authority separately. Path strings and a
 /// saved archive never authorize an automatic retry or an index attachment.
 struct AtlasSavedIndexBuildRequest: Sendable {
@@ -19,14 +32,19 @@ struct AtlasSavedIndexBuildRequest: Sendable {
     let operation: UInt64
     let destination: String
     let limits: AtlasSavedIndexBuildLimits
+    let refreshBase: AtlasSavedIndexRefreshBase?
 
     init(identity: AtlasSavedIdentity, operation: UInt64, destination: String,
-        limits: AtlasSavedIndexBuildLimits = .standard) throws {
-        guard operation > 0, Self.validDestination(destination), limits.isValid else {
+        limits: AtlasSavedIndexBuildLimits = .standard, refreshBase: AtlasSavedIndexRefreshBase? = nil) throws {
+        guard operation > 0, Self.validDestination(destination), limits.isValid,
+              refreshBase?.isValid != false,
+              refreshBase.map({ !destination.utf8.elementsEqual($0.archive.utf8)
+                  && !destination.utf8.elementsEqual($0.index.utf8) }) != false else {
             throw AtlasSavedError.invalidInput
         }
         self.identity = identity; self.operation = operation
         self.destination = destination; self.limits = limits
+        self.refreshBase = refreshBase
     }
     static func validDestination(_ path: String) -> Bool {
         let bytes = path.utf8
@@ -55,6 +73,83 @@ struct AtlasSavedIndexBuildCoverage: Sendable {
     let members, indexed, uncovered, unavailable, grams, sourceBytes: UInt64
 }
 
+struct AtlasSavedIndexRefreshReuse: Sendable {
+    let files, sourceBytes, grams, rebuiltFiles, attemptedFiles, quotaRefusals, loadedSourceBytes: UInt64
+}
+
+/// Distinguishes verified stages from work that failed before counters existed.
+/// These I/O figures include full prior-archive validation; reuse is not a claim
+/// that unchanged source bytes were never read during validation.
+struct AtlasSavedIndexRefreshReceipt: Sendable {
+    let base: AtlasSavedIndexRefreshBase
+    let archiveDigest: String?
+    let archiveValidationBytes: UInt64?
+    let allPagesVerified: Bool
+    let verifiedPageBytes, openBytes, pageBytes, pageLoads, readCalls: UInt64?
+    let reuse: AtlasSavedIndexRefreshReuse?
+
+    fileprivate static func decode(_ data: Data, request: AtlasSavedIndexBuildRequest,
+        coverage: AtlasSavedIndexBuildCoverage?, succeeded: Bool, memberBytes: UInt64) throws -> Self {
+        let w = try JSONDecoder().decode(Wire.self, from: data)
+        guard let base = request.refreshBase, w.build_kind == "incremental-refresh",
+              w.base_archive_path.bytes == Array(base.archive.utf8),
+              w.base_index_path.bytes == Array(base.index.utf8), w.base_index_pin == base.pin,
+              w.max_index_page_bytes.value == base.maxPageBytes else { throw AtlasSavedError.invalidResponse }
+        let digest = w.base_archive_digest.value, validation = w.base_archive_validation_bytes.value?.value
+        guard (digest != nil) == (validation != nil), w.base_archive_body_verified_on_open == (digest != nil),
+              digest.map(AtlasSavedWire.digest) != false,
+              validation.map({ $0 > 0 && $0 <= 1024 * 1024 * 1024 + 16 * 1024 * 1024 }) != false else {
+            throw AtlasSavedError.invalidResponse
+        }
+        let io = [w.base_index_open_bytes_read.value?.value, w.base_index_page_bytes_read.value?.value,
+            w.base_index_page_loads.value?.value, w.base_index_read_calls.value?.value]
+        guard io.allSatisfy({ $0 == nil }) || io.allSatisfy({ $0 != nil }),
+              io[0] == nil || digest != nil,
+              io[0].map({ $0 <= 4 * 1024 * 1024 + 32 }) != false,
+              io[1].map({ $0 <= base.maxPageBytes }) != false else { throw AtlasSavedError.invalidResponse }
+        let verified = w.base_index_verified_page_bytes.value?.value
+        guard w.base_index_all_pages_verified == (verified != nil),
+              verified.map({ $0 <= base.maxPageBytes && $0 == io[1]
+                  && ($0 + 16_383) / 16_384 == io[2] }) != false,
+              !w.base_index_all_pages_verified || io[0] != nil else { throw AtlasSavedError.invalidResponse }
+        let counts = [w.reused_files.value?.value, w.reused_source_bytes.value?.value, w.reused_grams.value?.value,
+            w.rebuilt_files.value?.value, w.attempted_files.value?.value, w.reuse_quota_refusals.value?.value,
+            w.new_segment_source_bytes_loaded.value?.value]
+        let reuse: AtlasSavedIndexRefreshReuse?
+        if counts.allSatisfy({ $0 == nil }) {
+            guard coverage == nil, !succeeded else { throw AtlasSavedError.invalidResponse }
+            reuse = nil
+        } else {
+            guard let files = counts[0], let bytes = counts[1], let grams = counts[2],
+                  let rebuilt = counts[3], let attempted = counts[4], let refused = counts[5],
+                  let loaded = counts[6], let coverage, w.base_index_all_pages_verified,
+                  files <= coverage.indexed, rebuilt == coverage.indexed - files,
+                  attempted <= request.identity.captured - files, rebuilt <= attempted,
+                  refused <= request.identity.captured - files - attempted, refused <= coverage.uncovered,
+                  bytes <= files * request.limits.fileBytes, grams <= coverage.grams,
+                  loaded == memberBytes, loaded <= request.limits.sourceBytes,
+                  coverage.sourceBytes <= loaded else { throw AtlasSavedError.invalidResponse }
+            reuse = AtlasSavedIndexRefreshReuse(files: files, sourceBytes: bytes, grams: grams,
+                rebuiltFiles: rebuilt, attemptedFiles: attempted, quotaRefusals: refused, loadedSourceBytes: loaded)
+        }
+        return Self(base: base, archiveDigest: digest, archiveValidationBytes: validation,
+            allPagesVerified: w.base_index_all_pages_verified, verifiedPageBytes: verified,
+            openBytes: io[0], pageBytes: io[1], pageLoads: io[2], readCalls: io[3], reuse: reuse)
+    }
+    private struct Wire: Decodable {
+        let build_kind, base_index_pin: String
+        let base_archive_path, base_index_path: AtlasSavedPath
+        let max_index_page_bytes: AtlasSavedNumber
+        let base_archive_digest: AtlasSavedSearchOptional<String>
+        let base_archive_validation_bytes: AtlasSavedSearchOptional<AtlasSavedNumber>
+        let base_archive_body_verified_on_open, base_index_all_pages_verified: Bool
+        let base_index_verified_page_bytes, base_index_open_bytes_read: AtlasSavedSearchOptional<AtlasSavedNumber>
+        let base_index_page_bytes_read, base_index_page_loads, base_index_read_calls: AtlasSavedSearchOptional<AtlasSavedNumber>
+        let reused_files, reused_source_bytes, reused_grams, rebuilt_files: AtlasSavedSearchOptional<AtlasSavedNumber>
+        let attempted_files, reuse_quota_refusals, new_segment_source_bytes_loaded: AtlasSavedSearchOptional<AtlasSavedNumber>
+    }
+}
+
 /// A publication receipt remains meaningful after cancellation. Recovering it
 /// repeats only the receipt read, never archive loading, construction or writes.
 struct AtlasSavedIndexBuildReceipt: Sendable {
@@ -66,6 +161,7 @@ struct AtlasSavedIndexBuildReceipt: Sendable {
     let bytesWritten, indexBytes, manifestBytes: UInt64
     let pin: String?
     let coverage: AtlasSavedIndexBuildCoverage?
+    let refresh: AtlasSavedIndexRefreshReceipt?
     let coverageComplete: Bool
     let memberBytes, memberCalls: UInt64
     let attachEligible: Bool
@@ -74,6 +170,9 @@ struct AtlasSavedIndexBuildReceipt: Sendable {
 
     var message: String {
         if succeeded {
+            if let reuse = refresh?.reuse {
+                return "Saved the refreshed index: reused \(reuse.files) unchanged members and rebuilt \(reuse.rebuiltFiles). Attach it when ready to accelerate new exact literal searches."
+            }
             return "Saved the search index. Attach it when ready to accelerate new exact literal searches."
         }
         let code = errorCode ?? "unknown outcome"
@@ -164,10 +263,18 @@ struct AtlasSavedIndexBuildReceipt: Sendable {
                 coverage = AtlasSavedIndexBuildCoverage(members: members, indexed: indexed,
                     uncovered: uncovered, unavailable: unavailable, grams: grams, sourceBytes: sourceBytes)
             }
+            let refresh: AtlasSavedIndexRefreshReceipt?
+            if request.refreshBase != nil {
+                refresh = try AtlasSavedIndexRefreshReceipt.decode(data, request: request, coverage: coverage,
+                    succeeded: succeeded, memberBytes: w.member_bytes_read.value)
+            } else {
+                guard w.build_kind == nil else { throw AtlasSavedError.invalidResponse }
+                refresh = nil
+            }
             return Self(identity: identity, operation: w.operation.value, destination: w.destination,
                 effect: w.effect, succeeded: succeeded, bytesWritten: w.bytes_written.value,
                 indexBytes: w.index_bytes.value, manifestBytes: w.index_manifest_bytes.value, pin: pin,
-                coverage: coverage, coverageComplete: w.coverage_complete,
+                coverage: coverage, refresh: refresh, coverageComplete: w.coverage_complete,
                 memberBytes: w.member_bytes_read.value, memberCalls: w.member_read_calls.value,
                 attachEligible: w.attach_eligible, errorCode: error?.code, nextAction: error?.next_action)
         } catch let error as AtlasSavedError { throw error }
@@ -179,6 +286,7 @@ struct AtlasSavedIndexBuildReceipt: Sendable {
     }
     private struct Wire: Decodable {
         let schema, status, command: String
+        let build_kind: String?
         let operation, last_index_build_attempt: AtlasSavedNumber
         let destination: AtlasSavedPath
         let max_file_bytes, max_source_bytes, max_grams: AtlasSavedNumber

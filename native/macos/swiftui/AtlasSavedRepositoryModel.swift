@@ -357,10 +357,23 @@ private final class AtlasSavedSession: @unchecked Sendable {
     }
 
     func buildIndex(destination: String, accessLease: AnyObject?, limits: AtlasSavedIndexBuildLimits = .standard) {
+        publishIndex(destination: destination, accessLease: accessLease, limits: limits,
+            refreshBase: nil, baseAccessLease: nil)
+    }
+    func refreshIndex(base: AtlasSavedIndexRefreshBase, destination: String,
+        accessLease: AnyObject?, baseAccessLease: AnyObject?, limits: AtlasSavedIndexBuildLimits = .standard) {
+        publishIndex(destination: destination, accessLease: accessLease, limits: limits,
+            refreshBase: base, baseAccessLease: baseAccessLease)
+    }
+    private func publishIndex(destination: String, accessLease: AnyObject?, limits: AtlasSavedIndexBuildLimits,
+        refreshBase: AtlasSavedIndexRefreshBase?, baseAccessLease: AnyObject?) {
         guard canBuildIndex, let info else { return }
         guard AtlasSavedIndexBuildRequest.validDestination(destination), limits.isValid,
+              refreshBase?.isValid != false,
+              refreshBase.map({ !destination.utf8.elementsEqual($0.archive.utf8)
+                  && !destination.utf8.elementsEqual($0.index.utf8) }) != false,
               Array(destination.utf8) != info.path.bytes else {
-            notice = "Choose a new absolute index filename and supported build limits. No build was started."; return
+            notice = "Choose valid index inputs, a trusted prior pin for refresh, and a new absolute output filename. No build was started."; return
         }
         if !indexBuildOutcomeKnown, let previous = indexBuildRequest,
             previous.destination.utf8.elementsEqual(destination.utf8) {
@@ -370,19 +383,25 @@ private final class AtlasSavedSession: @unchecked Sendable {
             guard let lease = model.session, model.info?.identity == info.identity else { throw AtlasSavedError.unavailable }
             let operation = try model.nextIndexBuildOperation()
             let request = try AtlasSavedIndexBuildRequest(identity: info.identity, operation: operation,
-                destination: destination, limits: limits)
+                destination: destination, limits: limits, refreshBase: refreshBase)
             model.indexBuildRequest = request; model.indexBuildReceipt = nil; model.indexBuildAccess = accessLease
             model.indexBuildOutcomeKnown = false; model.indexBuildInProgress = true
             model.indexBuildCancellationRequested = false
-            model.indexBuildNotice = "Building bounded postings from verified captured members, then creating the selected index file…"
+            model.indexBuildNotice = refreshBase == nil
+                ? "Building bounded postings from verified captured members, then creating the selected index file…"
+                : "Verifying the prior archive and every index page, then reusing unchanged members and saving a new index…"
             model.notice = model.indexBuildNotice
             defer { model.indexBuildInProgress = false }
             do {
-                // Keep destination authority through the actual worker return,
+                // Keep input and destination authority through the actual worker return,
                 // even if closing the view clears the model's references.
-                let lifetime: [AnyObject] = [lease] + [accessLease].compactMap { $0 }
+                let lifetime: [AnyObject] = [lease] + [accessLease, baseAccessLease].compactMap { $0 }
                 let json = try await model.io.perform(cancellation: flag, keepingAlive: lifetime) {
-                    lease.transport.run(lease.handle, .buildIndex(operation: operation,
+                    if let base = request.refreshBase {
+                        return lease.transport.run(lease.handle, .refreshIndex(operation: operation, base: base,
+                            destination: request.destination, limits: request.limits))
+                    }
+                    return lease.transport.run(lease.handle, .buildIndex(operation: operation,
                         destination: request.destination, limits: request.limits))
                 }
                 let receipt = try AtlasSavedIndexBuildReceipt.decode(json, request: request)
