@@ -141,6 +141,30 @@ pub unsafe extern "C" fn fcb_reader_find_page(handle: u64, generation: u64,
     }))
 }
 
+/// Exact original-byte Find, separate from literal/expressional decoded text.
+/// count_all_matches is exactly 0 or 1; empty/oversized needles are refused.
+/// The needle can contain any byte, including NUL and invalid UTF-8. Pages and
+/// cancellation use the same retained capture and generation rules as text.
+/// # Safety
+/// For an admitted length (1..=MAX_READER_NEEDLE_BYTES), needle points to that
+/// many readable bytes stable until return. Null, empty and oversized inputs
+/// are rejected before a slice is made. No borrowed pointer survives this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fcb_reader_find_bytes_page(handle: u64, generation: u64,
+    needle: *const u8, needle_bytes: u64, start_after: u64, max_matches: u64,
+    max_scan_bytes: u64, count_all_matches: u64) -> *mut c_char {
+    reply(|| answer(handle, |readers| {
+        if count_all_matches > 1 || needle.is_null() || needle_bytes == 0
+            || needle_bytes > fcb_app::host::reader::MAX_READER_NEEDLE_BYTES as u64 {
+            return Err(AccessError::InvalidArgument);
+        }
+        let needle = unsafe { std::slice::from_raw_parts(needle, number(needle_bytes)?) };
+        readers.execute(handle, Command::FindBytesPage { generation, needle, start_after,
+            limit: number(max_matches)?, scan_bytes: max_scan_bytes,
+            count_all_matches: count_all_matches != 0 }, || false)
+    }))
+}
+
 /// Bounded expression Find over one immutable capture. The shared parser owns
 /// phrases, conjunctions and exclusions; filters needing workspace metadata are
 /// refused. Qualification must finish before any primary hits are published.
@@ -262,3 +286,7 @@ mod delimiter_tests;
 #[cfg(test)]
 #[path = "reader_expression_ffi_tests.rs"]
 mod expression_tests;
+
+#[cfg(test)]
+#[path = "reader_raw_search_ffi_tests.rs"]
+mod raw_search_tests;

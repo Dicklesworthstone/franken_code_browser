@@ -147,7 +147,7 @@ impl ReaderSession {
         out.literal("]}\n")?;
         let response = self.finish_output(out, if complete { EXIT_OK } else { EXIT_PARTIAL }, &mut canceled)?;
         check(&mut canceled)?;
-        self.query = Some(AcceptedQuery { generation, hits, _lease: lease });
+        self.query = Some(AcceptedQuery { generation, raw_bytes: false, hits, _lease: lease });
         Ok(response)
     }
 }

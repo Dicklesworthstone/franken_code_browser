@@ -2196,6 +2196,36 @@ mixed complete/observed checkpoint recovery, native paths, exact quotas,
 malformed requests, no-overwrite behavior, cancellation and broken output.
 Executable verification remains pending the independent strict-RCH lane.
 
+## Retained-reader original-byte Find
+
+`ReaderSession::search_bytes_page` searches one immutable retained capture for
+an exact byte pattern. It uses the shared streaming matcher, including
+overlapping matches, bounded occurrence pages, optional complete counting and
+cancellation. It does not require a valid text encoding or read the live path.
+This permits searching NUL, BOMs, malformed source and fragments inside UTF-8
+or UTF-16 characters without changing the meaning of decoded text Find.
+
+Each attempt uses a fresh generation and an occurrence ordinal to skip.
+The result records `mode: "raw-bytes"`, a canonical hexadecimal pattern,
+original-byte ranges, coverage, counts and later-page availability. Earlier
+occurrences are scanned but not retained. Counting beyond a full result page
+does not allocate one row per match. Byte limits and canceled work retain the
+existing explicit completeness contract.
+
+The additive `fcb_reader_find_bytes_page` C entry point in
+`fcb_reader_sessions.h` takes a pattern pointer and length, so embedded NUL is
+representable. Existing text and expression signatures keep their meaning.
+`hit_window` returns a distinct `raw_selection` witness for a byte-search hit;
+decoded selection coordinates remain absent. `copy_hit` preserves the exact
+matched bytes even when they cannot be represented as a Unicode selection.
+Replacement queries rejected or canceled before publication preserve the
+previously accepted engine hit table. The bridge may suppress a reply when its
+epoch is canceled after publication; clients revoke that attempt's hit actions
+until a fresh Find. Cancellation never retargets the retained source capture.
+
+Production-path host, bridge and native reader regressions accompany this
+route. Independent executable and physical-Mac qualification remain pending.
+
 ## Retained-reader expression Find
 
 `ReaderSession::search_expression_page` applies the shared bounded expression

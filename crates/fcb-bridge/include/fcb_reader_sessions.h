@@ -129,6 +129,30 @@ char *fcb_reader_find_with_options(uint64_t handle, uint64_t generation,
  * the final occurrence yields an empty page when the scan reaches the end. */
 char *fcb_reader_find_page(uint64_t handle, uint64_t generation, const char *needle,
     uint64_t start_after, uint64_t max_matches, uint64_t max_scan_bytes, uint64_t flags);
+/* Exact original-byte Find; no text decoding, case conversion or expression
+ * interpretation. needle points to needle_bytes stable readable bytes, 1 through
+ * MAX_NEEDLE_BYTES, and may include NUL, BOMs and malformed/partial source units.
+ * The pointer is borrowed only for this call. Null/empty/oversized needles and
+ * count_all_matches values other than 0/1 are refused before borrowing bytes.
+ * Page/generation/row/work bounds match find_page; max_matches=0 requires
+ * count_all_matches=1. Overlapping occurrences are counted independently.
+ *
+ * mode is "raw-bytes"; needle and needle_hex are the same canonical lowercase
+ * contiguous hex, case_sensitive is true, and literal_original_hex is the shared
+ * exact witness (null for zero retained hits). Counts and occurrence IDs refer
+ * to original-byte matching, including bytes excluded from decoded text.
+ * fcb_reader_hit returns selection:null and a distinct raw_selection containing
+ * query_generation, original_range and original_hex; selection_namespace is
+ * "raw-byte-search". Decoded context is independent and may omit a BOM or have
+ * replacement text. Never derive a Unicode highlight from the byte range.
+ * fcb_reader_copy_hit continues to return the exact accepted original bytes.
+ * Queries rejected/canceled before publication preserve the accepted hit table.
+ * The capture remains retained; an epoch canceled after publication can suppress
+ * its reply, so clients must revoke actions for that attempt until a fresh Find. */
+char *fcb_reader_find_bytes_page(uint64_t handle, uint64_t generation,
+    const uint8_t *needle, uint64_t needle_bytes, uint64_t start_after,
+    uint64_t max_matches, uint64_t max_scan_bytes, uint64_t count_all_matches);
+
 /* Expression Find is explicitly selected, never guessed from literal text.
  * The shared bounded parser accepts phrases, conjunctions and exclusions in
  * at most MAX_EXPRESSION_BYTES UTF-8 bytes / 64 terms. Regex is unavailable.

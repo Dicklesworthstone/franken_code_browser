@@ -156,6 +156,7 @@ impl From<OutputError> for ReaderSessionError { fn from(e: OutputError) -> Self 
 
 struct AcceptedQuery {
     generation: u64,
+    raw_bytes: bool,
     hits: Vec<ByteRange>,
     _lease: ResourceLease,
 }
@@ -163,6 +164,7 @@ struct AcceptedQuery {
 #[derive(Clone, Copy)]
 enum WindowTarget {
     Selection(SelectionIdentity, ByteRange),
+    RawSelection(u64, ByteRange),
     Position(position::ReaderPosition),
 }
 
@@ -475,7 +477,7 @@ impl ReaderSession {
         let exit = if report.input_complete() { EXIT_OK } else { EXIT_PARTIAL };
         let response = self.finish_output(out, exit, &mut canceled)?;
         check(&mut canceled)?;
-        self.query = Some(AcceptedQuery { generation, hits, _lease: lease });
+        self.query = Some(AcceptedQuery { generation, raw_bytes: false, hits, _lease: lease });
         Ok(response)
     }
 
@@ -488,7 +490,10 @@ impl ReaderSession {
         // Padding keeps the entire scalar/CRLF match inside the decoded window.
         let requested = range(selected.start().get().saturating_sub(context as u64 + 4),
             selected.end().get().saturating_add(context as u64 + 4).min(self.length()))?;
-        self.window("hit", requested, MAX_READER_WINDOW_BYTES, Some((SelectionIdentity::Search(generation), selected)), None, &mut canceled)
+        let target = if self.query.as_ref().is_some_and(|query| query.raw_bytes) {
+            WindowTarget::RawSelection(generation, selected)
+        } else { WindowTarget::Selection(SelectionIdentity::Search(generation), selected) };
+        self.window_with_target("hit", requested, MAX_READER_WINDOW_BYTES, Some(target), None, &mut canceled)
     }
     pub fn copy_hit(&mut self, generation: u64, position: usize, mut canceled: impl FnMut() -> bool)
         -> Result<HostResponse, ReaderSessionError> {
@@ -608,6 +613,17 @@ impl ReaderSession {
             out.literal(",\"end\":")?; out.integer(decoded.end().get())?;
             out.literal("},\"original_hex\":")?; out.hex(original)?; out.literal("}")?;
         } else { out.literal("null")?; }
+        if let Some(WindowTarget::RawSelection(generation, range)) = target {
+            // Raw witnesses can include the stripped BOM or only part of a
+            // scalar. The decoded context has independent boundaries; neither
+            // source_to_text nor a rounded Unicode selection may name this hit.
+            let original = self.capture.bytes().get(range.start().get() as usize..range.end().get() as usize)
+                .ok_or(ReaderSessionError::InvalidRange)?;
+            out.literal(",\"selection_namespace\":\"raw-byte-search\",\"mode\":\"raw-bytes\",\"raw_selection\":{\"query_generation\":")?;
+            out.integer(generation)?;
+            out.literal(",\"original_range\":")?; out.range(range)?;
+            out.literal(",\"original_hex\":")?; out.hex(original)?; out.literal("}")?;
+        }
         if let Some(WindowTarget::Position(position)) = target {
             out.literal(",\"position\":")?;
             position.encode(&mut out, &text)?;

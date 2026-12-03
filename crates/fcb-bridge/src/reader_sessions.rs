@@ -83,6 +83,8 @@ pub(super) enum Command<'a> {
         options: ReaderFindOptions },
     FindPage { generation: u64, needle: &'a str, start_after: u64, limit: usize,
         scan_bytes: u64, options: ReaderFindOptions },
+    FindBytesPage { generation: u64, needle: &'a [u8], start_after: u64, limit: usize,
+        scan_bytes: u64, count_all_matches: bool },
     FindExpressionPage { generation: u64, expression: &'a str, start_after: u64, limit: usize,
         scan_bytes: u64, options: ReaderFindOptions },
     Hit { generation: u64, index: usize, context: usize },
@@ -371,6 +373,8 @@ impl ReaderSessions {
                 reader.search_with_options(generation, needle, limit, scan_bytes, options, &mut stop),
             Command::FindPage { generation, needle, start_after, limit, scan_bytes, options } =>
                 reader.search_page(generation, needle, start_after, limit, scan_bytes, options, &mut stop),
+            Command::FindBytesPage { generation, needle, start_after, limit, scan_bytes, count_all_matches } =>
+                reader.search_bytes_page(generation, needle, start_after, limit, scan_bytes, count_all_matches, &mut stop),
             Command::FindExpressionPage { generation, expression, start_after, limit, scan_bytes, options } =>
                 reader.search_expression_page(generation, expression, start_after, limit, scan_bytes, options, &mut stop),
             Command::Hit { generation, index, context } => reader.hit_window(generation, index, context, &mut stop),

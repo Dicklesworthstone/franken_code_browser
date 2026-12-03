@@ -7,6 +7,15 @@
 use super::*;
 use fcb::search::{ParsedQuery, QueryError, MAX_QUERY_LEN, MAX_QUERY_TOKENS};
 
+/// Keep byte queries typed through pattern admission and response encoding;
+/// arbitrary input must never pass through UTF-8 decoding or text matching.
+#[derive(Clone, Copy)]
+enum PageNeedle<'a> {
+    Text(&'a str),
+    Expression(&'a str),
+    Bytes(&'a [u8]),
+}
+
 /// The raw query and AST live under a reservation until both scanning and wire
 /// encoding finish. Accepted hits need only ranges: the retained capture never
 /// changes, and selecting one does not re-evaluate a live file or query.
@@ -42,8 +51,8 @@ impl ReaderSession {
     pub fn search_page(&mut self, generation: u64, needle: &str, start_after: u64,
         max_matches: usize, max_scan_bytes: u64, options: ReaderFindOptions,
         canceled: impl FnMut() -> bool) -> Result<HostResponse, ReaderSessionError> {
-        self.search_page_inner(generation, needle, start_after, max_matches,
-            max_scan_bytes, options, false, canceled)
+        self.search_page_inner(generation, PageNeedle::Text(needle), start_after, max_matches,
+            max_scan_bytes, options, canceled)
     }
 
     /// Find the primary term of a bounded expression only when every required
@@ -61,19 +70,39 @@ impl ReaderSession {
         start_after: u64, max_matches: usize, max_scan_bytes: u64,
         options: ReaderFindOptions, canceled: impl FnMut() -> bool)
         -> Result<HostResponse, ReaderSessionError> {
-        self.search_page_inner(generation, expression, start_after, max_matches,
-            max_scan_bytes, options, true, canceled)
+        self.search_page_inner(generation, PageNeedle::Expression(expression), start_after, max_matches,
+            max_scan_bytes, options, canceled)
     }
 
-    fn search_page_inner(&mut self, generation: u64, needle: &str, start_after: u64,
+    /// Search exact original bytes, including NUL, BOMs, malformed encodings
+    /// and partial source scalars. No decoding, case conversion or expression
+    /// syntax applies. The same overlap, page, byte-work and count bounds as
+    /// literal Find apply; zero retained rows require count_all_matches.
+    ///
+    /// The accepted mode stays with the hit table. hit_window returns a separate
+    /// raw_selection witness with no invented decoded-text selection geometry.
+    pub fn search_bytes_page(&mut self, generation: u64, needle: &[u8],
+        start_after: u64, max_matches: usize, max_scan_bytes: u64,
+        count_all_matches: bool, canceled: impl FnMut() -> bool)
+        -> Result<HostResponse, ReaderSessionError> {
+        let options = ReaderFindOptions { case_sensitive: true, count_all_matches };
+        self.search_page_inner(generation, PageNeedle::Bytes(needle), start_after, max_matches,
+            max_scan_bytes, options, canceled)
+    }
+
+    fn search_page_inner(&mut self, generation: u64, needle: PageNeedle<'_>, start_after: u64,
         max_matches: usize, max_scan_bytes: u64, options: ReaderFindOptions,
-        is_expression: bool, mut canceled: impl FnMut() -> bool)
+        mut canceled: impl FnMut() -> bool)
         -> Result<HostResponse, ReaderSessionError> {
         if generation == 0 || generation <= self.last_query_attempt {
             return Err(ReaderSessionError::StaleQuery);
         }
-        if (!is_expression && (needle.is_empty() || needle.len() > MAX_READER_NEEDLE_BYTES))
-            || max_matches > MAX_READER_MATCHES || start_after > self.length()
+        let invalid_needle = match needle {
+            PageNeedle::Text(text) => text.is_empty() || text.len() > MAX_READER_NEEDLE_BYTES,
+            PageNeedle::Bytes(bytes) => bytes.is_empty() || bytes.len() > MAX_READER_NEEDLE_BYTES,
+            PageNeedle::Expression(_) => false,
+        };
+        if invalid_needle || max_matches > MAX_READER_MATCHES || start_after > self.length()
             || (max_matches == 0 && !options.count_all_matches) {
             return Err(ReaderSessionError::InvalidLimits);
         }
@@ -81,22 +110,32 @@ impl ReaderSession {
         check(&mut canceled)?;
 
         let [pattern_id, worker_id, result_id] = self.allocations()?;
-        let expression = if is_expression {
+        let raw_bytes = matches!(needle, PageNeedle::Bytes(_));
+        let expression = if let PageNeedle::Expression(text) = needle {
             let [query_id] = self.allocations()?;
-            Some(RetainedExpression::admit(needle, self.owner(), &self.budget, query_id)?)
+            Some(RetainedExpression::admit(text, self.owner(), &self.budget, query_id)?)
         } else { None };
         let pattern = if let Some(expression) = &expression {
             StreamingNeedle::expression(self.owner(), &expression.parsed,
                 options.case_sensitive, &self.budget, pattern_id)?
         } else {
-            StreamingNeedle::text_matching(self.owner(), needle,
-                options.case_sensitive, &self.budget, pattern_id)?
+            match needle {
+                PageNeedle::Text(text) => StreamingNeedle::text_matching(self.owner(), text,
+                    options.case_sensitive, &self.budget, pattern_id)?,
+                PageNeedle::Bytes(bytes) => StreamingNeedle::raw(self.owner(), bytes,
+                    &self.budget, pattern_id)?,
+                PageNeedle::Expression(_) => return Err(ReaderSessionError::InvalidLimits),
+            }
         };
         // Bound wire escaping and hex independently of the scanner's retained
         // storage. A long query can reduce page size without losing occurrences.
         let witness_capacity = pattern.max_witness_bytes();
-        let row_bytes = witness_capacity.checked_mul(8).and_then(|n| n.checked_add(256))
-            .ok_or(AppError::Admission)?;
+        // Raw hits share one literal witness and encode only ranges/IDs per
+        // row; a long byte needle must not reduce their otherwise bounded page.
+        let row_bytes = if raw_bytes { 256 } else {
+            witness_capacity.checked_mul(8).and_then(|n| n.checked_add(256))
+                .ok_or(AppError::Admission)?
+        };
         let retained_limit = max_matches.min(ROW_WIRE_BYTES / row_bytes);
         if max_matches > 0 && retained_limit == 0 { return Err(AppError::Admission.into()); }
         let charge = retained_limit.checked_mul(size_of::<ByteRange>())
@@ -109,7 +148,9 @@ impl ReaderSession {
         let mut scan_options = StreamReadOptions::new(query_generation);
         scan_options.max_matches = retained_limit;
         scan_options.max_bytes = max_scan_bytes;
-        scan_options.encoding = Some(self.encoding);
+        // A raw query explicitly bypasses the decoder, including its BOM and
+        // scalar-boundary rules. The scanner rejects a text encoding for bytes.
+        scan_options.encoding = if raw_bytes { None } else { Some(self.encoding) };
         let mut scan = ReaderSearch::new_page(self.capture.bytes(), *self.capture.request(),
             ByteLength::new(self.length()), &pattern, scan_options, start_after,
             options.count_all_matches, &self.budget, worker_id)?;
@@ -127,10 +168,20 @@ impl ReaderSession {
         let mut out = self.output("find")?;
         out.literal(",\"query_generation\":")?; out.integer(generation)?;
         out.literal(",\"mode\":")?;
-        out.quoted(if is_expression { "decoded-text-expression" }
-            else if options.case_sensitive { "exact-decoded-literal" }
-            else { "unicode-lowercase-literal" })?;
-        out.literal(",\"needle\":")?; out.quoted(needle)?;
+        out.quoted(match needle {
+            PageNeedle::Bytes(_) => "raw-bytes",
+            PageNeedle::Expression(_) => "decoded-text-expression",
+            PageNeedle::Text(_) if options.case_sensitive => "exact-decoded-literal",
+            PageNeedle::Text(_) => "unicode-lowercase-literal",
+        })?;
+        out.literal(",\"needle\":")?;
+        match needle {
+            PageNeedle::Text(text) | PageNeedle::Expression(text) => out.quoted(text)?,
+            PageNeedle::Bytes(bytes) => {
+                out.hex(bytes)?;
+                out.literal(",\"needle_hex\":")?; out.hex(bytes)?;
+            },
+        }
         if let Some(expression) = &expression {
             out.literal(",\"requested_mode\":\"expression\",\"realized_mode\":\"decoded-text-expression\"")?;
             out.literal(",\"expression\":")?; out.quoted(&expression.parsed.raw_query)?;
@@ -169,6 +220,10 @@ impl ReaderSession {
             if range.end().get() > self.length() || witness.len() > witness_capacity {
                 return Err(AppError::Admission.into());
             }
+            if let PageNeedle::Bytes(bytes) = needle {
+                let original = &self.capture.bytes()[range.start().get() as usize..range.end().get() as usize];
+                if witness != bytes || original != bytes { return Err(ReaderSessionError::InvalidRange); }
+            }
             hits.push(range);
             if index > 0 { out.literal(",")?; }
             out.literal("{\"hit_index\":")?; out.integer(index as u64)?;
@@ -186,7 +241,7 @@ impl ReaderSession {
         let exit = if report.input_complete() { EXIT_OK } else { EXIT_PARTIAL };
         let response = self.finish_output(out, exit, &mut canceled)?;
         check(&mut canceled)?;
-        self.query = Some(AcceptedQuery { generation, hits, _lease: lease });
+        self.query = Some(AcceptedQuery { generation, raw_bytes, hits, _lease: lease });
         Ok(response)
     }
 }
