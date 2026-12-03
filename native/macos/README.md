@@ -770,7 +770,7 @@ The source reader remains independently usable after the archive closes.
 Case/mode, byte-witness, index-bypass, cancellation and native ABI regressions
 are included; executable verification remains pending.
 
-Literal and expression queries stream each selected archive member through
+Literal, byte and expression queries stream each selected archive member through
 bounded buffers; a search step does not load a whole member before it can yield.
 Expression predicates share the existing decoder pass. Per-step byte and
 read-call allowances cover both matching and digest verification, including
@@ -790,16 +790,66 @@ per-step I/O, corrupt-tail, cancellation, expression and retained-reader
 regressions. Focused portable Rust diagnostics pass; pinned-toolchain, independent
 batch and native qualification remain pending for this checkpoint.
 
+### Searching original bytes
+
+Choose **Saved Repository → Search → Hex bytes** to search the original captured
+bytes exactly. Enter hexadecimal pairs such as `00 ff 61`; upper- or lowercase
+digits are accepted, and ASCII spaces, tabs or line breaks may separate complete
+pairs. Queries admit **1–1,024 actual bytes**, with a 4,096-byte limit on the
+editable spelling. Incomplete pairs, other characters and oversized input are
+rejected before searching. The accepted query is displayed as canonical
+lowercase hex.
+
+This mode can find NUL bytes, binary data, malformed text, encoding markers and
+byte fragments inside UTF-8 or UTF-16 units. It compares bytes without decoding,
+normalization or case conversion. For example, `41` searches one byte, while
+`41 00` searches that exact two-byte sequence; **Literal** continues to search
+decoded text across supported encodings.
+
+**Whole archive**, **Selected file** and **Selected file’s folder** scopes,
+**Count all matches**, the 4,096-match retained window, metadata pages and
+**Later matches** use the existing saved query machinery. Overlapping
+occurrences count separately. An attached FCBD index can eliminate candidates
+through compatible original-byte postings, with exact fallback for short
+needles and uncovered members. Unavailable captures and incomplete discovery
+still prevent a complete count where they affect the chosen scope.
+
+**Read source** verifies the selected member digest and the exact matched bytes
+before opening an independent retained reader. Its saved-match panel shows the
+query, original range and authoritative hexadecimal witness. **Copy match bytes
+(hex)** copies those bytes; **Keep saved match in Desk** uses the existing
+retained-range workflow and its limits. The surrounding reader page is decoded
+independently: a BOM or partial character can fall outside its adjusted visible
+text. Such a match remains an exact byte range and does not acquire a fabricated
+text selection.
+
+The accepted query keeps its byte mode, needle, scope, count policy and index
+provenance through metadata paging, lost replies and failed or canceled
+replacement. **Use accepted query** restores those controls, including the
+mode. Later windows submit the accepted bytes and scope in a fresh generation.
+Already opened readers remain usable after query replacement or archive close;
+opening a new reader still rejects backing bytes that changed.
+
+The focused native tests are in `swiftui/tests/AtlasSavedRawSearchTests.swift`
+and run through the existing `test-saved-search.sh` harness. C fixtures exercise
+binary pointers, embedded NUL, raw paths, full-width identities/offsets and owned
+reply retirement. Production host and real C ABI regressions are in
+`crates/fcb-app/tests/saved_raw_search.rs` and
+`crates/fcb-bridge/src/saved_raw_search_ffi_tests.rs`. They include direct/indexed
+oracle equivalence, overlapping windows, corruption, cancellation, BOM-only
+captures and split code units. These are code-first regression sources;
+strict-RCH execution and physical-Mac qualification remain pending.
+
 ### Saved search scope
 
-The scope menu above **Literal**, **Expression**, **Symbols**, **Headings**, and
-**Occurrences** applies to every mode. Choose **Whole archive**, or select a
+The scope menu above **Literal**, **Hex bytes**, **Expression**, **Symbols**,
+**Headings**, and **Occurrences** applies to every mode. Choose **Whole archive**, or select a
 member in **Files** and choose **Selected file** or **Selected file’s folder**.
 A folder includes its descendants at a raw path-component boundary; a similarly
 named sibling folder is excluded. Exact-file scope preserves the member's
 original path bytes, including non-UTF-8 names.
 
-Literal and expression coverage now reports selected recorded and captured
+Literal, byte and expression coverage reports selected recorded and captured
 members. Unavailable captures outside that selection do not make its count
 partial. A known exact member has closed membership even when archive discovery
 was interrupted; folder and whole-archive searches retain that discovery

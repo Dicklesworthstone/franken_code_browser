@@ -775,6 +775,8 @@ enum AtlasSavedRequest: Sendable {
         matches: UInt64, skipMatches: UInt64)
     case scopedSearchWindow(generation: UInt64, needle: String, caseSensitive: Bool, countAllMatches: Bool,
         matches: UInt64, skipMatches: UInt64, scope: AtlasSavedStructureScope)
+    case rawSearchWindow(generation: UInt64, needle: [UInt8], countAllMatches: Bool,
+        matches: UInt64, skipMatches: UInt64, scope: AtlasSavedStructureScope)
     case results(generation: UInt64, start: UInt64, limit: UInt64)
     case clearResults(generation: UInt64)
     case openHit(reader: UInt64, generation: UInt64, hit: UInt64)

@@ -1719,11 +1719,14 @@ a terminator. Scope pointers follow the existing scoped-search framing.
 Cancellation, owned response buffers and retained-reader lifetimes use the
 existing saved registry.
 
-The corresponding CLI route remains `snapshot search --raw-hex`, including
-scopes, result windows and separately trusted saved indexes. For example:
+The corresponding direct CLI route remains `snapshot search --raw-hex`, with
+scopes and result windows. Indexed queries use the separate `snapshot index
+search` route with an explicitly selected index and trusted pin. For example:
 
 ```sh
 fcb snapshot search saved.fcbs --raw-hex 00ff --directory src --count-all --json
+fcb snapshot index search saved.fcbs --index saved.fcbd --index-digest TRUSTED_SHA256 --paged \
+  --raw-hex 00ff --directory src --count-all --json
 ```
 
 Production-host and C ABI regression sources cover binary overlaps, raw paths,

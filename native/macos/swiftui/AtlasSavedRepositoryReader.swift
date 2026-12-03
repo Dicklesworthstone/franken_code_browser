@@ -8,6 +8,8 @@ enum AtlasSavedReaderOrigin: Sendable {
     case importLink(generation: UInt64, link: AtlasSavedImport, side: AtlasSavedLinkSide)
     case hit(generation: UInt64, needle: String, hit: AtlasSavedHit, caseSensitive: Bool = true,
         scope: AtlasSavedStructureScope = .archive)
+    case rawHit(generation: UInt64, needleHex: String, hit: AtlasSavedHit, scope: AtlasSavedStructureScope,
+        indexGeneration: UInt64?, indexPin: String?)
     case expressionHit(generation: UInt64, expression: String, primaryNeedle: String, hit: AtlasSavedHit,
         caseSensitive: Bool = true, scope: AtlasSavedStructureScope = .archive,
         index: AtlasSavedExpressionIndexReceipt = .legacyDirect)
@@ -22,7 +24,8 @@ enum AtlasSavedReaderOrigin: Sendable {
     }
     var searchHit: AtlasSavedHit? {
         switch self {
-        case .hit(_, _, let hit, _, _), .expressionHit(_, _, _, let hit, _, _, _): return hit
+        case .hit(_, _, let hit, _, _), .rawHit(_, _, let hit, _, _, _),
+            .expressionHit(_, _, _, let hit, _, _, _): return hit
         case .structureHit(_, _, _, _, let item, _): return item.hit
         case .member, .trail, .relationship, .importLink, .pathHit: return nil
         }
@@ -32,18 +35,42 @@ enum AtlasSavedReaderOrigin: Sendable {
 /// Original-byte evidence for one accepted saved-search occurrence. It does not
 /// pretend to be a shaped text selection or a query in the independent reader.
 struct AtlasSavedMatchEvidence: Sendable {
+    enum Kind: Equatable, Sendable { case decodedText, originalBytes }
     let identity: AtlasReaderIdentity
     let start: UInt64
     let end: UInt64
     let originalHex: String
+    let kind: Kind
     var contextStart: UInt64 { start > 132 ? start - 132 : 0 }
 
+    init(identity: AtlasReaderIdentity, start: UInt64, end: UInt64, originalHex: String,
+        kind: Kind = .decodedText) {
+        self.identity = identity; self.start = start; self.end = end
+        self.originalHex = originalHex; self.kind = kind
+    }
+
     func validate(_ page: AtlasReaderPage) throws {
-        guard page.identity.matches(identity), page.start <= start, start < end, end <= page.end,
+        guard page.identity.matches(identity), page.start <= page.end, page.end <= identity.capturedBytes,
+              start < end, end <= identity.capturedBytes,
               AtlasReaderWire.validHex(originalHex, bytes: end - start) else { throw AtlasSavedError.invalidResponse }
-        let offset = Int(start - page.start) * 2
-        let count = Int(end - start) * 2
-        guard page.originalHex.utf8.dropFirst(offset).prefix(count).elementsEqual(originalHex.utf8) else {
+        if kind == .decodedText {
+            guard page.start <= start, end <= page.end else { throw AtlasSavedError.invalidResponse }
+        } else {
+            // The exact raw witness is bound separately to the retained source
+            // and query. A logical page may exclude a leading BOM or adjust a
+            // split scalar. Check every displayed byte in common, allowing only
+            // the reader's already admitted eight-byte boundary adjustment.
+            guard start >= page.start - min(8, page.start),
+                  end <= page.end + min(8, identity.capturedBytes - page.end) else {
+                throw AtlasSavedError.invalidResponse
+            }
+        }
+        let first = max(start, page.start), last = min(end, page.end)
+        guard first < last else { return }
+        let offset = Int(first - page.start) * 2, witness = Int(first - start) * 2
+        let count = Int(last - first) * 2
+        guard page.originalHex.utf8.dropFirst(offset).prefix(count)
+            .elementsEqual(originalHex.utf8.dropFirst(witness).prefix(count)) else {
             throw AtlasSavedError.invalidResponse
         }
     }
@@ -84,7 +111,7 @@ struct AtlasSavedReaderReceipt: Sendable {
         origin: AtlasSavedReaderOrigin, destination: UInt64) throws -> Self {
         let command: String
         switch origin {
-        case .member, .hit, .pathHit: command = "open-reader"
+        case .member, .hit, .rawHit, .pathHit: command = "open-reader"
         case .trail: command = "trail-open-reader"
         case .relationship: command = "relationships-open-reader"
         case .importLink: command = "imports-open-reader"
@@ -319,6 +346,44 @@ struct AtlasSavedReaderReceipt: Sendable {
                                 encoding: info.identity.encoding))
                     } else { match = nil }
                 }
+            case .rawHit(let generation, let needleHex, let hit, let scope, let indexGeneration, let indexPin):
+                _ = try AtlasSavedSearchScopeReceipt.decode(data, identity: saved, expected: scope, requiresReceipt: true)
+                guard generation > 0, AtlasSavedSearchWire.validRawNeedleHex(needleHex), scope.includes(hit.path.bytes),
+                      member.id == hit.member, member.file == hit.file, member.file == hit.revision,
+                      member.path.bytes == hit.path.bytes, member.digest == hit.digest,
+                      hit.start < hit.end, hit.end <= member.observedBytes,
+                      hit.end - hit.start == UInt64(needleHex.utf8.count / 2),
+                      (object["reader_owner"] as? String).flatMap(AtlasReaderWire.integer) == destination,
+                      let selected = object["selection"] as? [String: Any] else { throw AtlasSavedError.invalidResponse }
+                struct RawSelection: Decodable {
+                    let query_generation, hit_id: AtlasSavedNumber
+                    let mode, domain, needle_hex, original_hex, index_policy: String
+                    let case_sensitive: Bool
+                    let text: AtlasSavedSearchOptional<String>
+                    let original_range: AtlasReaderWire.Range
+                    let index_generation: AtlasSavedSearchOptional<AtlasSavedNumber>
+                    let index_pin: AtlasSavedSearchOptional<String>
+                }
+                let selectedBytes = try JSONSerialization.data(withJSONObject: selected)
+                let accepted = try JSONDecoder().decode(RawSelection.self, from: selectedBytes)
+                let range = try accepted.original_range.values()
+                guard accepted.query_generation.value == generation, accepted.hit_id.value == hit.id,
+                      accepted.mode == "exact-raw-bytes", accepted.case_sensitive,
+                      accepted.domain == "original-source-bytes", accepted.text.value == nil,
+                      accepted.needle_hex.utf8.elementsEqual(needleHex.utf8),
+                      accepted.original_hex.utf8.elementsEqual(needleHex.utf8),
+                      range.start == hit.start, range.end == hit.end,
+                      (indexGeneration == nil) == (indexPin == nil),
+                      indexGeneration == nil || (indexGeneration! > 0 && AtlasSavedWire.digest(indexPin!)),
+                      accepted.index_generation.value?.value == indexGeneration, accepted.index_pin.value == indexPin,
+                      accepted.index_policy == (indexGeneration == nil ? "direct-verified-member-scan" : "exact-compatible-postings") else {
+                    throw AtlasSavedError.invalidResponse
+                }
+                let evidence = AtlasSavedMatchEvidence(identity: info.identity, start: hit.start, end: hit.end,
+                    originalHex: needleHex, kind: .originalBytes)
+                let contextEnd = min(member.observedBytes, hit.end + 132)
+                request = .window(offset: evidence.contextStart, bytes: max(4, contextEnd - evidence.contextStart))
+                match = evidence
             case .hit(let generation, let needle, let hit, _, let scope),
                 .expressionHit(let generation, _, let needle, let hit, _, let scope, _):
                 _ = try AtlasSavedSearchScopeReceipt.decode(data, identity: saved, expected: scope)
@@ -580,6 +645,8 @@ final class AtlasSavedReaderReceiptBox: @unchecked Sendable {
             return "Saved catalog candidate for \(link.destination) · \(link.resolutionBasis) · lexical relationship, not compiler resolution"
         case .hit(let generation, _, let hit, let caseSensitive, _):
             return "Saved search \(generation), occurrence \(hit.id) · \(caseSensitive ? "match case" : "Unicode lowercase matching") · original bytes \(hit.start)..<\(hit.end)"
+        case .rawHit(let generation, _, let hit, _, _, _):
+            return "Saved byte search \(generation), occurrence \(hit.id) · exact original bytes \(hit.start)..<\(hit.end)"
         case .expressionHit(let generation, _, _, let hit, let caseSensitive, _, _):
             return "Saved expression \(generation), occurrence \(hit.id) · \(caseSensitive ? "match case" : "Unicode lowercase matching") · original bytes \(hit.start)..<\(hit.end)"
         case .structureHit(_, _, _, _, let item, _):

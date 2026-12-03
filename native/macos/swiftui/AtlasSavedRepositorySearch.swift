@@ -1,11 +1,12 @@
 import Foundation
 
 enum AtlasSavedSearchMode: String, CaseIterable, Identifiable, Sendable {
-    case literal, expression, symbols, headings, occurrences
+    case literal, hexBytes, expression, symbols, headings, occurrences
     var id: String { rawValue }
     var label: String {
         switch self {
         case .literal: return "Literal"
+        case .hexBytes: return "Hex bytes"
         case .expression: return "Expression"
         case .symbols: return "Symbols"
         case .headings: return "Headings"
@@ -17,7 +18,7 @@ enum AtlasSavedSearchMode: String, CaseIterable, Identifiable, Sendable {
         case .symbols: return .symbols
         case .headings: return .headings
         case .occurrences: return .occurrences
-        case .literal, .expression: return nil
+        case .literal, .hexBytes, .expression: return nil
         }
     }
     var supportsNameMatching: Bool { structure?.supportsNameMatching == true }
@@ -35,6 +36,42 @@ enum AtlasSavedSearchWire {
     /// existing C-string API. Whitespace is query data, never trimmed.
     static func validNeedle(_ needle: String) -> Bool {
         !needle.isEmpty && needle.utf8.count <= maximumNeedleBytes && !needle.utf8.contains(0)
+    }
+
+    /// The editable hex spelling may use ASCII whitespace between complete
+    /// byte pairs. No character decoding or implicit text conversion occurs.
+    static func rawNeedle(_ draft: String) -> [UInt8]? {
+        guard !draft.isEmpty, draft.utf8.count <= maximumNeedleBytes * 4 else { return nil }
+        var bytes: [UInt8] = []
+        var high: UInt8?
+        for value in draft.utf8 {
+            if value == 32 || value == 9 || value == 10 || value == 13 {
+                guard high == nil else { return nil }
+                continue
+            }
+            let digit: UInt8
+            switch value {
+            case 48...57: digit = value - 48
+            case 65...70: digit = value - 55
+            case 97...102: digit = value - 87
+            default: return nil
+            }
+            if let first = high {
+                guard bytes.count < maximumNeedleBytes else { return nil }
+                bytes.append(first * 16 + digit); high = nil
+            } else { high = digit }
+        }
+        return high == nil && !bytes.isEmpty ? bytes : nil
+    }
+
+    static func rawNeedleHex(_ draft: String) -> String? {
+        rawNeedle(draft)?.map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func validRawNeedleHex(_ hex: String) -> Bool {
+        let count = hex.utf8.count
+        return count > 0 && count <= maximumNeedleBytes * 2 && count % 2 == 0
+            && AtlasReaderWire.validHex(hex, bytes: UInt64(count / 2))
     }
 }
 
@@ -89,7 +126,7 @@ struct AtlasSavedSearchScopeReceipt: Equatable, Sendable {
     let complete: Bool
 
     static func decode(_ data: Data, identity: AtlasSavedIdentity,
-        expected: AtlasSavedStructureScope? = nil) throws -> Self {
+        expected: AtlasSavedStructureScope? = nil, requiresReceipt: Bool = false) throws -> Self {
         struct Wire: Decodable {
             let scope, scope_path_hex: String?
             let scope_known_members, scope_captured_members: AtlasSavedNumber?
@@ -98,6 +135,7 @@ struct AtlasSavedSearchScopeReceipt: Equatable, Sendable {
         let w = try JSONDecoder().decode(Wire.self, from: data)
         let hasReceipt = w.scope != nil || w.scope_path_hex != nil || w.scope_known_members != nil
             || w.scope_captured_members != nil || w.scope_membership_complete != nil
+        guard !requiresReceipt || hasReceipt else { throw AtlasSavedError.invalidResponse }
         if hasReceipt {
             guard w.scope != nil, w.scope_path_hex != nil, w.scope_known_members != nil, w.scope_captured_members != nil,
                   w.scope_membership_complete != nil else { throw AtlasSavedError.invalidResponse }
@@ -220,8 +258,10 @@ struct AtlasSavedResultWindow: Equatable, Sendable {
     let next: UInt64?
 
     static func decode(_ data: Data, expected: UInt64?, seen: UInt64, retained: UInt64,
-        omitted: UInt64 = 0, legacyMore: Bool, permitsContinuation: Bool = true) throws -> Self {
+        omitted: UInt64 = 0, legacyMore: Bool, permitsContinuation: Bool = true,
+        requiresReceipt: Bool = false) throws -> Self {
         let raw = try JSONDecoder().decode(Wire.self, from: data)
+        guard !requiresReceipt || raw.offset != nil else { throw AtlasSavedError.invalidResponse }
         let offset = raw.offset ?? 0
         let skipped = raw.skipped ?? 0
         guard expected == nil || (raw.offset != nil && expected == offset),
@@ -383,7 +423,7 @@ struct AtlasSavedStructureHit: Decodable, Sendable, Identifiable {
                     || hit.end - hit.start == UInt64(structure.name.utf16.count * 2) else {
                 throw AtlasSavedError.invalidResponse
             }
-        case .literal, .expression: throw AtlasSavedError.invalidResponse
+        case .literal, .hexBytes, .expression: throw AtlasSavedError.invalidResponse
         }
     }
     func matches(_ other: Self) -> Bool { hit.matches(other.hit) && structure == other.structure }
@@ -887,8 +927,12 @@ struct AtlasSavedSearchPage: Sendable {
     let scope: AtlasSavedSearchScopeReceipt
     let generation: UInt64
     let needle: String
+    /// For raw queries, needle is canonical lowercase hex, never decoded text.
+    let isRaw: Bool
+    var searchMode: AtlasSavedSearchMode { isRaw ? .hexBytes : .literal }
     let caseSensitive: Bool
-    var matchingDescription: String { caseSensitive ? "Match case" : "Unicode lowercase matching" }
+    var matchingDescription: String { isRaw ? "Exact original bytes · \(needle.utf8.count / 2) bytes"
+        : caseSensitive ? "Match case" : "Unicode lowercase matching" }
     let hits: [AtlasSavedHit]
     let start: UInt64
     let next: UInt64?
@@ -912,7 +956,7 @@ struct AtlasSavedSearchPage: Sendable {
 
     func hasSameSummary(as other: Self) -> Bool {
         identity == other.identity && scope == other.scope && generation == other.generation && needle.utf8.elementsEqual(other.needle.utf8)
-            && caseSensitive == other.caseSensitive && counting == other.counting && window == other.window
+            && isRaw == other.isRaw && caseSensitive == other.caseSensitive && counting == other.counting && window == other.window
             && complete == other.complete && truncated == other.truncated
             && retained == other.retained && seen == other.seen && unavailable == other.unavailable
             && unsupported == other.unsupported && sourceBytes == other.sourceBytes && scannedBytes == other.scannedBytes
@@ -927,21 +971,36 @@ struct AtlasSavedSearchPage: Sendable {
     static func decode(_ json: String?, identity: AtlasSavedIdentity, generation: UInt64,
         needle expectedNeedle: String?, start: UInt64, limit: UInt64, searching: Bool = false,
         countAllMatches expectedCount: Bool? = nil, caseSensitive expectedCase: Bool? = nil,
-        resultOffset expectedOffset: UInt64? = nil, scope expectedScope: AtlasSavedStructureScope? = nil) throws -> Self {
+        resultOffset expectedOffset: UInt64? = nil, scope expectedScope: AtlasSavedStructureScope? = nil,
+        rawBytes expectedRaw: Bool? = nil) throws -> Self {
         let data = try AtlasSavedWire.admit(json, handle: identity.owner,
             command: searching ? "search" : "results", identity: identity)
         do {
             let w = try JSONDecoder().decode(Wire.self, from: data)
-            let membership = try AtlasSavedSearchScopeReceipt.decode(data, identity: identity, expected: expectedScope)
+            let isRaw = w.mode == "exact-raw-bytes"
+            let needle: String
+            if isRaw {
+                guard w.needle.value == nil, let hex = w.needle_hex, Self.validRawReceipt(w, hex: hex) else {
+                    throw AtlasSavedError.invalidResponse
+                }
+                needle = hex
+            } else {
+                guard let text = w.needle.value, AtlasSavedSearchWire.validNeedle(text),
+                      w.needle_hex == nil, w.needle_bytes == nil else { throw AtlasSavedError.invalidResponse }
+                needle = text
+            }
+            let membership = try AtlasSavedSearchScopeReceipt.decode(data, identity: identity,
+                expected: expectedScope, requiresReceipt: isRaw)
             let retained = w.retained_hits.value, seen = w.matches_seen.value
             let window = try AtlasSavedResultWindow.decode(data, expected: expectedOffset,
-                seen: seen, retained: retained, legacyMore: w.truncated)
+                seen: seen, retained: retained, legacyMore: w.truncated, requiresReceipt: isRaw)
             let unavailable = w.unavailable_files.value, unsupported = w.unsupported_files.value
             let loaded = w.member_bytes_read.value, calls = w.member_read_calls.value
             let indexGeneration = w.index_generation.value?.value
             let indexPin = w.index_pin.value
             let caseSensitive: Bool
             switch (w.mode, w.case_sensitive) {
+            case ("exact-raw-bytes", .some(true)): caseSensitive = true
             case ("exact-decoded-literal", nil), ("exact-decoded-literal", .some(true)): caseSensitive = true
             case ("unicode-lowercase-literal", .some(false)): caseSensitive = false
             default: throw AtlasSavedError.invalidResponse
@@ -964,8 +1023,8 @@ struct AtlasSavedSearchPage: Sendable {
             guard w.count_all_matches == nil || w.max_matches != nil,
                   counting.all || counting.maximum > 0 else { throw AtlasSavedError.invalidResponse }
             guard generation > 0, w.query_generation.value == generation,
-                  AtlasSavedSearchWire.validNeedle(w.needle),
-                  expectedNeedle == nil || w.needle.utf8.elementsEqual(expectedNeedle!.utf8),
+                  expectedRaw == nil || expectedRaw == isRaw,
+                  expectedNeedle == nil || needle.utf8.elementsEqual(expectedNeedle!.utf8),
                   !searching || (expectedNeedle != nil && start == 0 && limit == 64),
                   expectedCase == nil || expectedCase == caseSensitive, (1...128).contains(limit),
                   identity.captured <= identity.members,
@@ -991,7 +1050,8 @@ struct AtlasSavedSearchPage: Sendable {
             var previous: AtlasSavedHit?
             for (position, hit) in w.hits.enumerated() {
                 guard hit.id == start + UInt64(position) + 1, hit.member < identity.members,
-                      membership.scope.includes(hit.path.bytes) else {
+                      membership.scope.includes(hit.path.bytes),
+                      !isRaw || hit.end - hit.start == UInt64(needle.utf8.count / 2) else {
                     throw AtlasSavedError.invalidResponse
                 }
                 if let previous {
@@ -1008,7 +1068,8 @@ struct AtlasSavedSearchPage: Sendable {
             let next = w.next_offset.value?.value
             guard next == (end < retained ? end : nil) else { throw AtlasSavedError.invalidResponse }
             try counting.validatePage(w.hits, retained: retained)
-            return Self(identity: identity, scope: membership, generation: generation, needle: w.needle, caseSensitive: caseSensitive, hits: w.hits,
+            return Self(identity: identity, scope: membership, generation: generation, needle: needle, isRaw: isRaw,
+                caseSensitive: caseSensitive, hits: w.hits,
                 start: start, next: next, complete: w.search_complete, truncated: w.truncated,
                 retained: retained, seen: seen, counting: counting, unavailable: unavailable, unsupported: unsupported,
                 sourceBytes: loaded, scannedBytes: w.scanned_bytes.value, peakSourceBytes: w.peak_source_bytes.value,
@@ -1017,6 +1078,13 @@ struct AtlasSavedSearchPage: Sendable {
                 postingEntriesVisited: w.posting_entries_visited.value, window: window)
         } catch let error as AtlasSavedError { throw error }
         catch { throw AtlasSavedError.invalidResponse }
+    }
+
+    private static func validRawReceipt(_ w: Wire, hex: String) -> Bool {
+        AtlasSavedSearchWire.validRawNeedleHex(hex) && w.needle_bytes?.value == UInt64(hex.utf8.count / 2)
+            && w.case_sensitive == true && w.index_used != nil && w.index_policy != nil
+            && w.count_all_matches != nil && w.matches_seen_exact != nil && w.max_matches != nil
+            && w.matching_files != nil && w.retained_matching_files != nil && w.unsupported_files.value == 0
     }
 
     static func decodeClear(_ json: String?, identity: AtlasSavedIdentity) throws {
@@ -1036,7 +1104,10 @@ struct AtlasSavedSearchPage: Sendable {
 
     private struct Wire: Decodable {
         let query_generation: AtlasSavedNumber
-        let needle, mode: String
+        let needle: AtlasSavedSearchOptional<String>
+        let mode: String
+        let needle_hex: String?
+        let needle_bytes: AtlasSavedNumber?
         let case_sensitive, index_used: Bool?
         let index_policy: String?
         let index_generation: AtlasSavedSearchOptional<AtlasSavedNumber>

@@ -40,6 +40,7 @@ import Dispatch
         do { try await operation(); preconditionFailure(message) } catch { }
     }
     @MainActor static func main() async throws {
+        try await AtlasSavedRawSearchTests.run()
         try matchingPoliciesBindPagesAndRejectIncompatiblePostings()
         try await lowercaseSearchKeepsOriginalReadersAndFrozenIndexPolicy()
         try await lowercaseExpansionReadersKeepWholeOriginalScalars()
@@ -84,7 +85,7 @@ import Dispatch
         await unknownIndexStateRetainsBothGrantsUntilReconciled()
         await damagedIndexKeepsAcceptedResultsAndCanDetach()
         await canceledAndClosedIndexAttachmentsDrainBeforeRelease()
-        print("Saved text and structural search, index attachment and coverage, UTF-8/UTF-16 captures, independent generations, grant lifetimes, bounded navigation and recovery regressions passed.")
+        print("Saved raw-byte, text and structural search, index attachment and coverage, UTF-8/UTF-16 captures, independent generations, grant lifetimes, bounded navigation and recovery regressions passed.")
     }
 
     private static func savedRawScopesBindCoverageAndMembership() throws {

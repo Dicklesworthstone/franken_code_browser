@@ -381,6 +381,42 @@ extension AtlasReaderTransport {
         precondition((30...32).allSatisfy { count(UInt64($0)) == 5 } && count(6) == releasedCatalog + 12,
             "catalog open/write/receipt must release every rejected owned buffer exactly once")
 
-        print("AtlasSavedIndexBridgeTests: public-header signatures, catalog/publication/refresh/import/path/matching/window requests, native bytes, full-width IDs and offsets, and buffer ownership passed")
+        let rawNeedle: [UInt8] = [255, 0, 97]
+        let rawScope = AtlasSavedStructureScope.member([115, 114, 99, 47, 255])
+        let rawRequests: [AtlasSavedRequest] = [
+            .rawSearchWindow(generation: generation, needle: rawNeedle, countAllMatches: false,
+                matches: 4096, skipMatches: UInt64.max - 1, scope: .archive),
+            .rawSearchWindow(generation: generation, needle: rawNeedle, countAllMatches: true,
+                matches: 0, skipMatches: UInt64.max - 1, scope: rawScope)
+        ]
+        mode(0)
+        let releasedRaw = count(6)
+        for request in rawRequests { precondition(transport.run(owner, request) == "{}") }
+        precondition(transport.run(owner, .rawSearchWindow(generation: generation,
+            needle: Array(repeating: 0, count: 1024), countAllMatches: true, matches: 0,
+            skipMatches: UInt64.max - 1, scope: .archive)) == "{}")
+        precondition(count(33) == 2 && count(34) == 1 && count(6) == releasedRaw + 3)
+        let invalidRaw: [AtlasSavedRequest] = [
+            .rawSearchWindow(generation: 0, needle: rawNeedle, countAllMatches: false, matches: 4096, skipMatches: 0, scope: .archive),
+            .rawSearchWindow(generation: generation, needle: [], countAllMatches: true, matches: 0, skipMatches: 0, scope: .archive),
+            .rawSearchWindow(generation: generation, needle: Array(repeating: 0, count: 1025),
+                countAllMatches: true, matches: 0, skipMatches: 0, scope: .archive),
+            .rawSearchWindow(generation: generation, needle: rawNeedle, countAllMatches: false, matches: 0, skipMatches: 0, scope: .archive),
+            .rawSearchWindow(generation: generation, needle: rawNeedle, countAllMatches: true, matches: 4097, skipMatches: 0, scope: .archive),
+            .rawSearchWindow(generation: generation, needle: rawNeedle, countAllMatches: true, matches: 0, skipMatches: 0, scope: .member([])),
+            .rawSearchWindow(generation: generation, needle: rawNeedle, countAllMatches: true,
+                matches: 0, skipMatches: 0, scope: .directory(Array(repeating: 97, count: 2049)))
+        ]
+        for request in invalidRaw { precondition(transport.run(owner, request) == nil) }
+        precondition(count(33) == 2 && count(34) == 1 && count(6) == releasedRaw + 3,
+            "invalid byte-query requests must not cross the foreign boundary")
+        for invalid in [Int32(1), 2, 3, 4] {
+            mode(invalid)
+            for request in rawRequests { precondition(transport.run(owner, request) == nil) }
+        }
+        precondition(count(33) == 6 && count(34) == 5 && count(6) == releasedRaw + 9,
+            "raw queries retain embedded NUL and high bytes and free every non-null reply exactly once")
+
+        print("AtlasSavedIndexBridgeTests: public-header signatures, raw byte/catalog/publication/refresh/import/path/matching/window requests, native bytes, full-width IDs and offsets, and buffer ownership passed")
     }
 }

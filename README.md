@@ -340,6 +340,17 @@ filenames and retain their write outcome for recovery after a lost reply. See
 [trusted native catalog opening](native/macos/README.md#opening-saved-archives-with-a-trusted-catalog).
 Executable/native qualification remains pending.
 
+**Saved repositories now support exact original-byte search in the Mac app.**
+Choose **Search → Hex bytes** and enter pairs such as `00 ff 61` to find NUL,
+binary data, malformed text, BOMs or byte fragments within UTF-8/UTF-16 source.
+The existing scopes, counts, result windows and compatible saved index remain
+available. **Read source** verifies the member and retains the exact byte
+witness, including ranges that cannot form a decoded text selection. Copy or
+keep that saved match independently of later queries and archive closure.
+See [saved byte search](native/macos/README.md#searching-original-bytes).
+Regression sources are included; independent executable/native qualification
+remains pending.
+
 **Saved text and expression searches now keep their selected folder or file.**
 The Saved Repository search scope applies to Literal, Expression, Symbols,
 Headings and Occurrences. Direct and indexed text searches select raw archive

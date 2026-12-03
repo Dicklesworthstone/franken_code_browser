@@ -1,5 +1,5 @@
 #!/bin/sh
-# Saved decoded-search contracts over the production model and retained reader.
+# Saved text and raw-byte search over the production model and retained reader.
 # The repository suite supplies one shared foreign-transport fixture; its own
 # entry point is omitted only for this dedicated search executable.
 # Run later through the independent strict-RCH verifier at the source revision
@@ -20,7 +20,8 @@ set -- "$@" -swift-version 6 -warnings-as-errors -D FCB_SAVED_SEARCH_TESTS \
     "$src/AtlasSavedRepository.swift" "$src/AtlasSavedRepositoryTrails.swift" "$src/AtlasSavedTrailAuthoring.swift" "$src/AtlasSavedRepositoryIndexBuild.swift" "$src/AtlasSavedRepositoryCatalog.swift" "$src/AtlasSavedRepositoryImports.swift" "$src/AtlasSavedRepositoryPaths.swift" "$src/AtlasSavedRepositorySearch.swift" \
     "$src/AtlasSavedRepositoryReader.swift" "$src/AtlasSavedRepositoryModel.swift" \
     "$src/tests/AtlasSavedRepositoryTests.swift"
-swiftc "$@" "$src/tests/AtlasSavedSearchTests.swift" "$src/tests/AtlasSavedResultWindowTests.swift" -o "$out/saved-search-tests"
+swiftc "$@" "$src/tests/AtlasSavedSearchTests.swift" "$src/tests/AtlasSavedResultWindowTests.swift" \
+    "$src/tests/AtlasSavedRawSearchTests.swift" -o "$out/saved-search-tests"
 "$out/saved-search-tests"
 cc -std=c11 -Wall -Wextra -Werror -I"$src/../../../crates/fcb-bridge/include" \
     -c "$src/tests/AtlasSavedIndexBridgeFixtures.c" -o "$out/saved-index-fixture.o"

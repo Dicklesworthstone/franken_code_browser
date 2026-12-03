@@ -420,7 +420,7 @@ final class SavedRepositoryFixture: @unchecked Sendable {
                 || (!caseSensitive && needle.utf8.elementsEqual(uppercase.utf8)) else { return [] }
             return longOccurrence ? [QueryHit(member: 1, start: 0, end: 3072), QueryHit(member: 2, start: 2, end: 2050)]
                 : [QueryHit(member: 1, start: 0, end: 208), QueryHit(member: 2, start: 2, end: 416)]
-        case .literal, .expression: return []
+        case .literal, .hexBytes, .expression: return []
         }
     }
     func structureObject(_ mode: AtlasSavedSearchMode, hit: QueryHit) -> [String: Any] {
@@ -434,7 +434,7 @@ final class SavedRepositoryFixture: @unchecked Sendable {
             slug = longHeading ? String(repeating: "a", count: 3000) : "caf-details"
         case .occurrences:
             name = occurrenceNeedle; kind = "identifier-occurrence"; language = "text"; slug = NSNull()
-        case .literal, .expression: preconditionFailure("non-structural fixture")
+        case .literal, .hexBytes, .expression: preconditionFailure("non-structural fixture")
         }
         return ["name": name, "kind": kind, "language": language, "candidate_id": "1",
             "heading_slug": slug, "evidence_level": mode.structure!.evidence,
@@ -997,7 +997,7 @@ final class SavedRepositoryFixture: @unchecked Sendable {
                     return handoff(handle, reader: reader, ordinal: structureHits(mode, needle: needle,
                         caseSensitive: session.structurePolicy.caseSensitive)[Int(id - 1)].member,
                         generation: nil, link: nil, side: nil, hitID: id, structure: generation)
-                case .searchWindow, .expressionWindow, .scopedSearchWindow, .scopedExpressionWindow, .structureWindow:
+                case .searchWindow, .rawSearchWindow, .expressionWindow, .scopedSearchWindow, .scopedExpressionWindow, .structureWindow:
                     return nil // Dedicated result-window fixture wraps this shared source owner.
                 case .pathSearch, .pathResults, .clearPaths, .openPathHit:
                     return nil // Dedicated path fixture wraps this shared source owner.

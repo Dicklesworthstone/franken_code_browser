@@ -273,7 +273,8 @@ private final class AtlasSavedSession: @unchecked Sendable {
               importDirection == imports.direction else { return false }
         return imports.direction == .all || imports.member == selectedMember?.id
     }
-    var validSearchInput: Bool { AtlasSavedSearchWire.validNeedle(searchInput) }
+    var validSearchInput: Bool { searchMode == .hexBytes
+        ? AtlasSavedSearchWire.rawNeedle(searchInput) != nil : AtlasSavedSearchWire.validNeedle(searchInput) }
     var index: AtlasSavedIndex? { info?.index }
     var canChangeIndex: Bool { canOperate && info != nil && indexStateKnown }
     var canBuildIndex: Bool {
@@ -289,12 +290,13 @@ private final class AtlasSavedSession: @unchecked Sendable {
         return indexBuildOutcomeKnown && request.identity == info?.identity && receipt.identity == request.identity &&
             receipt.operation == request.operation && receipt.attachEligible && receipt.pin != nil
     }
-    var canSearch: Bool { canOperate && ((searchMode != .literal && searchMode != .expression) || indexStateKnown) }
+    var canSearch: Bool { canOperate && (searchMode.structure != nil || indexStateKnown) }
     var searchIsCurrent: Bool {
-        guard searchMode == .literal, let searchPage, info?.identity == searchPage.identity,
+        guard let searchPage, searchMode == searchPage.searchMode, info?.identity == searchPage.identity,
               queryGeneration == searchPage.generation else { return false }
-        return searchInput.utf8.elementsEqual(searchPage.needle.utf8) && countAllMatches == searchPage.counting.all
-            && searchCaseSensitive == searchPage.caseSensitive && structureScope == searchPage.scope.scope
+        let needle = searchPage.isRaw ? AtlasSavedSearchWire.rawNeedleHex(searchInput) : searchInput
+        return needle?.utf8.elementsEqual(searchPage.needle.utf8) == true && countAllMatches == searchPage.counting.all
+            && (searchPage.isRaw || searchCaseSensitive == searchPage.caseSensitive) && structureScope == searchPage.scope.scope
     }
     var expressionIsCurrent: Bool {
         guard searchMode == .expression, let expressionPage, info?.identity == expressionPage.identity,
@@ -1566,7 +1568,7 @@ private final class AtlasSavedSession: @unchecked Sendable {
         }
     }
 
-    /// Explicit submission freezes the exact UTF-8 needle. Editing the draft
+    /// Explicit submission freezes text UTF-8 or the admitted original bytes. Editing the draft
     /// never changes the label or navigation authority of an accepted query.
     func search() {
         if searchMode == .expression { searchExpression(); return }
@@ -1574,16 +1576,27 @@ private final class AtlasSavedSession: @unchecked Sendable {
         guard canSearch, let info else { return }
         if searchInput.isEmpty { clearSearch(); return }
         guard validSearchInput else {
-            notice = "Enter 1–1024 UTF-8 bytes of literal text, without NUL. Matching does not normalize Unicode."; return
+            notice = searchMode == .hexBytes
+                ? "Enter 1–1024 bytes as hexadecimal pairs. ASCII whitespace may separate complete pairs."
+                : "Enter 1–1024 UTF-8 bytes of literal text, without NUL. Matching does not normalize Unicode."
+            return
         }
-        let needle = searchInput, counting = countAllMatches, caseSensitive = searchCaseSensitive, scope = structureScope
+        let raw = searchMode == .hexBytes ? AtlasSavedSearchWire.rawNeedle(searchInput) : nil
+        let isRaw = searchMode == .hexBytes
+        guard !isRaw || raw != nil else { return }
+        let needle = isRaw ? AtlasSavedSearchWire.rawNeedleHex(searchInput)! : searchInput
+        let counting = countAllMatches, caseSensitive = isRaw || searchCaseSensitive, scope = structureScope
         perform { model, flag in
             guard let lease = model.session else { throw AtlasSavedError.unavailable }
             let generation = try model.nextQueryGeneration()
-            model.notice = "Searching decoded text in the selected saved scope…"
+            model.notice = isRaw ? "Searching original bytes in the selected saved scope…"
+                : "Searching decoded text in the selected saved scope…"
             do {
                 let request: AtlasSavedRequest
-                if scope != .archive {
+                if let raw {
+                    request = .rawSearchWindow(generation: generation, needle: raw, countAllMatches: counting,
+                        matches: 4096, skipMatches: 0, scope: scope)
+                } else if scope != .archive {
                     request = .scopedSearchWindow(generation: generation, needle: needle, caseSensitive: caseSensitive,
                         countAllMatches: counting, matches: 4096, skipMatches: 0, scope: scope)
                 } else if caseSensitive {
@@ -1595,7 +1608,7 @@ private final class AtlasSavedSession: @unchecked Sendable {
                 }
                 let page = try AtlasSavedSearchPage.decode(await model.run(lease, request, flag: flag),
                     identity: info.identity, generation: generation, needle: needle, start: 0, limit: 64,
-                    searching: true, countAllMatches: counting, caseSensitive: caseSensitive, scope: scope)
+                    searching: true, countAllMatches: counting, caseSensitive: caseSensitive, scope: scope, rawBytes: isRaw)
                 guard page.counting.maximum == 4096, page.window.offset == 0,
                       page.indexGeneration == info.index?.generation,
                       page.indexPin == info.index?.pin else {
@@ -1604,6 +1617,7 @@ private final class AtlasSavedSession: @unchecked Sendable {
                 guard model.session === lease, !model.closed else { throw AtlasSavedError.canceled }
                 model.queryGeneration = generation; model.searchPage = page
                 model.notice = page.complete ? "Search finished in the complete selected saved scope."
+                    : isRaw ? "Byte-search coverage is partial. Inspect unavailable files and the retained-match limit."
                     : "Search coverage is partial. Inspect unavailable files, unsupported decoding and the retained-match limit."
             } catch {
                 let recovered = await model.reconcileSearch(lease)
@@ -1626,7 +1640,7 @@ private final class AtlasSavedSession: @unchecked Sendable {
                     identity: info.identity)
                 guard model.session === lease, !model.closed else { throw AtlasSavedError.canceled }
                 model.queryGeneration = nil; model.searchPage = nil
-                model.notice = "Cleared saved text-search results. Documentation links and captured readers remain available."
+                model.notice = "Cleared saved literal and byte-search results. Documentation links and captured readers remain available."
             } catch {
                 let recovered = await model.reconcileSearch(lease)
                 model.notice = recovered ? "Recovered the accepted search state after the clear request."
@@ -1646,15 +1660,22 @@ private final class AtlasSavedSession: @unchecked Sendable {
             let generation = try model.nextQueryGeneration()
             model.notice = "Finding the saved result window after \(offset) matches…"
             do {
-                let request: AtlasSavedRequest = page.scope.scope == .archive
-                    ? .searchWindow(generation: generation, needle: page.needle, caseSensitive: page.caseSensitive,
+                let request: AtlasSavedRequest
+                if page.isRaw {
+                    guard let bytes = AtlasSavedSearchWire.rawNeedle(page.needle) else { throw AtlasSavedError.invalidResponse }
+                    request = .rawSearchWindow(generation: generation, needle: bytes, countAllMatches: page.counting.all,
+                        matches: page.counting.maximum, skipMatches: offset, scope: page.scope.scope)
+                } else if page.scope.scope == .archive {
+                    request = .searchWindow(generation: generation, needle: page.needle, caseSensitive: page.caseSensitive,
                         countAllMatches: page.counting.all, matches: page.counting.maximum, skipMatches: offset)
-                    : .scopedSearchWindow(generation: generation, needle: page.needle, caseSensitive: page.caseSensitive,
+                } else {
+                    request = .scopedSearchWindow(generation: generation, needle: page.needle, caseSensitive: page.caseSensitive,
                         countAllMatches: page.counting.all, matches: page.counting.maximum, skipMatches: offset, scope: page.scope.scope)
+                }
                 let next = try AtlasSavedSearchPage.decode(await model.run(lease, request, flag: flag),
                     identity: page.identity, generation: generation, needle: page.needle, start: 0, limit: 64,
                     searching: true, countAllMatches: page.counting.all, caseSensitive: page.caseSensitive,
-                    resultOffset: offset, scope: page.scope.scope)
+                    resultOffset: offset, scope: page.scope.scope, rawBytes: page.isRaw)
                 guard next.scope == page.scope, next.counting.maximum == page.counting.maximum,
                       next.indexGeneration == info.index?.generation,
                       next.indexPin == info.index?.pin else {
@@ -1684,7 +1705,8 @@ private final class AtlasSavedSession: @unchecked Sendable {
             let next = try AtlasSavedSearchPage.decode(await model.run(lease,
                 .results(generation: generation, start: start, limit: 64), flag: flag),
                 identity: info.identity, generation: generation, needle: accepted.needle, start: start, limit: 64,
-                countAllMatches: accepted.counting.all, caseSensitive: accepted.caseSensitive, scope: accepted.scope.scope)
+                countAllMatches: accepted.counting.all, caseSensitive: accepted.caseSensitive,
+                scope: accepted.scope.scope, rawBytes: accepted.isRaw)
             guard next.hasSameSummary(as: accepted) else {
                 throw AtlasSavedError.invalidResponse
             }
@@ -2053,7 +2075,10 @@ private final class AtlasSavedSession: @unchecked Sendable {
               page.hits.contains(where: { $0.matches(hit) }),
               accepted.hits.contains(where: { $0.matches(hit) }) else { throw AtlasSavedError.invalidInput }
         return try await openReader(saved: page.identity, ordinal: hit.member, expected: nil,
-            origin: .hit(generation: page.generation, needle: page.needle, hit: hit, caseSensitive: page.caseSensitive, scope: page.scope.scope),
+            origin: page.isRaw
+                ? .rawHit(generation: page.generation, needleHex: page.needle, hit: hit, scope: page.scope.scope,
+                    indexGeneration: page.indexGeneration, indexPin: page.indexPin)
+                : .hit(generation: page.generation, needle: page.needle, hit: hit, caseSensitive: page.caseSensitive, scope: page.scope.scope),
             readerTransport: readerTransport, search: search, outline: outline, document: document)
     }
 
@@ -2275,7 +2300,7 @@ private final class AtlasSavedSession: @unchecked Sendable {
                             request = .openRelationship(reader: destination, generation: generation, link: link.id, side: side)
                         case .importLink(let generation, let link, let side):
                             request = .openImport(reader: destination, generation: generation, importID: link.id, side: side)
-                        case .hit(let generation, _, let hit, _, _):
+                        case .hit(let generation, _, let hit, _, _), .rawHit(let generation, _, let hit, _, _, _):
                             request = .openHit(reader: destination, generation: generation, hit: hit.id)
                         case .expressionHit(let generation, _, _, let hit, _, _, _):
                             request = .openExpressionHit(reader: destination, generation: generation, hit: hit.id)

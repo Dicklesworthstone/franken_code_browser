@@ -5,10 +5,10 @@
 
 /* Public-header-checked foreign boundary. These responses test Swift marshaling
  * and ownership; real archive/posting behavior is exercised in saved_sessions_tests. */
-static uint64_t calls[33];
+static uint64_t calls[35];
 static int result_mode;
 void fixture_saved_index_mode(int mode) { result_mode = mode; }
-uint64_t fixture_saved_index_count(uint64_t index) { assert(index < 33); return calls[index]; }
+uint64_t fixture_saved_index_count(uint64_t index) { assert(index < 35); return calls[index]; }
 static char *reply(void) {
     if (result_mode == 1) return NULL;
     if (result_mode == 2) { char *p = malloc(2); assert(p); p[0] = (char)0xff; p[1] = 0; return p; }
@@ -94,6 +94,29 @@ char *fcb_saved_search_matching(uint64_t handle, uint64_t generation, const char
     else if (calls[9] == 2) { assert(case_sensitive == 1 && count_all_matches == 1 && matches == 4096); }
     else { assert(case_sensitive == 0 && count_all_matches == 1 && matches == 0); }
     calls[9]++; return reply();
+}
+static void check_raw_query(uint64_t handle, uint64_t generation, const uint8_t *needle,
+    uint64_t needle_bytes, uint64_t counted, uint64_t matches, uint64_t skipped) {
+    assert(handle == UINT64_MAX - 10 && generation == UINT64_MAX - 9);
+    assert(needle && (needle_bytes == 3 || needle_bytes == 1024));
+    if (needle_bytes == 3) { assert(needle[0] == 0xff && needle[1] == 0 && needle[2] == 0x61); }
+    else { for (size_t i = 0; i < 1024; ++i) { assert(needle[i] == 0); } }
+    assert(counted <= 1 && (matches == 4096 || (matches == 0 && counted == 1)));
+    assert(skipped == UINT64_MAX - 1);
+}
+char *fcb_saved_search_raw_page(uint64_t handle, uint64_t generation, const uint8_t *needle,
+    uint64_t needle_bytes, uint64_t counted, uint64_t matches, uint64_t skipped) {
+    check_raw_query(handle, generation, needle, needle_bytes, counted, matches, skipped);
+    calls[33]++; return reply();
+}
+char *fcb_saved_search_raw_scoped_page(uint64_t handle, uint64_t generation, const uint8_t *needle,
+    uint64_t needle_bytes, uint64_t counted, uint64_t matches, uint64_t skipped,
+    uint64_t scope, const uint8_t *path, uint64_t path_bytes) {
+    const uint8_t expected[] = {'s', 'r', 'c', '/', 0xff};
+    check_raw_query(handle, generation, needle, needle_bytes, counted, matches, skipped);
+    assert(scope == 2 && path && path_bytes == sizeof(expected));
+    assert(memcmp(path, expected, sizeof(expected)) == 0);
+    calls[34]++; return reply();
 }
 STUB4(fcb_saved_results)
 STUB2(fcb_saved_clear_results)

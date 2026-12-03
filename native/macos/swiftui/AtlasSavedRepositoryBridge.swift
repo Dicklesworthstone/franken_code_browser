@@ -29,6 +29,13 @@ import Foundation
     _ needle: UnsafePointer<CChar>?, _ caseSensitive: UInt64, _ countAllMatches: UInt64,
     _ matches: UInt64, _ skipMatches: UInt64, _ scope: UInt64,
     _ path: UnsafePointer<UInt8>?, _ pathBytes: UInt64) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("fcb_saved_search_raw_page") private func savedRawSearch(_ h: UInt64, _ generation: UInt64,
+    _ needle: UnsafePointer<UInt8>?, _ needleBytes: UInt64, _ countAllMatches: UInt64,
+    _ matches: UInt64, _ skipMatches: UInt64) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("fcb_saved_search_raw_scoped_page") private func savedScopedRawSearch(_ h: UInt64, _ generation: UInt64,
+    _ needle: UnsafePointer<UInt8>?, _ needleBytes: UInt64, _ countAllMatches: UInt64,
+    _ matches: UInt64, _ skipMatches: UInt64, _ scope: UInt64,
+    _ path: UnsafePointer<UInt8>?, _ pathBytes: UInt64) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("fcb_saved_results") private func savedResults(_ h: UInt64, _ generation: UInt64, _ start: UInt64, _ limit: UInt64) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("fcb_saved_clear_results") private func savedClearResults(_ h: UInt64, _ generation: UInt64) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("fcb_saved_open_hit_reader") private func savedHitReader(_ h: UInt64, _ reader: UInt64, _ generation: UInt64, _ hit: UInt64) -> UnsafeMutablePointer<CChar>?
@@ -174,6 +181,20 @@ extension AtlasSavedTransport {
                 take(savedScopedSearch(handle, generation, needle, caseSensitive ? 1 : 0, countAllMatches ? 1 : 0,
                     matches, skipped, scope.code, path.isEmpty ? nil : path.baseAddress, UInt64(path.count)))
             } }
+        case .rawSearchWindow(let generation, let needle, let countAllMatches, let matches, let skipped, let scope):
+            guard generation > 0, (1...AtlasSavedSearchWire.maximumNeedleBytes).contains(needle.count),
+                  matches <= AtlasSavedSearchWire.maximumHits, countAllMatches || matches > 0,
+                  scope.path.count <= 2048, scope == .archive || !scope.path.isEmpty else { return nil }
+            return needle.withUnsafeBufferPointer { bytes in
+                if scope == .archive {
+                    return take(savedRawSearch(handle, generation, bytes.baseAddress, UInt64(bytes.count),
+                        countAllMatches ? 1 : 0, matches, skipped))
+                }
+                return scope.path.withUnsafeBufferPointer { path in
+                    take(savedScopedRawSearch(handle, generation, bytes.baseAddress, UInt64(bytes.count),
+                        countAllMatches ? 1 : 0, matches, skipped, scope.code, path.baseAddress, UInt64(path.count)))
+                }
+            }
         case .results(let generation, let start, let limit):
             return take(savedResults(handle, generation, start, limit))
         case .clearResults(let generation): return take(savedClearResults(handle, generation))

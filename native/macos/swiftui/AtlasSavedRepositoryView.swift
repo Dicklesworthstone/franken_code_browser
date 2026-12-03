@@ -257,7 +257,9 @@ private final class AtlasSavedIndexRefreshAccess {
                 Spacer()
             }
             Text(section == .text
-                ? (model.searchMode == .literal
+                ? (model.searchMode == .hexBytes
+                    ? "Hex bytes searches exact original capture bytes, including NUL, malformed text and encoding markers. It does not decode, normalize or change case. Matches identify byte ranges; a decoded context page may adjust character boundaries."
+                    : model.searchMode == .literal
                     ? "Match case compares literal text exactly. Turn it off to compare Unicode lowercase text; neither mode normalizes Unicode or interprets query syntax. Member names never open working-tree paths."
                     : (model.searchMode == .expression
                         ? "Match case applies to every expression term; turn it off for Unicode lowercase matching without normalization. Required/excluded terms apply across each complete captured member; results identify primary-term occurrences. Path and language filters keep their declared matching rules."
@@ -602,8 +604,8 @@ private final class AtlasSavedIndexRefreshAccess {
                 ForEach(AtlasSavedSearchMode.allCases) { mode in Text(mode.label).tag(mode) }
             }.pickerStyle(.segmented).disabled(!model.canOperate).padding(.leading, 8)
             savedSearchScopeControl
-            if model.searchMode == .literal || model.searchMode == .expression { indexPane }
-            if model.searchMode == .literal { literalSearchPane }
+            if model.searchMode.structure == nil { indexPane }
+            if model.searchMode == .literal || model.searchMode == .hexBytes { literalSearchPane }
             else if model.searchMode == .expression { expressionSearchPane }
             else { structureSearchPane }
         }
@@ -625,19 +627,22 @@ private final class AtlasSavedIndexRefreshAccess {
     private var literalSearchPane: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                TextField("Literal text in selected saved scope", text: $model.searchInput)
+                TextField(model.searchMode == .hexBytes ? "Hex byte pairs, for example 00 ff 61" : "Literal text in selected saved scope", text: $model.searchInput)
                     .textFieldStyle(.roundedBorder)
                     .onSubmit { panelNotice = ""; model.search() }
-                    .accessibilityLabel("Literal search in the selected saved scope")
+                    .accessibilityLabel(model.searchMode == .hexBytes
+                        ? "Original byte search as hexadecimal in the selected saved scope" : "Literal search in the selected saved scope")
                 Button { panelNotice = ""; model.search() } label: { Label("Search", systemImage: "magnifyingglass") }
                     .disabled(!model.canSearch || !model.validSearchInput)
                 Button("Clear") { panelNotice = ""; model.clearSearch() }
                     .disabled(!model.canOperate || (model.searchPage == nil && model.searchInput.isEmpty))
             }
             HStack {
-                Toggle("Match case", isOn: $model.searchCaseSensitive)
-                    .toggleStyle(.checkbox).disabled(!model.canOperate)
-                    .help("Turn off to compare Unicode lowercase text. This does not use full case folding or Unicode normalization.")
+                if model.searchMode != .hexBytes {
+                    Toggle("Match case", isOn: $model.searchCaseSensitive)
+                        .toggleStyle(.checkbox).disabled(!model.canOperate)
+                        .help("Turn off to compare Unicode lowercase text. This does not use full case folding or Unicode normalization.")
+                }
                 Toggle("Count all matches", isOn: $model.countAllMatches)
                     .toggleStyle(.checkbox).disabled(!model.canOperate)
                 Text("Up to 4,096 matches per window")
@@ -647,12 +652,15 @@ private final class AtlasSavedIndexRefreshAccess {
                     .controlSize(.small).disabled(!model.canOperate)
             }
             if !model.searchInput.isEmpty && !model.validSearchInput {
-                Text("The literal must contain 1–1024 UTF-8 bytes and no NUL character.")
+                Text(model.searchMode == .hexBytes
+                    ? "Enter 1–1024 bytes as hexadecimal pairs. Spaces, tabs and line breaks may separate complete pairs."
+                    : "The literal must contain 1–1024 UTF-8 bytes and no NUL character.")
                     .font(.caption).foregroundStyle(.orange)
             }
             if let page = model.searchPage {
                 VStack(alignment: .leading, spacing: 5) {
-                    Text("Accepted query").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                    Text(page.isRaw ? "Accepted byte query (hex)" : "Accepted text query")
+                        .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
                     Text(page.needle).font(.body.monospaced()).lineLimit(3).textSelection(.enabled)
                     Text(page.matchingDescription).font(.caption).foregroundStyle(.secondary)
                     if !model.searchIsCurrent {
@@ -662,7 +670,9 @@ private final class AtlasSavedIndexRefreshAccess {
                             Spacer()
                             Button("Use accepted query") {
                                 model.searchInput = page.needle; model.countAllMatches = page.counting.all
-                                model.searchCaseSensitive = page.caseSensitive; model.structureScope = page.scope.scope; panelNotice = ""
+                                model.searchMode = page.searchMode
+                                if !page.isRaw { model.searchCaseSensitive = page.caseSensitive }
+                                model.structureScope = page.scope.scope; panelNotice = ""
                             }
                                 .controlSize(.small).disabled(!model.canOperate)
                         }
@@ -672,11 +682,11 @@ private final class AtlasSavedIndexRefreshAccess {
                 Divider()
                 if page.hits.isEmpty {
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("No retained text matches.").font(.headline)
+                        Text(page.isRaw ? "No retained byte matches." : "No retained text matches.").font(.headline)
                         Text(page.window.offset > 0 ? "This window retained no later matches. Use Earlier or First to return to previous results; partial coverage can leave later matches unknown."
                             : page.seen > 0 ? "Matches were counted without retaining rows. Search again with a positive retained-match limit to open them."
-                            : page.complete ? "The accepted literal has no matches in the complete selected saved scope."
-                            : "Coverage is partial. An empty result cannot establish that the literal is absent from the repository.")
+                            : page.complete ? "The accepted query has no matches in the complete selected saved scope."
+                            : "Coverage is partial. An empty result cannot establish that the query is absent from the repository.")
                             .foregroundStyle(.secondary)
                     }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading).padding(.top, 10)
                 } else {
@@ -704,10 +714,15 @@ private final class AtlasSavedIndexRefreshAccess {
                 }
             } else {
                 VStack(alignment: .leading, spacing: 10) {
-                    Text(model.busy ? "Waiting for saved archive work…" : "Find text across your saved repository.")
+                    Text(model.busy ? "Waiting for saved archive work…" : model.searchMode == .hexBytes
+                        ? "Find original bytes across your saved repository." : "Find text across your saved repository.")
                         .font(.headline)
-                    Text("Enter an identifier, message or phrase and choose Search archive. Results name exact captured byte ranges, including supported UTF-16 source.")
-                    Text("Search reads saved source on a worker. Unavailable files, unsupported decoding and a retained-match limit are reported explicitly.")
+                    Text(model.searchMode == .hexBytes
+                        ? "Enter hexadecimal pairs such as 00 ff 61. Search compares those bytes exactly, including binary content, malformed text, BOMs and partial encoded characters."
+                        : "Enter an identifier, message or phrase and choose Search. Results name exact captured byte ranges, including supported UTF-16 source.")
+                    Text(model.searchMode == .hexBytes
+                        ? "Open a result to inspect captured context and copy or keep its exact original bytes. Byte matches do not establish a decoded text selection."
+                        : "Search reads saved source on a worker. Unavailable files, unsupported decoding and a retained-match limit are reported explicitly.")
                         .font(.caption).foregroundStyle(.secondary)
                 }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading).padding(.top, 12)
             }
@@ -719,7 +734,7 @@ private final class AtlasSavedIndexRefreshAccess {
                 indexBuildPane
                 Divider()
                 if !model.indexStateKnown {
-                    Text("Index acceptance is unconfirmed. Reload status before changing the index or starting a new literal or expression search.")
+                    Text("Index acceptance is unconfirmed. Reload status before changing the index or starting a new literal, byte or expression search.")
                         .font(.caption).foregroundStyle(.orange)
                 }
                 if let index = model.index {
@@ -733,7 +748,7 @@ private final class AtlasSavedIndexRefreshAccess {
                     Text("Trusted page-manifest SHA-256: \(index.pin)")
                         .font(.caption2.monospaced()).textSelection(.enabled)
                 } else if model.indexStateKnown {
-                    Text("No index attached. Literal and expression searches scan captured source directly.")
+                    Text("No index attached. Literal, byte and expression searches scan captured source directly.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 TextField("Trusted page-manifest SHA-256 from the index build receipt", text: $model.indexPinInput)
@@ -749,7 +764,7 @@ private final class AtlasSavedIndexRefreshAccess {
                     Button("Reload index status") { panelNotice = ""; model.reloadIndex() }
                         .disabled(!model.canOperate)
                 }.controlSize(.small)
-                Text("Use the digest from a trusted index build receipt, not a whole-file checksum. Posting pages are checked when read; source verification and direct scans cover candidates, uncovered members and short literals. Unicode lowercase searches use compatible ASCII case-variant postings with source fallback. Expressions use the first positive term to narrow candidates; required and excluded terms are verified across the same captured member.")
+                Text("Use the digest from a trusted index build receipt, not a whole-file checksum. Posting pages are checked when read; source verification and direct scans cover candidates, uncovered members and short needles. Hex bytes uses exact original-byte postings. Unicode lowercase searches use compatible ASCII case-variant postings with source fallback. Expressions use a necessary positive term to narrow candidates; required and excluded terms are verified across the same captured member.")
                     .font(.caption2).foregroundStyle(.secondary)
             }.padding(.top, 5)
         }.font(.callout)
@@ -1045,7 +1060,7 @@ private final class AtlasSavedIndexRefreshAccess {
             return "Markdown titles and duplicate-aware slugs come from FrankenMarkdown. Only qualified original source ranges can open a result."
         case .occurrences:
             return "Whole-token text occurrences include comments and string literals. Turn Match case off for Unicode lowercase comparison; original source spelling and byte ranges are preserved. These are spelling matches; they do not establish a semantic reference or call graph."
-        case .literal, .expression: return ""
+        case .literal, .hexBytes, .expression: return ""
         }
     }
     private func resultWindowControls(_ window: AtlasSavedResultWindow, retained: UInt64,
@@ -1134,7 +1149,8 @@ private final class AtlasSavedIndexRefreshAccess {
     private func searchCoverage(_ page: AtlasSavedSearchPage) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack {
-                Label(page.complete ? "Complete text-search coverage" : "Partial text-search coverage",
+                Label(page.isRaw ? (page.complete ? "Complete byte-search coverage" : "Partial byte-search coverage")
+                    : (page.complete ? "Complete text-search coverage" : "Partial text-search coverage"),
                     systemImage: page.complete ? "checkmark.circle" : "exclamationmark.circle")
                     .foregroundStyle(page.complete ? Color.secondary : Color.orange)
                 Spacer()
@@ -1144,7 +1160,8 @@ private final class AtlasSavedIndexRefreshAccess {
                 .font(.caption)
             Text(page.scope.scope.label + " · \(page.scope.captured) captured / \(page.scope.members) recorded members")
                 .font(.caption)
-            Text("Unavailable members: \(page.unavailable) · Unsupported decoding: \(page.unsupported) · \(page.sourceBytes) source bytes read")
+            Text(page.isRaw ? "Unavailable members: \(page.unavailable) · \(page.sourceBytes) original source bytes read"
+                : "Unavailable members: \(page.unavailable) · Unsupported decoding: \(page.unsupported) · \(page.sourceBytes) source bytes read")
                 .font(.caption).foregroundStyle(.secondary)
             if let generation = page.indexGeneration {
                 Text("Query used index generation \(generation): \(page.indexEliminatedFiles) members eliminated · \(page.fallbackFiles) direct-scan fallbacks · \(page.postingEntriesVisited) postings visited")
@@ -2044,7 +2061,16 @@ private final class AtlasSavedIndexRefreshAccess {
     }
     private func savedMatchActions(_ match: AtlasSavedMatchEvidence) -> some View {
         VStack(alignment: .leading, spacing: 5) {
-            if case .hit(_, let needle, _, let caseSensitive, let scope) = capture.origin {
+            if case .rawHit(_, let needle, _, let scope, let generation, _) = capture.origin {
+                Text("Saved byte query (hex): \(needle)").font(.callout.monospaced()).lineLimit(2).textSelection(.enabled)
+                Text(scope.label).font(.caption).foregroundStyle(.secondary)
+                Text("Exact original bytes. The context page is decoded independently; character boundaries and encoding markers may fall outside its visible text.")
+                    .font(.caption).foregroundStyle(.secondary)
+                if let generation {
+                    Text("Accepted byte query used index generation \(generation); this occurrence is verified against retained source.")
+                        .font(.caption2).foregroundStyle(.secondary)
+                }
+            } else if case .hit(_, let needle, _, let caseSensitive, let scope) = capture.origin {
                 Text("Saved literal: \(needle)").font(.callout.monospaced()).lineLimit(2).textSelection(.enabled)
                 Text(scope.label).font(.caption).foregroundStyle(.secondary)
                 Text(caseSensitive ? "Match case" : "Unicode lowercase matching").font(.caption).foregroundStyle(.secondary)
