@@ -320,15 +320,27 @@ enum AtlasReaderCurrentComparisonScope: Equatable, Sendable {
         return coordinator.retainedExportSource(matching: identity, registryDomain: registryDomain)
     }
     var canFind: Bool {
-        page != nil && coordinator.supportsFind && (findOptions.mode != .expression || coordinator.supportsFindExpression)
+        guard page != nil, coordinator.supportsFind else { return false }
+        switch findOptions.mode {
+        case .literal: return true
+        case .expression: return coordinator.supportsFindExpression
+        case .hexBytes: return coordinator.supportsFindBytes
+        }
     }
     var canFindExpression: Bool { coordinator.supportsFindExpression }
+    var canFindBytes: Bool { coordinator.supportsFindBytes }
     var canConfigureFind: Bool {
-        findOptions.mode == .expression ? coordinator.supportsFindExpression : coordinator.supportsFindOptions
+        switch findOptions.mode {
+        case .literal: coordinator.supportsFindOptions
+        case .expression: coordinator.supportsFindExpression
+        case .hexBytes: coordinator.supportsFindBytes
+        }
     }
     var canGoToPosition: Bool { page != nil && coordinator.supportsPosition }
     var findIsCurrent: Bool {
-        findReport?.needle.utf8.elementsEqual(fileQuery.utf8) == true && findReport?.options == findOptions
+        guard let report = findReport, report.options == findOptions.effective,
+              let needle = try? AtlasReaderFindReport.canonicalNeedle(fileQuery, mode: findOptions.mode) else { return false }
+        return report.needle.utf8.elementsEqual(needle.utf8)
     }
     var canMoveHit: Bool { findIsCurrent && findReport?.hits.isEmpty == false && !busy }
     var findPositionLabel: String? {
@@ -372,9 +384,17 @@ enum AtlasReaderCurrentComparisonScope: Equatable, Sendable {
         }
     }
     var matchHex: String? {
-        guard findIsCurrent, let selection = page?.selection,
-              selection.target.generation == findReport?.generation else { return nil }
-        return selection.target.originalHex
+        guard findIsCurrent, let target = page?.rawSelection ?? page?.selection?.target,
+              target.generation == findReport?.generation,
+              target.mode == findReport?.options.mode else { return nil }
+        return target.originalHex
+    }
+    /// An accepted captured byte selection survives a later failed/canceled
+    /// query. This witness labels those bytes, never the replacement query.
+    var rawHitEvidence: AtlasReaderHitTarget? {
+        guard let target = page?.rawSelection, let selected = currentByteSelection,
+              selected.start == target.start, selected.end == target.end else { return nil }
+        return target
     }
 
     var canBuildOutline: Bool { page != nil && coordinator.supportsOutline }
@@ -1352,9 +1372,11 @@ enum AtlasReaderCurrentComparisonScope: Equatable, Sendable {
         let options = findOptions
         do { try AtlasReaderFindReport.validateNeedle(needle, mode: options.mode) }
         catch {
-            notice = options.mode == .expression
-                ? "Enter an expression of up to 1024 UTF-8 bytes, without NUL characters."
-                : AtlasReaderError.invalidInput.message
+            switch options.mode {
+            case .expression: notice = "Enter an expression of up to 1024 UTF-8 bytes, without NUL characters."
+            case .hexBytes: notice = "Enter complete hexadecimal byte pairs, for example FF 00 7A; up to 4096 bytes. Spaces between pairs are optional."
+            case .literal: notice = AtlasReaderError.invalidInput.message
+            }
             return
         }
         clearFileSearch()
@@ -1801,13 +1823,16 @@ enum AtlasReaderCurrentComparisonScope: Equatable, Sendable {
         case .hit, .symbol, .reference: byteSelection = nil
         default: break
         }
+        if let raw = page.rawSelection {
+            byteSelection = try? AtlasReaderByteSelection(identity: page.identity, start: raw.start, end: raw.end)
+        }
         comparisonSelection = nil
         bracketSelection = nil
         self.page = page
         // Search/outline/occurrence windows include context before their exact
         // target. Follow that verified original anchor, not the context start
         // and never the native UTF-16 selection or a rendered-flow coordinate.
-        let previewAnchor = page.position?.originalOffset ?? page.selection?.target.start
+        let previewAnchor = page.position?.originalOffset ?? page.rawSelection?.start ?? page.selection?.target.start
             ?? page.symbolSelection?.target.symbol.selectedRange.start
             ?? page.referenceSelection?.target.occurrence.range.start ?? page.start
         documentPreview.bind(identity: page.identity, sourceOffset: previewAnchor)

@@ -139,7 +139,13 @@ enum AtlasReaderRequest: Equatable, Sendable {
         case .position(let line, let column, _, _):
             guard line > 0, column > 0 else { throw AtlasReaderError.invalidInput }
         case .hit(let target):
-            try AtlasReaderFindReport.validateMatchedText(target.needle)
+            if target.mode == .hexBytes {
+                guard target.needle == target.originalHex,
+                      target.end >= target.start,
+                      target.end - target.start <= UInt64(AtlasReaderFindReport.maximumNeedleBytes) else {
+                    throw AtlasReaderError.invalidInput
+                }
+            } else { try AtlasReaderFindReport.validateMatchedText(target.needle) }
             guard target.generation > 0, target.index < AtlasReaderFindReport.maxHits,
                   target.start < target.end, target.end <= capturedBytes,
                   target.end - target.start <= AtlasReaderFindReport.maximumWitnessBytes,
@@ -509,6 +515,9 @@ struct AtlasReaderPage: Sendable {
     /// Absent in older transports. Missing metadata is an ordinary plain page.
     let highlight: AtlasReaderHighlight?
     let selection: AtlasReaderHitSelection?
+    /// Original byte ranges can include BOMs, NUL or partial encoded scalars.
+    /// They never imply a Unicode selection in the contextual text.
+    let rawSelection: AtlasReaderHitTarget?
     let symbolSelection: AtlasReaderSymbolSelection?
     let referenceSelection: AtlasReaderReferenceSelection?
     let position: AtlasReaderPosition?
@@ -533,7 +542,7 @@ struct AtlasReaderPage: Sendable {
          selection: AtlasReaderHitSelection?, symbolSelection: AtlasReaderSymbolSelection?,
          position: AtlasReaderPosition? = nil, referenceSelection: AtlasReaderReferenceSelection? = nil,
          requestedFromStart: Bool = false, firstLineStartsHere: Bool = false,
-         requestedRangeComplete: Bool = true) {
+         requestedRangeComplete: Bool = true, rawSelection: AtlasReaderHitTarget? = nil) {
         self.identity = identity; self.start = start; self.end = end; self.text = text
         self.originalHex = originalHex; self.firstPhysicalLine = firstPhysicalLine
         self.rangeLimited = rangeLimited; self.boundariesAdjusted = boundariesAdjusted
@@ -541,6 +550,7 @@ struct AtlasReaderPage: Sendable {
         self.hasReplacements = hasReplacements; self.highlight = highlight
         self.selection = selection; self.symbolSelection = symbolSelection; self.position = position
         self.referenceSelection = referenceSelection
+        self.rawSelection = rawSelection
         self.requestedFromStart = requestedFromStart
         self.firstLineStartsHere = requestedFromStart || firstLineStartsHere
     }
@@ -553,6 +563,14 @@ struct AtlasReaderPage: Sendable {
             let identity = try wire.header.identity(handle: info.identity.owner)
             let requested = try wire.requested_original_range.values()
             let visible = try wire.visible_range.values()
+            let rawTarget: AtlasReaderHitTarget?
+            if case .hit(let target) = request, target.mode == .hexBytes { rawTarget = target }
+            else { rawTarget = nil }
+            if rawTarget == nil {
+                guard wire.raw_selection == nil, wire.selection_namespace == nil, wire.mode == nil else {
+                    throw AtlasReaderError.invalidResponse
+                }
+            }
             guard identity.matches(info.identity), wire.header.command == request.command,
                   wire.text_kind == "logical-captured-text-not-shaped",
                   requested.end <= identity.capturedBytes, visible.end <= identity.capturedBytes,
@@ -599,6 +617,7 @@ struct AtlasReaderPage: Sendable {
                 return line
             }
             var selection: AtlasReaderHitSelection?
+            var rawSelection: AtlasReaderHitTarget?
             var symbolSelection: AtlasReaderSymbolSelection?
             var referenceSelection: AtlasReaderReferenceSelection?
             var position: AtlasReaderPosition?
@@ -644,33 +663,64 @@ struct AtlasReaderPage: Sendable {
                 let padding = AtlasReaderHitTarget.contextBytes + 4
                 guard wire.position == nil, firstLine == nil, !wire.range_limited,
                       requested.start == target.start - min(padding, target.start),
-                      requested.end == target.end + min(padding, identity.capturedBytes - target.end),
-                      let selected = wire.selection,
-                      selected.query_generation.flatMap(AtlasReaderWire.integer) == target.generation,
-                      selected.selection_namespace == nil, selected.outline_generation == nil,
-                      selected.document_generation == nil, selected.symbol_id == nil,
-                      selected.reference_generation == nil, selected.reference_id == nil,
-                      selected.reference_line == nil, selected.compiler_resolved == nil,
-                      selected.includes_comments_and_literals == nil,
-                      selected.declaration_line == nil, selected.evidence_level == nil,
-                      selected.semantic_resolution == nil else { throw AtlasReaderError.invalidResponse }
-                let raw = try selected.original_range.values()
-                let utf8 = try selected.window_utf8_range.values()
-                guard raw.start == target.start, raw.end == target.end,
-                      raw.start >= visible.start, raw.end <= visible.end,
-                      selected.original_hex == target.originalHex,
-                      utf8.start < utf8.end, utf8.end <= UInt64(wire.text.utf8.count) else {
+                      requested.end == target.end + min(padding, identity.capturedBytes - target.end) else {
                     throw AtlasReaderError.invalidResponse
                 }
-                let sourceHex = Array(wire.original_hex.utf8)
-                let hexStart = Int((raw.start - visible.start) * 2)
-                let hexEnd = Int((raw.end - visible.start) * 2)
-                let text = Array(wire.text.utf8)
-                guard sourceHex[hexStart..<hexEnd].elementsEqual(target.originalHex.utf8),
-                      text[Int(utf8.start)..<Int(utf8.end)].elementsEqual(target.needle.utf8) else {
-                    throw AtlasReaderError.invalidResponse
+                if target.mode == .hexBytes {
+                    guard wire.selectionIsNull, wire.selection_namespace == "raw-byte-search", wire.mode == "raw-bytes",
+                          let selected = wire.raw_selection,
+                          AtlasReaderWire.integer(selected.query_generation) == target.generation,
+                          selected.original_hex == target.originalHex else {
+                        throw AtlasReaderError.invalidResponse
+                    }
+                    let raw = try selected.original_range.values()
+                    // Context decoding may omit a BOM or adjust an encoded
+                    // scalar at either boundary. Verify every visible byte;
+                    // the independent search witness keeps the exact target.
+                    guard raw.start == target.start, raw.end == target.end,
+                          raw.start >= visible.start - min(8, visible.start),
+                          raw.end <= visible.end + min(8, identity.capturedBytes - visible.end) else {
+                        throw AtlasReaderError.invalidResponse
+                    }
+                    let intersectionStart = max(raw.start, visible.start)
+                    let intersectionEnd = min(raw.end, visible.end)
+                    if intersectionStart < intersectionEnd {
+                        let count = Int((intersectionEnd - intersectionStart) * 2)
+                        let context = wire.original_hex.utf8
+                            .dropFirst(Int((intersectionStart - visible.start) * 2)).prefix(count)
+                        let witness = target.originalHex.utf8
+                            .dropFirst(Int((intersectionStart - raw.start) * 2)).prefix(count)
+                        guard context.elementsEqual(witness) else { throw AtlasReaderError.invalidResponse }
+                    }
+                    rawSelection = target
+                } else {
+                    guard let selected = wire.selection,
+                          selected.query_generation.flatMap(AtlasReaderWire.integer) == target.generation,
+                          selected.selection_namespace == nil, selected.outline_generation == nil,
+                          selected.document_generation == nil, selected.symbol_id == nil,
+                          selected.reference_generation == nil, selected.reference_id == nil,
+                          selected.reference_line == nil, selected.compiler_resolved == nil,
+                          selected.includes_comments_and_literals == nil,
+                          selected.declaration_line == nil, selected.evidence_level == nil,
+                          selected.semantic_resolution == nil else { throw AtlasReaderError.invalidResponse }
+                    let raw = try selected.original_range.values()
+                    let utf8 = try selected.window_utf8_range.values()
+                    guard raw.start == target.start, raw.end == target.end,
+                          raw.start >= visible.start, raw.end <= visible.end,
+                          selected.original_hex == target.originalHex,
+                          utf8.start < utf8.end, utf8.end <= UInt64(wire.text.utf8.count) else {
+                        throw AtlasReaderError.invalidResponse
+                    }
+                    let sourceHex = Array(wire.original_hex.utf8)
+                    let hexStart = Int((raw.start - visible.start) * 2)
+                    let hexEnd = Int((raw.end - visible.start) * 2)
+                    let text = Array(wire.text.utf8)
+                    guard sourceHex[hexStart..<hexEnd].elementsEqual(target.originalHex.utf8),
+                          text[Int(utf8.start)..<Int(utf8.end)].elementsEqual(target.needle.utf8) else {
+                        throw AtlasReaderError.invalidResponse
+                    }
+                    selection = AtlasReaderHitSelection(target: target, utf8Start: utf8.start, utf8End: utf8.end)
                 }
-                selection = AtlasReaderHitSelection(target: target, utf8Start: utf8.start, utf8End: utf8.end)
             case .symbol(let target):
                 let expected = target.symbol.selectedRange
                 let padding = AtlasOutlineTarget.contextBytes + 4
@@ -763,7 +813,8 @@ struct AtlasReaderPage: Sendable {
                 selection: selection, symbolSelection: symbolSelection, position: position,
                 referenceSelection: referenceSelection, requestedFromStart: requested.start == 0,
                 firstLineStartsHere: firstLine != nil,
-                requestedRangeComplete: wire.requested_range_complete ?? true)
+                requestedRangeComplete: wire.requested_range_complete ?? true,
+                rawSelection: rawSelection)
         } catch let error as AtlasReaderError { throw error }
         catch { throw AtlasReaderError.invalidResponse }
     }
@@ -780,7 +831,13 @@ struct AtlasReaderPage: Sendable {
         // own namespace. Byte/line pages cannot borrow selection authority.
         let selection: Selection?
         let selectionIsNull: Bool
+        let raw_selection: RawSelection?
+        let selection_namespace, mode: String?
         let position: Position?
+        struct RawSelection: Decodable {
+            let query_generation, original_hex: String
+            let original_range: AtlasReaderWire.Range
+        }
         struct Position: Decodable {
             let line, column, column_kind, original_offset, window_utf8_offset: String
         }
@@ -796,7 +853,8 @@ struct AtlasReaderPage: Sendable {
         }
         enum CodingKeys: CodingKey {
             case text_kind, text, original_hex, requested_original_range, visible_range,
-                 range_limited, requested_range_complete, boundaries_adjusted, has_replacements, first_physical_line, visible_start_line, next_offset, selection, highlight, position
+                 range_limited, requested_range_complete, boundaries_adjusted, has_replacements, first_physical_line, visible_start_line, next_offset, selection, highlight, position,
+                 raw_selection, selection_namespace, mode
         }
         init(from decoder: Decoder) throws {
             header = try .init(from: decoder)
@@ -814,6 +872,9 @@ struct AtlasReaderPage: Sendable {
             visible_start_line = try c.decodeIfPresent(String.self, forKey: .visible_start_line)
             next_offset = try c.decodeIfPresent(String.self, forKey: .next_offset)
             selection = try c.decodeIfPresent(Selection.self, forKey: .selection)
+            raw_selection = try c.decodeIfPresent(RawSelection.self, forKey: .raw_selection)
+            selection_namespace = try c.decodeIfPresent(String.self, forKey: .selection_namespace)
+            mode = try c.decodeIfPresent(String.self, forKey: .mode)
             if c.contains(.selection) { selectionIsNull = try c.decodeNil(forKey: .selection) }
             else { selectionIsNull = false }
             position = try c.decodeIfPresent(Position.self, forKey: .position)

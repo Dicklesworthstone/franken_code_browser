@@ -12,6 +12,10 @@ private func fcb_reader_find_page(_ handle: UInt64, _ generation: UInt64, _ need
 @_silgen_name("fcb_reader_find_expression_page")
 private func fcb_reader_find_expression_page(_ handle: UInt64, _ generation: UInt64, _ expression: UnsafePointer<CChar>?,
     _ startAfter: UInt64, _ matches: UInt64, _ scanBytes: UInt64, _ flags: UInt64) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("fcb_reader_find_bytes_page")
+private func fcb_reader_find_bytes_page(_ handle: UInt64, _ generation: UInt64, _ needle: UnsafePointer<UInt8>?,
+    _ needleBytes: UInt64, _ startAfter: UInt64, _ matches: UInt64, _ scanBytes: UInt64,
+    _ countAllMatches: UInt64) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("fcb_reader_hit")
 private func fcb_reader_hit(_ handle: UInt64, _ generation: UInt64, _ index: UInt64,
                             _ context: UInt64) -> UnsafeMutablePointer<CChar>?
@@ -25,6 +29,11 @@ extension AtlasReaderSearchTransport {
         needle.withCString { take(fcb_reader_find_page(handle, generation, $0, startAfter, matches, bytes, flags)) }
     }, findExpressionPage: { handle, generation, expression, startAfter, matches, bytes, flags in
         expression.withCString { take(fcb_reader_find_expression_page(handle, generation, $0, startAfter, matches, bytes, flags)) }
+    }, findBytesPage: { handle, generation, needle, startAfter, matches, bytes, countAll in
+        needle.withUnsafeBufferPointer {
+            take(fcb_reader_find_bytes_page(handle, generation, $0.baseAddress, UInt64($0.count),
+                startAfter, matches, bytes, countAll ? 1 : 0))
+        }
     })
 
     private static func take(_ pointer: UnsafeMutablePointer<CChar>?) -> String? {

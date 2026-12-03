@@ -11,13 +11,25 @@ struct AtlasReaderSearchTransport: Sendable {
     /// A separate entry point preserves the literal meaning of older hosts.
     var findExpressionPage: (@Sendable (UInt64, UInt64, String, UInt64, UInt64, UInt64, UInt64) -> String?)? = nil
 
+    /// Raw needles cross the ABI as bytes, including NUL and invalid UTF-8.
+    var findBytesPage: (@Sendable (UInt64, UInt64, [UInt8], UInt64, UInt64, UInt64, Bool) -> String?)? = nil
+
     func supportsPages(for mode: AtlasReaderFindMode) -> Bool {
-        mode == .expression ? findExpressionPage != nil : findPage != nil
+        switch mode {
+        case .literal: findPage != nil
+        case .expression: findExpressionPage != nil
+        case .hexBytes: findBytesPage != nil
+        }
     }
 
     func performFind(_ handle: UInt64, _ generation: UInt64, _ needle: String,
                      _ matches: UInt64, _ bytes: UInt64, options: AtlasReaderFindOptions,
                      startAfter: UInt64 = 0) throws -> String? {
+        if options.mode == .hexBytes {
+            guard let findBytesPage else { throw AtlasReaderError.unavailable }
+            return try findBytesPage(handle, generation, AtlasReaderFindReport.rawNeedle(needle),
+                startAfter, matches, bytes, options.countAllMatches)
+        }
         if options.mode == .expression {
             guard let findExpressionPage else { throw AtlasReaderError.unavailable }
             return findExpressionPage(handle, generation, needle, startAfter, matches, bytes, options.flags)
@@ -31,16 +43,21 @@ struct AtlasReaderSearchTransport: Sendable {
 }
 
 enum AtlasReaderFindMode: String, CaseIterable, Identifiable, Sendable {
-    case literal = "Text", expression = "Expression"
+    case literal = "Text", expression = "Expression", hexBytes = "Hex bytes"
     var id: Self { self }
     var help: String {
         switch self {
         case .literal: "Find literal text in this retained file (⌘F); move between matches with ⌘G and ⇧⌘G."
+        case .hexBytes: "Find exact original bytes, including NUL, BOMs and malformed text. Enter hexadecimal byte pairs, for example FF 00 7A. Spaces between pairs are optional; up to 4096 bytes."
         case .expression: "Required terms, quoted phrases and -excluded terms across this retained file. For example: \"request failed\" timeout -deprecated. Up to 1024 UTF-8 bytes; use project search for path or language filters."
         }
     }
     var placeholder: String {
-        self == .expression ? "Expression in retained file…" : "Find in retained file…"
+        switch self {
+        case .literal: "Find in retained file…"
+        case .expression: "Expression in retained file…"
+        case .hexBytes: "Hex bytes, e.g. FF 00 7A…"
+        }
     }
 }
 
@@ -48,6 +65,13 @@ struct AtlasReaderFindOptions: Equatable, Sendable {
     var caseSensitive = true
     var countAllMatches = false
     var mode = AtlasReaderFindMode.literal
+    /// Byte matching has no case-folding option. Keep a user's text setting
+    /// when switching modes, but bind receipts to the effective raw semantics.
+    var effective: Self {
+        var result = self
+        if mode == .hexBytes { result.caseSensitive = true }
+        return result
+    }
     /// Mode uses its own ABI entry point, never a reinterpretation of these bits.
     var flags: UInt64 { (caseSensitive ? 0 : 1) | (countAllMatches ? 2 : 0) }
 }
@@ -70,13 +94,14 @@ struct AtlasReaderHitTarget: Equatable, Sendable {
     let end: UInt64
     let needle: String
     let originalHex: String
+    var mode: AtlasReaderFindMode = .literal
     static let contextBytes: UInt64 = 2048
 
     /// Swift String equality normalizes canonically equivalent text. Exact
     /// queries and their witnesses instead use the encoded byte spelling.
     static func == (a: Self, b: Self) -> Bool {
         a.generation == b.generation && a.index == b.index && a.start == b.start && a.end == b.end
-            && a.needle.utf8.elementsEqual(b.needle.utf8) && a.originalHex == b.originalHex
+            && a.needle.utf8.elementsEqual(b.needle.utf8) && a.originalHex == b.originalHex && a.mode == b.mode
     }
 }
 
@@ -119,10 +144,42 @@ struct AtlasReaderFindReport: Sendable {
     }
 
     static func validateNeedle(_ needle: String, mode: AtlasReaderFindMode = .literal) throws {
+        if mode == .hexBytes { _ = try rawNeedle(needle); return }
         let limit = mode == .expression ? maximumExpressionBytes : maximumNeedleBytes
         guard !needle.isEmpty, needle.utf8.count <= limit, !needle.utf8.contains(0) else {
             throw AtlasReaderError.invalidInput
         }
+    }
+    /// Input admission only: matching and source decoding remain in Rust.
+    /// Whitespace may separate whole pairs, never split a byte.
+    static func rawNeedle(_ draft: String) throws -> [UInt8] {
+        guard draft.utf8.count <= maximumNeedleBytes * 4 else { throw AtlasReaderError.invalidInput }
+        var bytes: [UInt8] = []
+        var high: UInt8?
+        for scalar in draft.utf8 {
+            if [9, 10, 13, 32].contains(scalar) {
+                guard high == nil else { throw AtlasReaderError.invalidInput }
+                continue
+            }
+            let nibble: UInt8
+            switch scalar {
+            case 48...57: nibble = scalar - 48
+            case 65...70: nibble = scalar - 55
+            case 97...102: nibble = scalar - 87
+            default: throw AtlasReaderError.invalidInput
+            }
+            if let first = high {
+                guard bytes.count < maximumNeedleBytes else { throw AtlasReaderError.invalidInput }
+                bytes.append(first * 16 + nibble)
+                high = nil
+            } else { high = nibble }
+        }
+        guard high == nil, !bytes.isEmpty else { throw AtlasReaderError.invalidInput }
+        return bytes
+    }
+    static func canonicalNeedle(_ draft: String, mode: AtlasReaderFindMode) throws -> String {
+        guard mode == .hexBytes else { try validateNeedle(draft, mode: mode); return draft }
+        return try rawNeedle(draft).map { String(format: "%02x", $0) }.joined()
     }
     static func validateMatchedText(_ text: String) throws {
         guard !text.isEmpty, text.utf8.count <= maximumMatchedTextBytes, !text.utf8.contains(0) else {
@@ -133,7 +190,7 @@ struct AtlasReaderFindReport: Sendable {
         guard hits.indices.contains(index) else { return nil }
         let hit = hits[index]
         return AtlasReaderHitTarget(generation: generation, index: hit.index, start: hit.start,
-            end: hit.end, needle: hit.matchedText, originalHex: hit.originalHex)
+            end: hit.end, needle: hit.matchedText, originalHex: hit.originalHex, mode: options.mode)
     }
     var summary: String {
         if let expression {
@@ -144,7 +201,7 @@ struct AtlasReaderFindReport: Sendable {
                 return "No matches satisfy this expression in the retained file."
             }
         }
-        let comparison = (options.caseSensitive ? "exact" : "case-insensitive")
+        let comparison = (options.mode == .hexBytes ? "exact byte" : (options.caseSensitive ? "exact" : "case-insensitive"))
             + (expression == nil ? "" : " primary-term")
         if pageStartAfter != nil, let first = hits.first, let last = hits.last {
             let count = complete ? "\(matchesSeen)" : "at least \(matchesSeen)"
@@ -177,19 +234,24 @@ struct AtlasReaderFindReport: Sendable {
 
     static func decode(_ json: String?, info: AtlasReaderInfo, generation: UInt64, needle: String,
                        options: AtlasReaderFindOptions = .init(), startAfter: UInt64? = nil) throws -> Self {
-        try validateNeedle(needle, mode: options.mode)
+        let options = options.effective
+        let expectedNeedle = try canonicalNeedle(needle, mode: options.mode)
         let data = try AtlasReaderWire.admit(json, handle: info.identity.owner)
         do {
             let wire = try JSONDecoder().decode(Wire.self, from: data)
             let identity = try wire.header.identity(handle: info.identity.owner)
-            let expression = try wire.expression.admit(mode: options.mode, query: needle)
-            let primaryNeedle = expression?.primaryNeedle ?? needle
-            let expectedMode = options.mode == .expression ? "decoded-text-expression"
-                : (options.caseSensitive ? "exact-decoded-literal" : "unicode-lowercase-literal")
+            let expression = try wire.expression.admit(mode: options.mode, query: expectedNeedle)
+            let primaryNeedle = expression?.primaryNeedle ?? expectedNeedle
+            let expectedMode: String
+            switch options.mode {
+            case .literal: expectedMode = options.caseSensitive ? "exact-decoded-literal" : "unicode-lowercase-literal"
+            case .expression: expectedMode = "decoded-text-expression"
+            case .hexBytes: expectedMode = "raw-bytes"
+            }
             guard identity.matches(info.identity), wire.header.command == "find", generation > 0,
                   AtlasReaderWire.integer(wire.query_generation) == generation,
                   wire.mode == expectedMode,
-                  wire.needle.utf8.elementsEqual(needle.utf8),
+                  wire.needle.utf8.elementsEqual(expectedNeedle.utf8),
                   (wire.case_sensitive ?? true) == options.caseSensitive,
                   (wire.count_all_matches ?? false) == options.countAllMatches,
                   let seen = AtlasReaderWire.integer(wire.matches_seen),
@@ -205,6 +267,13 @@ struct AtlasReaderFindReport: Sendable {
                   wire.search_complete == (wire.state == "complete-observed-input") else {
                 throw AtlasReaderError.invalidResponse
             }
+            if options.mode == .hexBytes {
+                guard startAfter != nil, wire.needle_hex == expectedNeedle,
+                      wire.state != "unsupported-text", wire.unsupported_at == nil,
+                      retained == 0 || wire.literal_original_hex == expectedNeedle else {
+                    throw AtlasReaderError.invalidResponse
+                }
+            } else if wire.needle_hex != nil { throw AtlasReaderError.invalidResponse }
             if let expression {
                 guard startAfter != nil, wire.state != "match-limit",
                       wire.search_complete == (expression.qualified != nil),
@@ -263,8 +332,10 @@ struct AtlasReaderFindReport: Sendable {
                 let text = options.caseSensitive ? primaryNeedle : hit.matched_text
                 let hex = options.caseSensitive ? wire.literal_original_hex : hit.original_hex
                 guard let text, let hex else { throw AtlasReaderError.invalidResponse }
-                do { try validateMatchedText(text) }
-                catch { throw AtlasReaderError.invalidResponse }
+                if options.mode != .hexBytes {
+                    do { try validateMatchedText(text) }
+                    catch { throw AtlasReaderError.invalidResponse }
+                }
                 let bytes = options.caseSensitive ? witnessBytes : UInt64(hex.utf8.count / 2)
                 guard AtlasReaderWire.integer(hit.hit_index) == UInt64(index),
                       let occurrence = AtlasReaderWire.integer(hit.occurrence_id),
@@ -281,7 +352,7 @@ struct AtlasReaderFindReport: Sendable {
                 return Hit(index: UInt64(index), occurrence: occurrence, start: range.start, end: range.end,
                     matchedText: text, originalHex: hex)
             }
-            return Self(identity: identity, generation: generation, needle: needle, options: options,
+            return Self(identity: identity, generation: generation, needle: expectedNeedle, options: options,
                 expression: expression, retainedLimit: retainedLimit,
                 pageStartAfter: startAfter, skippedMatches: skipped, hasMoreMatches: more,
                 complete: wire.search_complete, state: wire.state, matchesSeen: seen,
@@ -299,11 +370,11 @@ struct AtlasReaderFindReport: Sendable {
         let retained_limit: String?
         let page_start_after, skipped_matches: String?
         let has_more_matches: Bool?
-        let literal_original_hex, unsupported_at: String?
+        let literal_original_hex, needle_hex, unsupported_at: String?
         let hits: [HitWire]
         enum CodingKeys: CodingKey {
             case query_generation, mode, needle, state, scanned_bytes, matches_seen, retained_hits,
-                 search_complete, literal_original_hex, unsupported_at, hits,
+                 search_complete, literal_original_hex, needle_hex, unsupported_at, hits,
                  case_sensitive, count_all_matches, match_count_complete, rows_truncated, retained_limit,
                  page_start_after, skipped_matches, has_more_matches
         }
@@ -333,6 +404,7 @@ struct AtlasReaderFindReport: Sendable {
             skipped_matches = try c.decodeIfPresent(String.self, forKey: .skipped_matches)
             has_more_matches = try c.decodeIfPresent(Bool.self, forKey: .has_more_matches)
             literal_original_hex = try c.decodeIfPresent(String.self, forKey: .literal_original_hex)
+            needle_hex = try c.decodeIfPresent(String.self, forKey: .needle_hex)
             unsupported_at = try c.decodeIfPresent(String.self, forKey: .unsupported_at)
             var rows = try c.nestedUnkeyedContainer(forKey: .hits)
             if let count = rows.count, count > Int(AtlasReaderFindReport.maxHits) { throw AtlasReaderError.invalidResponse }

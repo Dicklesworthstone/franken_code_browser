@@ -458,6 +458,12 @@ import AppKit
                 HStack(spacing: 10) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(selected.summary).font(.caption).textSelection(.enabled)
+                        if let hit = model.rawHitEvidence {
+                            Text("Matched original hex: \(hit.originalHex)")
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .lineLimit(2).textSelection(.enabled)
+                                .help("Exact byte witness. The contextual text may replace invalid characters or omit a BOM; it does not define this byte selection.")
+                        }
                         Text("Keep and Export use this range across pages. Select text or clear the range to replace it.")
                             .font(.caption2).foregroundStyle(.secondary)
                     }
@@ -732,10 +738,11 @@ import AppKit
                 Picker("Find mode", selection: $model.findOptions.mode) {
                     ForEach(AtlasReaderFindMode.allCases) { mode in
                         Text(mode.rawValue).tag(mode)
-                            .disabled(mode == .expression && !model.canFindExpression)
+                            .disabled((mode == .expression && !model.canFindExpression)
+                                || (mode == .hexBytes && !model.canFindBytes))
                     }
                 }
-                .frame(width: 116)
+                .frame(width: 126)
                 .help(model.findOptions.mode.help)
                 .accessibilityLabel("Retained file search mode")
                 AtlasReaderFindField(text: $model.fileQuery, commands: readerCommands,
@@ -746,8 +753,10 @@ import AppKit
                     .frame(width: 190)
                     .help(model.findOptions.mode.help)
                 Button("Find", action: model.find).disabled(!model.canFind || model.fileQuery.isEmpty)
-                Toggle("Match case", isOn: $model.findOptions.caseSensitive)
-                    .disabled(!model.canConfigureFind)
+                Toggle("Match case", isOn: Binding(
+                    get: { model.findOptions.effective.caseSensitive },
+                    set: { model.findOptions.caseSensitive = $0 }))
+                    .disabled(!model.canConfigureFind || model.findOptions.mode == .hexBytes)
                     .help("When off, compare Unicode lowercase spellings. Original source characters and bytes remain unchanged.")
                 Toggle("Count all matches", isOn: Binding(
                     get: { model.findOptions.mode == .expression || model.findOptions.countAllMatches },

@@ -46,6 +46,15 @@ selection and explicitly heuristic declaration evidence. See
 [Java/C# navigation](native/macos/README.md#navigating-java-and-c-declarations)
 for supported syntax and limits. Executable/native qualification is pending.
 
+**Hex bytes Find now searches retained and pinned source readers.** Enter an
+exact hexadecimal byte pattern to inspect binary data, BOMs, malformed text or
+fragments inside UTF-8/UTF-16 characters. Match counts and later result pages
+stay attached to the same immutable capture after the live file changes.
+Raw selections retain exact bytes without inventing a Unicode highlight; they
+can be copied as hex and used with the reader's source-range actions. See
+[retained Find](native/macos/README.md#finding-text-in-a-retained-file).
+Executable and physical-Mac qualification remain pending.
+
 **Compare with current file** keeps the source you are reading beside one new
 capture of its authorized live file. The comparison preserves the original
 selection, Find results and reader history, with independent retained sides and

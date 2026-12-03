@@ -268,6 +268,7 @@ private final class AtlasReaderSession: @unchecked Sendable {
     var supportsFindOptions: Bool { searchTransport?.findWithOptions != nil || supportsFindPages }
     var supportsFindPages: Bool { searchTransport?.findPage != nil }
     var supportsFindExpression: Bool { searchTransport?.findExpressionPage != nil }
+    var supportsFindBytes: Bool { searchTransport?.findBytesPage != nil }
     func supportsFindPages(for mode: AtlasReaderFindMode) -> Bool {
         searchTransport?.supportsPages(for: mode) == true
     }
@@ -837,10 +838,13 @@ private final class AtlasReaderSession: @unchecked Sendable {
     func find(_ needle: String, options: AtlasReaderFindOptions = .init(),
               startAfter: UInt64 = 0) async throws -> AtlasReaderFindReport {
         guard let session, let info, let search = searchTransport else { throw AtlasReaderError.unavailable }
-        try AtlasReaderFindReport.validateNeedle(needle, mode: options.mode)
+        let options = options.effective
+        let needle = try AtlasReaderFindReport.canonicalNeedle(needle, mode: options.mode)
         guard startAfter <= info.identity.capturedBytes else { throw AtlasReaderError.invalidInput }
         if options.mode == .expression {
             guard supportsFindExpression else { throw AtlasReaderError.unavailable }
+        } else if options.mode == .hexBytes {
+            guard supportsFindBytes else { throw AtlasReaderError.unavailable }
         } else {
             guard startAfter == 0 || supportsFindPages,
                   options == .init() || supportsFindOptions else { throw AtlasReaderError.unavailable }

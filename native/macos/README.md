@@ -3657,13 +3657,25 @@ physical-Mac execution remains pending.
 
 ## Finding text in a retained file
 
-Choose **Text** or **Expression** in the retained reader's Find controls. Text
+Choose **Text**, **Hex bytes** or **Expression** in the retained reader's Find controls. Text
 uses a literal spelling. Expression uses the shared query language: for example,
 `"request failed" timeout -deprecated` finds the quoted primary phrase only
 when the same captured file also contains `timeout` and contains no
 `deprecated`. Expressions accept at most 1,024 UTF-8 bytes and 64 terms;
 literal Text retains its 4,096-byte allowance. Path, language and type filters
 belong in project search and receive an explicit refusal here.
+
+**Hex bytes** finds exact original bytes in the same retained capture. Enter
+complete hexadecimal byte pairs, for example `00 ff 61` or `efbbbf`. It can find
+binary data, malformed text, BOMs and fragments inside an encoded character.
+Text case matching does not apply. Counts and later result pages use the
+ordinary bounded Find workflow without reopening the live file.
+
+Activating a raw hit keeps its original-byte range and exact hex witness
+separate from decoded text. A range that splits a Unicode character does not
+produce a fabricated text highlight. **Copy hit hex**, source-range export and
+retaining the selected passage continue to use those exact captured bytes.
+Readable surrounding text is context, not the authority for the raw match.
 
 Expression mode always checks the complete retained capture and counts primary
 occurrences, while retaining only the bounded navigation page. Its count
@@ -3696,7 +3708,7 @@ occurrences before retaining witnesses. They do not reread the live file.
 Replay spends the ordinary scan and cancellation budgets, so later pages may
 take longer even though retained result memory stays bounded.
 
-In Text mode, enable **Count all matches** to continue counting after a page
+In Text or Hex bytes mode, enable **Count all matches** to continue counting after a page
 fills. The summary distinguishes the full observed count from the current page; byte
 limits or unsupported text remain explicitly incomplete. Navigation wraps
 between the first and last match only after a complete scan has established the
@@ -3713,11 +3725,15 @@ page's capacity. Automatic activation admits at most 64 pages and 64 MiB of
 aggregate capture replay; reaching either limit reports that the selected hit
 is unavailable. It never substitutes a nearby occurrence or opens the live file.
 
-The additive `fcb_reader_find_page` and `fcb_reader_find_expression_page` ABIs use
+The additive `fcb_reader_find_page`, `fcb_reader_find_bytes_page` and
+`fcb_reader_find_expression_page` ABIs use
 global occurrence offsets and fresh query generations. Expression is a separate
 entry point, preserving the original literal Find flags and older transports.
 Hosts without expression support keep literal Find available. Source-selection
 Find and automatic project-hit activation explicitly use literal spelling.
+The byte entry point accepts a bounded pointer and byte length, including NUL;
+it does not reinterpret a C string as a binary pattern. Raw hit replies carry a
+separate original-byte selection instead of decoded selection coordinates.
 Host, C-boundary, and native model/decoder regressions cover result-page
 boundaries, UTF-16, overlapping matches, lowercase expansion witnesses, and
 stale/canceled requests. The native suites are available through
