@@ -22,6 +22,9 @@ mod paths;
 #[path = "saved_index_build_ffi.rs"]
 mod index_build;
 
+#[path = "saved_catalog_ffi.rs"]
+mod catalog;
+
 #[path = "saved_trail_ffi.rs"]
 mod trail;
 

@@ -28,6 +28,62 @@ uint64_t fcb_saved_create(void);
 char *fcb_saved_open(uint64_t handle, const char *path);
 char *fcb_saved_info(uint64_t handle);
 
+/* Selective opening using an explicit FCBS archive, FCBC catalog and independently
+ * trusted SHA-256 of the COMPLETE catalog artifact (not an FCBD manifest pin).
+ * Inputs are borrowed NUL-terminated UTF-8 paths/pin, valid until worker return.
+ * The <=16 MiB catalog is read and validated before opening the archive. There
+ * is no inferred pin, sidecar lookup, repair or fallback to a full archive scan.
+ * The same source/member limits and shared 256 MiB managed budget apply.
+ *
+ * info identifies archive_open_validation=trusted-catalog-and-boundaries,
+ * archive_body_verified_on_open=false, exact catalog_path/catalog_digest, and
+ * separate catalog_bytes_read/catalog_read_calls. initial_archive_bytes_read is
+ * 56 boundary bytes, excluding catalog I/O; this is not a whole-body hash check.
+ * member_verification=digest-before-publication still governs each selected
+ * member. A complete saved-scope query does not establish unread archive health.
+ *
+ * Retain both input grants until entered work drains. Archive access authority
+ * must remain valid for the session and independently retained readers. The
+ * catalog is parsed into owned metadata and its grant may then be released.
+ * Opening requires an empty handle; the ordinary acceptance/recovery contract
+ * above also applies. Optional poll runs synchronously on the worker, returns
+ * nonzero to cancel, and must not block, unwind or reenter. Callback context and
+ * borrowed inputs remain valid through return. Free every owned JSON response.
+ */
+char *fcb_saved_open_with_catalog(uint64_t handle, const char *archive,
+    const char *catalog, const char *trusted_digest);
+char *fcb_saved_open_with_catalog_cancelable(uint64_t handle, const char *archive,
+    const char *catalog, const char *trusted_digest,
+    int32_t (*poll)(void *), void *context);
+
+/* Create a NEW FCBC from a fully verified directory already retained by this
+ * session, without reopening its archive label or loading source members.
+ * A catalog-opened session cannot mint another full-validation catalog.
+ * Destination is explicitly selected, borrowed UTF-8, and never overwritten.
+ * Retain its write grant until worker completion, even after cancellation.
+ *
+ * A separate increasing nonzero catalog operation is consumed before admission.
+ * info exposes last_catalog_write_attempt, nullable last_catalog_write_operation,
+ * and can_write_catalog. The bounded catalog-write receipt retains original
+ * source validation provenance, full-artifact catalog_digest, catalog_bytes,
+ * bytes_written and effect. Effects match index publication: none, incomplete,
+ * complete-file-sync-unconfirmed, complete-file-sync-requested, or
+ * complete-file-and-parent-sync-requested. No source payload is included, but
+ * names and digests are sensitive metadata. No encryption or power-loss claim.
+ *
+ * open_eligible requires a complete artifact; preserve its trusted digest in
+ * independent state. No implicit opening or attachment occurs. Late cancellation
+ * or close cannot hide the entered writer's terminal effect. A lost/null reply
+ * is uncertain: recover the exact retained receipt without replaying the write.
+ * Receipt retrieval performs no source/destination I/O and keeps active queries,
+ * indexes and captured readers unchanged. Callback rules above also apply.
+ */
+char *fcb_saved_write_catalog(uint64_t handle, uint64_t operation,
+    const char *destination);
+char *fcb_saved_write_catalog_cancelable(uint64_t handle, uint64_t operation,
+    const char *destination, int32_t (*poll)(void *), void *context);
+char *fcb_saved_catalog_receipt(uint64_t handle, uint64_t operation);
+
 /* Metadata-only page: start/member ordinals are zero-based, limit is 1..128.
  * Captured empty members and unavailable members remain different states.
  */

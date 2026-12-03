@@ -14,6 +14,7 @@ use fcb::search::paged_snapshot::{IndexedNeedle, PagedCapture, PagedHit, PagedQu
     PagedSnapshotError, PagedMemberData};
 use fcb::search::snapshot_index::SnapshotIndexError;
 use fcb::search::snapshot_index::paged::{PagedPostings, PagedPostingError};
+use fcb::search::snapshot_catalog::CatalogError;
 use fcb::search::snapshot_structure::StructureError;
 use fcb::source::{CaptureEncodingMap, SpanKind, detect_encoding};
 use fcb_core::ResourceLease;
@@ -33,15 +34,17 @@ const INDEX_CACHE_PAGES: usize = 4;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SavedRepositoryError {
-    App(AppError), Archive(PagedSnapshotError), Query(PagedSearchError),
+    App(AppError), Archive(PagedSnapshotError), Catalog(CatalogError), Query(PagedSearchError),
     Index(PagedPostingError), Reader(ReaderSessionError), Structure(StructureError),
     InvalidLimits, MissingQuery, StaleQuery, MissingHit, StaleIndex, MissingIndexBuild, StaleIndexBuild,
+    MissingCatalogWrite, StaleCatalogWrite,
     IdentityExhausted, Canceled,
 }
 impl SavedRepositoryError {
     pub fn is_canceled(self) -> bool {
         match self {
             Self::Canceled | Self::Archive(PagedSnapshotError::Canceled)
+                | Self::Catalog(CatalogError::Canceled | CatalogError::Archive(PagedSnapshotError::Canceled))
                 | Self::Query(PagedSearchError::Canceled)
                 | Self::Query(PagedSearchError::Archive(PagedSnapshotError::Canceled))
                 | Self::Index(PagedPostingError::Index(SnapshotIndexError::Canceled))
@@ -58,7 +61,7 @@ impl SavedRepositoryError {
 impl std::fmt::Display for SavedRepositoryError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::App(e) => write!(f, "{e}"), Self::Archive(e) => write!(f, "{e}"),
+            Self::App(e) => write!(f, "{e}"), Self::Archive(e) => write!(f, "{e}"), Self::Catalog(e) => write!(f, "{e}"),
             Self::Query(e) => write!(f, "{e}"), Self::Index(e) => write!(f, "{e}"),
             Self::Reader(e) => write!(f, "{e}"), Self::Structure(e) => write!(f, "{e}"),
             Self::InvalidLimits => f.write_str("SAVED_SESSION_INVALID_LIMITS"),
@@ -68,6 +71,8 @@ impl std::fmt::Display for SavedRepositoryError {
             Self::StaleIndex => f.write_str("SAVED_SESSION_STALE_INDEX"),
             Self::MissingIndexBuild => f.write_str("SAVED_SESSION_NO_INDEX_BUILD"),
             Self::StaleIndexBuild => f.write_str("SAVED_SESSION_STALE_INDEX_BUILD"),
+            Self::MissingCatalogWrite => f.write_str("SAVED_SESSION_NO_CATALOG_WRITE"),
+            Self::StaleCatalogWrite => f.write_str("SAVED_SESSION_STALE_CATALOG_WRITE"),
             Self::IdentityExhausted => f.write_str("SAVED_SESSION_IDENTITY_EXHAUSTED"),
             Self::Canceled => f.write_str("SAVED_SESSION_CANCELED"),
         }
@@ -76,6 +81,7 @@ impl std::fmt::Display for SavedRepositoryError {
 impl std::error::Error for SavedRepositoryError {}
 impl From<AppError> for SavedRepositoryError { fn from(e: AppError) -> Self { Self::App(e) } }
 impl From<PagedSnapshotError> for SavedRepositoryError { fn from(e: PagedSnapshotError) -> Self { Self::Archive(e) } }
+impl From<CatalogError> for SavedRepositoryError { fn from(e: CatalogError) -> Self { Self::Catalog(e) } }
 impl From<PagedSearchError> for SavedRepositoryError { fn from(e: PagedSearchError) -> Self { Self::Query(e) } }
 impl From<PagedPostingError> for SavedRepositoryError { fn from(e: PagedPostingError) -> Self { Self::Index(e) } }
 impl From<ReaderSessionError> for SavedRepositoryError { fn from(e: ReaderSessionError) -> Self { Self::Reader(e) } }
@@ -97,6 +103,8 @@ struct AcceptedQuery {
 pub struct SavedRepositorySession {
     archive: PagedSnapshot<File>,
     archive_limits: SnapshotLimits,
+    catalog_open: Option<catalog::CatalogOpen>,
+    catalog_write: Option<catalog::RetainedCatalogWrite>,
     index: Option<AcceptedIndex>,
     index_build: Option<index_build::RetainedIndexBuild>,
     query: Option<AcceptedQuery>,
@@ -114,6 +122,7 @@ pub struct SavedRepositorySession {
     last_structure_attempt: u64,
     last_index_attempt: u64,
     last_index_build_attempt: u64,
+    last_catalog_write_attempt: u64,
     last_relationship_attempt: u64,
     last_import_attempt: u64,
     last_path_attempt: u64,
@@ -127,11 +136,20 @@ pub struct SavedRepositorySession {
 impl SavedRepositorySession {
     /// Validate the complete bounded archive once while retaining only its
     /// directory. Member bytes are independently verified again on every load.
-    /// This is not the trusted-catalog cold-open route or a cheap UI callback.
+    /// Use `open_with_catalog` for explicit separately trusted catalog opening.
+    /// Both routes are worker operations, not cheap UI callbacks.
     pub fn open(owner: ArenaOwnerId, path: &Path, limits: SnapshotLimits,
+        canceled: impl FnMut() -> bool) -> Result<Self, SavedRepositoryError> {
+        Self::open_source(owner, path, limits, None, canceled)
+    }
+
+    fn open_source(owner: ArenaOwnerId, path: &Path, limits: SnapshotLimits,
+        selected_catalog: Option<(&Path, Sha256Digest)>,
         mut canceled: impl FnMut() -> bool) -> Result<Self, SavedRepositoryError> {
         check(&mut canceled)?;
         if path.as_os_str().is_empty() || path.as_os_str().len() > 16_384
+            || selected_catalog.is_some_and(|(path, _)|
+                path.as_os_str().is_empty() || path.as_os_str().len() > 16_384)
             || limits.max_file_bytes > MAX_READER_SOURCE_BYTES {
             return Err(SavedRepositoryError::InvalidLimits);
         }
@@ -139,13 +157,26 @@ impl SavedRepositorySession {
         let lease = budget.try_reserve_managed(owner, allocation(1)?,
             ByteLength::new((128 * 1024 + size_of::<Self>()) as u64)).map_err(|_| AppError::Admission)?;
         let path = input::absolute(path)?;
+        // The session reservation includes both bounded path labels. Decode the
+        // complete separately pinned catalog before opening or inspecting the
+        // archive. Invalid metadata never silently falls back to a full scan.
+        let opened_catalog = match selected_catalog {
+            Some((path, pin)) => Some(catalog::decode_for_open(input::absolute(path)?, pin,
+                owner, limits, &budget, [allocation(2)?, allocation(3)?], &mut canceled)?),
+            None => None,
+        };
         let (file, metadata) = input::open_regular(&path)?;
         if metadata.len() > limits.max_document_bytes as u64 { return Err(SavedRepositoryError::InvalidLimits); }
-        let archive = PagedSnapshot::open(file, owner, limits, &budget, allocation(2)?, &mut canceled)?;
+        let (archive, catalog_open, next_allocation) = match opened_catalog {
+            Some((catalog, proof)) => (PagedSnapshot::open_pinned(file, catalog, &mut canceled)?, Some(proof), 4),
+            None => (PagedSnapshot::open(file, owner, limits, &budget, allocation(2)?, &mut canceled)?, None, 3),
+        };
         check(&mut canceled)?;
-        Ok(Self { archive, archive_limits: limits, index: None, index_build: None, query: None, expression: None, structure: None, relationships: None, imports: None, paths: None, trail: None, trail_write: None, trail_export: None, path, last_query_attempt: 0,
+        Ok(Self { archive, archive_limits: limits, catalog_open, catalog_write: None,
+            index: None, index_build: None, query: None, expression: None, structure: None, relationships: None, imports: None, paths: None, trail: None, trail_write: None, trail_export: None, path, last_query_attempt: 0,
             last_expression_attempt: 0, last_structure_attempt: 0,
-            last_index_attempt: 0, last_index_build_attempt: 0, last_relationship_attempt: 0, last_import_attempt: 0, last_path_attempt: 0, last_trail_attempt: 0, last_trail_write_attempt: 0, last_trail_export_attempt: 0, next_allocation: 3, budget, _lease: lease })
+            last_index_attempt: 0, last_index_build_attempt: 0, last_catalog_write_attempt: 0,
+            last_relationship_attempt: 0, last_import_attempt: 0, last_path_attempt: 0, last_trail_attempt: 0, last_trail_write_attempt: 0, last_trail_export_attempt: 0, next_allocation, budget, _lease: lease })
     }
     pub fn owner(&self) -> ArenaOwnerId { self.archive.directory().owner() }
     pub fn archive_digest(&self) -> Sha256Digest { self.archive.directory().digest() }
@@ -165,6 +196,8 @@ impl SavedRepositorySession {
         out.literal(",\"last_index_attempt\":")?; out.integer(self.last_index_attempt)?;
         out.literal(",\"last_index_build_attempt\":")?; out.integer(self.last_index_build_attempt())?;
         out.literal(",\"last_index_build_operation\":")?; optional(&mut out, self.last_index_build_operation())?;
+        out.literal(",\"last_catalog_write_attempt\":")?; out.integer(self.last_catalog_write_attempt())?;
+        out.literal(",\"last_catalog_write_operation\":")?; optional(&mut out, self.last_catalog_write_operation())?;
         out.literal(",\"accepted_relationship_generation\":")?; optional(&mut out, self.relationship_generation())?;
         out.literal(",\"accepted_import_generation\":")?; optional(&mut out, self.import_generation())?;
         out.literal(",\"last_import_attempt\":")?; out.integer(self.last_import_attempt())?;
@@ -178,6 +211,7 @@ impl SavedRepositorySession {
         out.literal(",\"last_trail_export_operation\":")?; optional(&mut out, self.last_trail_export_operation())?;
         let directory = self.archive.directory();
         out.literal(",\"initial_archive_bytes_read\":")?; out.integer(directory.validation_stats().bytes_read)?;
+        catalog::encode_open_info(self, &mut out)?;
         out.literal(",\"directory_reserved_bytes\":")?; out.integer(directory.retained_charge() as u64)?;
         out.literal(",\"member_bytes_read\":")?; out.integer(self.archive.load_stats().bytes_read)?;
         out.literal(",\"member_read_calls\":")?; out.integer(self.archive.load_stats().read_calls)?;
@@ -634,6 +668,7 @@ pub use trail::SavedTrailError;
 /// Explicit create-only FCBD construction and retained write-effect receipts.
 pub mod index_build;
 pub use index_build::{SavedIndexBuildLimits, SavedIndexRefreshBase};
+pub mod catalog;
 
 /// Bounded symbol, Markdown heading and whole-token searches of saved members.
 pub mod structure;

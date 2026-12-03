@@ -79,6 +79,7 @@ impl AccessError {
 pub(super) enum Command<'a> {
     Info, Members { start: usize, limit: usize },
     IndexBuildReceipt { operation: u64 },
+    CatalogReceipt { operation: u64 },
     AttachIndex { generation: u64, path: &'a Path, pin: Sha256Digest },
     DetachIndex { generation: u64 },
     Search { generation: u64, needle: &'a str, limit: usize },
@@ -188,6 +189,18 @@ impl SavedSessions {
         cells.iter().flatten().find(|cell| cell.id == handle).cloned().ok_or(AccessError::Unknown)
     }
     pub(super) fn open(&self, handle: u64, path: &Path, limits: SnapshotLimits,
+        canceled: impl FnMut() -> bool) -> Result<HostResponse, AccessError> {
+        self.open_candidate(handle, path, None, limits, canceled)
+    }
+    pub(super) fn open_with_catalog(&self, handle: u64, path: &Path,
+        catalog_path: &Path, trusted_pin: Sha256Digest, limits: SnapshotLimits,
+        canceled: impl FnMut() -> bool) -> Result<HostResponse, AccessError> {
+        self.open_candidate(handle, path, Some((catalog_path, trusted_pin)), limits, canceled)
+    }
+    /// Both opening routes prepare a fully framed response before accepting the
+    /// candidate. An explicit catalog failure never falls back to a full scan.
+    fn open_candidate(&self, handle: u64, path: &Path,
+        catalog: Option<(&Path, Sha256Digest)>, limits: SnapshotLimits,
         mut canceled: impl FnMut() -> bool) -> Result<HostResponse, AccessError> {
         let cell = self.get(handle)?;
         let epoch = cell.epoch.load(Ordering::Acquire);
@@ -197,7 +210,11 @@ impl SavedSessions {
         let mut stop = || cell.validate(epoch).is_err() || canceled();
         let result = (|| {
             let owner = ArenaOwnerId::new(handle).map_err(|_| AccessError::InvalidArgument)?;
-            let mut candidate = SavedRepositorySession::open(owner, path, limits, &mut stop)?;
+            let mut candidate = match catalog {
+                Some((catalog_path, trusted_pin)) => SavedRepositorySession::open_with_catalog(
+                    owner, path, catalog_path, trusted_pin, limits, &mut stop)?,
+                None => SavedRepositorySession::open(owner, path, limits, &mut stop)?,
+            };
             let response = candidate.info(&mut stop)?;
             if stop() { return Err(AccessError::Canceled); }
             *state = Some(candidate);
@@ -215,6 +232,8 @@ impl SavedSessions {
         let session = state.as_mut().ok_or(AccessError::NotOpen)?;
         let mut stop = || cell.validate(epoch).is_err() || canceled();
         let result: Result<HostResponse, AccessError> = match command {
+            Command::CatalogReceipt { operation } =>
+                session.catalog_receipt(operation, &mut stop).map_err(AccessError::from),
             Command::ExpressionSearch { generation, query, max_hits, max_scan_bytes } =>
                 session.expression_search(generation, query, max_hits, max_scan_bytes, &mut stop).map_err(AccessError::from),
             Command::ExpressionSearchCounted { generation, query, max_hits, max_scan_bytes } =>
@@ -332,6 +351,19 @@ impl SavedSessions {
         let session = state.as_mut().ok_or(AccessError::NotOpen)?;
         let mut stop = || cell.validate(epoch).is_err() || canceled();
         session.refresh_index(operation, base, destination, limits, &mut stop).map_err(AccessError::from)
+    }
+    /// Catalog publication retains its terminal write effect across late close
+    /// and cancellation, just as index publication does. No validation after the
+    /// entered call may replace that receipt with an opaque handle error.
+    pub(super) fn write_catalog(&self, handle: u64, operation: u64, destination: &Path,
+        mut canceled: impl FnMut() -> bool) -> Result<HostResponse, AccessError> {
+        let cell = self.get(handle)?;
+        let epoch = cell.epoch.load(Ordering::Acquire);
+        let mut state = lock(&cell.state)?;
+        cell.validate(epoch)?;
+        let session = state.as_mut().ok_or(AccessError::NotOpen)?;
+        let mut stop = || cell.validate(epoch).is_err() || canceled();
+        session.write_catalog(operation, destination, &mut stop).map_err(AccessError::from)
     }
     /// A close/cancel may race create-only publication. Preserve the host's
     /// drained terminal receipt instead of suppressing its filesystem effect.
