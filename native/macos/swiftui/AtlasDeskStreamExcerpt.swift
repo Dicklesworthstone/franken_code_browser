@@ -5,7 +5,7 @@ import Foundation
 extension AtlasDeskStreamImport {
     init?(witness: AtlasWorkspaceStreamWitness, revision: UInt64?) {
         let target = witness.target, hit = target.hit
-        guard let context = witness.context, let digest = context.extentSHA256,
+        guard let encoding = hit.encoding, let context = witness.context, let digest = context.extentSHA256,
               context.displayText?.isEmpty == false, let textRange = context.textRange,
               context.originalRange.contains(textRange), textRange.contains(hit.range),
               let captured = try? AtlasDeskObservedRange(start: context.originalRange.start, end: context.originalRange.end),
@@ -34,7 +34,7 @@ extension AtlasDeskStreamImport {
         guard (target.identity.progressive ? revision.map({ $0 > 0 }) == true : revision == nil) else { return nil }
         observation = AtlasDeskObservedImport(originOwner: target.identity.owner, originFile: hit.file,
             originObservation: hit.revision, pathHex: AtlasObservedReaderWire.hex(hit.path),
-            encoding: hit.encoding.rawValue, consistency: hit.consistency, extentSHA256: digest,
+            encoding: encoding.rawValue, consistency: hit.consistency, extentSHA256: digest,
             capturedRange: captured, selection: selected, observedLength: hit.observedLength,
             finalObservedLength: hit.finalLength)
         family = target.identity.progressive ? 1 : 0

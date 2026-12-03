@@ -616,8 +616,14 @@ private final class AtlasWorkspaceStreamProgressMailbox: @unchecked Sendable {
               let root = String(bytes: witness.target.identity.root, encoding: .utf8) else { return }
         do {
             let input = try AtlasObservedReaderInput(root: root, relativePath: witness.target.hit.path)
-            let match = try AtlasObservedReaderExternalMatch(input: input, range: witness.target.hit.range,
-                encoding: witness.target.hit.encoding, text: witness.text, originalHex: witness.originalHex)
+            let match: AtlasObservedReaderExternalMatch
+            if let encoding = witness.target.hit.encoding {
+                match = try AtlasObservedReaderExternalMatch(input: input, range: witness.target.hit.range,
+                    encoding: encoding, text: witness.text, originalHex: witness.originalHex)
+            } else {
+                match = try AtlasObservedReaderExternalMatch(input: input, range: witness.target.hit.range,
+                    originalHex: witness.originalHex)
+            }
             closeContext()
             let source = AtlasObservedReaderSource(input: input, project: authority.identity.project,
                 access: authority.access, currentMatch: match)

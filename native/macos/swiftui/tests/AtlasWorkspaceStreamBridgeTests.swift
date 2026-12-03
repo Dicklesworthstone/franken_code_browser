@@ -2,6 +2,7 @@ import Foundation
 
 @_silgen_name("workspace_stream_fixture_reset") private func reset()
 @_silgen_name("workspace_stream_fixture_mode") private func mode(_ value: Int32)
+@_silgen_name("workspace_stream_fixture_raw_expected") private func rawExpected(_ bytes: UnsafePointer<UInt8>?, _ count: UInt64)
 @_silgen_name("workspace_stream_fixture_scope") private func scope(_ value: UInt32)
 @_silgen_name("workspace_stream_fixture_discovery_policy") private func discoveryPolicy(_ value: UInt64)
 @_silgen_name("workspace_stream_fixture_count") private func count(_ kind: UInt32) -> UInt32
@@ -534,6 +535,7 @@ private final class WorkspaceProgressCopies: @unchecked Sendable {
         mode(0)
         try expressionWindowBridgeTests(scopedRequests)
         try matchWindowBridgeTests()
+        try rawByteBridgeTests(scopedRequests)
         print("Workspace stream ABI match windows, expression/occurrence/matching/count flags, ownership, progressive bytes, Stop and cancellation fixtures passed")
     }
 
@@ -603,10 +605,63 @@ private final class WorkspaceProgressCopies: @unchecked Sendable {
         }
     }
 
+    private static func rawByteBridgeTests(_ scopes: [(UInt32, AtlasWorkspaceStreamRequest)]) throws {
+        let transport = AtlasWorkspaceStreamTransport.native, progressive = transport.progressiveSearch!
+        let patterns: [[UInt8]] = [[0, 255, 128, 0xc3, 0xa9, 0], Array(repeating: 255, count: 1024)]
+        for (scopeID, scoped) in scopes {
+            for bytes in patterns {
+                for counted in [false, true] {
+                    for offset in [UInt64(0), 9_007_199_254_740_993] {
+                        reset(); scope(scopeID)
+                        bytes.withUnsafeBufferPointer { rawExpected($0.baseAddress, UInt64($0.count)) }
+                        let owner = transport.create()
+                        let request = try AtlasWorkspaceStreamRequest(needle: AtlasObservedReaderWire.hex(bytes),
+                            maximumScanBytes: 1 << 32, fileScope: scoped.fileScope, pathScope: scoped.pathScope,
+                            countAllMatches: counted, caseSensitive: false, mode: .hexBytes, pageStartAfter: offset)
+                        precondition(request.caseSensitive && request.rawNeedle == bytes)
+                        let direct = try transport.search(owner, request, AtlasSearchCancellation())
+                        let copies = WorkspaceProgressCopies(), stop = AtlasWorkspaceStreamStop()
+                        let terminal = try progressive(owner, request, AtlasSearchCancellation(), stop) {
+                            copies.append($0); stop.requestStop()
+                        }
+                        precondition(direct == "{\"fixture\":\"workspace-stream\"}" && terminal == direct)
+                        precondition(copies.values == ["{\"fixture\":\"workspace-progress\"}"])
+                        precondition(count(38) == 1 && count(39) == 1 && count(40) == (counted ? 2 : 0))
+                        precondition(count(12) == 1 && allocations() == frees())
+                        let canceled = AtlasSearchCancellation(); canceled.cancel()
+                        do {
+                            _ = try transport.search(owner, request, canceled)
+                            preconditionFailure("Canceled raw query crossed ABI")
+                        } catch AtlasWorkspaceStreamError.canceled { }
+                        do {
+                            _ = try progressive(owner, request, canceled, AtlasWorkspaceStreamStop()) { _ in }
+                            preconditionFailure("Canceled raw progress crossed ABI")
+                        } catch AtlasWorkspaceStreamError.canceled { }
+                        precondition(count(38) == 1 && count(39) == 1)
+                        let late = AtlasSearchCancellation(), released = frees()
+                        do {
+                            _ = try progressive(owner, request, late, AtlasWorkspaceStreamStop()) { _ in late.cancel() }
+                            preconditionFailure("Canceled raw callback delivered terminal reply")
+                        } catch AtlasWorkspaceStreamError.canceled { }
+                        precondition(frees() == released + 1 && allocations() == frees())
+                        mode(8)
+                        let invalid = WorkspaceProgressCopies(), before = frees()
+                        do {
+                            _ = try progressive(owner, request, AtlasSearchCancellation(), AtlasWorkspaceStreamStop()) { invalid.append($0) }
+                            preconditionFailure("Invalid raw progress bytes reached receiver")
+                        } catch AtlasWorkspaceStreamError.invalidResponse { }
+                        precondition(invalid.values.isEmpty && frees() == before + 1 && allocations() == frees())
+                        mode(0); precondition(transport.close(owner))
+                    }
+                }
+            }
+        }
+    }
+
     private static func matchWindowBridgeTests() throws {
         let transport = AtlasWorkspaceStreamTransport.native
         let progressive = transport.progressiveSearch!
-        for searchMode in AtlasWorkspaceStreamMode.allCases where searchMode != .expression {
+        for searchMode in [AtlasWorkspaceStreamMode.text, .occurrences] {
             for counting in [false, true] {
                 for sensitive in [true, false] {
                     let windows: [UInt64] = searchMode == .occurrences && !sensitive

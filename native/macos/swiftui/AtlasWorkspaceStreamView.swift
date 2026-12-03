@@ -30,7 +30,7 @@ import AppKit
                 .font(.system(.caption, design: .monospaced)).textSelection(.enabled).lineLimit(2)
             Text(verbatim: "Search scope: " + presentation.source.scopeDescription)
                 .font(.callout).textSelection(.enabled).lineLimit(3)
-            Text("Search text, expressions or whole identifiers in the selected location and file types, including large files. UTF-8 and BOM-declared UTF-16 are recognized automatically. No per-file byte cap applies; the total byte budget limits the scan.")
+            Text("Search text, original bytes, expressions or whole identifiers in the selected location and file types, including large files. Text recognizes UTF-8 and BOM-declared UTF-16. No per-file byte cap applies; the total byte budget limits the scan.")
                 .font(.caption).foregroundStyle(.secondary)
             Text(presentation.source.pathScope.isVisible
                 ? "This sheet keeps the displayed files and file-type selection fixed. Discovery uses the same file or folder focus and ignore policy as the atlas; missing requested paths are reported as incomplete coverage."
@@ -89,9 +89,11 @@ import AppKit
                 }
             }
             HStack(spacing: 8) {
-                Toggle("Match case", isOn: Binding(get: { model.caseSensitive },
-                    set: { model.caseSensitive = $0 })).toggleStyle(.checkbox)
-                    .help("When off, use Unicode lowercase matching while retaining the original spelling and byte ranges")
+                if model.mode != .hexBytes {
+                    Toggle("Match case", isOn: Binding(get: { model.caseSensitive },
+                        set: { model.caseSensitive = $0 })).toggleStyle(.checkbox)
+                        .help("When off, use Unicode lowercase matching while retaining the original spelling and byte ranges")
+                }
                 Toggle("Count all matches", isOn: Binding(get: { model.effectiveCountAllMatches },
                     set: { model.countAllMatches = $0 })).toggleStyle(.checkbox)
                     .disabled(model.mode == .expression)
@@ -105,7 +107,10 @@ import AppKit
                         : "The search stops when the result limit is reached.")
                     .font(.caption).foregroundStyle(.secondary)
             }
-            if model.mode == .occurrences {
+            if model.mode == .hexBytes {
+                Text("Enter complete hexadecimal byte pairs, with optional spaces or newlines between pairs (1–1024 bytes). Matches can include NUL, BOMs, malformed text or partial character encodings. Results keep exact bytes and do not claim a text spelling.")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else if model.mode == .occurrences {
                 Text("Occurrences match one complete identifier with the selected case policy, including comments and literals. ASCII letters, digits, _ and $ are token characters; an identifier cannot start with an ASCII digit. Non-ASCII runs use conservative boundaries. These are text candidates, without compiler resolution.")
                     .font(.caption).foregroundStyle(.secondary)
             } else if model.mode == .expression {
@@ -123,7 +128,7 @@ import AppKit
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
-                Text(model.mode == .occurrences
+                Text(model.mode == .hexBytes ? "Up to 256 retained results · exact original bytes" : model.mode == .occurrences
                     ? "Up to 256 retained results · whole-identifier text candidates"
                     : model.mode == .expression
                         ? "Up to 256 retained results · primary literal matches"
@@ -199,6 +204,10 @@ import AppKit
                 Spacer()
                 Button("Clear", action: model.clear).disabled(model.report == nil)
             }
+            if let accepted = model.progress?.summary ?? model.report?.summary {
+                Text(verbatim: accepted.request.mode.label + " query: " + accepted.request.needle)
+                    .font(.system(.caption, design: .monospaced)).textSelection(.enabled).lineLimit(3)
+            }
             if let report = model.report,
                report.summary.pageHasMoreMatches || report.summary.request.pageStartAfter > 0 {
                 HStack {
@@ -253,7 +262,7 @@ import AppKit
             } else {
                 ContentUnavailableView(model.busy ? "Searching…" : "Search the project catalog",
                     systemImage: "doc.text.magnifyingglass",
-                    description: Text("Enter text and press Search. Matching finalized files appear during the scan; stop and keep them when you have enough."))
+                    description: Text("Enter a query and press Search. Matching finalized files appear during the scan; stop and keep them when you have enough."))
             }
             Spacer(minLength: 0)
         }.padding(.trailing, 8)
@@ -274,7 +283,7 @@ import AppKit
     private func hitDescription(_ hit: AtlasWorkspaceStreamHit) -> some View {
         VStack(alignment: .leading, spacing: 3) {
             Text(verbatim: hit.displayPath).lineLimit(2).font(.system(.body, design: .monospaced))
-            Text("Bytes \(hit.range.start)..<\(hit.range.end) · \(hit.encoding.label)")
+            Text("Bytes \(hit.range.start)..<\(hit.range.end) · \(hit.encodingLabel)")
                 .font(.caption).foregroundStyle(.secondary)
             if let context = hit.context, let parts = context.parts {
                 (Text(verbatim: parts.before) + Text(verbatim: parts.match).bold().underline()
@@ -291,11 +300,11 @@ import AppKit
     @ViewBuilder private var selectedMatch: some View {
         VStack(alignment: .leading, spacing: 10) {
             if let witness = model.displayedWitness, let summary = model.progress?.summary ?? model.report?.summary {
-                Text(witness.context == nil ? "Retained literal" : "Retained search excerpt")
+                Text(witness.isRaw ? "Retained matching bytes" : witness.context == nil ? "Retained literal" : "Retained search excerpt")
                     .font(.subheadline.weight(.semibold))
                 Text(verbatim: witness.target.hit.displayPath).font(.system(.caption, design: .monospaced))
                     .textSelection(.enabled).lineLimit(3)
-                Text("Original bytes \(witness.target.hit.range.start)..<\(witness.target.hit.range.end) · \(witness.target.hit.encoding.label)")
+                Text("Original bytes \(witness.target.hit.range.start)..<\(witness.target.hit.range.end) · \(witness.target.hit.encodingLabel)")
                     .font(.caption).foregroundStyle(.secondary)
                 if let context = witness.context {
                     Text("The match and this bounded excerpt were retained from the same source read. Selecting or copying them does not reopen the file.")
@@ -324,10 +333,12 @@ import AppKit
                                 + Text(verbatim: parts.after))
                                 .font(.system(.body, design: .monospaced)).textSelection(.enabled)
                         } else {
-                            Text(verbatim: witness.text).font(.system(.body, design: .monospaced))
+                            Text(verbatim: witness.isRaw ? witness.originalHex : witness.text).font(.system(.body, design: .monospaced))
                                 .textSelection(.enabled)
                             if let context = witness.context {
-                                Text("A lossless text excerpt is unavailable at these captured boundaries. The retained original bytes are shown below.")
+                                Text(witness.isRaw
+                                    ? "This query retained original bytes without selecting a text decoder. Surrounding captured bytes are shown as hex."
+                                    : "A lossless text excerpt is unavailable at these captured boundaries. The retained original bytes are shown below.")
                                     .font(.caption).foregroundStyle(.secondary)
                                 Text(verbatim: context.originalHex).font(.system(.caption, design: .monospaced))
                                     .textSelection(.enabled)
@@ -336,7 +347,7 @@ import AppKit
                     }.frame(maxWidth: .infinity, alignment: .topLeading)
                 }.frame(minHeight: 100, maxHeight: .infinity)
                 HStack {
-                    Button("Copy match") { copy(witness, hex: false) }
+                    if !witness.isRaw { Button("Copy match") { copy(witness, hex: false) } }
                     Button("Copy original hex") { copy(witness, hex: true) }
                 }
                 if let context = witness.context {
@@ -353,9 +364,15 @@ import AppKit
                     }
                 }.disabled(!desk.canKeepStreamExcerpt(reader: model))
                     .help("Keep the lossless captured excerpt with its original byte locations, then read it or add a note. Unseen source remains unknown; no file is reopened.")
+                if witness.isRaw {
+                    Text("Keeping an excerpt in the Reading Desk requires verified decoded text. These original bytes remain available through the hex copy actions.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 Button("Read current context") { model.readCurrentContext(transport: .native) }
                     .disabled(!model.canReadCurrentContext)
-                Text("Explicitly opens the current canonical pathname under this project's access grant. The retained literal must match the newly read original bytes before a highlight is applied.")
+                Text(witness.isRaw
+                    ? "Opens the current pathname as a separate observation with an explicit UTF-8 display. The original bytes are compared independently of text boundaries; no text highlight is invented. Bytes outside the decoded page remain unverified."
+                    : "Explicitly opens the current canonical pathname under this project's access grant. The retained literal must match the newly read original bytes before a highlight is applied.")
                     .font(.caption).foregroundStyle(.secondary)
                 if summary.expression != nil {
                     Text("Current context rechecks only these primary literal bytes. It does not recheck the expression's other required or excluded terms against the current file.")
@@ -378,7 +395,7 @@ import AppKit
     }
 
     private func copy(_ witness: AtlasWorkspaceStreamWitness, hex: Bool) {
-        guard !model.closed, model.displayedWitness?.target == witness.target else { return }
+        guard !model.closed, model.displayedWitness?.target == witness.target, hex || !witness.isRaw else { return }
         NSPasteboard.general.clearContents()
         if NSPasteboard.general.setString(hex ? witness.originalHex : witness.text, forType: .string) {
             copyNotice = hex ? "Copied exact retained original bytes as hex; no file was reread."

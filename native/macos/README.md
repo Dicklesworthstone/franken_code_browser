@@ -2719,7 +2719,7 @@ executable Rust/Swift verification and physical-Mac qualification.
 ## Searching large files across a project
 
 Choose **Search large project files…** in the search sidebar to search text,
-expressions or exact whole identifiers in the sidebar's selected location and file types,
+hexadecimal byte patterns, expressions or whole identifiers in the sidebar's selected location and file types,
 using independent, progressive project discovery for workspace, folder and exact-file
 scopes. Content search continues beyond the atlas's 20,000-file ceiling without
 building a larger map or retaining every discovered pathname. Frozen visible-atlas
@@ -2729,8 +2729,9 @@ include `Cargo.toml`; custom extension scopes keep their exact selected keys,
 and an empty custom scope searches no files.
 This route streams file contents through the shared Rust matcher, including
 files beyond the ordinary search's 1 MiB per-file and 32 MiB total capture limits.
-It recognizes UTF-8 and BOM-marked UTF-16 in either byte order. Queries contain
-1–1024 UTF-8 bytes; overlapping text matches keep their exact original byte ranges.
+Text modes recognize UTF-8 and BOM-marked UTF-16 in either byte order. Text queries
+contain 1–1024 UTF-8 bytes; overlapping matches keep their exact original byte ranges.
+Hex bytes mode searches 1–1024 original bytes independently of text encoding.
 
 Choose **Text** for literal matching. **Match case** selects exact spelling;
 turning it off uses Unicode scalar lowercase matching without canonical
@@ -2764,7 +2765,7 @@ reports files excluded by these expression filters and by native location/type
 selection. **Count all matches** stays on in Expression mode because a file must
 be observed through its end before all text predicates can be established. The
 selected byte and read-call limits still apply, at most 256 rows are retained,
-and **Stop and keep matches** remains available. Returning to Text or Occurrences
+and **Stop and keep matches** remains available. Returning to Text, Hex bytes or Occurrences
 restores the user's counting preference.
 
 Choose **Occurrences** for one complete identifier. **Match case** starts enabled;
@@ -2799,11 +2800,11 @@ remain separately reported as missing requested files, preventing a false
 complete result. Location/type exclusions are reported separately from discovery
 policy exclusions and do not consume file-read, byte or result budgets.
 
-Open the sheet, enter the literal, expression or identifier, choose **256 MiB**, **1 GiB**, or **4 GiB** as
+Open the sheet, enter the literal, byte pattern, expression or identifier, choose **256 MiB**, **1 GiB**, or **4 GiB** as
 the total source I/O budget, and press **Search**. There is no per-file capture
 ceiling. The scan admits at most 1,048,576 read calls and retains at most 256
-matches. It uses a 16 KiB input buffer. Case-sensitive Text, Expression and Occurrences share one
-encoded primary witness per file with retained matches; their lowercase modes retain each
+matches. It uses a 16 KiB input buffer. Hex bytes and case-sensitive Text, Expression and Occurrences share one
+original-byte primary witness per file with retained matches; their lowercase modes retain each
 hit's original spelling and bytes. Each retained hit also keeps up to 160 original
 bytes before and 160 after the match, from those same reads. Context residency
 stays bounded per match; the scan does not retain a separate whole-file capture.
@@ -2827,7 +2828,7 @@ the scan or reopen its source. Paused coverage remains explicitly incomplete;
 an unfinished file's provisional matches are not published. Frozen visible-atlas
 searches retain their existing preview and Stop workflow.
 
-For Text, Expression and Occurrences, **Scan later matches** and **Scan earlier matches**
+For Text, Hex bytes, Expression and Occurrences, **Scan later matches** and **Scan earlier matches**
 open another bounded result window when available. Each action scans current
 files again from the beginning, charging skipped matches against the same I/O
 budgets. The new window replaces the previous observation and receives fresh
@@ -2850,7 +2851,7 @@ read-call budget, unsupported text, unavailable file, changed source or Stop
 prevents complete coverage, the displayed count remains partial. Counting uses
 the same memory, I/O and cancellation limits; it does not retain more source or
 occurrence rows. Without this option, the first additional match beyond the row
-allowance still stops Text and Occurrences scans. Changing the option revokes the previous query's
+allowance still stops Text, Hex bytes and Occurrences scans. Changing the option revokes the previous query's
 results and requires a new search.
 
 Choose **Stop and keep matches** to accept the finalized-file results immediately
@@ -2951,6 +2952,54 @@ remain readable without an invented excerpt. Added core, host, C ABI and native 
 encoding, original-byte retention, query replacement, cancellation, bounded
 results, counted progress and Stop. They are code-first additions: executable
 Rust/Swift verification and physical-Mac qualification remain pending.
+
+## Searching original bytes across a live project
+
+In **Search large project files…**, choose **Hex bytes** and enter complete
+hexadecimal pairs, for example `00 ff 41`. Uppercase and lowercase digits are
+accepted, with optional ASCII spaces, tabs or line breaks between complete
+pairs. The limit is 1,024 actual bytes and 4,096 UTF-8 bytes of input spelling.
+Half pairs, prefixes such as `0x`, and separators inside a pair are rejected
+before starting a search. The accepted query is shown as canonical lowercase
+hexadecimal.
+
+This mode searches the original file bytes. NUL, binary data, malformed text,
+BOMs, UTF-8 continuation bytes and partial UTF-16 units can all match. Byte
+matches may overlap or cross read-buffer boundaries. **Match case** is hidden
+because raw bytes have no case-folding or decoder policy. Workspace, folder and
+exact-file queries use progressive discovery; visible-atlas queries preserve
+their frozen membership. File types and the selected discovery policy continue
+to constrain both routes.
+
+The existing total I/O budgets, bounded retained results, **Count all matches**,
+later/earlier result windows, **Pause** / **Continue** for progressive queries,
+**Stop and keep matches** and cancellation behavior also apply. Counts distinguish
+observed matches from retained rows. Raw matching does not report malformed
+text as unsupported decoding, but unavailable files, changed observations,
+scan limits and incomplete discovery still keep coverage partial.
+
+Select a hit to inspect its exact original byte range and retained hexadecimal
+witness. **Copy original hex** copies only the match; **Copy excerpt hex** copies
+its bounded surrounding bytes from the same observation. Selection and copying
+perform no source I/O, including after the live file changes. The result does
+not invent a decoded spelling or a text selection. **Keep captured excerpt**
+requires a verified text mapping, so it remains unavailable for raw-only
+context.
+
+**Read current context** opens a separate current-file observation with an
+explicit UTF-8 display. It compares the retained original match bytes where
+the current page provides them, independently of character boundaries. Changed
+bytes are reported as changed. Bytes outside that page's retained range remain
+unverified, including a leading BOM omitted by the text projection. A verified
+byte match is not presented as a decoded text highlight, and it does not prove
+that neighboring bytes or the whole file are unchanged.
+
+The C bridge passes binary buffers and lengths to the shared Rust matcher;
+hexadecimal parsing is only native input framing. Raw responses require explicit
+query, scope, count/window and original-byte witness evidence. Missing fields or
+text-mode replies cannot silently replace an accepted byte query. Production
+code and focused regression sources are included; executable Rust/Swift tests
+and physical-Mac qualification remain pending.
 
 ## Keeping large-file passages in the Reading Desk
 

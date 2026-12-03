@@ -14,11 +14,12 @@ enum AtlasWorkspaceStreamLimits {
 }
 
 enum AtlasWorkspaceStreamMode: String, CaseIterable, Identifiable, Sendable {
-    case text, expression, occurrences
+    case text, hexBytes, expression, occurrences
     var id: String { rawValue }
     var label: String {
         switch self {
         case .text: return "Text"
+        case .hexBytes: return "Hex bytes"
         case .expression: return "Expression"
         case .occurrences: return "Occurrences"
         }
@@ -26,6 +27,7 @@ enum AtlasWorkspaceStreamMode: String, CaseIterable, Identifiable, Sendable {
     var queryPrompt: String {
         switch self {
         case .text: return "Text to find"
+        case .hexBytes: return "Byte pairs, e.g. 00 ff 41"
         case .expression: return "Text, required terms, -excluded, path: or lang:"
         case .occurrences: return "Whole identifier"
         }
@@ -33,9 +35,38 @@ enum AtlasWorkspaceStreamMode: String, CaseIterable, Identifiable, Sendable {
     func wireMode(caseSensitive: Bool) -> String {
         switch self {
         case .text: return AtlasSearchText.wireMode(caseSensitive: caseSensitive)
+        case .hexBytes: return "exact-raw-bytes"
         case .expression: return "decoded-text-expression"
         case .occurrences: return "whole-token-occurrences"
         }
+    }
+}
+
+/// Native input spelling only. The engine searches these original bytes and
+/// owns all matching, counting and source-observation semantics.
+enum AtlasWorkspaceStreamHex {
+    static func bytes(_ draft: String) -> [UInt8]? {
+        guard !draft.isEmpty, draft.utf8.count <= AtlasWorkspaceStreamLimits.needleBytes * 4 else { return nil }
+        var bytes: [UInt8] = []
+        var high: UInt8?
+        for value in draft.utf8 {
+            if value == 32 || value == 9 || value == 10 || value == 13 {
+                guard high == nil else { return nil }
+                continue
+            }
+            let digit: UInt8
+            switch value {
+            case 48...57: digit = value - 48
+            case 65...70: digit = value - 55
+            case 97...102: digit = value - 87
+            default: return nil
+            }
+            if let first = high {
+                guard bytes.count < AtlasWorkspaceStreamLimits.needleBytes else { return nil }
+                bytes.append(first * 16 + digit); high = nil
+            } else { high = digit }
+        }
+        return high == nil && !bytes.isEmpty ? bytes : nil
     }
 }
 
@@ -44,7 +75,7 @@ enum AtlasWorkspaceStreamError: Error, Sendable {
     case engine(String)
     var message: String {
         switch self {
-        case .invalidInput: return "Enter text of 1–1024 UTF-8 bytes without NUL and choose a supported scan limit."
+        case .invalidInput: return "Enter 1–1024 UTF-8 bytes without NUL for text modes, or 1–1024 complete hex byte pairs for Hex bytes, and choose a supported scan limit."
         case .unavailable: return "Large-file project search is unavailable. Close another search or refresh this file catalog."
         case .invalidResponse: return "The search response could not be verified. Previously accepted evidence is unchanged."
         case .canceled: return "Search canceled. Entered file work may still be draining."
@@ -61,6 +92,9 @@ struct AtlasWorkspaceStreamRequest: Equatable, Sendable {
     /// The entered query. In Expression mode this is sent verbatim to the
     /// shared parser; the accepted receipt supplies the primary literal.
     let needle: String
+    /// Nil for text modes. Raw requests retain both canonical hex for display
+    /// and the exact counted bytes for the pointer-and-length ABI.
+    let rawNeedle: [UInt8]?
     let maximumMatches, maximumScanBytes, maximumReadCalls: UInt64
     let pageStartAfter: UInt64
     let fileScope: AtlasSearchFileScope
@@ -80,23 +114,27 @@ struct AtlasWorkspaceStreamRequest: Equatable, Sendable {
          discoveryPolicy: AtlasDiscoveryPolicy = .repositoryRules,
          catalogScope: AtlasSearchCatalogScope? = nil) throws {
         let end = pageStartAfter.addingReportingOverflow(maximumMatches)
-        guard !end.overflow, end.partialValue < UInt64.max, !needle.isEmpty, needle.utf8.count <= AtlasWorkspaceStreamLimits.needleBytes,
-              !needle.utf8.contains(0), (1...AtlasWorkspaceStreamLimits.hits).contains(maximumMatches),
+        let raw = mode == .hexBytes ? AtlasWorkspaceStreamHex.bytes(needle) : nil
+        guard !end.overflow, end.partialValue < UInt64.max,
+              (mode == .hexBytes ? raw != nil : (!needle.isEmpty
+                && needle.utf8.count <= AtlasWorkspaceStreamLimits.needleBytes && !needle.utf8.contains(0))),
+              (1...AtlasWorkspaceStreamLimits.hits).contains(maximumMatches),
               (1...AtlasWorkspaceStreamLimits.maximumScanBytes).contains(maximumScanBytes),
               (1...AtlasWorkspaceStreamLimits.readCalls).contains(maximumReadCalls),
               catalogScope.map({ pathScope.isContained(in: $0) }) != false,
               discoveryPolicy == .repositoryRules || !pathScope.isVisible || catalogScope != nil else {
             throw AtlasWorkspaceStreamError.invalidInput
         }
-        self.needle = needle; self.maximumScanBytes = maximumScanBytes
+        self.rawNeedle = raw
+        self.needle = raw.map(AtlasObservedReaderWire.hex) ?? needle; self.maximumScanBytes = maximumScanBytes
         self.maximumMatches = maximumMatches; self.maximumReadCalls = maximumReadCalls
         self.fileScope = fileScope; self.pathScope = pathScope; self.catalogScope = catalogScope
         self.countAllMatches = mode == .expression || countAllMatches
-        self.caseSensitive = caseSensitive; self.mode = mode; self.pageStartAfter = pageStartAfter
+        self.caseSensitive = mode == .hexBytes || caseSensitive; self.mode = mode; self.pageStartAfter = pageStartAfter
         self.discoveryPolicy = discoveryPolicy
     }
     static func == (a: Self, b: Self) -> Bool {
-        a.needle.utf8.elementsEqual(b.needle.utf8) && a.maximumMatches == b.maximumMatches
+        a.needle.utf8.elementsEqual(b.needle.utf8) && a.rawNeedle == b.rawNeedle && a.maximumMatches == b.maximumMatches
             && a.maximumScanBytes == b.maximumScanBytes && a.maximumReadCalls == b.maximumReadCalls
             && a.fileScope == b.fileScope && a.pathScope == b.pathScope && a.catalogScope == b.catalogScope
             && a.countAllMatches == b.countAllMatches
@@ -305,7 +343,7 @@ struct AtlasWorkspaceStreamSummary: Equatable, Sendable {
         return "\(retainedHits) retained matches · partial search"
     }
     var coverage: String {
-        var result = request.mode == .occurrences
+        var result = request.mode == .hexBytes ? "Exact original-byte matching; no text decoding or character-boundary restriction. " : request.mode == .occurrences
             ? (request.caseSensitive ? "Exact whole-identifier text candidates, including comments and literals; no compiler resolution. "
                 : "Unicode lowercase whole-identifier text candidates, including comments and literals; no canonical normalization, full case folding or compiler resolution. ")
             : (request.caseSensitive ? "Exact text matching. " : "Unicode lowercase matching without canonical normalization or full case folding. ")
@@ -384,7 +422,7 @@ struct AtlasWorkspaceStreamSummary: Equatable, Sendable {
         let retainedFiles = counting.retainedFiles
         let scope = try w.scopeCoverage(request: request, catalogued: files, complete: complete,
             progressive: catalog.progressive)
-        let primary = try w.text("needle")
+        let primary = try w.primaryNeedle(request: request)
         let expression = try w.expressionCoverage(request: request, primary: primary, eligible: scope.eligible)
         let searchedFiles = expression?.scopeFiles ?? scope.eligible
         guard identity.layout == catalog.layout, identity.manifest == catalog.manifest,
@@ -410,8 +448,10 @@ struct AtlasWorkspaceStreamSummary: Equatable, Sendable {
               calls <= request.maximumReadCalls, interrupted <= calls,
               payload == 0 || calls > 0, peak <= min(payload, 16 * 1024),
               witnesses >= (request.caseSensitive ? retainedFiles : retained),
-              witnesses <= (request.caseSensitive ? retainedFiles * UInt64(primary.utf8.count * 2)
+              witnesses <= (request.mode == .hexBytes ? retainedFiles * UInt64(request.rawNeedle?.count ?? 0)
+                : request.caseSensitive ? retainedFiles * UInt64(primary.utf8.count * 2)
                 : retained * UInt64(primary.utf8.count * 12)),
+              request.mode != .hexBytes || unsupported == 0,
               stop != "byte-limit" || payload == request.maximumScanBytes,
               stop != "read-call-limit" || calls == request.maximumReadCalls,
               complete == (terminal && discovery && !discoveryMore && pending == 0
@@ -457,7 +497,11 @@ struct AtlasWorkspaceStreamHit: Equatable, Identifiable, Sendable {
     let path: [UInt8]
     let displayPath: String
     let range: AtlasObservedByteRange
-    let encoding: AtlasObservedReaderEncoding
+    /// A raw byte query has no decoder. Nil is accepted only with the explicit
+    /// raw-bytes wire tag and original-byte query/witness proof.
+    let encoding: AtlasObservedReaderEncoding?
+    var isRaw: Bool { encoding == nil }
+    var encodingLabel: String { encoding?.label ?? "original bytes" }
     let observedLength: UInt64
     let finalLength: UInt64?
     let consistency, state, witnessSHA256: String
@@ -494,18 +538,26 @@ struct AtlasWorkspaceStreamHit: Equatable, Identifiable, Sendable {
         }
         let original = try w.object("original_range")
         let range = try AtlasObservedByteRange(start: original.number("start"), end: original.number("end"))
-        guard let encoding = AtlasObservedReaderEncoding(rawValue: try w.text("encoding")) else {
-            throw AtlasWorkspaceStreamError.invalidResponse
+        let encoding: AtlasObservedReaderEncoding?
+        if summary.request.mode == .hexBytes {
+            guard try w.text("encoding") == "raw-bytes" else { throw AtlasWorkspaceStreamError.invalidResponse }
+            encoding = nil
+        } else {
+            guard let decoded = AtlasObservedReaderEncoding(rawValue: try w.text("encoding")) else {
+                throw AtlasWorkspaceStreamError.invalidResponse
+            }
+            encoding = decoded
         }
         let length = try w.number("observed_length"), final = try w.optionalNumber("final_observed_length")
         let consistency = try w.text("consistency"), state = try w.text("file_state")
         let complete = try w.flag("file_complete"), digest = try w.text("witness_sha256")
         guard index < summary.retainedHits, occurrence > 0, occurrence <= summary.request.pageStartAfter + index + 1,
               file > 0, revision > 0,
-              AtlasObservedReaderSearchRequest.validWitnessRange(range, needle: summary.primaryNeedle,
-                encoding: encoding, caseSensitive: summary.request.caseSensitive),
+              (encoding.map({ AtlasObservedReaderSearchRequest.validWitnessRange(range, needle: summary.primaryNeedle,
+                encoding: $0, caseSensitive: summary.request.caseSensitive) })
+                ?? (range.count == UInt64(summary.request.rawNeedle?.count ?? 0) && range.count > 0)),
               range.end <= length, range.end <= summary.scannedBytes,
-              encoding == .utf8 || range.start % 2 == 0,
+              encoding == nil || encoding == .utf8 || range.start % 2 == 0,
               ["complete-observed-input", "match-limit", "byte-limit", "read-call-limit", "short-read", "failed"].contains(state),
               summary.request.mode != .expression || state == "complete-observed-input",
               ["unchanged-metadata-not-atomic", "changed-during-read", "short-read", "metadata-unavailable"].contains(consistency),
@@ -515,8 +567,13 @@ struct AtlasWorkspaceStreamHit: Equatable, Identifiable, Sendable {
         let context: AtlasRetainedSearchContext?
         if summary.identity.capturesContext {
             let wire = try w.fields.decode(AtlasRetainedSearchContext.Wire.self, forKey: AtlasWorkspaceStreamWire.Key("context"))
-            let retained = try AtlasRetainedSearchContext.decode(wire, matched: range,
-                observedLength: length, encoding: encoding, caseSensitive: summary.request.caseSensitive, primary: summary.primaryNeedle)
+            let retained: AtlasRetainedSearchContext
+            if let encoding {
+                retained = try AtlasRetainedSearchContext.decode(wire, matched: range,
+                    observedLength: length, encoding: encoding, caseSensitive: summary.request.caseSensitive, primary: summary.primaryNeedle)
+            } else {
+                retained = try decodeRawContext(wire, matched: range, length: length, needle: summary.primaryNeedle)
+            }
             guard retained.originalRange.end <= summary.payloadBytes else {
                 throw AtlasWorkspaceStreamError.invalidResponse
             }
@@ -531,6 +588,33 @@ struct AtlasWorkspaceStreamHit: Equatable, Identifiable, Sendable {
             path: raw, displayPath: try path.text("display"), range: range, encoding: encoding,
             observedLength: length, finalLength: final, consistency: consistency, state: state,
             witnessSHA256: digest, complete: complete, context: context)
+    }
+
+    /// Raw context is independent of text projection, so a BOM, malformed
+    /// sequence or partial code unit keeps its exact witness and surrounding
+    /// bytes without inventing a decoded spelling or source encoding.
+    private static func decodeRawContext(_ w: AtlasRetainedSearchContext.Wire,
+        matched: AtlasObservedByteRange, length: UInt64, needle: String) throws -> AtlasRetainedSearchContext {
+        let requested = w.requested_range, original = w.original_range
+        guard matched.end <= length, w.state == "retained", w.match_range == matched,
+              requested.start == matched.start - min(matched.start, AtlasRetainedSearchContext.beforeBytes),
+              requested.end == matched.end + min(length - matched.end, AtlasRetainedSearchContext.afterBytes),
+              requested.contains(original), original.start == requested.start, original.contains(matched),
+              original.count <= UInt64(AtlasWorkspaceStreamLimits.needleBytes)
+                + AtlasRetainedSearchContext.beforeBytes + AtlasRetainedSearchContext.afterBytes,
+              w.complete == (requested == original),
+              AtlasObservedReaderWire.validHex(w.original_hex, bytes: original.count),
+              let digest = w.extent_sha256, AtlasObservedReaderWire.validHex(digest, bytes: 32),
+              w.text == nil, w.text_original_range == nil, w.match_decoded_range == nil,
+              w.text_has_replacements == nil, w.text_unavailable_reason == "encoding-unavailable" else {
+            throw AtlasWorkspaceStreamError.invalidResponse
+        }
+        let context = AtlasRetainedSearchContext(requestedRange: requested, originalRange: original,
+            complete: w.complete, originalHex: w.original_hex, text: nil, textRange: nil,
+            matchedTextRange: nil, hasReplacements: nil, unavailableReason: w.text_unavailable_reason,
+            extentSHA256: digest)
+        guard context.containsWitness(needle, at: matched) else { throw AtlasWorkspaceStreamError.invalidResponse }
+        return context
     }
 }
 
@@ -760,15 +844,23 @@ struct AtlasWorkspaceStreamReport: Sendable {
 
 struct AtlasWorkspaceStreamWitness: Sendable {
     let target: AtlasWorkspaceStreamTarget
+    /// Empty only for explicitly raw witnesses, whose authoritative display
+    /// and clipboard value is originalHex. No arbitrary bytes become text.
     let text, originalHex: String
+    var isRaw: Bool { target.hit.isRaw }
     var context: AtlasRetainedSearchContext? { target.hit.context }
 
     static func fromExcerpt(_ target: AtlasWorkspaceStreamTarget,
                             summary: AtlasWorkspaceStreamSummary) -> Self? {
         let hit = target.hit
-        guard let context = hit.context,
+        if summary.request.mode == .hexBytes {
+            guard hit.isRaw, let context = hit.context,
+                  context.containsWitness(summary.primaryNeedle, at: hit.range) else { return nil }
+            return Self(target: target, text: "", originalHex: summary.primaryNeedle)
+        }
+        guard let context = hit.context, let encoding = hit.encoding,
               let text = context.matchedSpelling ?? (summary.request.caseSensitive ? summary.primaryNeedle : nil) else { return nil }
-        let hex = AtlasObservedReaderWire.hex(AtlasObservedReaderSearchRequest.originalBytes(text, encoding: hit.encoding))
+        let hex = AtlasObservedReaderWire.hex(AtlasObservedReaderSearchRequest.originalBytes(text, encoding: encoding))
         guard context.containsWitness(hex, at: hit.range) else { return nil }
         return Self(target: target, text: text, originalHex: hex)
     }
@@ -779,7 +871,12 @@ struct AtlasWorkspaceStreamWitness: Sendable {
             try w.header(schema: target.identity.schema, command: "hit", owner: target.identity.owner)
             let hit = try w.object("hit")
             let row = try AtlasWorkspaceStreamHit.decode(hit, root: root, summary: report.summary)
-            let text = try hit.text("text"), hex = try hit.text("original_hex")
+            let text: String
+            if report.summary.request.mode == .hexBytes {
+                guard try hit.optionalText("text") == nil else { throw AtlasWorkspaceStreamError.invalidResponse }
+                text = ""
+            } else { text = try hit.text("text") }
+            let hex = try hit.text("original_hex")
             let scope = try w.scopeCoverage(request: report.summary.request,
                 catalogued: report.summary.cataloguedFiles, complete: report.summary.complete,
                 progressive: target.identity.progressive)
@@ -794,7 +891,7 @@ struct AtlasWorkspaceStreamWitness: Sendable {
             }
             let counting = try w.countCoverage(request: report.summary.request,
                 complete: report.summary.complete, matchingFiles: report.summary.matchingFiles)
-            let primary = try w.text("needle")
+            let primary = try w.primaryNeedle(request: report.summary.request)
             let expression = try w.expressionCoverage(request: report.summary.request,
                 primary: primary, eligible: scope.eligible)
             guard report.admits(target),
@@ -807,8 +904,9 @@ struct AtlasWorkspaceStreamWitness: Sendable {
                   counting.retainedFiles == report.summary.retainedMatchingFiles,
                   expression == report.summary.expression,
                   row == target.hit, primary.utf8.elementsEqual(report.summary.primaryNeedle.utf8),
-                  AtlasObservedReaderSearchRequest.validWitnessText(text, hex: hex, range: row.range,
-                    needle: report.summary.primaryNeedle, encoding: row.encoding, caseSensitive: report.summary.request.caseSensitive),
+                  (row.encoding.map({ AtlasObservedReaderSearchRequest.validWitnessText(text, hex: hex, range: row.range,
+                    needle: report.summary.primaryNeedle, encoding: $0, caseSensitive: report.summary.request.caseSensitive) })
+                    ?? (hex == primary && AtlasObservedReaderWire.validHex(hex, bytes: row.range.count))),
                   row.context?.containsWitness(hex, at: row.range) ?? true,
                   try w.number("additional_source_bytes_read") == 0, try w.number("additional_read_calls") == 0 else {
                 throw AtlasWorkspaceStreamError.invalidResponse
@@ -879,6 +977,27 @@ struct AtlasWorkspaceStreamWire: Decodable {
         return try fields.decodeIfPresent(String.self, forKey: Key(key))
     }
     func optionalNumber(_ key: String) throws -> UInt64? { try optionalText(key).map(Self.number) }
+
+    /// Raw and text queries are separate wire domains. Hex spelling and byte
+    /// length must match the immutable admitted bytes on every delivery.
+    func primaryNeedle(request: AtlasWorkspaceStreamRequest) throws -> String {
+        if let bytes = request.rawNeedle {
+            guard request.mode == .hexBytes, request.caseSensitive,
+                  try optionalText("needle") == nil,
+                  try text("needle_hex") == request.needle,
+                  try number("needle_bytes") == UInt64(bytes.count),
+                  try flag("case_sensitive"),
+                  try text("capture_kind") == "literal-witnesses-with-context" else {
+                throw AtlasWorkspaceStreamError.invalidResponse
+            }
+            return request.needle
+        }
+        guard request.mode != .hexBytes,
+              !fields.contains(Key("needle_hex")), !fields.contains(Key("needle_bytes")) else {
+            throw AtlasWorkspaceStreamError.invalidResponse
+        }
+        return try text("needle")
+    }
     /// Policy is immutable query identity. In particular, an opt-in request
     /// cannot accept a narrower default scan that would silently miss files.
     func discoveryPolicy(request: AtlasWorkspaceStreamRequest, progressive: Bool,
@@ -927,7 +1046,7 @@ struct AtlasWorkspaceStreamWire: Decodable {
     /// accepted only for the initial window, never as later-scan evidence.
     func matchOffset(request: AtlasWorkspaceStreamRequest) throws {
         if !fields.contains(Key("page_start_after")) {
-            guard request.pageStartAfter == 0 else { throw AtlasWorkspaceStreamError.invalidResponse }
+            guard request.mode != .hexBytes, request.pageStartAfter == 0 else { throw AtlasWorkspaceStreamError.invalidResponse }
             return
         }
         guard try number("page_start_after") == request.pageStartAfter else {
@@ -938,7 +1057,7 @@ struct AtlasWorkspaceStreamWire: Decodable {
         retained: UInt64) throws -> (skipped: UInt64, hasMore: Bool) {
         let keys = ["page_start_after", "skipped_matches", "page_has_more_matches"]
         if !keys.contains(where: { fields.contains(Key($0)) }) {
-            guard request.pageStartAfter == 0 else { throw AtlasWorkspaceStreamError.invalidResponse }
+            guard request.mode != .hexBytes, request.pageStartAfter == 0 else { throw AtlasWorkspaceStreamError.invalidResponse }
             return (0, seen > retained)
         }
         guard keys.allSatisfy({ fields.contains(Key($0)) }) else { throw AtlasWorkspaceStreamError.invalidResponse }
@@ -1105,6 +1224,11 @@ struct AtlasWorkspaceStreamWire: Decodable {
                   try text("evidence_level") == "whole-token-text-candidate",
                   try flag("includes_comments_and_literals"), try flag("compiler_resolved") == false,
                   try flag("semantic_complete") == false else { throw AtlasWorkspaceStreamError.invalidResponse }
+        }
+        if mode == .hexBytes {
+            guard caseSensitive, try flag("case_sensitive"), captureKind == "literal-witnesses-with-context" else {
+                throw AtlasWorkspaceStreamError.invalidResponse
+            }
         }
         for key in ["capture_sha256", "whole_file_sha256", "source_revision", "capture_byte_length"] where fields.contains(Key(key)) {
             guard try fields.decodeNil(forKey: Key(key)) else { throw AtlasWorkspaceStreamError.invalidResponse }

@@ -4,6 +4,8 @@ import Foundation
 @_silgen_name("catalog_stream_fixture_receipt") private func receipt(_ kind: UInt32, _ json: UnsafePointer<CChar>?)
 @_silgen_name("catalog_stream_fixture_expected") private func expected(_ query: UnsafePointer<CChar>?,
     _ mode: UInt64, _ sensitive: UInt64, _ counted: UInt64, _ start: UInt64, _ scope: UInt64)
+@_silgen_name("catalog_stream_fixture_raw_expected") private func rawExpected(_ query: UnsafePointer<UInt8>?,
+    _ bytes: UInt64, _ counted: UInt64, _ start: UInt64, _ scope: UInt64)
 @_silgen_name("catalog_stream_fixture_mode") private func mode(_ value: Int32)
 @_silgen_name("catalog_stream_fixture_policy") private func expectedPolicy(_ value: UInt64)
 @_silgen_name("catalog_stream_fixture_count") private func count(_ kind: UInt32) -> UInt32
@@ -70,8 +72,13 @@ private final class CatalogProgressCopies: @unchecked Sendable {
     }
     static func configure(_ request: AtlasWorkspaceStreamRequest, scope: UInt64 = 0) {
         expectedPolicy(request.discoveryPolicy.rawValue)
-        request.needle.withCString { expected($0, request.mode == .text ? 0 : request.mode == .occurrences ? 1 : 2,
-            request.caseSensitive ? 1 : 0, request.countAllMatches ? 1 : 0, request.pageStartAfter, scope) }
+        if let bytes = request.rawNeedle {
+            bytes.withUnsafeBufferPointer { rawExpected($0.baseAddress, UInt64($0.count),
+                request.countAllMatches ? 1 : 0, request.pageStartAfter, scope) }
+        } else {
+            request.needle.withCString { expected($0, request.mode == .text ? 0 : request.mode == .occurrences ? 1 : 2,
+                request.caseSensitive ? 1 : 0, request.countAllMatches ? 1 : 0, request.pageStartAfter, scope) }
+        }
     }
     static func main() throws {
         reset()
@@ -166,7 +173,7 @@ private final class CatalogProgressCopies: @unchecked Sendable {
             (3, types, try .init(kind: .file, path: "src/main.rs"))]
         for searchMode in AtlasWorkspaceStreamMode.allCases {
             for (scope, types, location) in scopes {
-                let query = searchMode == .expression ? "old path:src" : searchMode == .occurrences ? "old_é😀" : needle
+                let query = searchMode == .hexBytes ? "00 ff 80" : searchMode == .expression ? "old path:src" : searchMode == .occurrences ? "old_é😀" : needle
                 let input = try AtlasWorkspaceStreamRequest(needle: query, maximumScanBytes: 1 << 32,
                     fileScope: types, pathScope: location, countAllMatches: true,
                     caseSensitive: searchMode == .occurrences, mode: searchMode, pageStartAfter: 257)
@@ -276,6 +283,89 @@ private final class CatalogProgressCopies: @unchecked Sendable {
         } catch AtlasWorkspaceStreamError.invalidResponse { }
         precondition(transport.close(owner) && allocations() == frees())
         reset()
+        try rawByteBridgeTests()
         print("Progressive catalog native ABI fixtures passed; no physical Mac qualification claimed")
     }
+    private static func rawByteBridgeTests() throws {
+        reset()
+        let request = try AtlasWorkspaceStreamRequest(needle: "00 FF 80", maximumScanBytes: 1 << 32, mode: .hexBytes)
+        func rawFixture(_ command: String, terminal: Bool) -> [String: Any] {
+            var value = fixture(command, terminal: terminal)
+            value["mode"] = "exact-raw-bytes"; value["needle"] = NSNull()
+            value["needle_hex"] = "00ff80"; value["needle_bytes"] = "3"
+            value["capture_kind"] = "literal-witnesses-with-context"
+            value["retained_witness_bytes"] = terminal ? "3" : "0"
+            value["retained_context_bytes"] = terminal ? "128" : "0"
+            var limits = value["limits"] as! [String: String]
+            limits["context_before_bytes"] = "160"; limits["context_after_bytes"] = "160"; value["limits"] = limits
+            var source = Array(repeating: UInt8(0), count: 64)
+            source.replaceSubrange(0..<3, with: [0, 255, 128]); source.replaceSubrange(20..<23, with: [0, 255, 128])
+            func rawRow(_ old: [String: Any]) -> [String: Any] {
+                var row = old
+                let index = UInt64(row["index"] as! String)!, start = index * 20
+                let range = ["start": String(start), "end": String(start + 3)]
+                row["encoding"] = "raw-bytes"; row["original_range"] = range
+                row["text"] = NSNull(); row["original_hex"] = "00ff80"
+                row["context"] = [
+                    "state": "retained", "requested_range": ["start": "0", "end": "64"],
+                    "original_range": ["start": "0", "end": "64"], "match_range": range, "complete": true,
+                    "original_hex": AtlasObservedReaderWire.hex(source), "extent_sha256": String(repeating: "a", count: 64),
+                    "text": NSNull(), "text_original_range": NSNull(), "match_decoded_range": NSNull(),
+                    "text_has_replacements": NSNull(), "text_unavailable_reason": "encoding-unavailable"] as [String: Any]
+                return row
+            }
+            if let rows = value["hits"] as? [[String: Any]] { value["hits"] = rows.map(rawRow) }
+            if let hit = value["hit"] as? [String: Any] { value["hit"] = rawRow(hit) }
+            return value
+        }
+        for (kind, command, terminal) in [(UInt32(0), "info", false), (1, "advance", true),
+            (2, "page", true), (3, "hit", true), (4, "stop", true)] {
+            try json(rawFixture(command, terminal: terminal)).withCString { receipt(kind, $0) }
+        }
+        configure(request)
+        let transport = AtlasWorkspaceStreamTransport.catalogNative, search = transport.catalogSearch!
+        precondition(transport.create() == owner)
+        let copies = CatalogProgressCopies()
+        let result = try search.search(owner, root, generation, request,
+            AtlasSearchCancellation(), AtlasWorkspaceStreamStop()) { copies.append($0) }
+        let catalog = try AtlasWorkspaceStreamCatalog.ready(owner: owner, root: root)
+        let progress = try AtlasWorkspaceStreamProgress.decode(copies.values[0], catalog: catalog, request: request)
+        let page = try AtlasWorkspaceStreamPage.decode(result, catalog: catalog, root: root, request: request, requireTerminal: true)
+        try progress.validateTerminal(page)
+        let report = try AtlasWorkspaceStreamReport(summary: page.summary, hits: page.hits)
+        let target = report.target(for: report.hits[1])
+        let witness = try AtlasWorkspaceStreamWitness.decode(search.hit(owner, generation, 2, 1),
+            report: report, root: root, target: target)
+        precondition(witness.isRaw && witness.text.isEmpty && witness.originalHex == "00ff80"
+            && witness.context?.containsWitness("00ff80", at: target.hit.range) == true)
+        precondition(report.summary.cataloguedFiles == 25_001 && report.summary.witnessBytes == 3 && allocations() == frees())
+        // The raw entrypoint receives the admitted maximum byte count and a
+        // full-width later-window ordinal without a text/C-string conversion.
+        let maximum = try AtlasWorkspaceStreamRequest(needle: String(repeating: "FF ", count: 1024),
+            maximumScanBytes: 1 << 32, countAllMatches: true, caseSensitive: false,
+            mode: .hexBytes, pageStartAfter: 9_007_199_254_740_993, discoveryPolicy: .includeExcluded)
+        configure(maximum)
+        _ = try search.incremental!.open(owner, root, generation, maximum)
+        for invalid in [Int32(2), 3] {
+            mode(invalid)
+            do {
+                _ = try search.incremental!.open(owner, root, generation, maximum)
+                preconditionFailure("Malformed raw open response accepted")
+            } catch AtlasWorkspaceStreamError.invalidResponse { }
+            precondition(allocations() == frees())
+        }
+        mode(1)
+        let absent = try search.incremental!.open(owner, root, generation, maximum)
+        precondition(absent == nil && allocations() == frees())
+        mode(0)
+        let canceled = AtlasSearchCancellation(); canceled.cancel()
+        let opens = count(0)
+        do {
+            _ = try search.search(owner, root, generation, maximum, canceled, AtlasWorkspaceStreamStop()) { _ in }
+            preconditionFailure("Canceled raw catalog opened")
+        } catch AtlasWorkspaceStreamError.canceled { }
+        precondition(count(0) == opens && transport.close(owner) && allocations() == frees())
+        reset()
+    }
+
 }

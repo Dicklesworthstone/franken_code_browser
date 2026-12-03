@@ -54,7 +54,7 @@ private enum StreamFixture {
         let primary = primaryNeedle ?? request.needle
         let literals = spellings ?? Array(repeating: primary, count: count)
         precondition(literals.count == count)
-        let bytes = AtlasObservedReaderSearchRequest.originalBytes(primary, encoding: encoding)
+        let bytes = request.rawNeedle ?? AtlasObservedReaderSearchRequest.originalBytes(primary, encoding: encoding)
         value["mode"] = request.mode.wireMode(caseSensitive: request.caseSensitive)
         if request.mode == .expression {
             value["expression"] = request.needle; value["primary_needle"] = primary
@@ -90,11 +90,12 @@ private enum StreamFixture {
         value["limits"] = ["max_matches": String(request.maximumMatches),
             "max_scan_bytes": String(request.maximumScanBytes), "max_read_calls": String(request.maximumReadCalls)]
         value["hits"] = (0..<count).map { index -> [String: Any] in
-            let original = AtlasObservedReaderSearchRequest.originalBytes(literals[index], encoding: encoding)
+            let original = request.rawNeedle ?? AtlasObservedReaderSearchRequest.originalBytes(literals[index], encoding: encoding)
+            let distance = index * (request.rawNeedle == nil ? 8 : 2048)
             return ["index": String(index), "occurrence_id": String(index + 1), "file_id": "1", "node_ordinal": "5",
              "source_revision": String(generation), "path": path([0x73, 0x72, 0x63, 0x2f, 0xff, 0x2e, 0x74, 0x78, 0x74]),
-             "original_range": ObservedReaderFixture.range(start + UInt64(index * 8), start + UInt64(index * 8 + original.count)),
-             "encoding": encoding.rawValue, "observed_length": String(length), "final_observed_length": String(length),
+             "original_range": ObservedReaderFixture.range(start + UInt64(distance), start + UInt64(distance + original.count)),
+             "encoding": request.rawNeedle == nil ? encoding.rawValue : "raw-bytes", "observed_length": String(length), "final_observed_length": String(length),
              "consistency": "unchanged-metadata-not-atomic", "file_state": "complete-observed-input", "file_complete": true,
              "witness_sha256": String(repeating: request.caseSensitive || index % 2 == 0 ? "b" : "c", count: 64),
              "fixture_spelling": literals[index]]
@@ -105,6 +106,16 @@ private enum StreamFixture {
         }
         if request.countAllMatches {
             value = counted(value, matches: UInt64(count), matchingFiles: count == 0 ? 0 : 1)
+        }
+        if let bytes = request.rawNeedle {
+            value["needle"] = NSNull(); value["needle_hex"] = ObservedReaderFixture.hex(bytes)
+            value["needle_bytes"] = String(bytes.count)
+            value["count_all_matches"] = request.countAllMatches; value["match_count_complete"] = true
+            value["retained_matching_files"] = count == 0 ? "0" : "1"
+            value["page_start_after"] = String(request.pageStartAfter); value["skipped_matches"] = "0"
+            value["page_has_more_matches"] = false
+            value["terminal"] = true; value["selection_available"] = true
+            value = withContext(value)
         }
         return value
     }
@@ -162,6 +173,9 @@ private enum StreamFixture {
     /// Explicit source bytes supply the fixture oracle. The production engine
     /// tests separately exercise the circular history and actual file reads.
     static func withContext(_ report: [String: Any], followingBytes: Int? = nil, digest: String? = nil) -> [String: Any] {
+        if report["mode"] as? String == "exact-raw-bytes" {
+            return rawContext(report, followingBytes: followingBytes, digest: digest)
+        }
         var value = report, rows = report["hits"] as! [[String: Any]]
         var total = 0
         for index in rows.indices {
@@ -208,13 +222,44 @@ private enum StreamFixture {
         value["limits"] = limits
         return value
     }
+    static func rawContext(_ report: [String: Any], followingBytes: Int? = nil, digest: String? = nil) -> [String: Any] {
+        var value = report, rows = report["hits"] as! [[String: Any]]
+        let needle = value["needle_hex"] as! String
+        var total: UInt64 = 0
+        for index in rows.indices {
+            let range = rows[index]["original_range"] as! [String: String]
+            let start = UInt64(range["start"]!)!, end = UInt64(range["end"]!)!
+            let length = UInt64(rows[index]["observed_length"] as! String)!
+            let before = min(start, 160), after = min(length - end, 160)
+            let suffix = min(after, UInt64(followingBytes ?? 160))
+            let original = ObservedReaderFixture.range(start - before, end + suffix)
+            rows[index]["context"] = [
+                "state": "retained", "requested_range": ObservedReaderFixture.range(start - before, end + after),
+                "original_range": original, "match_range": range, "complete": suffix == after,
+                "original_hex": String(repeating: "00", count: Int(before)) + needle + String(repeating: "00", count: Int(suffix)),
+                "extent_sha256": digest ?? String(repeating: "a", count: 64),
+                "text": NSNull(), "text_original_range": NSNull(), "match_decoded_range": NSNull(),
+                "text_has_replacements": NSNull(), "text_unavailable_reason": "encoding-unavailable"] as [String: Any]
+            total += before + end - start + suffix
+        }
+        value["hits"] = rows; value["capture_kind"] = "literal-witnesses-with-context"
+        value["retained_context_bytes"] = String(total)
+        var limits = value["limits"] as! [String: String]
+        limits["context_before_bytes"] = "160"; limits["context_after_bytes"] = "160"
+        value["limits"] = limits
+        return value
+    }
     static func witness(_ report: [String: Any], index: Int) -> [String: Any] {
         var value = report; value["command"] = "hit"
         var row = (report["hits"] as! [[String: Any]])[index]
-        let text = row["fixture_spelling"] as? String ?? report["needle"] as! String
-        let encoding = AtlasObservedReaderEncoding(rawValue: row["encoding"] as! String)!
-        row["text"] = text
-        row["original_hex"] = ObservedReaderFixture.hex(AtlasObservedReaderSearchRequest.originalBytes(text, encoding: encoding))
+        if report["mode"] as? String == "exact-raw-bytes" {
+            row["text"] = NSNull(); row["original_hex"] = report["needle_hex"]
+        } else {
+            let text = row["fixture_spelling"] as? String ?? report["needle"] as! String
+            let encoding = AtlasObservedReaderEncoding(rawValue: row["encoding"] as! String)!
+            row["text"] = text
+            row["original_hex"] = ObservedReaderFixture.hex(AtlasObservedReaderSearchRequest.originalBytes(text, encoding: encoding))
+        }
         value["hit"] = row; value.removeValue(forKey: "hits")
         value["additional_source_bytes_read"] = "0"; value["additional_read_calls"] = "0"
         return value
@@ -237,7 +282,7 @@ private enum StreamProgressFixture {
         value["files_examined"] = stopped ? String(examined) : "2"
         value["files_unexamined"] = stopped ? String(2 - examined) : "0"
         value["search_complete"] = !stopped; value["stop_reason"] = stopped ? "user-stopped" as Any : NSNull()
-        if request.countAllMatches || request.mode == .occurrences { value["match_count_complete"] = !stopped }
+        if request.countAllMatches || request.mode == .occurrences || request.mode == .hexBytes { value["match_count_complete"] = !stopped }
         let bytes = stopped ? payload : 2 * StreamFixture.length
         value["payload_bytes_read"] = String(bytes); value["scanned_input_bytes"] = String(bytes)
         value["read_calls"] = String((bytes + 16_383) / 16_384)
@@ -779,8 +824,173 @@ private final class StreamContextProbe: @unchecked Sendable {
         try await lifetimeTests()
         try streamExcerptWireTests()
         try await streamExcerptDeskTests()
+        try rawByteWireTests()
+        try rawCurrentObservationTests()
+        try await rawByteModelTests()
         print("Workspace stream wire/model/context fixtures passed; no native presentation qualification claimed")
     }
+
+    private static func rawByteWireTests() throws {
+        let owner: UInt64 = 0xfedcba9876543210, generation: UInt64 = 0x8000000100000007
+        let canonical = try AtlasWorkspaceStreamRequest(needle: " 00\tFF\n80\r41 ", caseSensitive: false, mode: .hexBytes)
+        let compact = try AtlasWorkspaceStreamRequest(needle: "00ff8041", mode: .hexBytes)
+        precondition(canonical.rawNeedle == [0, 255, 128, 65] && canonical.needle == "00ff8041" && canonical.caseSensitive)
+        precondition(canonical == compact)
+        for invalid in ["", " ", "0", "0 0", "0x00", "ff:g0", "gg", "00\u{0}ff", "00\u{00a0}ff",
+            String(repeating: "00", count: 1025), String(repeating: " ", count: 4097)] {
+            rejects("raw hex draft") { _ = try AtlasWorkspaceStreamRequest(needle: invalid, mode: .hexBytes) }
+        }
+        let maximum = try AtlasWorkspaceStreamRequest(needle: String(repeating: "FF ", count: 1024), mode: .hexBytes)
+        precondition(maximum.rawNeedle?.count == 1024)
+        // These independent byte vectors include NUL, BOM-only source,
+        // invalid UTF-8 and unaligned UTF-16 units. No decoder is inferred.
+        let vectors: [[UInt8]] = [[0, 255, 0], [0xef, 0xbb, 0xbf], [0xff, 0xfe], [0x80], [0, 0xd8], [0xde, 0xad, 0xbe, 0xef]]
+        for bytes in vectors {
+            for progressive in [false, true] {
+                let request = try AtlasWorkspaceStreamRequest(needle: ObservedReaderFixture.hex(bytes),
+                    maximumMatches: 1, mode: .hexBytes)
+                let catalog: AtlasWorkspaceStreamCatalog
+                if progressive { catalog = try .ready(owner: owner, root: StreamFixture.root) }
+                else { catalog = try .decode(StreamFixture.json(StreamFixture.catalog(owner)), owner: owner) }
+                var value = progressive ? CatalogStreamFixture.report(owner, generation, request, count: 1)
+                    : StreamFixture.report(owner, generation, request, count: 1)
+                var rows = value["hits"] as! [[String: Any]]
+                rows[0]["original_range"] = ObservedReaderFixture.range(0, UInt64(bytes.count))
+                rows[0]["observed_length"] = String(bytes.count); rows[0]["final_observed_length"] = String(bytes.count)
+                value["hits"] = rows
+                value = StreamFixture.rawContext(value)
+                let wire = progressive ? CatalogStreamFixture.page(value) : StreamFixture.page(value)
+                let page = try AtlasWorkspaceStreamPage.decode(StreamFixture.json(wire), catalog: catalog,
+                    root: catalog.root, request: request, requireTerminal: true)
+                let report = try AtlasWorkspaceStreamReport(summary: page.summary, hits: page.hits)
+                let target = report.target(for: report.hits[0])
+                let witnessWire = StreamFixture.witness(value, index: 0)
+                let witness = try AtlasWorkspaceStreamWitness.decode(StreamFixture.json(witnessWire),
+                    report: report, root: catalog.root, target: target)
+                precondition(witness.isRaw && witness.text.isEmpty && witness.originalHex == ObservedReaderFixture.hex(bytes))
+                precondition(witness.target.hit.encoding == nil && witness.context?.displayText == nil)
+                precondition(witness.context?.originalHex == witness.originalHex && witness.context?.complete == true)
+                precondition(AtlasWorkspaceStreamWitness.fromExcerpt(target, summary: report.summary)?.originalHex == witness.originalHex)
+                precondition(AtlasDeskStreamImport(witness: witness, revision: report.summary.revision) == nil)
+                for key in ["needle", "needle_hex", "needle_bytes", "case_sensitive", "count_all_matches",
+                    "match_count_complete", "retained_matching_files", "page_start_after", "skipped_matches",
+                    "page_has_more_matches", "search_scope", "scope_path_hex"] {
+                    var bad = wire; bad.removeValue(forKey: key)
+                    rejects("missing raw proof \(key)") {
+                        _ = try AtlasWorkspaceStreamPage.decode(StreamFixture.json(bad), catalog: catalog,
+                            root: catalog.root, request: request, requireTerminal: true)
+                    }
+                }
+                for (key, replacement) in [("needle", "bytes" as Any), ("needle_hex", "00" as Any),
+                    ("needle_bytes", "01" as Any), ("case_sensitive", false as Any),
+                    ("mode", "exact-decoded-literal" as Any), ("capture_kind", "literal-witnesses-only" as Any)] {
+                    var bad = wire; bad[key] = replacement
+                    rejects("substituted raw proof \(key)") {
+                        _ = try AtlasWorkspaceStreamPage.decode(StreamFixture.json(bad), catalog: catalog,
+                            root: catalog.root, request: request, requireTerminal: true)
+                    }
+                }
+                for defect in ["text", "encoding", "witness", "context", "decoded-context", "digest"] {
+                    var bad = witnessWire, row = bad["hit"] as! [String: Any]
+                    var context = row["context"] as! [String: Any]
+                    switch defect {
+                    case "text": row["text"] = "invented spelling"
+                    case "encoding": row["encoding"] = "utf8"
+                    case "witness": row["original_hex"] = String(repeating: "01", count: bytes.count)
+                    case "context": context["original_hex"] = String(repeating: "01", count: bytes.count)
+                    case "decoded-context": context["text"] = "invented spelling"
+                    default: context.removeValue(forKey: "extent_sha256")
+                    }
+                    row["context"] = context; bad["hit"] = row
+                    rejects("raw \(defect) mismatch") {
+                        _ = try AtlasWorkspaceStreamWitness.decode(StreamFixture.json(bad), report: report,
+                            root: catalog.root, target: target)
+                    }
+                }
+            }
+        }
+        // An odd offset and a bounded partial suffix remain valid byte evidence.
+        let request = try AtlasWorkspaceStreamRequest(needle: "00ff", maximumMatches: 2,
+            countAllMatches: true, mode: .hexBytes, pageStartAfter: 257)
+        let catalog = try AtlasWorkspaceStreamCatalog.decode(StreamFixture.json(StreamFixture.catalog(owner)), owner: owner)
+        var value = StreamFixture.matchWindow(owner, generation, request, total: 600)
+        var rows = value["hits"] as! [[String: Any]]
+        for index in rows.indices {
+            rows[index]["original_range"] = ObservedReaderFixture.range(UInt64(16383 + index * 2), UInt64(16385 + index * 2))
+        }
+        value["hits"] = rows; value = StreamFixture.rawContext(value, followingBytes: 0)
+        let page = try AtlasWorkspaceStreamPage.decode(StreamFixture.json(StreamFixture.page(value)),
+            catalog: catalog, root: catalog.root, request: request)
+        precondition(page.summary.matchesSeen == 600 && page.summary.skippedMatches == 257 && page.summary.nextStartAfter == 259)
+        precondition(page.hits[0].range.start == 16383 && page.hits[0].context?.complete == false)
+        let beyond = try AtlasWorkspaceStreamRequest(needle: "00", maximumMatches: 2, mode: .hexBytes,
+            pageStartAfter: 9_007_199_254_740_993)
+        let empty = try AtlasWorkspaceStreamPage.decode(StreamFixture.json(StreamFixture.page(
+            StreamFixture.matchWindow(owner, generation, beyond, total: 5))), catalog: catalog, root: catalog.root, request: beyond)
+        precondition(empty.hits.isEmpty && empty.summary.skippedMatches == 5 && empty.summary.complete)
+    }
+
+    private static func rawCurrentObservationTests() throws {
+        let input = try AtlasObservedReaderInput(root: StreamFixture.root, relativePath: Array("binary.bin".utf8))
+        let range = try AtlasObservedByteRange(start: 1, end: 3)
+        let witness = try AtlasObservedReaderExternalMatch(input: input, range: range, originalHex: "00ff")
+        let request = try witness.request()
+        var source = ObservedReaderFixture.page(51, input, 1, request, length: 4,
+            text: "A\u{0}�B", originalHex: "4100ff42")
+        source["has_replacements"] = true
+        func page(_ value: [String: Any]) throws -> AtlasObservedReaderPage {
+            try .decode(ObservedReaderFixture.encode(value), handle: 51, input: input, request: request)
+        }
+        let unchanged = try page(source)
+        precondition(witness.verify(context: unchanged) == .verified(selection: nil))
+        source["original_hex"] = "4100fe42"
+        let changed = try page(source)
+        precondition(witness.verify(context: changed) == .changed)
+        let bom = try AtlasObservedReaderExternalMatch(input: input,
+            range: .init(start: 0, end: 3), originalHex: "efbbbf")
+        var empty = ObservedReaderFixture.page(51, input, 2, request, length: 3, text: "", originalHex: "")
+        empty["visible_range"] = ObservedReaderFixture.range(3, 3)
+        empty["boundaries_adjusted"] = true; empty["first_physical_line"] = NSNull()
+        let unavailable = try page(empty)
+        precondition(bom.verify(context: unavailable) == .unavailable)
+        rejects("raw current range beyond witness limit") {
+            _ = try AtlasObservedReaderExternalMatch(input: input, range: .init(start: 0, end: 1025),
+                originalHex: String(repeating: "00", count: 1025))
+        }
+    }
+
+    @MainActor private static func rawByteModelTests() async throws {
+        let probe = StreamProbe(); probe.enableMatchWindows()
+        let model = AtlasWorkspaceStreamModel(transport: probe.transport, query: "00 FF 00", mode: .hexBytes)
+        model.open(.init(root: StreamFixture.root, project: UUID(), browserOwner: 80, access: nil))
+        try await wait("raw catalog ready") { model.canSearch }
+        model.search()
+        try await wait("raw first window") { !model.busy && model.report?.hits.count == 256 }
+        let first = model.report!, target = first.target(for: first.hits[0])
+        precondition(first.summary.request.needle == "00ff00" && model.canScanLater)
+        model.select(target)
+        try await wait("raw witness selected") { !model.busy && model.witness?.isRaw == true }
+        let retained = model.witness!
+        model.scanLater()
+        try await wait("raw later window") { !model.busy && model.report?.summary.request.pageStartAfter == 256 }
+        precondition(model.report?.summary.identity != first.summary.identity
+            && model.report?.summary.request.rawNeedle == [0, 255, 0] && model.witness == nil)
+        precondition(retained.originalHex == "00ff00" && retained.context?.containsWitness("00ff00", at: target.hit.range) == true)
+        model.queryText = "old"; model.mode = .text
+        precondition(!model.reportAuthorized && !model.canReadCurrentContext)
+        model.search()
+        try await wait("raw to text replacement") { !model.busy && model.report?.summary.request.mode == .text }
+        precondition(model.report?.summary.request.rawNeedle == nil)
+        model.queryText = "00ff"; model.mode = .hexBytes
+        let gate = ObservedReaderGate(); probe.blockSearch(gate)
+        model.search(); try await wait("raw replacement entered") { gate.entered }
+        model.cancel(); gate.release()
+        try await wait("raw canceled drain") { probe.activeCount == 0 }
+        precondition(!model.reportAuthorized && model.witness == nil && !model.canReadCurrentContext)
+        model.search(); try await wait("raw retry") { !model.busy && model.report?.summary.request.mode == .hexBytes }
+        model.close(); precondition(model.closed)
+    }
+
     private static func rejects(_ label: String, _ work: () throws -> Void) {
         do { try work(); preconditionFailure("Accepted invalid " + label) } catch { }
     }
@@ -848,7 +1058,7 @@ private final class StreamContextProbe: @unchecked Sendable {
             let probe = StreamIncrementalProbe(), gate = ObservedReaderGate()
             probe.blockNextAdvance(gate)
             let model = AtlasWorkspaceStreamModel(transport: probe.transport,
-                query: mode == .expression ? "old required -excluded" : "old", mode: mode)
+                query: mode == .expression ? "old required -excluded" : mode == .hexBytes ? "00 ff 00" : "old", mode: mode)
             model.open(.init(root: StreamFixture.root, project: UUID(), browserOwner: 70, access: nil))
             model.search()
             try await wait("entered bounded batch") { probe.advanceCount == 1 }

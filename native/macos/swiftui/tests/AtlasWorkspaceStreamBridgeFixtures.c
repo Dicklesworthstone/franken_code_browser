@@ -15,12 +15,14 @@ enum { CREATE, OPEN, SEARCH, PAGE, HIT, CLEAR, CANCEL, CLOSE, POLLS,
     WINDOW_SEARCH, WINDOW_PROGRESS, WINDOW_COUNTED, WINDOW_OCCURRENCES, WINDOW_LOWERCASE,
     EXPRESSION_SEARCH, EXPRESSION_PROGRESS, EXPRESSION_CASE_SENSITIVE,
     EXPRESSION_WINDOW_SEARCH, EXPRESSION_WINDOW_PROGRESS, EXPRESSION_WINDOW_CASE_SENSITIVE,
-    POLICY_OPEN, DIRECTORY_OPEN, FILE_OPEN, COUNTERS };
+    POLICY_OPEN, DIRECTORY_OPEN, FILE_OPEN, RAW_SEARCH, RAW_PROGRESS, RAW_COUNTED, COUNTERS };
 static uint32_t counts[COUNTERS], allocations, frees;
 static int32_t mode;
 static uint32_t expected_scope;
 static uint64_t expected_discovery_policy;
 static char *owned;
+static uint8_t expected_raw[1024];
+static uint64_t expected_raw_bytes;
 static const uint64_t owner_value = UINT64_C(0xfedcba9876543210);
 static const uint64_t generation_value = UINT64_C(0x8000000100000007);
 typedef int32_t (*workspace_fixture_poll)(void *context);
@@ -29,6 +31,10 @@ void workspace_stream_fixture_reset(void) {
     assert(owned == NULL && allocations == frees);
     memset(counts, 0, sizeof(counts)); allocations = frees = 0; mode = 0; expected_scope = 0;
     expected_discovery_policy = 0;
+}
+void workspace_stream_fixture_raw_expected(const uint8_t *bytes, uint64_t length) {
+    assert(bytes != NULL && length > 0 && length <= sizeof(expected_raw));
+    memcpy(expected_raw, bytes, (size_t)length); expected_raw_bytes = length;
 }
 void workspace_stream_fixture_mode(int32_t value) { mode = value; }
 void workspace_stream_fixture_scope(uint32_t value) { expected_scope = value; }
@@ -393,4 +399,31 @@ uint8_t fcb_atlas_close(uint64_t owner) { assert(owner == owner_value); ++counts
 void fcb_free_string(char *pointer) {
     assert(pointer != NULL && pointer == owned && allocations == frees + 1);
     owned = NULL; ++frees; free(pointer);
+}
+
+/* Binary query framing is checked independently from callback/owned-response
+ * helpers. In particular, no strlen/C-string conversion sees these bytes. */
+char *fcb_atlas_stream_search_scoped_raw_page_progress(uint64_t owner, const uint8_t *needle,
+    uint64_t needle_bytes, uint64_t maximum_matches, uint64_t maximum_bytes, uint64_t maximum_calls,
+    const char *extensions, const char *filenames, uint64_t path_kind, const char *path,
+    uint64_t count_all_matches, uint64_t start_after,
+    workspace_fixture_poll poll, workspace_fixture_poll stop,
+    fcb_atlas_stream_progress_callback progress, void *context) {
+    assert(needle != NULL && needle_bytes == expected_raw_bytes && needle_bytes > 0 && needle_bytes <= 1024);
+    assert(memcmp(needle, expected_raw, (size_t)needle_bytes) == 0);
+    assert(count_all_matches <= 1 && (start_after == 0 || start_after == UINT64_C(9007199254740993)));
+    counts[RAW_COUNTED] += (uint32_t)count_all_matches;
+    check_scope(extensions, filenames, path_kind, path);
+    char *result;
+    if (stop == NULL && progress == NULL) {
+        ++counts[RAW_SEARCH];
+        result = fixture_search(owner, "raw", maximum_matches, maximum_bytes, maximum_calls, poll, context, "raw");
+    } else {
+        assert(stop != NULL && progress != NULL); ++counts[RAW_PROGRESS];
+        result = fixture_progress(owner, "raw", maximum_matches, maximum_bytes, maximum_calls,
+            poll, stop, progress, context, "raw");
+    }
+    assert(memcmp(needle, expected_raw, (size_t)needle_bytes) == 0);
+    check_scope(extensions, filenames, path_kind, path);
+    return result;
 }

@@ -830,6 +830,7 @@ struct AtlasObservedReaderExternalMatch: Sendable {
     let range: AtlasObservedByteRange
     let encoding: AtlasObservedReaderEncoding
     let text, originalHex: String
+    private var isRaw = false
     init(input: AtlasObservedReaderInput, range: AtlasObservedByteRange,
          encoding: AtlasObservedReaderEncoding, text: String, originalHex: String) throws {
         guard !text.isEmpty, text.utf8.count <= AtlasObservedReaderSearchLimits.maximumWitnessBytes * 2,
@@ -844,12 +845,32 @@ struct AtlasObservedReaderExternalMatch: Sendable {
         self.text = text; self.originalHex = originalHex
         _ = try request()
     }
+    /// A raw witness selects no source decoder. The independent current reader
+    /// starts in its explicit UTF-8 display mode, and only original bytes can
+    /// verify the earlier range. A trimmed BOM/edge stays unavailable.
+    init(input: AtlasObservedReaderInput, range: AtlasObservedByteRange, originalHex: String) throws {
+        guard range.count > 0, range.count <= 1024,
+              AtlasObservedReaderWire.validHex(originalHex, bytes: range.count) else {
+            throw AtlasObservedReaderError.invalidInput
+        }
+        self.input = input; self.range = range; self.encoding = .utf8
+        self.text = ""; self.originalHex = originalHex; self.isRaw = true
+        _ = try request()
+    }
     func request() throws -> AtlasObservedReaderRequest {
         try .init(offset: range.start - min(range.start, 1024), encoding: encoding)
     }
     func verify(context page: AtlasObservedReaderPage) -> AtlasObservedReaderSearchContext {
         guard page.observation.identity.path == input.absolutePath, page.findHit == nil,
               page.observation.request.encoding == encoding else { return .unavailable }
+        if isRaw {
+            guard page.visibleRange.contains(range) else { return .unavailable }
+            let start = Int(range.start - page.visibleRange.start) * 2, count = Int(range.count) * 2
+            let bytes = Array(page.originalHex.utf8)
+            guard start <= bytes.count, count <= bytes.count - start else { return .unavailable }
+            return bytes[start..<(start + count)].elementsEqual(originalHex.utf8)
+                ? .verified(selection: nil) : .changed
+        }
         return Self.verifyLiteral(context: page, range: range, encoding: encoding, text: text, originalHex: originalHex)
     }
     static func verifyLiteral(context page: AtlasObservedReaderPage, range: AtlasObservedByteRange,

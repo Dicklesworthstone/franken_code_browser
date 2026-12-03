@@ -174,6 +174,15 @@ source, with bounded rank probes instead of retaining every preceding match.
 See [identifier occurrences in retained source](native/macos/README.md#identifier-occurrences-in-retained-source)
 for limits and pending executable verification.
 
+**Live-project search now includes Hex bytes.** In **Search large project files…**,
+choose **Hex bytes** to find NUL, binary patterns, BOMs or malformed encodings
+without requiring a saved archive. Whole-project, folder and file searches use
+progressive discovery; visible-atlas search keeps its selected membership.
+Counts, later result windows, pause/continue, Stop and cancellation retain their
+existing bounds. Matches and nearby bytes remain inspectable and copyable as
+hex after the live file changes. See [live byte search](native/macos/README.md#searching-original-bytes-across-a-live-project)
+for exact evidence, current-context behavior and pending native qualification.
+
 The current source also adds **Search large project files…** in the search sidebar.
 It progressively discovers and streams UTF-8 or BOM-marked UTF-16 files beyond
 ordinary capture limits and the atlas's 20,000-file ceiling, with a selectable

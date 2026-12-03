@@ -8,6 +8,8 @@ enum { OPEN, ADVANCE, PAGE, HIT, STOP, CANCEL, CLOSE, COUNTERS };
 static const uint64_t owner_value = UINT64_C(0xfedcba9876543210);
 static const uint64_t generation_value = UINT64_C(0x8000000100000007);
 static char *receipts[5], *expected_query, *owned;
+static uint8_t expected_raw[1024];
+static uint64_t expected_raw_bytes;
 static uint64_t expected_mode, expected_case, expected_count, expected_start, expected_scope;
 static uint64_t current_revision, expected_policy;
 static uint32_t counts[COUNTERS], allocations, frees;
@@ -28,6 +30,12 @@ void catalog_stream_fixture_expected(const char *query, uint64_t mode, uint64_t 
     free(expected_query); expected_query = strdup(query); assert(expected_query != NULL);
     expected_mode = mode; expected_case = sensitive; expected_count = counted;
     expected_start = start; expected_scope = scope;
+}
+void catalog_stream_fixture_raw_expected(const uint8_t *query, uint64_t length,
+    uint64_t counted, uint64_t start, uint64_t scope) {
+    assert(query != NULL && length > 0 && length <= sizeof(expected_raw));
+    memcpy(expected_raw, query, (size_t)length); expected_raw_bytes = length;
+    expected_count = counted; expected_start = start; expected_scope = scope;
 }
 void catalog_stream_fixture_policy(uint64_t policy) { expected_policy = policy; }
 void catalog_stream_fixture_mode(int32_t mode) { response_mode = mode; }
@@ -78,6 +86,29 @@ char *fcb_catalog_stream_open_with_policy(uint64_t owner, const char *root, uint
     return fcb_catalog_stream_open(owner, root, generation, query, query_bytes, mode, sensitive,
         counted, start, extensions, filenames, path_kind, path, matches, bytes, calls);
 }
+
+char *fcb_catalog_stream_open_raw_with_policy(uint64_t owner, const char *root, uint64_t generation,
+    const uint8_t *query, uint64_t query_bytes, uint64_t counted, uint64_t start,
+    const char *extensions, const char *filenames, uint64_t path_kind, const char *path,
+    uint64_t matches, uint64_t bytes, uint64_t calls, uint64_t policy) {
+    assert(owner == owner_value && generation == generation_value && root != NULL);
+    assert(strcmp(root, "/repo-\xc3\xa9") == 0 && query != NULL);
+    assert(query_bytes == expected_raw_bytes && query_bytes > 0 && query_bytes <= 1024);
+    assert(memcmp(query, expected_raw, (size_t)query_bytes) == 0);
+    assert(counted == expected_count && start == expected_start && policy == expected_policy && policy <= 1);
+    assert(matches == 256 && bytes == UINT64_C(4294967296) && calls == 1048576);
+    if (expected_scope == 0) {
+        assert(extensions == NULL && filenames == NULL && path_kind == 0 && (path == NULL || !*path));
+    } else if (expected_scope == 1) {
+        assert(extensions != NULL && filenames != NULL && !*extensions && !*filenames && path_kind == 0);
+    } else {
+        assert(extensions != NULL && filenames != NULL && strcmp(extensions, "rs") == 0 && strcmp(filenames, "makefile") == 0);
+        assert(path != NULL && path_kind == expected_scope - 1);
+        assert(strcmp(path, path_kind == 1 ? "src" : "src/main.rs") == 0);
+    }
+    current_revision = 1; ++counts[OPEN]; return response(OPEN);
+}
+
 char *fcb_catalog_stream_advance(uint64_t owner, uint64_t generation, uint64_t revision, uint64_t steps) {
     assert(owner == owner_value && generation == generation_value && revision == current_revision && steps == 16);
     ++current_revision; ++counts[ADVANCE]; return response(ADVANCE);

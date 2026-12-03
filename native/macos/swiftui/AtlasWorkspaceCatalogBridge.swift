@@ -8,6 +8,12 @@ import Foundation
     _ extensions: UnsafePointer<CChar>?, _ filenames: UnsafePointer<CChar>?,
     _ pathKind: UInt64, _ path: UnsafePointer<CChar>?, _ maximumMatches: UInt64,
     _ maximumBytes: UInt64, _ maximumCalls: UInt64, _ policy: UInt64) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("fcb_catalog_stream_open_raw_with_policy") private func catalogStreamOpenRawWithPolicy(
+    _ owner: UInt64, _ root: UnsafePointer<CChar>?, _ generation: UInt64,
+    _ query: UnsafePointer<UInt8>?, _ queryBytes: UInt64, _ countAll: UInt64, _ startAfter: UInt64,
+    _ extensions: UnsafePointer<CChar>?, _ filenames: UnsafePointer<CChar>?,
+    _ pathKind: UInt64, _ path: UnsafePointer<CChar>?, _ maximumMatches: UInt64,
+    _ maximumBytes: UInt64, _ maximumCalls: UInt64, _ policy: UInt64) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("fcb_catalog_stream_advance") private func catalogStreamAdvance(
     _ owner: UInt64, _ generation: UInt64, _ revision: UInt64, _ steps: UInt64) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("fcb_catalog_stream_page") private func catalogStreamPage(
@@ -50,12 +56,19 @@ private func catalogStreamOpen(owner: UInt64, root: String, generation: UInt64,
         throw AtlasWorkspaceStreamError.invalidInput
     }
     let mode: UInt64 = request.mode == .text ? 0 : request.mode == .occurrences ? 1 : 2
-    let bytes = Array(request.needle.utf8)
+    let bytes = request.rawNeedle ?? Array(request.needle.utf8)
     return try root.withCString { root in
         try bytes.withUnsafeBufferPointer { query in
             try request.fileScope.withCStrings { extensions, filenames in
                 try request.pathScope.withCString { kind, path in
-                    try catalogStreamTake(catalogStreamOpenWithPolicy(owner, root, generation,
+                    if request.rawNeedle != nil {
+                        return try catalogStreamTake(catalogStreamOpenRawWithPolicy(owner, root, generation,
+                            query.baseAddress, UInt64(query.count), request.countAllMatches ? 1 : 0,
+                            request.pageStartAfter, extensions, filenames, kind, path,
+                            request.maximumMatches, request.maximumScanBytes, request.maximumReadCalls,
+                            request.discoveryPolicy.rawValue))
+                    }
+                    return try catalogStreamTake(catalogStreamOpenWithPolicy(owner, root, generation,
                         query.baseAddress, UInt64(query.count), mode, request.caseSensitive ? 1 : 0,
                         request.countAllMatches ? 1 : 0, request.pageStartAfter, extensions, filenames,
                         kind, path, request.maximumMatches, request.maximumScanBytes, request.maximumReadCalls,
