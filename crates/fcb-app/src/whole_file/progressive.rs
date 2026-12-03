@@ -55,21 +55,30 @@ fn discovery_policy(args: &Arguments) -> CatalogDiscoveryPolicy {
 
 fn open(args: &Arguments, canceled: &mut impl FnMut() -> bool)
     -> Result<CatalogContentSearchSession, CatalogContentSearchError> {
+    let mut scope = AtlasSearchScope::all().with_case_sensitive(!args.ignore_case);
+    if let Some((kind, path)) = args.progressive_target_bytes() {
+        scope = scope.with_raw_path(kind, path)?;
+    }
+    let root = args.file.as_deref().ok_or(AppError::InvalidRange)?;
+    let mut options = CatalogContentSearchOptions {
+        mode: CatalogContentSearchMode::RawBytes, count_all_matches: args.count_all,
+        start_after: args.skip_matches,
+        limits: AtlasStreamSearchOptions { max_matches: args.limit, max_scan_bytes: args.max_scan_bytes,
+            max_read_calls: MAX_ATLAS_STREAM_SEARCH_READ_CALLS },
+        scope };
+    if let Some(Needle::Raw(bytes)) = args.needle.as_ref() {
+        return CatalogContentSearchSession::open_raw_with_policy(owner(), root, 1, bytes,
+            options, discovery_policy(args), canceled);
+    }
     let (mode, query) = match args.needle.as_ref() {
         Some(Needle::Text(text)) => (CatalogContentSearchMode::Text, text.as_str()),
         Some(Needle::Identifier(text)) => (CatalogContentSearchMode::Occurrences, text.as_str()),
         Some(Needle::Query(query)) => (CatalogContentSearchMode::Expression, query.raw_query.as_str()),
         _ => return Err(CatalogContentSearchError::InvalidLimits),
     };
-    let mut scope = AtlasSearchScope::all().with_case_sensitive(!args.ignore_case);
-    if let Some((kind, path)) = args.progressive_target_bytes() {
-        scope = scope.with_raw_path(kind, path)?;
-    }
-    CatalogContentSearchSession::open_with_policy(owner(), args.file.as_deref().ok_or(AppError::InvalidRange)?, 1, query,
-        CatalogContentSearchOptions { mode, count_all_matches: args.count_all, start_after: args.skip_matches,
-            limits: AtlasStreamSearchOptions { max_matches: args.limit, max_scan_bytes: args.max_scan_bytes,
-                max_read_calls: MAX_ATLAS_STREAM_SEARCH_READ_CALLS },
-            scope }, discovery_policy(args), canceled)
+    options.mode = mode;
+    CatalogContentSearchSession::open_with_policy(owner(), root, 1, query,
+        options, discovery_policy(args), canceled)
 }
 
 /// Poll cancellation before every bounded service step. An accepted file is

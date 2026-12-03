@@ -445,6 +445,8 @@ fcb search /path/to/repository --workspace --whole-file --progressive --respect-
   --identifier cancel --skip-matches 256 --limit 100 --max-scan-bytes 4294967296
 fcb search /path/to/repository --workspace --whole-file --progressive --include-excluded \
   --query 'generated_token path:target/ lang:rust' --stream
+fcb search /path/to/repository --workspace --whole-file --progressive --respect-ignores \
+  --raw-hex 00ff --count-all --limit 100 --json
 ```
 
 Pass `--directory PATH` to start discovery inside a project folder or `--file PATH`
@@ -476,30 +478,43 @@ own cache, store, scratch and recovery artifacts. Omitting the policy returns
 `CLI_PROGRESSIVE_REQUIRES_DISCOVERY_POLICY`; combining both returns
 `CLI_INCOMPATIBLE_OPTIONS`, before discovery starts.
 
+Use **`--raw-hex HEX`** to search exact original bytes during progressive
+discovery. The existing CLI spelling accepts contiguous hexadecimal pairs,
+case-insensitively, without a `0x` prefix or whitespace. The limit is 1–1024
+actual bytes (up to 2048 hex digits). Binary data, NUL, malformed text, BOMs and
+partial UTF-16 code units remain searchable; no decoder or character-boundary
+restriction applies. `--ignore-case` and explicit `--encoding` stay incompatible
+with raw-byte matching.
+
 UTF-8 and BOM-marked UTF-16 text are detected automatically. Text and expressions
 support `--ignore-case`; identifiers retain
 their exact whole-token policy. Expressions establish required/excluded
 predicates on each observed file before publishing primary matches. Counting
-continues for expressions, or for literal/identifier searches with `--count-all`,
+continues for expressions, or for literal/identifier/raw-byte searches with `--count-all`,
 after retained rows fill. `--skip-matches` scans preceding occurrences within
 the same I/O bounds; a later invocation is a fresh walk and can observe a
 different order after filesystem changes.
 
 Progressive invocation accepts 1–256 retained matches, query text up to 1,024
-UTF-8 bytes, and a total scan allowance of 1 byte–4 GiB (256 MiB by default).
+UTF-8 bytes or a raw needle up to 1,024 original bytes, and a total scan allowance
+of 1 byte–4 GiB (256 MiB by default).
 The read-call ceiling is 1,048,576. Discovery retains at most four 256-entry
 pages, with 2,048-byte relative paths, depth 32 and a 4,096-entry pending
 frontier. These are residency and traversal bounds, not a total discovered-file
 ceiling. Omitted paths, refused frontier entries, rule diagnostics, unavailable
-sources and incomplete scans remain explicit coverage metadata. Raw-byte
-queries, explicit encodings, `--max-files`, zero-row
-requests and captured-window options are rejected for this mode.
+sources and incomplete scans remain explicit coverage metadata. Explicit encodings,
+`--max-files`, zero-row requests and captured-window options are rejected for this mode.
 
 Ordinary output is human-readable; **`--json`** emits one bounded document with
 schema **`fcb.progressive-search/1`**. **`--stream`** instead emits
 **`fcb.progressive-search-stream/1`** records with `start`, `progress`, `match`
 and exactly one required `terminal`. A match contains a finalized exact byte
-range, matched text, original-byte hex and bounded same-observation context.
+range, matched text when a text mode was selected, original-byte hex and bounded
+same-observation context. Raw mode reports `matched_text: null`,
+`encoding: "raw-bytes"` and byte-only context; metadata records carry
+`mode: "exact-raw-bytes"`, `needle: null`, `needle_hex` and `needle_bytes`.
+Human output prints the original match bytes as hex. Raw results never substitute
+escaped or replacement characters for an exact decoded spelling.
 Progress exposes actual discovery,
 scan, retention and omission counters. Numeric fields use canonical decimal
 strings. The existing bounded sink limits each record to 8 MiB and the complete

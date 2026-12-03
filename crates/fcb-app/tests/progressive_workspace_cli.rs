@@ -422,7 +422,7 @@ fn explicit_errors_and_human_output_use_the_new_route_without_source_side_effect
     let (code, result) = invoke(&missing, &["--text", "x", "--encoding", "auto"]);
     assert_eq!(code, EXIT_ERROR);
     assert_eq!(result.get("error").get("code").text(), "CLI_PROGRESSIVE_UNSUPPORTED_OPTIONS");
-    let (code, rows) = stream(&missing, &["--raw-hex", "ff"]);
+    let (code, rows) = stream(&missing, &["--raw-hex", "f"]);
     assert_eq!(code, EXIT_ERROR); assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].get("payload_bytes_read").number(), 0);
     for (flags, policy, error) in [
@@ -536,5 +536,111 @@ fn malformed_raw_scope_cannot_widen_discovery_or_consume_other_content() {
         assert_eq!(code, EXIT_ERROR);
         assert!(page.get("hits").array().is_empty());
         assert_eq!(page.get("summary").get("payload_bytes_read").number(), 0);
+    }
+}
+
+
+#[test]
+fn progressive_raw_json_stream_and_human_output_keep_exact_binary_evidence() {
+    let tree = Tree::new("raw-output");
+    tree.file("data.bin", &[255, 0, 255, 0, 255]);
+    let flags = ["--raw-hex", "ff00", "--count-all"];
+    let (code, result) = invoke(&tree.0, &flags);
+    assert_eq!(code, EXIT_OK);
+    assert_eq!(result.get("mode").text(), "exact-raw-bytes");
+    assert_eq!(result.get("needle"), &Json::Null);
+    assert_eq!(result.get("needle_hex").text(), "ff00");
+    assert_eq!(result.get("needle_bytes").number(), 2);
+    assert!(result.get("case_sensitive").flag());
+    assert_eq!(result.get("unsupported_files").number(), 0);
+    let hits = result.get("hits").array();
+    assert_eq!(hits.iter().map(bounds).collect::<Vec<_>>(), [(0, 2), (2, 4)]);
+    for hit in hits {
+        assert_eq!(hit.get("original_hex").text(), "ff00");
+        assert_eq!(hit.get("encoding").text(), "raw-bytes");
+        assert_eq!(hit.get("matched_text"), &Json::Null);
+        assert_eq!(hit.get("context").get("text"), &Json::Null);
+        assert_eq!(hit.get("context").get("text_unavailable_reason").text(), "encoding-unavailable");
+    }
+    let (code, rows) = stream(&tree.0, &flags);
+    assert_eq!(code, EXIT_OK);
+    let streamed: Vec<_> = rows.iter().filter(|r| r.get("type").text() == "match")
+        .map(|r| r.get("match")).collect();
+    assert_eq!(streamed, hits.iter().collect::<Vec<_>>());
+    assert!(rows.last().unwrap().get("results_complete").flag());
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    assert_eq!(run(&arguments(&tree.0, &flags, None), &mut NoStdin, &mut out, &mut err, || false), EXIT_OK);
+    assert!(err.is_empty());
+    assert!(std::str::from_utf8(&out).unwrap().contains("original bytes ff00"));
+}
+
+#[test]
+fn progressive_raw_boms_partial_code_units_and_cross_chunk_patterns_keep_absolute_ranges() {
+    let tree = Tree::new("raw-encodings");
+    tree.file("bom.bin", &[0xef, 0xbb, 0xbf]);
+    tree.file("utf16.bin", &[0xff, 0xfe, b'A', 0, b'B', 0]);
+    let mut large = vec![b'x'; 600 * 1024];
+    large[16_383..16_387].copy_from_slice(&[0, 255, 0, 255]);
+    tree.file("large.bin", &large);
+    for (path, query, range) in [("bom.bin", "efbbbf", (0, 3)),
+        ("utf16.bin", "0042", (3, 5)), ("large.bin", "00ff00ff", (16_383, 16_387))] {
+        let (code, result) = invoke(&tree.0, &["--raw-hex", query, "--file", path, "--count-all"]);
+        assert_eq!(code, EXIT_OK);
+        assert_eq!(result.get("hits").array().len(), 1);
+        assert_eq!(bounds(&result.get("hits").array()[0]), range);
+        assert_eq!(result.get("hits").array()[0].get("original_hex").text(), query);
+        assert_eq!(result.get("summary").get("catalogued_files").number(), 1);
+        assert!(result.get("summary").get("scan_complete").flag());
+    }
+}
+
+#[test]
+fn progressive_raw_windows_discovery_policy_and_budget_stops_keep_separate_coverage() {
+    let tree = Tree::new("raw-windows");
+    tree.file(".gitignore", b"ignored.bin\n");
+    tree.file("src/data.bin", &[255, 0, 255, 0, 255, 0]);
+    tree.file("src/ignored.bin", &[255, 0]);
+    tree.file("src-old/decoy.bin", &[255, 0]);
+    let flags = ["--raw-hex", "ff00", "--directory", "src", "--count-all", "--limit", "1", "--skip-matches", "1"];
+    let (code, result) = invoke(&tree.0, &flags);
+    assert_eq!(code, EXIT_PARTIAL);
+    assert_eq!(result.get("matches_seen").number(), 3);
+    assert_eq!(result.get("summary").get("skipped_matches").number(), 1);
+    assert!(result.get("summary").get("scan_complete").flag());
+    assert!(result.get("summary").get("match_count_complete").flag());
+    assert_eq!(bounds(&result.get("hits").array()[0]), (2, 4));
+    let (code, included) = invoke_with_policy(&tree.0, &["--raw-hex", "ff00", "--directory", "src", "--count-all"],
+        Some("--include-excluded"));
+    assert_eq!(code, EXIT_OK); assert_eq!(included.get("matches_seen").number(), 4);
+    let (code, partial) = invoke(&tree.0, &["--raw-hex", "ff00", "--file", "src/data.bin", "--max-scan-bytes", "1"]);
+    assert_eq!(code, EXIT_PARTIAL); assert_eq!(partial.get("summary").get("payload_bytes_read").number(), 1);
+    assert_eq!(partial.get("matches_seen").number(), 0);
+    assert!(!partial.get("summary").get("scan_complete").flag());
+    assert!(!partial.get("summary").get("match_count_complete").flag());
+    assert_eq!(partial.get("stop_reason").text(), "byte-limit");
+}
+
+#[test]
+fn progressive_raw_cancellation_mutation_and_output_failure_use_the_shared_delivery_contract() {
+    let tree = Tree::new("raw-delivery"); let source = tree.file("data.bin", &[255, 0, 255, 0]);
+    let flags = ["--raw-hex", "ff00"];
+    let (code, out, err) = observed(&tree.0, &flags, Action::CancelMatch);
+    assert_eq!(code, EXIT_CANCELED); assert!(out.acted && err.is_empty());
+    let rows = records(&out.bytes); let terminal = rows.last().unwrap();
+    assert_eq!(terminal.get("matches_seen").number(), 2);
+    assert_eq!(terminal.get("delivered_hits").number(), 1);
+    assert!(!terminal.get("results_complete").flag());
+    let (code, out, err) = observed(&tree.0, &flags, Action::Rewrite(source.clone()));
+    assert_eq!(code, EXIT_OK); assert!(out.acted && err.is_empty());
+    let rows = records(&out.bytes);
+    let hits: Vec<_> = rows.iter().filter(|r| r.get("type").text() == "match").map(|r| r.get("match")).collect();
+    assert_eq!(hits.len(), 2);
+    assert!(hits.iter().all(|hit| hit.get("original_hex").text() == "ff00"));
+    for action in [Action::BreakMatch, Action::FailFlush] {
+        fs::write(&source, [255, 0, 255, 0]).unwrap();
+        let (code, out, err) = observed(&tree.0, &flags, action);
+        assert_eq!(code, EXIT_ERROR); assert!(out.poisoned);
+        assert!(String::from_utf8_lossy(&err).contains("CLI_OUTPUT_INTERRUPTED"));
+        assert!(!String::from_utf8_lossy(&out.bytes).contains("\"type\":\"terminal\""));
     }
 }

@@ -258,13 +258,14 @@ pub fn parse(args: &[OsString]) -> Result<Arguments, ArgumentError> {
     if parsed.progressive_target_bytes().is_some() && !parsed.progressive { return Err(ArgumentError::ProgressiveOptions); }
     if parsed.progressive {
         if parsed.command != Command::Search || !parsed.workspace || !parsed.whole_file
-            || seen & (32 | 1024 | 128) != 0 {
+            || seen & (32 | 1024) != 0 {
             return Err(ArgumentError::ProgressiveOptions);
         }
         if !parsed.respect_ignores && !parsed.include_excluded { return Err(ArgumentError::ProgressivePolicy); }
         let query_bytes = match parsed.needle.as_ref() {
             Some(Needle::Text(text) | Needle::Identifier(text)) => text.len(),
             Some(Needle::Query(query)) => query.raw_query.len(),
+            Some(Needle::Raw(bytes)) => bytes.len(),
             _ => return Err(ArgumentError::ProgressiveOptions),
         };
         if query_bytes > 1024 || !(1..=256).contains(&parsed.limit)
@@ -391,7 +392,7 @@ mod tests {
         for policy in ["--respect-ignores", "--include-excluded"] {
             let base = ["search", "root", "--workspace", "--whole-file", "--progressive", policy];
             for (mode, value) in [("--text", "needle"), ("--identifier", "needle"),
-                ("--query", "needle required -forbidden path:src lang:rust")] {
+                ("--query", "needle required -forbidden path:src lang:rust"), ("--raw-hex", "00ff")] {
                 let mut input = args(&base); input.extend(args(&[mode, value, "--count-all", "--limit", "256",
                     "--skip-matches", "9007199254740993", "--max-scan-bytes", "4294967296", "--stream"]));
                 let parsed = parse(&input).unwrap();
@@ -427,14 +428,31 @@ mod tests {
             let mut input = args(&base); input.extend(args(&option));
             assert_eq!(parse(&input), Err(ArgumentError::ProgressiveLimits), "{option:?}");
         }
-        let mut query = args(&base[..6]); query.extend(args(&["--raw-hex", "ff"]));
-        assert_eq!(parse(&query), Err(ArgumentError::ProgressiveOptions));
+        let mut query = args(&base[..6]); query.extend(["--raw-hex".into(), "ff".repeat(1025).into()]);
+        assert_eq!(parse(&query), Err(ArgumentError::ProgressiveLimits));
         let mut query = args(&base[..6]); query.extend(["--text".into(), "x".repeat(1025).into()]);
         assert_eq!(parse(&query), Err(ArgumentError::ProgressiveLimits));
         let literal = args(&["search", "file", "--whole-file", "--text", "--progressive"]);
         assert!(!progressive_requested(&literal) && !parse(&literal).unwrap().progressive);
         let path = args(&["search", "--whole-file", "--text", "x", "--", "--progressive"]);
         assert!(!progressive_requested(&path) && !parse(&path).unwrap().progressive);
+    }
+
+    #[test]
+    fn progressive_raw_needles_count_original_bytes_and_keep_text_options_incompatible() {
+        let base = ["search", "root", "--workspace", "--whole-file", "--progressive", "--respect-ignores"];
+        let mut input = args(&base);
+        input.extend(["--raw-hex".into(), "00Ff".repeat(512).into()]);
+        assert_eq!(parse(&input).unwrap().needle, Some(Needle::Raw([0, 255].repeat(512))));
+        for suffix in [vec!["--ignore-case"], vec!["--encoding", "utf16le"],
+            vec!["--encoding", "auto"], vec!["--text", "ff"]] {
+            let mut invalid = input.clone(); invalid.extend(args(&suffix));
+            assert!(parse(&invalid).is_err(), "{suffix:?}");
+        }
+        for hex in ["", "f", "xz", "00 ff"] {
+            let mut invalid = args(&base); invalid.extend(args(&["--raw-hex", hex]));
+            assert_eq!(parse(&invalid), Err(ArgumentError::InvalidNeedle), "{hex:?}");
+        }
     }
 
     #[test]
