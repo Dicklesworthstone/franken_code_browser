@@ -145,17 +145,29 @@ struct AtlasSavedInfo: Sendable {
     var lastIndexBuildAttempt: UInt64
     var lastIndexBuildOperation: UInt64?
     let indexBuildStateKnown: Bool
+    let opening: AtlasSavedArchiveOpening?
+    var lastCatalogWriteAttempt: UInt64
+    var lastCatalogWriteOperation: UInt64?
+    var catalogStateKnown: Bool { opening != nil }
     let initialArchiveBytes: UInt64
     let memberBytesRead: UInt64
     let memberReadCalls: UInt64
 
     static func decode(_ json: String?, handle: UInt64, expectedPath: [UInt8],
-        identity: AtlasSavedIdentity? = nil, fresh: Bool = false) throws -> Self {
+        identity: AtlasSavedIdentity? = nil, fresh: Bool = false,
+        expectedCatalog: AtlasSavedCatalogOpenRequest? = nil) throws -> Self {
         let data = try AtlasSavedWire.admit(json, handle: handle, command: "info", identity: identity)
         do {
             let w = try JSONDecoder().decode(Wire.self, from: data)
             let actualIdentity = try JSONDecoder().decode(AtlasSavedIdentity.self, from: data)
+            let catalog = try JSONDecoder().decode(AtlasSavedCatalogState.self, from: data)
             let index = try AtlasSavedIndex.current(data, identity: actualIdentity, generation: w.index)
+            if let expectedCatalog {
+                guard expectedCatalog.isValid, Array(expectedCatalog.archive.utf8) == expectedPath,
+                      catalog.opening?.matches(expectedCatalog) == true else { throw AtlasSavedError.invalidResponse }
+            } else if fresh, catalog.opening?.validation == .trustedCatalog {
+                throw AtlasSavedError.invalidResponse
+            }
             guard w.path.bytes == expectedPath, w.path.bytes.first == 47,
                   w.initial.value <= AtlasSavedWire.archiveBytes,
                   !fresh || (w.relationship == nil && w.query == nil && w.index == nil && w.expression == nil &&
@@ -165,6 +177,7 @@ struct AtlasSavedInfo: Sendable {
                     w.trailGeneration == nil && w.trailAttempt == 0 &&
                     w.trailWriteAttempt == 0 && w.trailWriteOperation == nil &&
                     w.trailExportAttempt == 0 && w.trailExportOperation == nil &&
+                    catalog.lastAttempt == 0 && catalog.lastOperation == nil &&
                     w.memberBytes.value == 0 && w.memberCalls.value == 0) else { throw AtlasSavedError.invalidResponse }
             return Self(identity: actualIdentity,
                 path: w.path, relationshipGeneration: w.relationship, queryGeneration: w.query,
@@ -180,7 +193,9 @@ struct AtlasSavedInfo: Sendable {
                 trailExportStateKnown: w.trailExportKnown,
                 index: index, lastIndexAttempt: w.indexAttempt,
                 lastIndexBuildAttempt: w.indexBuildAttempt, lastIndexBuildOperation: w.indexBuildOperation,
-                indexBuildStateKnown: w.indexBuildKnown, initialArchiveBytes: w.initial.value,
+                indexBuildStateKnown: w.indexBuildKnown, opening: catalog.opening,
+                lastCatalogWriteAttempt: catalog.lastAttempt, lastCatalogWriteOperation: catalog.lastOperation,
+                initialArchiveBytes: w.initial.value,
                 memberBytesRead: w.memberBytes.value, memberReadCalls: w.memberCalls.value)
         } catch let error as AtlasSavedError { throw error }
         catch { throw AtlasSavedError.invalidResponse }
@@ -744,6 +759,9 @@ struct AtlasSavedRelationships: Sendable {
 
 enum AtlasSavedRequest: Sendable {
     case open(path: String), info
+    case openWithCatalog(AtlasSavedCatalogOpenRequest)
+    case writeCatalog(operation: UInt64, destination: String)
+    case catalogReceipt(operation: UInt64)
     case members(start: UInt64, limit: UInt64)
     case attachIndex(generation: UInt64, path: String, pin: String)
     case detachIndex(generation: UInt64)

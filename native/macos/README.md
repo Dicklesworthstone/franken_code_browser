@@ -637,8 +637,9 @@ explicit. Cancellation during a streamed write reports an incomplete destination
 a completed write keeps its distinct synchronization outcome.
 
 Saved Repository and saved-capture comparisons open the paged profile: up to
-1 GiB of source and 16 MiB of archive overhead. Opening validates the selected
-archive in bounded chunks and retains its directory. A selected captured member
+1 GiB of source and 16 MiB of archive overhead. Ordinary opening validates the
+entire selected archive in bounded chunks and retains its directory. The trusted
+catalog route below can avoid that initial source-body scan. A selected captured member
 can open independently up to 32 MiB; source search, copying, indexing and
 structural extraction keep their separate work/output budgets. Larger archive
 admission does not silently widen those operations. Existing compact archives
@@ -651,6 +652,68 @@ open it through saved and comparison readers after a live edit. Swift fixtures
 cover explicit preset forwarding, receipt bounds, full-width archive metadata
 and cancellation effects. These are unexecuted code-first regressions;
 independent batch verification and physical-Mac execution remain pending.
+
+## Opening saved archives with a trusted catalog
+
+In **Saved Repository**, open an FCBS archive normally and choose **Save opening
+catalog…**. Select a new FCBC destination, then retain the displayed **Full
+catalog SHA-256** separately in trusted state. This pin authenticates the entire
+catalog file. It differs from the page-manifest pin used by a saved search index.
+
+Catalog creation uses the already validated directory and held archive identity;
+it does not reopen the original source pathname or read member payloads again.
+The catalog records native paths, source digests, lengths, offsets and discovery
+coverage without copying source payloads. It remains sensitive, unencrypted
+metadata. A catalog-opened session cannot create another catalog: open the
+archive normally first to establish full-body validation.
+
+For later use, paste that trusted pin into **Trusted full FCBC catalog SHA-256**
+and choose **Open archive with catalog…**. Select the FCBS archive, then its FCBC
+catalog. The worker authenticates the complete catalog before opening the
+archive. It then checks **24 header bytes and 32 footer bytes**, archive length
+and an EOF probe. The app displays catalog bytes and archive bytes separately.
+The catalog is still read in full; 56 bytes describes only source-archive opening
+I/O. The archive body is not rehashed during this route.
+
+Every member loaded for reading, searching or exact-hit activation still passes
+the existing source-digest verification. Unread corruption can remain unknown;
+trusted metadata and complete query coverage do not establish the current health
+of every archive byte. Historical incomplete discovery and unavailable captures
+keep their original meaning. Catalogs can be combined with a separately trusted
+saved search index; they do not replace its independent pin or exact matcher.
+
+The prior archive, accepted query and readers remain available until the new
+archive's opening proof and first member page are accepted. A bad pin, wrong
+archive, malformed response or cancellation preserves that prior state. There
+is no inferred sidecar, generated expected pin or fallback to a different opening
+route. Both input grants remain held through entered work; the catalog grant is
+released after the worker drains, while the archive grant follows the retained
+session and its readers.
+
+Saving is create-only and does not attach or open the output. Its receipt
+separates no creation, incomplete creation, complete bytes with unconfirmed
+synchronization, and synchronization-requested completion. **Reload catalog
+receipt** recovers that immutable result after a lost reply without repeating the
+write. An unknown outcome blocks reuse of the same destination; an explicit
+retry requires a different new filename. Late cancellation can leave a complete
+artifact. Inspect the reported destination
+before choosing a new filename; these receipts do not qualify power-loss safety.
+
+Catalog files are capped at **16 MiB**, with at most **131,072 read calls** in
+chunks no larger than **64 KiB**. Metadata, current search/index state and write
+buffers share the saved session's **256 MiB** managed limit. The existing archive
+profile remains 65,536 members, 32 MiB per member and 1 GiB of source. This is an
+opening improvement within those bounds, without a measured wall-clock claim.
+
+The production host and C ABI regressions are in
+`crates/fcb-app/tests/saved_repository_catalog.rs` and
+`crates/fcb-bridge/src/saved_catalog_ffi_tests.rs`. The native harness
+`swiftui/tests/test-saved-catalog.sh` covers typed proofs, retained state,
+cancellation, access lifetimes and receipt-only recovery; the existing bridge
+harness covers C argument ownership and marshaling. These regression sources
+await independent strict-RCH execution and physical-Mac qualification. See the
+[shared catalog contract](../../crates/fcb-app/SNAPSHOT_CATALOGS.md) for CLI use
+and trust boundaries.
 
 ## Finding filenames in a saved repository
 

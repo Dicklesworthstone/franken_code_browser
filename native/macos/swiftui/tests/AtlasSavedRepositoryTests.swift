@@ -1001,7 +1001,7 @@ final class SavedRepositoryFixture: @unchecked Sendable {
                     return nil // Dedicated result-window fixture wraps this shared source owner.
                 case .pathSearch, .pathResults, .clearPaths, .openPathHit:
                     return nil // Dedicated path fixture wraps this shared source owner.
-                case .buildIndex, .refreshIndex, .indexBuildReceipt:
+                case .buildIndex, .refreshIndex, .indexBuildReceipt, .openWithCatalog, .writeCatalog, .catalogReceipt:
                     return nil // Dedicated publication fixture wraps this shared source owner.
                 case .prepareImports, .imports, .importPath, .clearImports, .openImport:
                     return nil // Dedicated imports fixture wraps this shared source owner.

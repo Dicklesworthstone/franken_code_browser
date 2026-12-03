@@ -2,6 +2,11 @@ import Foundation
 
 @_silgen_name("fcb_saved_create") private func savedCreate() -> UInt64
 @_silgen_name("fcb_saved_open") private func savedOpen(_ h: UInt64, _ path: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("fcb_saved_open_with_catalog") private func savedOpenWithCatalog(_ h: UInt64,
+    _ archive: UnsafePointer<CChar>?, _ catalog: UnsafePointer<CChar>?, _ pin: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("fcb_saved_write_catalog") private func savedWriteCatalog(_ h: UInt64, _ operation: UInt64,
+    _ destination: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("fcb_saved_catalog_receipt") private func savedCatalogReceipt(_ h: UInt64, _ operation: UInt64) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("fcb_saved_info") private func savedInfo(_ h: UInt64) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("fcb_saved_members") private func savedMembers(_ h: UInt64, _ start: UInt64, _ limit: UInt64) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("fcb_saved_attach_index") private func savedAttachIndex(_ h: UInt64, _ generation: UInt64, _ path: UnsafePointer<CChar>?, _ pin: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
@@ -105,6 +110,17 @@ extension AtlasSavedTransport {
         case .open(let path):
             guard path.hasPrefix("/"), path.utf8.count <= 16_384, !path.utf8.contains(0) else { return nil }
             return path.withCString { take(savedOpen(handle, $0)) }
+        case .openWithCatalog(let request):
+            guard request.isValid else { return nil }
+            return request.archive.withCString { archive in request.catalog.withCString { catalog in
+                request.pin.withCString { take(savedOpenWithCatalog(handle, archive, catalog, $0)) }
+            } }
+        case .writeCatalog(let operation, let destination):
+            guard operation > 0, AtlasSavedIndexBuildRequest.validDestination(destination) else { return nil }
+            return destination.withCString { take(savedWriteCatalog(handle, operation, $0)) }
+        case .catalogReceipt(let operation):
+            guard operation > 0 else { return nil }
+            return take(savedCatalogReceipt(handle, operation))
         case .info: return take(savedInfo(handle))
         case .members(let start, let limit): return take(savedMembers(handle, start, limit))
         case .attachIndex(let generation, let path, let pin):

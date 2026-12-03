@@ -2,7 +2,9 @@
 
 Status: production routes and regression tests committed; Rust compilation and
 independent strict-RCH execution are pending. This is a cold-opening improvement
-for the existing FCBS snapshot format, not the metadata database or native GUI.
+for the existing FCBS snapshot format, available through the CLI, saved-session
+host/C ABI and native Saved Repository workflow. The metadata database and
+larger out-of-core architecture remain separate work.
 
 ## Create the catalog once
 
@@ -111,6 +113,43 @@ catalog can turn their absence into complete search evidence. A pinned directory
 cannot export a new catalog as though it had performed a full source validation.
 Creating a new catalog always uses the ordinary full validation route.
 
+## Native opening and export
+
+In the Mac app, open an FCBS archive normally and choose **Save opening
+catalog…**. The saved-session host encodes its already fully validated held
+directory; it does not reopen the original archive pathname or read source
+payloads again. Keep the displayed full-artifact pin separately in trusted state.
+Later, enter that pin and choose **Open archive with catalog…**, selecting the
+archive and catalog explicitly. See the
+[native workflow](../../native/macos/README.md#opening-saved-archives-with-a-trusted-catalog).
+
+The host authenticates and decodes the bounded catalog before archive access,
+then uses the same boundary-only opening and digest-verifying member loader as
+the library and CLI. The native model accepts a replacement only after its
+identity, requested opening route, raw selected paths, trusted pin and first
+member page agree. Failed or canceled candidates preserve the accepted archive,
+query, index and independent readers. A catalog-opened or legacy session without
+explicit full-body proof cannot authorize catalog export.
+
+Catalog publication has its own monotonically increasing operation sequence and
+retained terminal receipt. Its create-only writer reports destination effects,
+bytes written and the full-artifact digest, and preserves accepted queries and
+indexes. `catalog_receipt` and **Reload catalog receipt** recover the same
+terminal record without replaying the write. An uncertain result never infers a
+pin or opens a destination. Cancellation and native access grants drain through
+the entered worker. Destination access is released after that worker drains;
+receipt recovery reads retained state and performs no destination I/O.
+
+The saved host adds these opening fields to `info`: `catalog_path`,
+`catalog_bytes_read`, `catalog_read_calls`, `can_write_catalog`,
+`last_catalog_write_attempt` and `last_catalog_write_operation`, alongside the
+validation and trusted-digest fields above. `initial_archive_bytes_read` reports
+source-archive opening I/O. Catalog-write receipts report the original
+`archive_validation_bytes`, `archive_path_reopened: false`, zero member reads,
+publication effect and separate output bytes. Export does not claim a fresh
+source scan. Pins for FCBC catalogs and FCBD search indexes retain their distinct
+full-artifact and page-manifest scopes.
+
 ## Public APIs and boundaries
 
 The additive `snapshot` feature exposes
@@ -123,6 +162,12 @@ seekable reader. The result uses the existing paged query, indexed query,
 selected-capture, and bounded-reader APIs. No new matcher or source decoder is
 introduced, and library defaults do not acquire ambient resources.
 
+The saved host exposes `SavedRepositorySession::open_with_catalog`,
+`write_catalog` and `catalog_receipt`. The public `fcb_saved_repository.h` adds
+`fcb_saved_open_with_catalog[_cancelable]`,
+`fcb_saved_write_catalog[_cancelable]` and `fcb_saved_catalog_receipt`, using the
+existing handle registry, cancellation epochs and owned response buffers.
+
 FCBC/1 uses the existing canonical envelope and SHA-256 implementation. Decoding
 independently reconstructs FCBS/1 framing: captured offsets must exactly match
 member payload positions, with no overlap, hidden gap, or footer alias. Paths
@@ -132,6 +177,11 @@ sizes, versions, flags and trailing data are checked before publication.
 Existing source archive limits are unchanged, including default 1 MiB captures,
 64 MiB source and 80 MiB archives. Catalog files are capped at 16 MiB; the CLI's
 shared 256 MiB resource limit may refuse combinations of otherwise legal maxima.
+The native saved host uses the existing paged profile: 65,536 members, 32 MiB
+per member, 1 GiB of source and 16 MiB of archive overhead. Its shared budget
+remains 256 MiB. Catalog input reserves capacity before reading and separately
+caps read calls at 131,072 with chunks no larger than 64 KiB. These bounds do
+not establish million-file or out-of-core qualification.
 A catalog contains names and source digests and is sensitive metadata, not an
 anonymized or encrypted artifact. It is not safe for indiscriminate disclosure.
 
@@ -144,5 +194,5 @@ None of these committed Rust tests is represented as an execution receipt.
 
 Automatic trusted-manifest management, authenticated publication, global postings,
 transactional replacements and garbage collection, larger source formats, and
-native integration remain separate work. Diff, trail, and symbols CLI commands
+native executable qualification remain separate work. Diff, trail, and symbols CLI commands
 continue to use their existing full-validation opening paths.

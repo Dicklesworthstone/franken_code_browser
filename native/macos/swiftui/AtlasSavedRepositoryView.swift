@@ -87,6 +87,7 @@ private final class AtlasSavedIndexRefreshAccess {
         VStack(spacing: 10) {
             header
             exportPane
+            catalogPane
             if let info = model.info {
                 HStack {
                     Text(info.path.display).lineLimit(1).truncationMode(.middle).textSelection(.enabled)
@@ -146,6 +147,60 @@ private final class AtlasSavedIndexRefreshAccess {
             Button("Done") {
                 readerTask?.cancel(); model.cancel(); exporter.cancel(); dismiss()
             }.keyboardShortcut(.cancelAction)
+        }
+    }
+    private var catalogPane: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                TextField("Trusted full FCBC catalog SHA-256", text: $model.catalogPinInput)
+                    .font(.caption.monospaced()).textFieldStyle(.roundedBorder)
+                    .accessibilityLabel("Trusted SHA-256 of the complete opening catalog")
+                Button("Open archive with catalog…", action: chooseCatalogArchive)
+                    .disabled(!model.canOperate || readerTask != nil || !AtlasSavedWire.digest(model.catalogPinInput))
+                    .help("Choose an FCBS archive and its FCBC catalog, verified against a full catalog pin retained separately in trusted state")
+                Button("Save opening catalog…", action: saveCatalog)
+                    .disabled(!model.canWriteCatalog || readerTask != nil)
+                    .help("Save source metadata from the fully validated held archive to a new FCBC file")
+            }.controlSize(.small)
+            if let info = model.info {
+                if let opening = info.opening {
+                    if opening.bodyVerified {
+                        Text("Archive body verified on open · \(opening.archiveBytes) archive bytes read. A saved catalog can avoid that full scan on later opens.")
+                            .font(.caption2).foregroundStyle(.secondary)
+                    } else {
+                        Text("Trusted catalog open · \(opening.catalogBytes) catalog bytes and \(opening.archiveBytes) archive boundary bytes read. The archive body was not rescanned; every selected member is digest-verified before use.")
+                            .font(.caption2).foregroundStyle(.secondary)
+                        Text("Open this archive normally to create a new opening catalog.")
+                            .font(.caption2).foregroundStyle(.secondary)
+                    }
+                } else {
+                    Text("This service did not report opening-verification details. Catalog creation requires a normal open with a service that verifies the archive body.")
+                        .font(.caption2).foregroundStyle(.secondary)
+                }
+            } else {
+                Text("Use a full catalog SHA-256 from a trusted save receipt, retained separately from the catalog. The chosen archive and catalog are checked together; catalog failure preserves the current browser.")
+                    .font(.caption2).foregroundStyle(.secondary)
+            }
+            if let request = model.catalogWriteRequest {
+                HStack {
+                    Text("Catalog: \(String(reflecting: request.destination))").lineLimit(1).truncationMode(.middle)
+                    Spacer()
+                    if model.catalogWriteInProgress {
+                        ProgressView().controlSize(.small)
+                        Button("Cancel catalog save", action: model.cancel).disabled(model.catalogWriteCancellationRequested)
+                    } else {
+                        Button("Reload catalog receipt", action: model.reloadCatalogWriteReceipt).disabled(!model.canOperate)
+                    }
+                }.font(.caption).controlSize(.small)
+                Text(model.catalogWriteNotice)
+                    .font(.caption).foregroundStyle(model.catalogWriteOutcomeKnown ? Color.secondary : Color.orange)
+                    .textSelection(.enabled)
+                if let receipt = model.catalogWriteReceipt, receipt.openEligible, let digest = receipt.digest {
+                    Text("Full catalog SHA-256: \(digest)").font(.caption2.monospaced()).textSelection(.enabled)
+                    Text("\(receipt.bytesWritten) catalog bytes written. Retain this pin separately in trusted state; it authenticates the complete FCBC artifact.")
+                        .font(.caption2).foregroundStyle(.secondary)
+                }
+            }
         }
     }
     private var exportPane: some View {
@@ -1387,6 +1442,60 @@ private final class AtlasSavedIndexRefreshAccess {
             panelNotice = "The selected archive filename cannot be represented exactly by the native open interface."; return
         }
         panelNotice = ""; model.open(path: path, accessLease: access)
+    }
+    private func chooseCatalogArchive() {
+        guard model.canOperate, readerTask == nil, AtlasSavedWire.digest(model.catalogPinInput) else { return }
+        let pin = model.catalogPinInput, previous = model.info?.identity
+        func stillCurrent() -> Bool {
+            guard model.canOperate, readerTask == nil, model.info?.identity == previous else {
+                panelNotice = "The opened archive changed while choosing catalog inputs. Review it and choose Open archive with catalog again."
+                return false
+            }
+            return true
+        }
+        let archivePanel = NSOpenPanel()
+        archivePanel.title = "Choose the saved archive for the opening catalog"
+        archivePanel.prompt = "Choose archive"
+        archivePanel.message = "Select the FCBS archive authenticated by the catalog you will choose next. The catalog must match your separately retained trusted full-artifact SHA-256."
+        archivePanel.canChooseFiles = true; archivePanel.canChooseDirectories = false
+        archivePanel.allowsMultipleSelection = false
+        guard archivePanel.runModal() == .OK, let archiveURL = archivePanel.url, stillCurrent() else { return }
+        let archive = AtlasSavedFileAccess(selectedURL: archiveURL)
+        let catalogPanel = NSOpenPanel()
+        catalogPanel.title = "Choose the trusted opening catalog"
+        catalogPanel.prompt = "Open with catalog"
+        catalogPanel.message = "Select the FCBC catalog for the chosen archive. Its complete bytes are verified against the SHA-256 you entered. The archive body is not rescanned; selected members are verified when read."
+        catalogPanel.canChooseFiles = true; catalogPanel.canChooseDirectories = false
+        catalogPanel.allowsMultipleSelection = false
+        guard catalogPanel.runModal() == .OK, let catalogURL = catalogPanel.url, stillCurrent() else { return }
+        let catalog = AtlasSavedFileAccess(selectedURL: catalogURL)
+        guard let archivePath = archive.nativePath, let catalogPath = catalog.nativePath else {
+            panelNotice = "The chosen archive or catalog filename cannot be represented exactly by the native interface."; return
+        }
+        let request = AtlasSavedCatalogOpenRequest(archive: archivePath, catalog: catalogPath, pin: pin)
+        guard request.isValid else {
+            panelNotice = "Choose distinct archive and catalog files and a valid trusted full catalog SHA-256."; return
+        }
+        panelNotice = ""
+        model.openWithCatalog(request: request, archiveAccessLease: archive, catalogAccessLease: catalog)
+    }
+    private func saveCatalog() {
+        guard model.canWriteCatalog, readerTask == nil, let identity = model.info?.identity else { return }
+        let panel = NSSavePanel()
+        panel.title = "Save an opening catalog for this archive"
+        panel.prompt = "Save catalog"
+        panel.nameFieldStringValue = "Repository.fcbc"
+        panel.message = "Creates a new unencrypted FCBC file containing source filenames, lengths and digests from the fully validated held archive. Source payloads are omitted. Retain the resulting full catalog SHA-256 separately in trusted state. Existing files are never overwritten."
+        panel.canCreateDirectories = true
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let access = AtlasSavedFileAccess(selectedURL: url)
+        guard model.canWriteCatalog, readerTask == nil, model.info?.identity == identity else {
+            panelNotice = "The opened archive changed while choosing a destination. Review it and choose Save opening catalog again."; return
+        }
+        guard let destination = access.nativePath else {
+            panelNotice = "The selected catalog destination cannot be represented exactly by the native interface."; return
+        }
+        panelNotice = ""; model.writeCatalog(destination: destination, accessLease: access)
     }
     private func exportTrail(selectedBytes: UInt64, includeArchives: Bool = false) {
         guard model.canExportTrail, !includeArchives || model.canExportTrailWithArchives,

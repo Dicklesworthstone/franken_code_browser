@@ -176,6 +176,12 @@ private final class AtlasSavedSession: @unchecked Sendable {
     private(set) var indexBuildInProgress = false
     private(set) var indexBuildCancellationRequested = false
     private(set) var indexBuildNotice = "Build an index from this opened archive and save it to a new file."
+    private(set) var catalogWriteRequest: AtlasSavedCatalogWriteRequest?
+    private(set) var catalogWriteReceipt: AtlasSavedCatalogWriteReceipt?
+    private(set) var catalogWriteOutcomeKnown = true
+    private(set) var catalogWriteInProgress = false
+    private(set) var catalogWriteCancellationRequested = false
+    private(set) var catalogWriteNotice = "Save an opening catalog after a full archive validation."
     private(set) var busy = false
     private(set) var closed = false
     private(set) var notice = "Open an FCBS saved repository to browse its captured members and documentation links."
@@ -191,6 +197,7 @@ private final class AtlasSavedSession: @unchecked Sendable {
     var countAllMatches = true
     var searchCaseSensitive = true
     var indexPinInput = ""
+    var catalogPinInput = ""
     @ObservationIgnored private let transport: AtlasSavedTransport
     @ObservationIgnored private let trails: AtlasSavedTrailTransport?
     @ObservationIgnored private let io = AtlasProjectIO()
@@ -211,6 +218,7 @@ private final class AtlasSavedSession: @unchecked Sendable {
     @ObservationIgnored private var lastIndexAttempt: UInt64 = 0
     @ObservationIgnored private var lastIndexBuildAttempt: UInt64 = 0
     @ObservationIgnored private var indexBuildAccess: AnyObject?
+    @ObservationIgnored private var lastCatalogWriteAttempt: UInt64 = 0
 
     init(transport: AtlasSavedTransport, trails: AtlasSavedTrailTransport? = nil) {
         self.transport = transport; self.trails = trails
@@ -272,6 +280,10 @@ private final class AtlasSavedSession: @unchecked Sendable {
         canOperate && info?.indexBuildStateKnown == true &&
             max(lastIndexBuildAttempt, info?.lastIndexBuildAttempt ?? 0) < UInt64.max
     }
+    var canWriteCatalog: Bool {
+        canOperate && info?.opening?.canWriteCatalog == true &&
+            max(lastCatalogWriteAttempt, info?.lastCatalogWriteAttempt ?? 0) < UInt64.max
+    }
     var canAttachBuiltIndex: Bool {
         guard canChangeIndex, let request = indexBuildRequest, let receipt = indexBuildReceipt else { return false }
         return indexBuildOutcomeKnown && request.identity == info?.identity && receipt.identity == request.identity &&
@@ -305,20 +317,44 @@ private final class AtlasSavedSession: @unchecked Sendable {
     func open(path: String, accessLease: AnyObject?, expectedDigest: String? = nil) {
         guard canOperate, path.hasPrefix("/"), path.utf8.count <= 16_384, !path.utf8.contains(0),
               expectedDigest.map({ AtlasSavedWire.digest($0) }) != false else { return }
+        openCandidate(path: path, archiveAccess: accessLease, expectedDigest: expectedDigest,
+            catalog: nil, catalogAccess: nil)
+    }
+    func openWithCatalog(request: AtlasSavedCatalogOpenRequest,
+        archiveAccessLease: AnyObject?, catalogAccessLease: AnyObject?) {
+        guard canOperate else { return }
+        guard request.isValid else {
+            notice = "Choose an archive, its opening catalog, and the trusted full catalog SHA-256. No archive was opened."; return
+        }
+        openCandidate(path: request.archive, archiveAccess: archiveAccessLease, expectedDigest: nil,
+            catalog: request, catalogAccess: catalogAccessLease)
+    }
+    private func openCandidate(path: String, archiveAccess: AnyObject?, expectedDigest: String?,
+        catalog: AtlasSavedCatalogOpenRequest?, catalogAccess: AnyObject?) {
         perform { model, flag in
-            let candidate = try AtlasSavedSession(transport: model.transport, access: accessLease)
+            let candidate = try AtlasSavedSession(transport: model.transport, access: archiveAccess)
             model.pending = candidate
-            model.notice = "Validating the selected saved archive…"
+            model.notice = catalog == nil ? "Validating the selected saved archive…"
+                : "Verifying the trusted opening catalog and selected archive boundaries…"
             do {
-                let json = try await model.run(candidate, .open(path: path), flag: flag)
+                // The archive grant belongs to the retained descriptor. The
+                // catalog grant covers this entered worker and is then released;
+                // neither displayed path is permission for a fallback reopen.
+                let lifetime: [AnyObject] = [candidate] + [catalogAccess].compactMap { $0 }
+                defer { withExtendedLifetime(lifetime) {} }
+                let request = catalog.map { AtlasSavedRequest.openWithCatalog($0) } ?? .open(path: path)
+                let json = try await model.io.perform(cancellation: flag, keepingAlive: lifetime) {
+                    candidate.transport.run(candidate.handle, request)
+                }
                 let opened: AtlasSavedInfo
-                do { opened = try AtlasSavedInfo.decode(json, handle: candidate.handle, expectedPath: Array(path.utf8), fresh: true) }
+                do { opened = try AtlasSavedInfo.decode(json, handle: candidate.handle,
+                    expectedPath: Array(path.utf8), fresh: true, expectedCatalog: catalog) }
                 catch {
                     // An initial open can accept before its reply is lost. Read
                     // info once on that same handle; never replay a pathname open.
                     guard !flag.isCanceled, !model.closed else { throw AtlasSavedError.canceled }
                     opened = try AtlasSavedInfo.decode(await model.run(candidate, .info, flag: flag),
-                        handle: candidate.handle, expectedPath: Array(path.utf8), fresh: true)
+                        handle: candidate.handle, expectedPath: Array(path.utf8), fresh: true, expectedCatalog: catalog)
                 }
                 if let expectedDigest, opened.identity.digest != expectedDigest {
                     // The saved pathname may now name a different valid archive.
@@ -348,11 +384,94 @@ private final class AtlasSavedSession: @unchecked Sendable {
                 model.structurePage = nil; model.structureGeneration = nil; model.lastStructureAttempt = 0
                 model.indexStateKnown = true; model.indexPath = nil; model.lastIndexAttempt = 0; model.indexPinInput = ""
                 model.clearIndexBuild()
-                model.notice = "Opened the saved manifest. Search captured text, or build documentation links and source imports when ready."
+                model.clearCatalogWrite()
+                model.notice = catalog == nil
+                    ? "Opened the saved manifest. Search captured text, or build documentation links and source imports when ready."
+                    : "Opened with the trusted catalog and archive boundary checks. Selected member bytes are verified before use; the archive body was not rescanned."
             } catch {
                 if model.pending === candidate { model.pending = nil; candidate.cancel() }
                 throw error
             }
+        }
+    }
+
+    func writeCatalog(destination: String, accessLease: AnyObject?) {
+        guard canWriteCatalog, let info else { return }
+        guard AtlasSavedIndexBuildRequest.validDestination(destination), Array(destination.utf8) != info.path.bytes else {
+            notice = "Choose a new absolute catalog filename. The opened archive is not a catalog destination."; return
+        }
+        if !catalogWriteOutcomeKnown, let previous = catalogWriteRequest,
+            previous.destination.utf8.elementsEqual(destination.utf8) {
+            notice = "The earlier catalog write outcome is unconfirmed. Reload its receipt or choose a different new filename."; return
+        }
+        perform { model, flag in
+            guard let lease = model.session, model.info?.identity == info.identity else { throw AtlasSavedError.unavailable }
+            let operation = try model.nextCatalogWriteOperation()
+            let request = try AtlasSavedCatalogWriteRequest(info: info, operation: operation, destination: destination)
+            model.catalogWriteRequest = request; model.catalogWriteReceipt = nil
+            model.catalogWriteOutcomeKnown = false; model.catalogWriteInProgress = true
+            model.catalogWriteCancellationRequested = false
+            model.catalogWriteNotice = "Saving an opening catalog from the fully validated held archive…"
+            model.notice = model.catalogWriteNotice
+            defer { model.catalogWriteInProgress = false }
+            do {
+                let lifetime: [AnyObject] = [lease] + [accessLease].compactMap { $0 }
+                let json = try await model.io.perform(cancellation: flag, keepingAlive: lifetime) {
+                    lease.transport.run(lease.handle, .writeCatalog(operation: operation, destination: request.destination))
+                }
+                let receipt = try AtlasSavedCatalogWriteReceipt.decode(json, request: request)
+                guard !model.closed, model.session === lease else { return }
+                try model.acceptCatalogWrite(receipt, request: request)
+            } catch {
+                guard !model.closed, model.session === lease else { return }
+                // Cancellation drains the entered writer first. Recovery reads
+                // its terminal receipt on this owner; it never repeats a write.
+                if await model.reconcileCatalogWrite(lease, request: request) {
+                    model.catalogWriteNotice = "Recovered the retained catalog receipt. \(model.catalogWriteReceipt!.message)"
+                } else {
+                    model.catalogWriteNotice = "The catalog write outcome is unconfirmed. The destination may contain complete or incomplete bytes. Reload its receipt before using it; a new write requires a different filename."
+                }
+                model.notice = model.catalogWriteNotice
+            }
+        }
+    }
+    func reloadCatalogWriteReceipt() {
+        guard let request = catalogWriteRequest else { return }
+        perform { model, _ in
+            guard let lease = model.session, model.info?.identity == request.identity else { throw AtlasSavedError.unavailable }
+            if await model.reconcileCatalogWrite(lease, request: request) {
+                model.catalogWriteNotice = "Recovered the retained catalog receipt. \(model.catalogWriteReceipt!.message)"
+            } else {
+                model.catalogWriteNotice = model.catalogWriteOutcomeKnown
+                    ? "The latest catalog receipt read failed. The previously verified receipt remains available."
+                    : "The catalog write outcome is still unconfirmed. No writer was retried. Inspect the selected destination before choosing another filename."
+            }
+            model.notice = model.catalogWriteNotice
+        }
+    }
+    private func acceptCatalogWrite(_ receipt: AtlasSavedCatalogWriteReceipt, request: AtlasSavedCatalogWriteRequest) throws {
+        guard info?.identity == request.identity, info?.opening == request.opening,
+              receipt.identity == request.identity, receipt.operation == request.operation,
+              catalogWriteRequest?.operation == request.operation else { throw AtlasSavedError.invalidResponse }
+        catalogWriteReceipt = receipt; catalogWriteOutcomeKnown = true
+        lastCatalogWriteAttempt = max(lastCatalogWriteAttempt, request.operation)
+        let acceptedAttempt = max(info?.lastCatalogWriteAttempt ?? 0, request.operation)
+        info?.lastCatalogWriteAttempt = acceptedAttempt
+        info?.lastCatalogWriteOperation = request.operation
+        if receipt.openEligible, let digest = receipt.digest { catalogPinInput = digest }
+        catalogWriteNotice = receipt.message; notice = receipt.message
+    }
+    private func reconcileCatalogWrite(_ lease: AtlasSavedSession, request: AtlasSavedCatalogWriteRequest) async -> Bool {
+        guard !closed, session === lease, info?.identity == request.identity,
+              catalogWriteRequest?.operation == request.operation else { return false }
+        do {
+            let receipt = try AtlasSavedCatalogWriteReceipt.decode(await run(lease,
+                .catalogReceipt(operation: request.operation), flag: AtlasSearchCancellation()), request: request)
+            guard !closed, session === lease else { return false }
+            try acceptCatalogWrite(receipt, request: request); return true
+        } catch {
+            catalogWriteOutcomeKnown = catalogWriteReceipt?.operation == request.operation
+            return false
         }
     }
 
@@ -1035,6 +1154,8 @@ private final class AtlasSavedSession: @unchecked Sendable {
     }
     private func acceptInfo(_ current: AtlasSavedInfo, lease: AtlasSavedSession) throws {
         guard current.lastIndexAttempt >= (info?.lastIndexAttempt ?? 0),
+              current.opening == info?.opening,
+              current.lastCatalogWriteAttempt >= (info?.lastCatalogWriteAttempt ?? 0),
               !current.trailWriteStateKnown || current.lastTrailWriteAttempt >= (info?.lastTrailWriteAttempt ?? 0),
               !current.trailExportStateKnown || current.lastTrailExportAttempt >= (info?.lastTrailExportAttempt ?? 0),
               !current.indexBuildStateKnown || current.lastIndexBuildAttempt >= (info?.lastIndexBuildAttempt ?? 0) else {
@@ -1043,6 +1164,7 @@ private final class AtlasSavedSession: @unchecked Sendable {
         indexPath = try lease.resolveIndex(current.index)
         info = current; lastIndexAttempt = max(lastIndexAttempt, current.lastIndexAttempt); indexStateKnown = true
         lastIndexBuildAttempt = max(lastIndexBuildAttempt, current.lastIndexBuildAttempt)
+        lastCatalogWriteAttempt = max(lastCatalogWriteAttempt, current.lastCatalogWriteAttempt)
         lastTrailWriteAttempt = max(lastTrailWriteAttempt, current.lastTrailWriteAttempt)
         lastTrailExportAttempt = max(lastTrailExportAttempt, current.lastTrailExportAttempt)
     }
@@ -2192,7 +2314,11 @@ private final class AtlasSavedSession: @unchecked Sendable {
         importPathPending = false
         guard busy else { return }
         cancellation?.cancel(); session?.cancel(); pending?.cancel()
-        if indexBuildInProgress {
+        if catalogWriteInProgress {
+            catalogWriteCancellationRequested = true
+            catalogWriteNotice = "Cancellation requested. Waiting for the catalog writer to drain and report its destination effect."
+            notice = catalogWriteNotice
+        } else if indexBuildInProgress {
             indexBuildCancellationRequested = true
             indexBuildNotice = "Cancellation requested. Waiting for the writer to drain and report whether the destination was created."
             notice = indexBuildNotice
@@ -2229,6 +2355,12 @@ private final class AtlasSavedSession: @unchecked Sendable {
         structurePage = nil; structureGeneration = nil; lastStructureAttempt = 0
         indexPath = nil; indexStateKnown = true; lastIndexAttempt = 0; indexPinInput = ""
         clearIndexBuild()
+        clearCatalogWrite()
+    }
+    private func clearCatalogWrite() {
+        catalogWriteRequest = nil; catalogWriteReceipt = nil; catalogWriteOutcomeKnown = true
+        catalogWriteInProgress = false; catalogWriteCancellationRequested = false; lastCatalogWriteAttempt = 0
+        catalogWriteNotice = "Save an opening catalog after a full archive validation."
     }
     private func clearIndexBuild() {
         indexBuildRequest = nil; indexBuildReceipt = nil; indexBuildAccess = nil
@@ -2320,6 +2452,11 @@ private final class AtlasSavedSession: @unchecked Sendable {
         let previous = max(lastIndexBuildAttempt, info?.lastIndexBuildAttempt ?? 0)
         guard previous < UInt64.max else { throw AtlasSavedError.unavailable }
         lastIndexBuildAttempt = previous + 1; return lastIndexBuildAttempt
+    }
+    private func nextCatalogWriteOperation() throws -> UInt64 {
+        let previous = max(lastCatalogWriteAttempt, info?.lastCatalogWriteAttempt ?? 0)
+        guard previous < UInt64.max else { throw AtlasSavedError.unavailable }
+        lastCatalogWriteAttempt = previous + 1; return lastCatalogWriteAttempt
     }
     private static func message(_ error: Error) -> String {
         if let error = error as? AtlasSavedError { return error.message }

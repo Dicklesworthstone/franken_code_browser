@@ -346,6 +346,41 @@ extension AtlasReaderTransport {
         precondition(count(29) == 5 && count(6) == releasedRefresh + 4,
             "refresh responses must release every rejected owned buffer exactly once")
 
-        print("AtlasSavedIndexBridgeTests: public-header signatures, publication/refresh/import/path/matching/window requests, native bytes, full-width IDs and offsets, and buffer ownership passed")
+        let catalogInput = AtlasSavedCatalogOpenRequest(archive: "/catalog-e\u{301}.fcbs",
+            catalog: "/catalog-e\u{301}.fcbc", pin: pin)
+        let catalogRequests: [AtlasSavedRequest] = [
+            .openWithCatalog(catalogInput), .writeCatalog(operation: generation, destination: catalogInput.catalog),
+            .catalogReceipt(operation: generation)
+        ]
+        let releasedCatalog = count(6)
+        mode(0)
+        for request in catalogRequests { precondition(transport.run(owner, request) == "{}") }
+        precondition((30...32).allSatisfy { count(UInt64($0)) == 1 } && count(6) == releasedCatalog + 3)
+        let badCatalogRequests: [AtlasSavedRequest] = [
+            .openWithCatalog(.init(archive: "relative.fcbs", catalog: catalogInput.catalog, pin: pin)),
+            .openWithCatalog(.init(archive: catalogInput.archive, catalog: "/bad\0.fcbc", pin: pin)),
+            .openWithCatalog(.init(archive: catalogInput.archive, catalog: catalogInput.archive, pin: pin)),
+            .openWithCatalog(.init(archive: catalogInput.archive, catalog: catalogInput.catalog,
+                pin: String(repeating: "A", count: 64))),
+            .openWithCatalog(.init(archive: catalogInput.archive, catalog: catalogInput.catalog,
+                pin: String(repeating: "a", count: 63))),
+            .openWithCatalog(.init(archive: catalogInput.archive, catalog: "/a/../catalog.fcbc", pin: pin)),
+            .writeCatalog(operation: 0, destination: catalogInput.catalog),
+            .writeCatalog(operation: generation, destination: "/"),
+            .writeCatalog(operation: generation, destination: "/a//catalog.fcbc"),
+            .writeCatalog(operation: generation, destination: "/" + String(repeating: "x", count: 16_384)),
+            .catalogReceipt(operation: 0)
+        ]
+        for request in badCatalogRequests { precondition(transport.run(owner, request) == nil) }
+        precondition((30...32).allSatisfy { count(UInt64($0)) == 1 } && count(6) == releasedCatalog + 3,
+            "invalid catalog inputs must not cross the foreign boundary")
+        for invalid in [Int32(1), 2, 3, 4] {
+            mode(invalid)
+            for request in catalogRequests { precondition(transport.run(owner, request) == nil) }
+        }
+        precondition((30...32).allSatisfy { count(UInt64($0)) == 5 } && count(6) == releasedCatalog + 12,
+            "catalog open/write/receipt must release every rejected owned buffer exactly once")
+
+        print("AtlasSavedIndexBridgeTests: public-header signatures, catalog/publication/refresh/import/path/matching/window requests, native bytes, full-width IDs and offsets, and buffer ownership passed")
     }
 }

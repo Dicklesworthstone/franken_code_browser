@@ -5,10 +5,10 @@
 
 /* Public-header-checked foreign boundary. These responses test Swift marshaling
  * and ownership; real archive/posting behavior is exercised in saved_sessions_tests. */
-static uint64_t calls[30];
+static uint64_t calls[33];
 static int result_mode;
 void fixture_saved_index_mode(int mode) { result_mode = mode; }
-uint64_t fixture_saved_index_count(uint64_t index) { assert(index < 30); return calls[index]; }
+uint64_t fixture_saved_index_count(uint64_t index) { assert(index < 33); return calls[index]; }
 static char *reply(void) {
     if (result_mode == 1) return NULL;
     if (result_mode == 2) { char *p = malloc(2); assert(p); p[0] = (char)0xff; p[1] = 0; return p; }
@@ -52,6 +52,24 @@ char *fcb_saved_refresh_index(uint64_t handle, uint64_t operation,
     assert(destination && strcmp(destination, "/index-e\xcc\x81.fcbd") == 0);
     assert(file_bytes == 262144 && source_bytes == 67108864 && grams == 2097152);
     calls[29]++; return reply();
+}
+char *fcb_saved_open_with_catalog(uint64_t handle, const char *archive,
+    const char *catalog, const char *pin) {
+    assert(handle == UINT64_MAX - 10);
+    assert(archive && strcmp(archive, "/catalog-e\xcc\x81.fcbs") == 0);
+    assert(catalog && strcmp(catalog, "/catalog-e\xcc\x81.fcbc") == 0);
+    assert(pin && strlen(pin) == 64);
+    for (size_t i = 0; i < 64; ++i) { assert(pin[i] == 'a'); }
+    calls[30]++; return reply();
+}
+char *fcb_saved_write_catalog(uint64_t handle, uint64_t operation, const char *destination) {
+    assert(handle == UINT64_MAX - 10 && operation == UINT64_MAX - 9);
+    assert(destination && strcmp(destination, "/catalog-e\xcc\x81.fcbc") == 0);
+    calls[31]++; return reply();
+}
+char *fcb_saved_catalog_receipt(uint64_t handle, uint64_t operation) {
+    assert(handle == UINT64_MAX - 10 && operation == UINT64_MAX - 9);
+    calls[32]++; return reply();
 }
 char *fcb_saved_info(uint64_t handle) { assert(handle == UINT64_MAX - 10); calls[3]++; return reply(); }
 uint8_t fcb_saved_cancel(uint64_t handle) { assert(handle == UINT64_MAX - 10); calls[4]++; return 1; }

@@ -328,6 +328,18 @@ page-verification work and memory remain separately bounded. See
 [incremental saved-index refresh](crates/fcb-app/SNAPSHOT_INDEX_REFRESH.md).
 Executable/native verification remains pending.
 
+**Saved archives can reopen through a trusted opening catalog in the Mac app.**
+After a normal archive open, choose **Save opening catalog…** and retain the
+returned full-artifact SHA-256 separately in trusted state. Later, enter that pin
+and choose **Open archive with catalog…**. The engine authenticates the FCBC
+metadata before opening the FCBS archive, then reads **56 archive boundary
+bytes** instead of scanning its body. Catalog-file I/O is reported separately;
+every selected member is still digest-verified before use. Failed or canceled
+opening preserves the accepted archive and readers. Catalog saves use new
+filenames and retain their write outcome for recovery after a lost reply. See
+[trusted native catalog opening](native/macos/README.md#opening-saved-archives-with-a-trusted-catalog).
+Executable/native qualification remains pending.
+
 **Saved text and expression searches now keep their selected folder or file.**
 The Saved Repository search scope applies to Literal, Expression, Symbols,
 Headings and Occurrences. Direct and indexed text searches select raw archive
