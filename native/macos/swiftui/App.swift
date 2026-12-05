@@ -783,7 +783,7 @@ private struct AtlasPreparedProjectRefresh: Sendable {
                 Label("Previous Match", systemImage: "arrow.up")
             }
             .keyboardShortcut("g", modifiers: [.command, .shift])
-            .disabled(!searchIsCurrent || hits.isEmpty)
+            .disabled(!searchIsCurrent || (hits.isEmpty && searchReport?.resultWindow?.previous == nil))
             .help("Previous search match (⇧⌘G)")
             Button {
                 guard !AtlasReaderCommands.perform(.next) else { return }
@@ -792,7 +792,7 @@ private struct AtlasPreparedProjectRefresh: Sendable {
                 Label("Next Match", systemImage: "arrow.down")
             }
             .keyboardShortcut("g", modifiers: .command)
-            .disabled(!searchIsCurrent || hits.isEmpty)
+            .disabled(!searchIsCurrent || (hits.isEmpty && searchReport?.resultWindow?.next == nil))
             .help("Next search match (⌘G)")
         }
         .alert("Name this atlas landmark", isPresented: $showsAtlasLandmarkName) {
@@ -3772,7 +3772,10 @@ private struct AtlasPreparedProjectRefresh: Sendable {
 
     private func runSearch() { runSearch(debounce: false) }
 
-    private func runSearch(debounce: Bool, window: AtlasSearchResultWindowRequest? = nil) {
+    private func runSearch(debounce: Bool, window: AtlasSearchResultWindowRequest? = nil,
+                           landingBackwards: Bool? = nil) {
+        let originRow = selectedHit
+        let originReport = searchPresentation?.id
         if let window {
             guard window.source.isLive != wantsCapturedIndex, searchIsCurrent, !searchPending,
                   let accepted = searchReport?.resultWindow,
@@ -3882,6 +3885,12 @@ private struct AtlasPreparedProjectRefresh: Sendable {
                         searchSummary = status; searchTitle = "Search unavailable"
                         return
                     }
+                    if landingBackwards != nil && (selectedHit != originRow || searchPresentation?.id != originReport) {
+                        // The user chose a different hit during verification. Preserve that selection.
+                        searchSummary = searchReport?.summary ?? ""
+                        status = searchSummary
+                        return
+                    }
                     if window != nil { selectedHit = nil; selectedMatch = nil }
                     searchPending = report.isInProgress
                     prepareSearchOverlay(report, context: searchContext)
@@ -3893,6 +3902,13 @@ private struct AtlasPreparedProjectRefresh: Sendable {
                         : (report.isInProgress
                             ? (report.pathScope.isVisible ? "Searching frozen atlas files" : "Searching project")
                             : (report.complete ? "No matches" : "Partial search"))
+                    if let landingBackwards, let presentation = searchPresentation {
+                        selectedHit = presentation.adjacentRow(in: hits.map(\.id), after: nil,
+                            backwards: landingBackwards, context: searchContext)
+                        if selectedHit == nil {
+                            status = "This result window has no navigable matches. " + report.summary
+                        }
+                    }
                 case .failure(let error):
                     searchWindowPending = false
                     status = error.message
@@ -3930,14 +3946,24 @@ private struct AtlasPreparedProjectRefresh: Sendable {
     }
 
     private func moveSearchResult(backwards: Bool) {
-        guard searchIsCurrent, let presentation = searchPresentation,
-              let row = presentation.adjacentRow(in: hits.map(\.id), after: selectedHit,
-                  backwards: backwards, context: searchContext),
-              let hit = presentation.captureCandidate(for: row, in: searchContext),
-              let path = hit.sourcePath ?? (searchReport?.capture != nil ? hit.path : nil) else {
+        guard searchIsCurrent, !searchWindowPending, let presentation = searchPresentation else { return }
+        let window = searchReport?.isInProgress == false ? searchReport?.resultWindow : nil
+        let row: AtlasSearchRowID
+        switch presentation.matchStep(in: hits.map(\.id), after: selectedHit, backwards: backwards,
+                                      context: searchContext, window: window) {
+        case .row(let selected): row = selected
+        case .window(let request):
+            runSearch(debounce: false, window: request, landingBackwards: backwards)
+            return
+        case .boundary:
+            status = backwards ? "No earlier match in these results." : "No later match in these results."
+            return
+        case .unavailable:
             status = "No navigable matches in the current search and file filter."
             return
         }
+        guard let hit = presentation.captureCandidate(for: row, in: searchContext),
+              let path = hit.sourcePath ?? (searchReport?.capture != nil ? hit.path : nil) else { return }
         showsReader = true
         if selectedHit == row {
             // A single remaining match still responds to explicit navigation.

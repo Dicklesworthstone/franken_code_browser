@@ -127,6 +127,38 @@ private struct SearchPresentationRegressionTests {
             try expect(report.complete, "valid response not complete")
             try expect(p.hit(for: p.rowID(for: 0), in: current) == sourceHit, "wire witness changed")
         }
+        try test("match shortcuts cross bounded result windows using the accepted capture and match ordinals") {
+            let input = try AtlasSearchInput(root: "/workspace", query: "needle")
+            let source = AtlasSearchResultWindowSource(index: UUID(), input: input, countAllMatches: true)
+            let first = AtlasSearchResultWindow(source: source, offset: 0, skipped: 0, retained: 1,
+                hasMore: true, nextOffset: 1000, covered: 1000, acceptedGeneration: 31)
+            let last = AtlasSearchResultWindow(source: source, offset: 1000, skipped: 1000, retained: 2,
+                hasMore: false, nextOffset: nil, acceptedGeneration: 32)
+            guard case .window(let forward) = accepted.matchStep(in: [0], after: row, backwards: false,
+                context: current, window: first) else { throw TestFailure.failed("wrapped inside first window") }
+            try expect(forward.offset == 1000 && forward.acceptedGeneration == 31 && forward.source.index == source.index,
+                "lost the source, generation or covered ordinal")
+            guard case .boundary = accepted.matchStep(in: [0], after: row, backwards: true, context: current,
+                window: first) else { throw TestFailure.failed("wrapped at start of multi-window search") }
+
+            let page = AtlasSearchPresentation(context: current, hits: [hit(id: 0, digest: nil),
+                hit(id: 1, start: 21, end: 27)], verifiedHitIDs: [])
+            let landing = page.adjacentRow(in: [0, 1], after: nil, backwards: false, context: current)
+            try expect(landing == page.rowID(for: 1), "forward landing picked an unavailable witness")
+            try expect(landing.flatMap { page.captureCandidate(for: $0, in: current) }?.start == 21,
+                "landing borrowed the previous window's range")
+            guard case .window(let back) = page.matchStep(in: [0, 1], after: landing, backwards: true,
+                context: current, window: last) else { throw TestFailure.failed("missed previous window") }
+            try expect(back.offset == 0 && back.acceptedGeneration == 32, "wrong predecessor")
+            guard case .boundary = page.matchStep(in: [0, 1], after: landing, backwards: false,
+                context: current, window: last) else { throw TestFailure.failed("wrapped at final result") }
+            guard case .window = page.matchStep(in: [], after: nil, backwards: true, context: current,
+                window: last) else { throw TestFailure.failed("empty structural window trapped navigation") }
+            guard case .unavailable = page.matchStep(in: [0, 1], after: landing, backwards: true,
+                context: context(query: "other"), window: last) else { throw TestFailure.failed("stale query paged") }
+            try expect(accepted.adjacentRow(in: [0], after: row, backwards: false, context: current) == row,
+                "single-window navigation lost its wrap")
+        }
         try test("pending source completion cannot reuse row zero from a replacement report") {
             let pending = AtlasSearchPresentation(context: current, hits: [sourceHit], verifiedHitIDs: [])
             let oldRow = pending.rowID(for: 0)

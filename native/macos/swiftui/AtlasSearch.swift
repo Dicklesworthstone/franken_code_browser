@@ -1322,6 +1322,13 @@ struct AtlasSearchRowID: Hashable, Sendable {
     let hit: SearchHit.ID
 }
 
+enum AtlasSearchMatchStep {
+    case row(AtlasSearchRowID)
+    case window(AtlasSearchResultWindowRequest)
+    case boundary
+    case unavailable
+}
+
 enum AtlasSearchHitAvailability: Sendable {
     case ready, requiresVerification, stale, unavailable, unsupportedPath
 
@@ -1410,17 +1417,34 @@ struct AtlasSearchPresentation: Sendable {
     /// This only chooses a witness; opening still verifies the source capture.
     func adjacentRow(in orderedHitIDs: [SearchHit.ID], after currentRow: AtlasSearchRowID?,
                      backwards: Bool, context current: AtlasSearchContext) -> AtlasSearchRowID? {
-        guard isCurrent(in: current), !orderedHitIDs.isEmpty else { return nil }
-        let selectedIndex = currentRow.flatMap { row in
+        if case .row(let row) = matchStep(in: orderedHitIDs, after: currentRow, backwards: backwards,
+            context: current, window: nil) { return row }
+        return nil
+    }
+
+    /// Prefer another verified row in this direction. At a page edge only the
+    /// displayed window can authorize a request for other rows from the same captures.
+    func matchStep(in orderedHitIDs: [SearchHit.ID], after currentRow: AtlasSearchRowID?,
+                   backwards: Bool, context current: AtlasSearchContext,
+                   window: AtlasSearchResultWindow?) -> AtlasSearchMatchStep {
+        guard isCurrent(in: current) else { return .unavailable }
+        let selected = currentRow.flatMap { row in
             row.report == id ? orderedHitIDs.firstIndex(of: row.hit) : nil
         }
-        var index = selectedIndex ?? (backwards ? 0 : orderedHitIDs.count - 1)
+        let spansWindows = window?.previous != nil || window?.next != nil
+        var index = selected ?? (backwards ? orderedHitIDs.count : -1)
         for _ in orderedHitIDs.indices {
-            if backwards { index = index == 0 ? orderedHitIDs.count - 1 : index - 1 }
-            else { index = index == orderedHitIDs.count - 1 ? 0 : index + 1 }
-            if capturedHit(orderedHitIDs[index]) != nil { return rowID(for: orderedHitIDs[index]) }
+            index += backwards ? -1 : 1
+            if !orderedHitIDs.indices.contains(index) {
+                if spansWindows { break }
+                index = backwards ? orderedHitIDs.count - 1 : 0
+            }
+            let hit = orderedHitIDs[index]
+            if capturedHit(hit) != nil { return .row(rowID(for: hit)) }
         }
-        return nil
+        if let request = backwards ? window?.previous : window?.next { return .window(request) }
+        if spansWindows { return .boundary }
+        return .unavailable
     }
 
     private func capturedHit(_ hitID: SearchHit.ID) -> SearchHit? {
