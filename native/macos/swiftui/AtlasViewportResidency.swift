@@ -191,7 +191,9 @@ struct AtlasViewportLayout: Sendable {
     // Ranked alternates from the last accepted viewport. Final file refusals
     // can fill a vacant slot without another camera event or spatial traversal.
     @ObservationIgnored private var remainingDemand: ArraySlice<UInt64> = []
-    @ObservationIgnored private var blocked = Set<UInt64>()
+    @ObservationIgnored private var primaryDemand: [UInt64] = []
+    private enum CapacityWait { case retryWhenDemandChanges, backfilled }
+    @ObservationIgnored private var blocked: [UInt64: CapacityWait] = [:]
     @ObservationIgnored private var selectedID: UInt64?
     @ObservationIgnored private var active: AtlasViewportWork?
     @ObservationIgnored private var accessLease: AnyObject?
@@ -237,7 +239,7 @@ struct AtlasViewportLayout: Sendable {
         }
         for id in wanted {
             guard let entry = entries[id], AtlasViewportMarkdownTransport.supports(entry.rawPath) else { continue }
-            blocked.remove(id)
+            blocked.removeValue(forKey: id)
             if current(id), let resident = residents[id] { setState(id, publishedState(resident.prepared)) }
             else if previewStates[id] != .readerOnly { setState(id, .queued) }
         }
@@ -323,7 +325,7 @@ struct AtlasViewportLayout: Sendable {
         displayGeometry = layout.displayGeometry
         self.accessLease = accessLease; self.cacheLease = cacheLease; self.sourceCacheHandle = sourceCacheHandle
         isInstalled = true; isSuspended = false; selectedID = nil
-        wanted = []; remainingDemand = []; blocked = []; pendingCount = 0; lastViewport = nil; lastSelected = nil
+        wanted = []; primaryDemand = []; remainingDemand = []; blocked = [:]; pendingCount = 0; lastViewport = nil; lastSelected = nil
         previewStates = layout.previewStates; readerOnlyCount = layout.previewStates.count
         unavailableCount = 0; capacityLimitedCount = 0
         publish()
@@ -345,10 +347,6 @@ struct AtlasViewportLayout: Sendable {
         lastViewport = worldRect; lastScale = scale; lastSelected = selected
         let previousSelection = selectedID
         selectedID = selected.flatMap { rawIDs[$0] }
-        if previousSelection != selectedID, let selectedID, blocked.remove(selectedID) != nil,
-           previewStates[selectedID] == .capacityLimited {
-            setState(selectedID, .cold)
-        }
         var candidates: [(id: UInt64, area: Double, distance: Double)] = []
         let eligible = index.candidates(in: worldRect, scale: scale) { id in
             previewStates[id] != .readerOnly && previewStates[id] != .unavailable
@@ -373,15 +371,23 @@ struct AtlasViewportLayout: Sendable {
         }
         for candidate in candidates where candidate.id != selectedID { ranked.append(candidate.id) }
         if memoryPressure.selectedOnly { ranked = ranked.filter { $0 == selectedID } }
-        let next = ranked.prefix(effectiveLimits.maximumDemand)
-        remainingDemand = ranked.dropFirst(next.count)
+        let primary = Array(ranked.prefix(effectiveLimits.maximumDemand))
+        if primaryDemand != primary || previousSelection != selectedID {
+            resetCapacityRefusals()
+            primaryDemand = primary
+        }
+        // A pan that leaves the same priorities in view must not recapture
+        // an expensive refusal or displace the cheaper preview filling its slot.
+        let admitted = ranked.filter { blocked[$0] != .backfilled }
+        let next = admitted.prefix(effectiveLimits.maximumDemand)
+        remainingDemand = admitted.dropFirst(next.count)
         setDemand(Array(next))
     }
 
     func suspend() {
         isSuspended = true; active?.cancellation.cancel()
         for id in wanted where previewStates[id] == .queued || previewStates[id] == .capacityLimited { setState(id, .cold) }
-        wanted = []; remainingDemand = []; pendingCount = 0; lastViewport = nil
+        wanted = []; primaryDemand = []; remainingDemand = []; pendingCount = 0; lastViewport = nil
     }
 
     func close() {
@@ -390,7 +396,7 @@ struct AtlasViewportLayout: Sendable {
         isInstalled = false; isSuspended = true; root = ""; layoutRevision = UUID()
         entries = [:]; rawIDs = [:]; index = AtlasViewportIndex(entries: []); displayGeometry = nil
         accessLease = nil; cacheLease = nil; sourceCacheHandle = 0
-        wanted = []; remainingDemand = []; blocked = []; selectedID = nil; previewStates = [:]
+        wanted = []; primaryDemand = []; remainingDemand = []; blocked = [:]; selectedID = nil; previewStates = [:]
         readerOnlyCount = 0; unavailableCount = 0; capacityLimitedCount = 0
         lastViewport = nil; lastSelected = nil; pendingCount = 0
         residents = [:]
@@ -403,7 +409,7 @@ struct AtlasViewportLayout: Sendable {
         for (id, state) in previewStates where state == .unavailable || state == .capacityLimited {
             setState(id, .cold)
         }
-        blocked = []
+        blocked = [:]
         if !isSuspended, let viewport = lastViewport {
             lastViewport = nil
             updateViewport(viewport, scale: lastScale, selectedPath: lastSelected.flatMap { String(bytes: $0, encoding: .utf8) })
@@ -450,8 +456,7 @@ struct AtlasViewportLayout: Sendable {
         // identical demand IDs after recovery. Starting a quiet interval alone
         // changes no budget and must not recapture an already refused preview.
         if admissionChanged {
-            for id in blocked where previewStates[id] == .capacityLimited { setState(id, .cold) }
-            blocked = []
+            resetCapacityRefusals()
         }
         if !isSuspended, let viewport = lastViewport {
             lastViewport = nil
@@ -487,8 +492,7 @@ struct AtlasViewportLayout: Sendable {
             if residents.count <= target.documents, cost.fits(target) { break }
             residents.removeValue(forKey: id)
             if entries[id] != nil {
-                setState(id, .capacityLimited)
-                blocked.insert(id)
+                refuseCapacity(id)
             }
             changed = true
             cost = residents.values.reduce(AtlasViewportCost()) { $0 + $1.prepared.cost }
@@ -496,6 +500,25 @@ struct AtlasViewportLayout: Sendable {
         // Normal owner release preserves independently pinned readers and
         // displayed/in-flight tiles. Their retirement leases remain charged.
         if changed { publish() }
+    }
+
+    private func resetCapacityRefusals() {
+        for id in blocked.keys where previewStates[id] == .capacityLimited { setState(id, .cold) }
+        blocked = [:]
+    }
+
+    private func refuseCapacity(_ id: UInt64) {
+        setState(id, .capacityLimited)
+        blocked[id] = .retryWhenDemandChanges
+        // Keep an existing readable presentation (e.g. a Markdown upgrade).
+        // Probe at most one extra demand window for cheaper sources and only
+        // while an alternate could acquire a document slot.
+        guard residents[id]?.layoutRevision != layoutRevision, !remainingDemand.isEmpty,
+              blocked.count <= effectiveLimits.maximumDemand,
+              wanted.filter({ residents[$0]?.layoutRevision == layoutRevision }).count < effectiveLimits.documents
+        else { return }
+        blocked[id] = .backfilled
+        backfillRefused(id)
     }
 
     private func backfillRefused(_ id: UInt64) {
@@ -511,9 +534,10 @@ struct AtlasViewportLayout: Sendable {
 
     private func setDemand(_ next: [UInt64]) {
         if wanted != next {
-            for id in wanted where previewStates[id] == .queued || previewStates[id] == .capacityLimited { setState(id, .cold) }
-            for id in blocked where previewStates[id] == .capacityLimited { setState(id, .cold) }
-            blocked = []; wanted = next
+            for id in wanted where previewStates[id] == .queued || (previewStates[id] == .capacityLimited && blocked[id] == nil) {
+                setState(id, .cold)
+            }
+            wanted = next
         }
         serial &+= 1
         for id in wanted {
@@ -528,12 +552,12 @@ struct AtlasViewportLayout: Sendable {
     private func pump() {
         pendingCount = wanted.filter { id in
             !current(id) && previewStates[id] != .readerOnly
-                && previewStates[id] != .unavailable && !blocked.contains(id) && active?.entry.id != id
+                && previewStates[id] != .unavailable && blocked[id] == nil && active?.entry.id != id
         }.count
         guard isInstalled, !isSuspended, active == nil else { return }
         guard let id = wanted.first(where: {
             !current($0) && previewStates[$0] != .readerOnly
-                && previewStates[$0] != .unavailable && !blocked.contains($0)
+                && previewStates[$0] != .unavailable && blocked[$0] == nil
         }), let entry = entries[id] else { isLoading = false; pendingCount = 0; return }
         guard let credit = retirement.reserve(bytes: AtlasViewportLimits.preparationBytes) else {
             // This is temporary backpressure, never a terminal file refusal.
@@ -568,9 +592,11 @@ struct AtlasViewportLayout: Sendable {
         case .canceled:
             setState(entry.id, .cold)
         case .refused(let state):
-            setState(entry.id, state)
-            if state == .capacityLimited { blocked.insert(entry.id) }
-            if state == .readerOnly || state == .unavailable { backfillRefused(entry.id) }
+            if state == .capacityLimited { refuseCapacity(entry.id) }
+            else {
+                setState(entry.id, state)
+                if state == .readerOnly || state == .unavailable { backfillRefused(entry.id) }
+            }
         case .prepared(let prepared):
             guard prepared.rawPath == entry.rawPath,
                   prepared.document.source.path.utf8.elementsEqual(entry.rawPath),
@@ -581,7 +607,7 @@ struct AtlasViewportLayout: Sendable {
                 setState(entry.id, publishedState(prepared))
                 publish()
             } else {
-                setState(entry.id, .capacityLimited); blocked.insert(entry.id)
+                refuseCapacity(entry.id)
             }
         }
         pump()

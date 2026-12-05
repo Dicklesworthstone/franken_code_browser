@@ -140,6 +140,8 @@ private final class ReleaseProbe {
         try await denseRegionHasNoPrefixStarvation()
         try await readerOnlyMetadataDoesNotCrowdOutSource()
         try await stationaryViewportBackfillsUnavailableSource()
+        try await cheaperVisibleSourceBackfillsCapacityRefusal()
+        try await capacityProbesStopWithoutSweepingTheViewport()
         try await newestDemandWaitsForEnteredCapture()
         try await replacedRootDrainsItsGrant()
         try await selectedProtectionCapacityRetryAndEviction()
@@ -168,7 +170,7 @@ private final class ReleaseProbe {
         try await pressureRecoveryRestoresStationaryDemandInStages()
         try await pressureRecoveryRetriesCapacityWithUnchangedDemand()
         try await pressureRespectsHiddenClosedAndReinstalledViews()
-        print("AtlasViewportResidency: 33 real worker/demand/placement/lifetime/cache/pressure scenarios passed")
+        print("AtlasViewportResidency: 35 real worker/demand/placement/lifetime/cache/pressure scenarios passed")
     }
 
     static func navigationUsesAllMetadata() {
@@ -291,6 +293,50 @@ private final class ReleaseProbe {
         model.retryUnavailable()
         try await ready(model, first)
         precondition(fixture.snapshot.paths == ["/fixture/first.rs", "/fixture/second.rs", "/fixture/first.rs"])
+        model.close()
+        try await until { model.retainedNativeSlots == 0 }
+    }
+
+    static func cheaperVisibleSourceBackfillsCapacityRefusal() async throws {
+        let large = entry(1, String(repeating: "a", count: 50) + ".rs"), small = entry(2, "b.rs", x: 160)
+        var limits = AtlasViewportLimits()
+        limits.maximumDemand = 1
+        // Only the smaller fixture fits the warning target; both fit after recovery.
+        limits.sourceBytes = 100
+        let fixture = ViewportFixture(), monitor = AtlasViewportMemoryPressure()
+        let model = residency(limits: limits, transport: fixture.transport, memoryPressure: monitor)
+        monitor.receive(.warning, at: 1)
+        precondition(model.install(root: "/fixture", entries: [large, small], layoutRevision: UUID(), accessLease: nil))
+        let frame = rect(large).union(rect(small))
+        model.updateViewport(frame, scale: 1, selectedPath: nil)
+        try await ready(model, small)
+        let initialReads = ["/fixture/" + large.sourcePath!, "/fixture/b.rs"]
+        precondition(model.previewStates[large.id] == .capacityLimited && fixture.snapshot.paths == initialReads)
+        // Subpixel camera motion with the same priorities must not start a retry loop.
+        model.updateViewport(frame.offsetBy(dx: -0.1, dy: 0), scale: 1, selectedPath: nil)
+        precondition(!model.isLoading && model.pendingCount == 0 && fixture.snapshot.paths == initialReads)
+        monitor.receive(.normal, at: 2)
+        precondition(!model.isLoading)
+        monitor.advanceRecovery(at: 2 + AtlasViewportMemoryPressure.quietInterval)
+        try await ready(model, large)
+        precondition(fixture.snapshot.paths == initialReads + [initialReads[0]] && fixture.snapshot.maximum == 1)
+        model.close()
+        try await until { model.retainedNativeSlots == 0 }
+    }
+
+    static func capacityProbesStopWithoutSweepingTheViewport() async throws {
+        var limits = AtlasViewportLimits(); limits.maximumDemand = 1; limits.sourceBytes = 1
+        let fixture = ViewportFixture(), model = residency(limits: limits, transport: fixture.transport)
+        let files = (1...24).map { entry(UInt64($0), "too-large-\($0).rs") }
+        precondition(model.install(root: "/fixture", entries: files, layoutRevision: UUID(), accessLease: nil))
+        model.updateViewport(rect(files[0]), scale: 1, selectedPath: files[0].sourcePath)
+        try await until { model.previewStates[files[1].id] == .capacityLimited && !model.isLoading }
+        precondition(model.previewStates[files[0].id] == .capacityLimited && fixture.snapshot.paths.count == 2)
+        model.updateViewport(rect(files[0]), scale: 1.1, selectedPath: files[0].sourcePath)
+        precondition(!model.isLoading && model.pendingCount == 0 && fixture.snapshot.paths.count == 2)
+        model.updateViewport(rect(files[0]), scale: 1, selectedPath: files[23].sourcePath)
+        try await until { model.previewStates[files[23].id] == .capacityLimited && !model.isLoading }
+        precondition(fixture.snapshot.paths.contains("/fixture/too-large-24.rs") && fixture.snapshot.maximum == 1)
         model.close()
         try await until { model.retainedNativeSlots == 0 }
     }
