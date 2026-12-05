@@ -3281,6 +3281,15 @@ obsolete pending result.
 Source, host, C-boundary, native transport and model regression cases cover
 these routes. Executable and physical-Mac qualification remain pending.
 
+## Reading the atlas overview
+
+At overview scale, a folder can show its name and the number of files mapped
+under it. The count follows the current atlas and file-type filter. Cold files
+count as soon as their metadata has a parcel. Zoom in to see individual
+filenames once their parcels have room. The renderer gives filenames priority
+and admits up to 32 nonoverlapping folder labels within the outermost four
+directory levels.
+
 ## Prepared viewport source cache
 
 Visible source parcels now use the persistent prepared-text cache from the live

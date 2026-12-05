@@ -197,6 +197,7 @@ final class AtlasRetainedSurface: NSView {
     private var metadataSelectionGutter = 0.0, metadataHitsGutter = 0.0
     private var metadataDirectoryRects: [String: CGRect] = [:]
     private var directoryVisibility: AtlasDirectoryVisibility?
+    private var visibleDirectories: [AtlasDirectoryVisibility.Member] = []
     private var metadataDirectoryGutters: [String: Double] = [:]
     private var requestedScene: SceneSnapshot?
     private var presentedScene: SceneSnapshot?
@@ -626,6 +627,7 @@ final class AtlasRetainedSurface: NSView {
     }
 
     private func installDirectories() {
+        visibleDirectories = []
         directoryViewport = .null
         directoryLayer.sublayers = nil
         directories.removeAll(keepingCapacity: true)
@@ -918,6 +920,7 @@ final class AtlasRetainedSurface: NSView {
         directoryScale = scale
         if let directoryVisibility {
             let visible = directoryVisibility.visible(in: viewport, scale: scale)
+            visibleDirectories = visible
             let paths = Set(visible.map(\.path))
             for path in directories.keys where !paths.contains(path) {
                 directories.removeValue(forKey: path)?.removeFromSuperlayer()
@@ -1121,6 +1124,12 @@ final class AtlasRetainedSurface: NSView {
             captionFrames[key] = CGRect(x: visible.minX + 1, y: visible.minY + 1,
                                        width: min(320, visible.width - 2), height: 22)
             if captionFrames.count == Self.maximumVisibleCaptions { break }
+        }
+        let folders = AtlasDirectoryVisibility.overviewCaptions(visible: visibleDirectories,
+            viewport: lastViewport, scale: scale, fileFrames: captionFrames.values,
+            limit: Self.maximumVisibleCaptions - captionFrames.count)
+        for folder in folders {
+            captionFrames[CaptionKey(path: folder.key, backing: backing)] = folder.frame
         }
         CATransaction.begin(); CATransaction.setDisableActions(true)
         for key in Array(captions.keys) {

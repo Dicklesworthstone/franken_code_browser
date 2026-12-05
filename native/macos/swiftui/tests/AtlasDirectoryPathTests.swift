@@ -112,8 +112,36 @@ import QuartzCore
         surface.stopClock()
         metadataResidency()
         visibleDirectoryLayers()
+        directoryCaptionTransition()
         appearanceRetainsSceneIdentity()
         print("Directory path regression passed: \(checks) exact visible states, pure-pan re-entry, threshold, resize and selection")
+    }
+
+    @MainActor static func directoryCaptionTransition() {
+        let entries: [AtlasProjectCatalog.Entry] = (0..<32).map { i in
+            let path = "Sources/f\(i).swift"
+            return .init(id: UInt64(i + 1), rawPath: Array(path.utf8), displayPath: path,
+                sourcePath: path, observedBytes: 9, x: Double(i % 8 * 20), y: Double(i / 8 * 20),
+                width: 20, height: 20)
+        }
+        let revision = UUID(), geometry = AtlasParcelDisplayGeometry(entries: entries, revision: revision)!
+        let surface = AtlasRetainedSurface(metalEnabled: false)
+        surface.frame = CGRect(x: 0, y: 0, width: 200, height: 100)
+        func present(scale: Double) {
+            surface.update(tiles: [], revision: revision, scale: scale, offset: .zero, selectedPath: nil,
+                hitPaths: [], preparedMetadata: geometry)
+            for _ in 0..<32 where surface.hasPendingCPUDetail { surface.prepareDetailPass() }
+        }
+        present(scale: 1)
+        let overview = surface.retainedCaptionImages.filter(\.visible)
+        precondition(overview.count == 1 && geometry.metadataLabels[overview[0].path] == "Sources · 32 mapped files")
+        present(scale: 4)
+        let filenames = surface.retainedCaptionImages.filter(\.visible)
+        precondition(!filenames.isEmpty && filenames.allSatisfy { $0.path != overview[0].path })
+        present(scale: 1)
+        precondition(surface.retainedCaptionImages.first(where: \.visible)?.image === overview[0].image,
+                     "Returning to the overview reuses its caption without rebuilding source or geometry")
+        surface.stopClock()
     }
 
     @MainActor static func visibleDirectoryLayers() {

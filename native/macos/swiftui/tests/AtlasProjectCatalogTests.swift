@@ -271,6 +271,42 @@ import Foundation
         }
     }
 
+    @MainActor private static func directoryOverviewCaptions() {
+        let names: [[UInt8]] = [Array("é".utf8), Array("e\u{301}".utf8), [0xff]]
+        var entries: [AtlasProjectCatalog.Entry] = []
+        for (group, raw) in names.enumerated() {
+            for i in 0..<16 {
+                let file = raw + Array("/inner/f\(i)".utf8)
+                entries.append(.init(id: UInt64(entries.count + 1), rawPath: file, displayPath: "same",
+                    sourcePath: nil, observedBytes: 0, x: Double(group * 256 + (i % 8) * 20),
+                    y: Double((i / 8) * 20), width: 20, height: 20))
+            }
+        }
+        let geometry = AtlasParcelDisplayGeometry(entries: entries, revision: UUID())!
+        let viewport = CGRect(x: 0, y: 0, width: 800, height: 200)
+        func captions(scale: CGFloat = 1, view: CGRect? = nil, occupied: [CGRect] = [],
+                      limit: Int = 32) -> [AtlasDirectoryVisibility.Caption] {
+            let area = view ?? viewport
+            let visible = geometry.directoryVisibility.visible(in: area, scale: scale)
+            return AtlasDirectoryVisibility.overviewCaptions(visible: visible, viewport: area,
+                scale: scale, fileFrames: occupied, limit: limit)
+        }
+        let overview = captions(), keys = Set(overview.map(\.key))
+        check(overview.count == 3 && keys.count == 3,
+              "Three native folders survive equal display names and overlapping inner folders")
+        check(keys.allSatisfy { geometry.metadataLabels[$0]?.hasSuffix(" · 16 mapped files") == true }
+              && keys.contains { geometry.metadataLabels[$0]?.hasPrefix("\\xff") == true },
+              "Each label counts only its mapped descendants and escapes invalid bytes")
+        check(captions(scale: 4).isEmpty && captions(limit: 1).count == 1,
+              "Filename-scale parcels and the viewport caption budget take priority")
+        let middle = CGRect(x: 256, y: 0, width: 160, height: 40)
+        let panned = captions(view: middle)
+        check(panned.count == 1 && panned[0].frame.minX == 1 && panned[0].frame.minY == 1,
+              "The directory label follows the clipped, accepted viewport")
+        check(captions(view: middle, occupied: [CGRect(x: 4, y: 4, width: 100, height: 22)]).isEmpty,
+              "A directory label cannot obscure an admitted filename")
+    }
+
     @MainActor private static func spatialNeighbors() {
         typealias Direction = AtlasViewportIndex.Direction
         func entry(_ id: Int, _ x: Int, _ y: Int) -> AtlasProjectCatalog.Entry {
@@ -317,6 +353,7 @@ import Foundation
         parcelDisplayGeometry()
         spatialNeighbors()
         visibleDirectoryOutlines()
+        directoryOverviewCaptions()
         let r = try decode(wire())
         check(r.entries.count == 1 && r.entries[0].sourcePath == "a.rs", "Native path comes from reversible bytes, not label")
         check(r.entries[0].displayPath == "label only" && r.entries[0].observedBytes == 17, "Metadata labels and exact sizes retained")

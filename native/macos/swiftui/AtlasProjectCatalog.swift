@@ -586,10 +586,20 @@ struct AtlasCatalogNavigation {
 /// outline in each subtree lets an overview skip whole neighborhoods even
 /// when every parcel intersects the viewport.
 struct AtlasDirectoryVisibility: Sendable {
+    struct Summary: Sendable {
+        let name: String
+        let depth: Int
+        var fileCount: Int
+        // A file must satisfy both dimensions to carry its own caption.
+        var largestFileFit: CGFloat
+    }
+
     struct Member: Sendable {
         let path: String
         let rect: CGRect
         let order: Int
+        let summary: Summary?
+        var captionKey: String { "\0folder:" + path }
         var extent: CGFloat { min(rect.width, rect.height) }
     }
     private struct Node: Sendable {
@@ -627,10 +637,57 @@ struct AtlasDirectoryVisibility: Sendable {
     }
     private let root: Node?
 
-    init(_ rects: [String: CGRect]) {
-        root = rects.isEmpty ? nil : Node(rects.enumerated().map {
-            Member(path: $0.element.key, rect: $0.element.value, order: $0.offset)
-        })
+    init(_ rects: [String: CGRect], summaries: [String: Summary] = [:]) {
+        // Stable ties also keep colocated ancestor labels reproducible.
+        let members = rects.sorted { $0.key < $1.key }.enumerated().map { order, entry in
+            Member(path: entry.key, rect: entry.value, order: order, summary: summaries[entry.key])
+        }
+        root = members.isEmpty ? nil : Node(members)
+    }
+
+    struct Caption {
+        let key: String
+        let frame: CGRect
+    }
+
+    /// File captions have first claim on screen space. At overview scale,
+    /// label mapped neighborhoods whose individual filenames no longer fit.
+    static func overviewCaptions(visible: [Member], viewport: CGRect, scale: CGFloat,
+                                 fileFrames: some Collection<CGRect>, limit: Int) -> [Caption] {
+        guard limit > 0, scale.isFinite, scale > 0, !visible.isEmpty else { return [] }
+        var accepted: [Caption] = []
+        var occupied = Set<AtlasParcelDisplayGeometry.Cell>()
+        func cells(_ frame: CGRect) -> [AtlasParcelDisplayGeometry.Cell] {
+            // Clipped caption frames are at most 320 x 22 screen points.
+            var result: [AtlasParcelDisplayGeometry.Cell] = []
+            for y in Int(floor(frame.minY / 24))...Int(floor(frame.maxY / 24)) {
+                for x in Int(floor(frame.minX / 64))...Int(floor(frame.maxX / 64)) {
+                    result.append(.init(x: x, y: y))
+                }
+            }
+            return result
+        }
+        for depth in 1...4 {
+            for member in visible {
+                guard let summary = member.summary, summary.depth == depth,
+                      summary.fileCount >= 2, summary.largestFileFit * scale < 1 else { continue }
+                let clip = member.rect.intersection(viewport)
+                guard !clip.isNull, clip.width * scale >= 112, clip.height * scale >= 28 else { continue }
+                let frame = CGRect(x: (clip.minX - viewport.minX) * scale + 1,
+                                   y: (clip.minY - viewport.minY) * scale + 1,
+                                   width: min(320, clip.width * scale - 2), height: 22)
+                // A reading-scale frame with no eligible folder does no grid work.
+                if occupied.isEmpty {
+                    for file in fileFrames { occupied.formUnion(cells(file)) }
+                }
+                let footprint = cells(frame)
+                guard occupied.isDisjoint(with: footprint) else { continue }
+                occupied.formUnion(footprint)
+                accepted.append(Caption(key: member.captionKey, frame: frame))
+                if accepted.count == min(32, limit) { return accepted }
+            }
+        }
+        return accepted
     }
     func visible(in viewport: CGRect, scale: CGFloat) -> [Member] {
         guard scale.isFinite, scale > 0, !viewport.isEmpty else { return [] }
@@ -803,6 +860,11 @@ struct AtlasViewportIndex: Sendable {
 /// immutable and no layer or window crosses the worker boundary.
 struct AtlasParcelDisplayGeometry: Sendable {
     struct Cell: Hashable, Sendable { let x: Int; let y: Int }
+    private struct Directory {
+        var bounds: CGRect
+        var gutter: Double
+        var summary: AtlasDirectoryVisibility.Summary
+    }
     let revision: UUID
     let metadataParcels: [String: CGRect]
     let metadataLabels: [String: String]
@@ -828,8 +890,7 @@ struct AtlasParcelDisplayGeometry: Sendable {
         var metadataSpatial: [Cell: [String]] = [:]
         var largeMetadata: [String] = []
         var metadataCaptionOrder: [String] = []
-        var metadataDirectoryRects: [String: CGRect] = [:]
-        var metadataDirectoryGutters: [String: Double] = [:]
+        var directories: [[UInt8]: Directory] = [:]
 #if canImport(CoreGraphics)
         let path = CGMutablePath()
 #endif
@@ -864,17 +925,21 @@ struct AtlasParcelDisplayGeometry: Sendable {
             // Metadata annotations are bounded independently of source.
             // File geometry remains complete even when deep directory
             // labels fall outside this small retained annotation set.
-            let components = (entry.sourcePath ?? entry.displayPath).split(separator: "/")
-            if components.count > 1 {
-                for depth in 1...min(4, components.count - 1) {
-                    let directory = components.prefix(depth).joined(separator: "/")
-                    if let previous = metadataDirectoryRects[directory] {
-                        metadataDirectoryRects[directory] = previous.union(rect)
-                        metadataDirectoryGutters[directory] = min(metadataDirectoryGutters[directory] ?? gutter, gutter)
-                    } else if metadataDirectoryRects.count < 4096 {
-                        metadataDirectoryRects[directory] = rect
-                        metadataDirectoryGutters[directory] = gutter
-                    }
+            let fileFit = min(rect.width / 48, rect.height / 24)
+            let separators = entry.rawPath.indices.lazy.filter { entry.rawPath[$0] == 47 }
+            for (offset, slash) in separators.prefix(4).enumerated() {
+                let raw = Array(entry.rawPath[..<slash])
+                if var directory = directories[raw] {
+                    directory.bounds = directory.bounds.union(rect)
+                    directory.gutter = min(directory.gutter, gutter)
+                    directory.summary.fileCount += 1
+                    directory.summary.largestFileFit = max(directory.summary.largestFileFit, fileFit)
+                    directories[raw] = directory
+                } else if directories.count < 4096 {
+                    let basename = raw.split(separator: 47).last.map(Array.init) ?? raw
+                    directories[raw] = Directory(bounds: rect, gutter: gutter,
+                        summary: .init(name: AtlasDirectoryFocus.display(rawPath: basename),
+                            depth: offset + 1, fileCount: 1, largestFileFit: fileFit))
                 }
             }
         }
@@ -901,12 +966,30 @@ struct AtlasParcelDisplayGeometry: Sendable {
         self.background = Background(path: background)
 #endif
         self.metadataParcels = metadataParcels
+        var metadataDirectoryRects: [String: CGRect] = [:]
+        var metadataDirectoryGutters: [String: Double] = [:]
+        var summaries: [String: AtlasDirectoryVisibility.Summary] = [:]
+        for (raw, directory) in directories {
+            // Display strings cannot identify canonically equivalent native
+            // paths. Preserve slash depth for the existing outline renderer.
+            let key = raw.allSatisfy({ (32...126).contains($0) }) ? String(decoding: raw, as: UTF8.self)
+                : "\0directory:" + raw.split(separator: 47).map {
+                    Data($0).base64EncodedString().replacingOccurrences(of: "/", with: "_")
+                }.joined(separator: "/")
+            let summary = directory.summary
+            metadataDirectoryRects[key] = directory.bounds
+            metadataDirectoryGutters[key] = directory.gutter
+            summaries[key] = summary
+            if summary.fileCount >= 2 {
+                metadataLabels["\0folder:" + key] = "\(summary.name) · \(summary.fileCount) mapped files"
+            }
+        }
         self.metadataLabels = metadataLabels
         self.metadataPathKeys = metadataPathKeys
         self.metadataSpatial = metadataSpatial
         self.largeMetadata = largeMetadata
         self.metadataCaptionOrder = metadataCaptionOrder
-        self.directoryVisibility = AtlasDirectoryVisibility(metadataDirectoryRects)
+        self.directoryVisibility = AtlasDirectoryVisibility(metadataDirectoryRects, summaries: summaries)
         guard !canceled() else { return nil }
         self.metadataDirectoryRects = metadataDirectoryRects
         self.metadataDirectoryGutters = metadataDirectoryGutters
