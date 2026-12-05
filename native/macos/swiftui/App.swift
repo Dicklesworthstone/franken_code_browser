@@ -966,10 +966,17 @@ private struct AtlasPreparedProjectRefresh: Sendable {
             markdownPreview.activate(visit)
             if readerHistory.current != nil { presentWorkspaceReader() }
         }
-        .onChange(of: snapshotExportSource?.identity) { _, _ in
+        .onChange(of: snapshotExportSource?.identity) { previous, current in
             bindWorkspaceReaderHistory()
             snapshotExport.cancel()
-            closeObservedReader()
+            // The first catalog page adds project services to an explicitly
+            // opened startup reader. A replacement owner still revokes it.
+            if let source = observedReader?.source,
+               previous != nil || current?.project != source.identity.project
+                || current?.grant != source.identity.grant
+                || current?.root.utf8.elementsEqual(source.input.root.utf8) != true {
+                closeObservedReader()
+            }
             closeWorkspaceStreamSearch()
             closeWorkspaceStructureSearch()
             closeProjectLinks()
@@ -1022,7 +1029,6 @@ private struct AtlasPreparedProjectRefresh: Sendable {
                   projectOpening.recoverProgressive(in: browserProject) else { return }
             status = projectBrowser.notice
             if !query.isEmpty { runSearch(debounce: true) }
-            if AtlasFileStartup.isPending { openStartupFile() }
         }
         .onChange(of: projectChangeDiscoveryKey) { _, _ in
             guard !projectBrowser.closed, projectBrowser.root.utf8.elementsEqual(root.utf8),
@@ -2638,8 +2644,9 @@ private struct AtlasPreparedProjectRefresh: Sendable {
     /// Opening is a proposal: the displayed capture and Forward entries remain
     /// usable until the new reader has validated its first page/exact target.
     private func openWorkspaceReader(_ path: String, captured: AtlasSearchCapturedHit? = nil,
-                                     supplied: AtlasSuppliedReaderSource? = nil, initialLine: UInt64? = nil) {
-        guard !loadingProject else { return }
+                                     supplied: AtlasSuppliedReaderSource? = nil, initialLine: UInt64? = nil,
+                                     startup: AtlasProjectOpening.Ticket? = nil) {
+        guard !loadingProject || startup.map({ projectOpening.accepts($0) }) == true else { return }
         let accessLease: AnyObject?
 #if FCB_APP_STORE
         guard !rootAccessLoader.isLoading, let access = rootAccess,
@@ -3014,9 +3021,13 @@ private struct AtlasPreparedProjectRefresh: Sendable {
         catalogEntries = []
         loadProgress = "Discovering the first file page…"
         let browser = projectBrowser
+        // The launcher selected this exact file. Its reader does not need a
+        // directory listing; a slow or unreadable parent must not block it.
+        let hasStartupFile = AtlasFileStartup.isPending
+        if hasStartupFile { openStartupFile(ticket) }
         loadTask = Task {
             await loadProgressiveProject(browser, root: requestedRoot, ticket: ticket,
-                cancellation: cancellation, accessLease: accessLease)
+                cancellation: cancellation, accessLease: accessLease, restoreSavedCurrent: !hasStartupFile)
         }
     }
 
@@ -3026,6 +3037,8 @@ private struct AtlasPreparedProjectRefresh: Sendable {
             // Revoke the unopened cursor before a delayed first page can make
             // the canceled project browsable through the lost-response handler.
             projectBrowser.close()
+            readerHistory.cancel()
+            closeObservedReader()
         }
         loadTask?.cancel()
         loadCancellation?.cancel()
@@ -3045,7 +3058,7 @@ private struct AtlasPreparedProjectRefresh: Sendable {
     }
 
     private func loadProgressiveProject(_ browser: AtlasProjectBrowserModel, root requestedRoot: String, ticket: AtlasProjectOpening.Ticket,
-        cancellation: AtlasSearchCancellation, accessLease: AnyObject?) async {
+        cancellation: AtlasSearchCancellation, accessLease: AnyObject?, restoreSavedCurrent: Bool) async {
         guard !Task.isCancelled, !cancellation.isCanceled, projectOpening.accepts(ticket),
               root.utf8.elementsEqual(requestedRoot.utf8) else { return }
         defer {
@@ -3075,12 +3088,7 @@ private struct AtlasPreparedProjectRefresh: Sendable {
         loadTask = nil; loadCancellation = nil; loadProgress = ""
         status = browser.notice
         if !query.isEmpty { runSearch(debounce: true) }
-        // The explicit single-component filename is independent of metadata
-        // page limits, discovery ignores and presentation filters. Its reader
-        // captures under this established root using the normal native checks.
-        let restoreSavedCurrent = !AtlasFileStartup.isPending
         loadSavedAtlasViews(restoreCurrent: restoreSavedCurrent)
-        if AtlasFileStartup.isPending { openStartupFile() }
     }
 
     private func loadPreviewCatalog(root requestedRoot: String, target: AtlasCatalogTarget,
@@ -3112,17 +3120,25 @@ private struct AtlasPreparedProjectRefresh: Sendable {
         }
     }
 
-    private func openStartupFile() {
-        guard AtlasFileStartup.isPending, !loadingProject, projectOpening.canBrowse,
-              projectOpening.projectID == browserProject, !projectBrowser.closed,
-              projectBrowser.root.utf8.elementsEqual(root.utf8) else { return }
-        let outcome = AtlasFileStartup.consume(root: root)
-        if case .open(let path, let line) = outcome {
-            selectedHit = nil
-            openFile(path, initialLine: line)
-            showsReader = true
-        } else if let message = outcome.message {
-            status = message
+    private func openStartupFile(_ ticket: AtlasProjectOpening.Ticket) {
+        guard projectOpening.accepts(ticket), projectOpening.isDiscovering,
+              browserProject == ticket.project else { return }
+        // App Store builds reject argv grants in consume(). The direct app
+        // admits one exact component beneath its command-line project root.
+        let outcome = AtlasFileStartup.consume(root: root, captureLimit: AtlasReaderLimits.captureBytes)
+        switch outcome {
+        case .open(let path, let line):
+            openWorkspaceReader(path, initialLine: line, startup: ticket)
+        case .observe(let path, let line):
+            guard let input = try? AtlasObservedReaderInput(root: root, relativePath: Array(path.utf8)) else {
+                status = "The startup path could not be admitted by the range reader."
+                return
+            }
+            let source = AtlasObservedReaderSource(input: input, project: ticket.project, access: nil)
+            observedReader = AtlasObservedReaderPresentation(source: source, transport: .native,
+                initialLocation: line.map { (line: $0, column: 1) })
+        default:
+            if let message = outcome.message { status = message }
         }
     }
 

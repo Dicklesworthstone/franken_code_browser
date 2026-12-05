@@ -350,39 +350,41 @@ struct AtlasProjectCatalog: Sendable {
 /// the retained reader still admits the actual file under this exact root.
 struct AtlasStartupFileRequest {
     enum Outcome: Equatable {
-        case none, open(path: String, line: UInt64?), invalid, differentRoot, grantRequired
+        case none, open(path: String, line: UInt64?), observe(path: String, line: UInt64?)
+        case invalid, differentRoot, grantRequired
         var message: String? {
             switch self {
-            case .none, .open: return nil
+            case .none, .open, .observe: return nil
             case .invalid: return "The startup file request is invalid; no file was opened."
             case .differentRoot: return "The startup project changed; choose the file from this project's catalog."
             case .grantRequired: return "This build requires the native folder picker; command-line filenames do not grant access."
             }
         }
     }
-    private enum Pending { case none, invalid, file(root: String, path: String, line: UInt64?) }
+    private enum Pending { case none, invalid, file(root: String, path: String, line: UInt64?, observedBytes: UInt64?) }
     private var pending: Pending
 
     init(arguments: [String]) { pending = Self.parse(arguments) }
     var isPending: Bool { if case .none = pending { return false }; return true }
 
     mutating func consume(root currentRoot: String?,
-        permitsProjectArguments: Bool = true) -> Outcome {
+        permitsProjectArguments: Bool = true, captureLimit: UInt64 = .max) -> Outcome {
         let request = pending
         pending = .none
         switch request {
         case .none: return .none
         case .invalid: return .invalid
-        case .file(let root, let path, let line):
+        case .file(let root, let path, let line, let observedBytes):
             guard permitsProjectArguments else { return .grantRequired }
             guard currentRoot?.utf8.elementsEqual(root.utf8) == true else { return .differentRoot }
+            if let observedBytes, observedBytes > captureLimit { return .observe(path: path, line: line) }
             return .open(path: path, line: line)
         }
     }
 
     private static func parse(_ arguments: [String]) -> Pending {
         // Never read UserDefaults: a saved filename cannot authorize startup.
-        guard arguments.dropFirst().contains(where: { $0 == "-fcb.file-hex" || $0 == "-fcb.line" }) else { return .none }
+        guard arguments.dropFirst().contains(where: { $0 == "-fcb.file-hex" || $0 == "-fcb.line" || $0 == "-fcb.file-bytes" }) else { return .none }
         guard arguments.count <= 64 else { return .invalid }
         var total = 0
         for argument in arguments.dropFirst() {
@@ -390,17 +392,20 @@ struct AtlasStartupFileRequest {
             guard count <= 32_768, count <= 65_536 - total else { return .invalid }
             total += count
         }
-        var root: String?, hex: String?, line: UInt64?
+        var root: String?, hex: String?, line: UInt64?, observedBytes: UInt64?
         var i = 1
         while i < arguments.count {
             let key = arguments[i]; i += 1
-            if key != "-fcb.root" && key != "-fcb.file-hex" && key != "-fcb.line" { continue }
+            if key != "-fcb.root" && key != "-fcb.file-hex" && key != "-fcb.line" && key != "-fcb.file-bytes" { continue }
             guard i < arguments.count else { return .invalid }
             let value = arguments[i]; i += 1
             if key == "-fcb.root" {
                 guard root == nil else { return .invalid }; root = value
             } else if key == "-fcb.file-hex" {
                 guard hex == nil else { return .invalid }; hex = value
+            } else if key == "-fcb.file-bytes" {
+                guard observedBytes == nil, let number = UInt64(value), String(number) == value else { return .invalid }
+                observedBytes = number
             } else {
                 guard line == nil, let number = UInt64(value), number > 0,
                       String(number) == value else { return .invalid }
@@ -422,7 +427,7 @@ struct AtlasStartupFileRequest {
         // one native component, never traversal, absolute paths or lossy UTF-8.
         guard !raw.contains(0), !raw.contains(47), raw != [46], raw != [46, 46],
               let path = String(bytes: raw, encoding: .utf8) else { return .invalid }
-        return .file(root: root, path: path, line: line)
+        return .file(root: root, path: path, line: line, observedBytes: observedBytes)
     }
 }
 
@@ -431,11 +436,11 @@ struct AtlasStartupFileRequest {
 @MainActor enum AtlasFileStartup {
     private static var pending = AtlasStartupFileRequest(arguments: ProcessInfo.processInfo.arguments)
     static var isPending: Bool { pending.isPending }
-    static func consume(root: String) -> AtlasStartupFileRequest.Outcome {
+    static func consume(root: String, captureLimit: UInt64) -> AtlasStartupFileRequest.Outcome {
 #if FCB_APP_STORE
-        return pending.consume(root: root, permitsProjectArguments: false)
+        return pending.consume(root: root, permitsProjectArguments: false, captureLimit: captureLimit)
 #else
-        return pending.consume(root: root)
+        return pending.consume(root: root, captureLimit: captureLimit)
 #endif
     }
 }

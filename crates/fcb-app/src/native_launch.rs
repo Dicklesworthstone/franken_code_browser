@@ -220,7 +220,9 @@ fn open_arguments(bundle: &Path, mode: BundleMode, root: Option<&Path>)
 }
 
 /// A filename request opens only its immediate parent as the metadata project.
-/// Never search ancestors for a VCS root or canonicalize away native path bytes.
+/// The native range reader requires a component-normal root. Dot/slash cleanup
+/// preserves native bytes. Parent traversal needs filesystem resolution because
+/// an earlier symlink can change which directory ".." names.
 fn file_target(path: &Path) -> Result<(PathBuf, OsString), Failure> {
     if !path.is_absolute() || !bounded_path(path) || path.to_str().is_none() {
         return Err(Failure::Path);
@@ -228,7 +230,13 @@ fn file_target(path: &Path) -> Result<(PathBuf, OsString), Failure> {
     let root = path.parent().ok_or(Failure::Path)?;
     let name = path.file_name().ok_or(Failure::Path)?;
     if !root.is_absolute() || !bounded_path(root) { return Err(Failure::Path); }
-    Ok((root.to_owned(), name.to_owned()))
+    let root = if root.components().any(|part| part == std::path::Component::ParentDir) {
+        std::fs::canonicalize(root).map_err(|_| Failure::Source)?
+    } else {
+        root.components().collect::<PathBuf>()
+    };
+    if !bounded_path(&root) || root.to_str().is_none() { return Err(Failure::Path); }
+    Ok((root, name.to_owned()))
 }
 
 /// A single reversible UTF-8 Unix component. Hex keeps leading dashes, quotes,
@@ -250,7 +258,7 @@ fn filename_hex(name: &OsStr) -> Result<String, Failure> {
     Ok(hex)
 }
 
-fn open_file_arguments(bundle: &Path, mode: BundleMode, root: &Path, name: &OsStr, line: Option<u64>)
+fn open_file_arguments(bundle: &Path, mode: BundleMode, root: &Path, name: &OsStr, observed_bytes: u64, line: Option<u64>)
     -> Result<Vec<OsString>, Failure>
 {
     if mode == BundleMode::NativeDocuments {
@@ -265,6 +273,11 @@ fn open_file_arguments(bundle: &Path, mode: BundleMode, root: &Path, name: &OsSt
     }
     arguments.push("-fcb.file-hex".into());
     arguments.push(filename_hex(name)?.into());
+    // Advisory metadata from the regular-file inspection. The native reader
+    // verifies its own opened object, size and identity. Document events
+    // carry no arguments and have their own sandboxed admission path above.
+    arguments.push("-fcb.file-bytes".into());
+    arguments.push(observed_bytes.to_string().into());
     if let Some(line) = line {
         if line == 0 { return Err(Failure::Options); }
         if mode != BundleMode::ProjectFileAndLineArgument { return Err(Failure::Line); }
@@ -326,11 +339,13 @@ mod native {
             let metadata = fs::symlink_metadata(&path).map_err(|_| Failure::Source)?;
             if metadata.file_type().is_symlink() { return Err(Failure::Symlink); }
             if metadata.is_file() {
-                let (root, name) = file_target(&path)?;
-                let parent = fs::symlink_metadata(&root).map_err(|_| Failure::Source)?;
+                // Inspect the original final parent before resolving "..".
+                let parent = fs::symlink_metadata(path.parent().ok_or(Failure::Path)?)
+                    .map_err(|_| Failure::Source)?;
                 if parent.file_type().is_symlink() { return Err(Failure::Symlink); }
                 if !parent.is_dir() { return Err(Failure::Source); }
-                return Ok((root, Some(name)));
+                let (root, name) = file_target(&path)?;
+                return Ok((root, Some((name, metadata.len()))));
             }
             if !metadata.is_dir() { return Err(Failure::Special); }
             if line.is_some() { return Err(Failure::Options); }
@@ -341,7 +356,7 @@ mod native {
         let home = std::env::var_os("HOME").map(PathBuf::from);
         let (bundle, mode) = choose_bundle(explicit.as_deref(), executable.as_deref(), home.as_deref(), inspect_bundle)?;
         match target {
-            Some((root, Some(name))) => open_file_arguments(&bundle, mode, &root, &name, line),
+            Some((root, Some((name, bytes)))) => open_file_arguments(&bundle, mode, &root, &name, bytes, line),
             Some((root, None)) => open_arguments(&bundle, mode, Some(&root)),
             None => open_arguments(&bundle, mode, None),
         }
@@ -541,6 +556,8 @@ mod tests {
     fn file_opening_uses_the_immediate_parent_not_a_guessed_repository_root() {
         let path = project_path(Path::new("src/main.rs"), Path::new("/work/project")).unwrap();
         assert_eq!(file_target(&path).unwrap(), (PathBuf::from("/work/project/src"), OsString::from("main.rs")));
+        assert_eq!(file_target(Path::new("/work/./src//main.rs")).unwrap(),
+            (PathBuf::from("/work/src"), OsString::from("main.rs")));
         assert_eq!(file_target(Path::new("/main.rs")).unwrap(), (PathBuf::from("/"), OsString::from("main.rs")));
         assert_eq!(file_target(Path::new("relative.rs")), Err(Failure::Path));
         assert_eq!(file_target(Path::new("/")), Err(Failure::Path));
@@ -549,9 +566,9 @@ mod tests {
     #[test]
     fn file_launch_preserves_the_exact_native_name_as_one_hex_argument() {
         let (root, name) = file_target(Path::new("/work/My Project/é.rs")).unwrap();
-        let arguments = open_file_arguments(Path::new("/My App.app"), BundleMode::ProjectAndFileArgument, &root, &name, None).unwrap();
+        let arguments = open_file_arguments(Path::new("/My App.app"), BundleMode::ProjectAndFileArgument, &root, &name, 123, None).unwrap();
         assert_eq!(arguments, args(&["-n", "-a", "/My App.app", "--args", "-fcb.root",
-            "/work/My Project", "-fcb.file-hex", "c3a92e7273"]));
+            "/work/My Project", "-fcb.file-hex", "c3a92e7273", "-fcb.file-bytes", "123"]));
         assert_ne!(filename_hex(OsStr::new("é.rs")).unwrap(), filename_hex(OsStr::new("e\u{301}.rs")).unwrap());
     }
     #[test]
@@ -560,8 +577,8 @@ mod tests {
             ("a\nb", "610a62"), ("a\tb", "610962"), ("a\\b", "615c62"), ("a\"b", "612262")] {
             assert_eq!(filename_hex(OsStr::new(name)).unwrap(), expected);
             let arguments = open_file_arguments(Path::new("/App.app"), BundleMode::ProjectAndFileArgument,
-                Path::new("/repo"), OsStr::new(name), None).unwrap();
-            assert_eq!(arguments.len(), 8);
+                Path::new("/repo"), OsStr::new(name), 123, None).unwrap();
+            assert_eq!(arguments.len(), 10);
             assert_eq!(arguments[7], OsStr::new(expected));
         }
     }
@@ -593,31 +610,31 @@ mod tests {
         assert_eq!(open_arguments(app, mode, Some(Path::new("/My Project/."))).unwrap(),
             args(&["-a", "/My Browser.app", "/My Project"]));
         let folder = Path::new("/My Project");
-        assert_eq!(open_file_arguments(app, mode, folder, OsStr::new("-notes 資料.rs"), None).unwrap(),
+        assert_eq!(open_file_arguments(app, mode, folder, OsStr::new("-notes 資料.rs"), 123, None).unwrap(),
             args(&["-a", "/My Browser.app", "/My Project/-notes 資料.rs"]));
-        assert_eq!(open_file_arguments(app, mode, folder, OsStr::new("notes.rs"), Some(7)), Err(Failure::Line));
-        assert_eq!(open_file_arguments(app, mode, folder, OsStr::new("../sibling"), None), Err(Failure::Path));
-        assert_eq!(open_file_arguments(app, mode, folder, OsStr::new("a\nb"), None), Err(Failure::DocumentPath));
+        assert_eq!(open_file_arguments(app, mode, folder, OsStr::new("notes.rs"), 123, Some(7)), Err(Failure::Line));
+        assert_eq!(open_file_arguments(app, mode, folder, OsStr::new("../sibling"), 123, None), Err(Failure::Path));
+        assert_eq!(open_file_arguments(app, mode, folder, OsStr::new("a\nb"), 123, None), Err(Failure::DocumentPath));
     }
     #[test]
     fn old_bundles_and_sandboxed_bundles_do_not_silently_drop_file_selection() {
         assert_eq!(open_file_arguments(Path::new("/App.app"), BundleMode::ProjectArgument,
-            Path::new("/repo"), OsStr::new("main.rs"), None), Err(Failure::File));
+            Path::new("/repo"), OsStr::new("main.rs"), 123, None), Err(Failure::File));
         assert_eq!(open_file_arguments(Path::new("/App.app"), BundleMode::NativePicker,
-            Path::new("/repo"), OsStr::new("main.rs"), None), Err(Failure::RootGrant));
+            Path::new("/repo"), OsStr::new("main.rs"), 123, None), Err(Failure::RootGrant));
     }
     #[test]
     fn line_handoff_requires_a_matching_bundle_and_preserves_full_width_values() {
         let arguments = open_file_arguments(Path::new("/App.app"), BundleMode::ProjectFileAndLineArgument,
-            Path::new("/repo"), OsStr::new("-fcb.line"), Some(u64::MAX)).unwrap();
+            Path::new("/repo"), OsStr::new("-fcb.line"), 123, Some(u64::MAX)).unwrap();
         assert_eq!(arguments, args(&["-n", "-a", "/App.app", "--args", "-fcb.root", "/repo",
-            "-fcb.file-hex", "2d6663622e6c696e65", "-fcb.line", "18446744073709551615"]));
+            "-fcb.file-hex", "2d6663622e6c696e65", "-fcb.file-bytes", "123", "-fcb.line", "18446744073709551615"]));
         assert_eq!(open_file_arguments(Path::new("/App.app"), BundleMode::ProjectAndFileArgument,
-            Path::new("/repo"), OsStr::new("main.rs"), Some(120)), Err(Failure::Line));
+            Path::new("/repo"), OsStr::new("main.rs"), 123, Some(120)), Err(Failure::Line));
         assert_eq!(open_file_arguments(Path::new("/App.app"), BundleMode::ProjectFileAndLineArgument,
-            Path::new("/repo"), OsStr::new("main.rs"), Some(0)), Err(Failure::Options));
+            Path::new("/repo"), OsStr::new("main.rs"), 123, Some(0)), Err(Failure::Options));
         assert_eq!(open_file_arguments(Path::new("/App.app"), BundleMode::NativePicker,
-            Path::new("/repo"), OsStr::new("main.rs"), Some(120)), Err(Failure::RootGrant));
+            Path::new("/repo"), OsStr::new("main.rs"), 123, Some(120)), Err(Failure::RootGrant));
     }
     #[test]
     fn file_argument_validation_rejects_traversal_and_preserves_size_limits() {

@@ -11,9 +11,9 @@ import Foundation
     static func argv(_ name: String, root: String = "/project") -> [String] {
         ["FrankenCodeBrowser", "-fcb.root", root, "-fcb.file-hex", hex(name)]
     }
-    static func outcome(_ arguments: [String], root: String? = "/project", permitted: Bool = true) -> Outcome {
+    static func outcome(_ arguments: [String], root: String? = "/project", permitted: Bool = true, captureLimit: UInt64 = .max) -> Outcome {
         var request = AtlasStartupFileRequest(arguments: arguments)
-        return request.consume(root: root, permitsProjectArguments: permitted)
+        return request.consume(root: root, permitsProjectArguments: permitted, captureLimit: captureLimit)
     }
 
     static func normalSelectionIsConsumedOnce() {
@@ -93,6 +93,34 @@ import Foundation
             require(outcome(args) == .invalid, "line requires one explicit filename and one canonical value")
         }
     }
+    static func observedSizeRoutesTheSameExplicitFileAndLine() {
+        let limit: UInt64 = 32 * 1024 * 1024
+        let file = "-notes 資料.rs"
+        let launch = argv(file) + ["-fcb.line", String(UInt64.max)]
+        for size in [0, limit] {
+            require(outcome(launch + ["-fcb.file-bytes", String(size)], captureLimit: limit)
+                == .open(path: file, line: .max), "small and boundary files retain the selected location")
+        }
+        for size in [limit + 1, .max] {
+            let arguments = launch + ["-fcb.file-bytes", String(size)]
+            var request = AtlasStartupFileRequest(arguments: arguments)
+            require(request.consume(root: "/project", captureLimit: limit) == .observe(path: file, line: .max),
+                "an oversized file opens in bounded ranges at the requested location")
+            require(request.consume(root: "/project", captureLimit: limit) == .none, "large-file request is single-use")
+            require(outcome(arguments, root: "/other", captureLimit: limit) == .differentRoot,
+                "size cannot authorize another root")
+            require(outcome(arguments, permitted: false, captureLimit: limit) == .grantRequired,
+                "size cannot grant sandbox access")
+        }
+        require(outcome(launch, captureLimit: limit) == .open(path: file, line: .max),
+            "older launchers without size evidence retain the original admission behavior")
+        for size in ["", "-1", "+1", "01", "18446744073709551616"] {
+            require(outcome(launch + ["-fcb.file-bytes", size], captureLimit: limit) == .invalid,
+                "invalid size must never silently route to the whole-file reader")
+        }
+        require(outcome(launch + ["-fcb.file-bytes", "1", "-fcb.file-bytes", "2"]) == .invalid,
+            "duplicate size hints are rejected")
+    }
     static func rootProvenanceIsHostSupplied() throws {
         let wire: [String: Any] = [
             "schema": "fcb.project-catalog/1", "status": "ok", "command": "catalog",
@@ -122,7 +150,8 @@ import Foundation
         inputBoundsAreEnforced()
         requestedLinesPreserveFullWidthIdentity()
         invalidLineRequestsCannotSilentlyOpenLineOne()
+        observedSizeRoutesTheSameExplicitFileAndLine()
         try rootProvenanceIsHostSupplied()
-        print("12 startup file regression cases passed")
+        print("13 startup file regression cases passed")
     }
 }
