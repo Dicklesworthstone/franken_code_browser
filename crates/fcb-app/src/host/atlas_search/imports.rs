@@ -5,9 +5,10 @@
 //! This independent projection does not alter Markdown relationships. No step,
 //! page or activation opens working-tree source or evaluates project tooling.
 
-use fcb::search::imports::{CapturedCargoManifest, CapturedGoModule, CapturedTypeScriptConfig, TypeScriptConfigLocation, CapturedImports, ImportError, ImportLanguage, ImportKind,
+use fcb::search::imports::{CapturedCargoManifest, CapturedGoModule, CapturedPackageManifest, CapturedTypeScriptConfig, TypeScriptConfigLocation, CapturedImports, ImportError, ImportLanguage, ImportKind,
     ImportResolutionKind, find_cargo_manifest, find_cargo_workspace_manifest, find_go_module, go_package_source, is_rust_dependency_import,
     find_typescript_config, is_typescript_config_import, resolve_typescript_import,
+    find_package_manifest, is_package_import, resolve_package_import, MAX_PACKAGE_MANIFEST_SOURCE_BYTES,
     resolve_go_import, resolve_import, resolve_rust_dependency_import_with_workspace,
     MAX_CARGO_MANIFEST_SOURCE_BYTES, MAX_GO_MODULE_SOURCE_BYTES, MAX_TYPESCRIPT_CONFIG_SOURCE_BYTES,
     MAX_TYPESCRIPT_CONFIG_CHAIN_FILES, MAX_TYPESCRIPT_CONFIG_CHAIN_BYTES,
@@ -106,6 +107,7 @@ pub(crate) struct ImportsSnapshot {
 pub(crate) struct ImportsWork {
     snapshot: ImportsSnapshot, parser_id: ResourceAllocationId, module_parser_id: ResourceAllocationId,
     dependency_parser_id: ResourceAllocationId, workspace_parser_id: ResourceAllocationId,
+    package_parser_id: ResourceAllocationId,
     typescript_parser_ids: [ResourceAllocationId; MAX_TYPESCRIPT_CONFIG_CHAIN_FILES],
 }
 impl From<ImportError> for AtlasSearchError {
@@ -143,6 +145,7 @@ impl RetainedAtlasSearch {
         check(&mut canceled)?;
         let [state_id, parser_id, module_parser_id, dependency_parser_id, workspace_parser_id] =
             [self.next_id()?, self.next_id()?, self.next_id()?, self.next_id()?, self.next_id()?];
+        let package_parser_id = self.next_id()?;
         let mut typescript_parser_ids = [module_parser_id; MAX_TYPESCRIPT_CONFIG_CHAIN_FILES];
         for id in &mut typescript_parser_ids[1..] { *id = self.next_id()?; }
         let index = self.index.as_ref().ok_or(AtlasSearchError::MissingIndex)?;
@@ -178,7 +181,7 @@ impl RetainedAtlasSearch {
         self.validate(atlas)?; check(&mut canceled)?;
         let response = self.import_response(atlas, &snapshot, "imports-begin", &mut canceled)?;
         self.imports_pending = Some(ImportsWork { snapshot, parser_id, module_parser_id, dependency_parser_id,
-            workspace_parser_id, typescript_parser_ids });
+            workspace_parser_id, package_parser_id, typescript_parser_ids });
         Ok(response)
     }
 
@@ -400,6 +403,13 @@ impl RetainedAtlasSearch {
             typescript_config(atlas, index, snapshot, location.path(), location.target,
                 &self.budget, &work.typescript_parser_ids, canceled)?
         } else { None };
+        // A package boundary is resolved only from retained metadata. Its
+        // absence differs from a catalogued manifest whose capture is missing.
+        let package_location = if imports.facts().iter().any(|fact| is_package_import(path, fact)) {
+            find_package_manifest(path, |candidate| find_file(atlas, candidate))
+        } else { None };
+        let mut package = None;
+        let mut package_loaded = false;
         snapshot.scanned += 1;
         snapshot.diagnostics = snapshot.diagnostics.checked_add(imports.diagnostics() as u64).ok_or(AtlasSearchError::IdentityExhausted)?;
         snapshot.links_seen = snapshot.links_seen.checked_add(imports.links_seen()).ok_or(AtlasSearchError::IdentityExhausted)?;
@@ -410,6 +420,29 @@ impl RetainedAtlasSearch {
                 if let Some(location) = cargo.as_ref().and_then(|manifest| manifest.dependency_with_workspace(path, fact, workspace.as_ref())) {
                     if let Some(file) = find_file(atlas, location.path()) {
                         cargo_manifest(atlas, index, snapshot, location.path(), file,
+                            &self.budget, work.dependency_parser_id, canceled)?
+                    } else { None }
+                } else { None }
+            } else { None };
+            // Honor a selected TypeScript alias or unavailable configuration.
+            // Only an explicitly external result can continue to a package.
+            let typescript_resolution = if typescript_location.is_some() && is_typescript_config_import(path, fact) {
+                Some(resolve_typescript_import(path, fact, typescript.as_ref(),
+                    |candidate| find_file(atlas, candidate)))
+            } else { None };
+            let use_package = is_package_import(path, fact)
+                && typescript_resolution.as_ref().is_none_or(|resolved| resolved.kind == ImportResolutionKind::External);
+            if use_package && !package_loaded {
+                package_loaded = true;
+                if let Some(location) = &package_location {
+                    package = package_manifest(atlas, index, snapshot, location.path(), location.target,
+                        &self.budget, work.package_parser_id, canceled)?;
+                }
+            }
+            let package_dependency = if use_package {
+                if let Some(location) = package.as_ref().and_then(|manifest| manifest.dependency(path, fact)) {
+                    if let Some(file) = find_file(atlas, location.path()) {
+                        package_manifest(atlas, index, snapshot, location.path(), file,
                             &self.budget, work.dependency_parser_id, canceled)?
                     } else { None }
                 } else { None }
@@ -431,10 +464,11 @@ impl RetainedAtlasSearch {
             } else if is_rust_dependency_import(fact) {
                 resolve_rust_dependency_import_with_workspace(path, fact, cargo.as_ref(), workspace.as_ref(),
                     dependency.as_ref(), |candidate| find_file(atlas, candidate))
-            } else if typescript_location.is_some() && is_typescript_config_import(path, fact) {
-                resolve_typescript_import(path, fact, typescript.as_ref(),
-                    |candidate| find_file(atlas, candidate))
-            } else { resolve_import(path, fact, |candidate| find_file(atlas, candidate)) };
+            } else if use_package {
+                resolve_package_import(path, fact, package.as_ref(), package_dependency.as_ref(),
+                    |candidate| find_file(atlas, candidate).is_some(), |candidate| find_file(atlas, candidate))
+            } else if let Some(resolved) = typescript_resolution { resolved }
+            else { resolve_import(path, fact, |candidate| find_file(atlas, candidate)) };
             if lookup_canceled { return Err(AtlasSearchError::Canceled); }
             let (resolution, target_file) = match resolved.kind {
                 ImportResolutionKind::Local => {
@@ -527,6 +561,27 @@ fn cargo_manifest(atlas: &AtlasSession, index: &RetainedIndex, snapshot: &mut Im
                 .saturating_sub(snapshot.parsed_bytes + snapshot.module_bytes)) else { return Ok(None); };
     snapshot.module_bytes += metadata.bytes().len() as u64;
     match CapturedCargoManifest::build(path, metadata.bytes(), *metadata.request(), budget, allocation,
+        || canceled() || atlas.validate_active().is_err()) {
+        Ok(manifest) => Ok(Some(manifest)),
+        Err(ImportError::UnsupportedEncoding | ImportError::UnsupportedLexicalContext
+            | ImportError::InvalidEvidence | ImportError::SourceLimit) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Package metadata consumes the existing parse quota and a separate managed
+/// parser lease while an inherited TypeScript configuration remains retained.
+#[allow(clippy::too_many_arguments)]
+fn package_manifest(atlas: &AtlasSession, index: &RetainedIndex, snapshot: &mut ImportsSnapshot,
+    path: &[u8], file: FileId, budget: &ResourceBudget, allocation: ResourceAllocationId,
+    canceled: &mut impl FnMut() -> bool) -> Result<Option<CapturedPackageManifest>, AtlasSearchError> {
+    check(canceled)?;
+    let Some(metadata) = index.engine.capture(file).filter(|capture|
+        capture.bytes().len() <= MAX_PACKAGE_MANIFEST_SOURCE_BYTES
+            && capture.bytes().len() as u64 <= snapshot.max_parse_bytes
+                .saturating_sub(snapshot.parsed_bytes + snapshot.module_bytes)) else { return Ok(None); };
+    snapshot.module_bytes += metadata.bytes().len() as u64;
+    match CapturedPackageManifest::build(path, metadata.bytes(), *metadata.request(), budget, allocation,
         || canceled() || atlas.validate_active().is_err()) {
         Ok(manifest) => Ok(Some(manifest)),
         Err(ImportError::UnsupportedEncoding | ImportError::UnsupportedLexicalContext

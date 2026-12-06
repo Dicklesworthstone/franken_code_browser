@@ -420,7 +420,14 @@ import Foundation
         precondition(ancestryAllowance.coverage.moduleBytes == 78 * 65_536)
         inheritedConfig["parsed_module_bytes"] = String(78 * 65_536 + 1)
         refuse(inheritedConfig, index: index)
-        var unknown = workspace; unknown["resolver"] = "fcb-closed-catalog-imports-v18"
+        var packages = inheritedConfig
+        packages["resolver"] = "fcb-closed-catalog-imports-v18"
+        packages["parsed_module_bytes"] = String(80 * 65_536)
+        let packageAllowance = try decode(packages, index: index)
+        precondition(packageAllowance.coverage.moduleBytes == 80 * 65_536)
+        packages["parsed_module_bytes"] = String(80 * 65_536 + 1)
+        refuse(packages, index: index)
+        var unknown = workspace; unknown["resolver"] = "fcb-closed-catalog-imports-v19"
         refuse(unknown, index: index)
 
         // Enough retained uses make the per-manifest allowance exceed 32 MiB;
@@ -983,7 +990,7 @@ import Foundation
             previousReader["resolver"] = "fcb-closed-catalog-imports-v16"
             _ = try decode(previous, index: index)
             try AtlasProjectImportEvidence.validateRoot(AtlasIndexWire.decode(ProjectLinksFixture.json(previousReader)))
-            for version in ["v13", "v14", "v15", "v18"] {
+            for version in ["v13", "v14", "v15", "v19"] {
                 var old = value, oldReader = repeated
                 old["resolver"] = "fcb-closed-catalog-imports-" + version
                 oldReader["resolver"] = "fcb-closed-catalog-imports-" + version
@@ -1720,6 +1727,110 @@ import Foundation
         retained.reader.close(); afterCancel.reader.close()
     }
 
+
+    private static func packageWire(_ index: AtlasPreparedIndex) throws {
+        let atComponentLimit = Array(repeating: "a", count: 128).joined(separator: "/")
+        let overComponentLimit = Array(repeating: "a", count: 129).joined(separator: "/")
+        let targetFields = ["target_file_id", "target_path", "target_revision", "target_sha256", "target_bytes"]
+        func vector(_ basis: String = "javascript-package-target",
+            language: String = "typescript", kind: String = "javascript-import",
+            destination: String = "@local/core") -> [String: Any] {
+            var value = ProjectLinksFixture.importPage(owner: index.basis.owner, generation: 1, command: "imports-page")
+            var row = ProjectLinksFixture.importRow(1)
+            row["language"] = language; row["lexical_import_kind"] = kind
+            row["destination"] = destination; row["resolution_basis"] = basis
+            row["source_path"] = ProjectLinksFixture.path("app/main.ts")
+            row["target_path"] = ProjectLinksFixture.path("core/index.ts")
+            value["resolver"] = "fcb-closed-catalog-imports-v18"
+            value["cpp_angle_include_policy"] = "project-root-and-include-exact-candidates-v1"
+            value["links"] = [row]; value["next_offset"] = NSNull()
+            for key in ["links_seen", "retained_links", "matching_links"] { value[key] = "1" }
+            return value
+        }
+        let valid = vector(), reference = try decode(valid, index: index).links[0]
+        for basis in AtlasProjectImportEvidence.packageCandidateBases {
+            for language in ["javascript", "jsx", "typescript", "tsx"] {
+                for kind in ["javascript-import", "javascript-export", "javascript-require", "javascript-dynamic-import"] {
+                    let link = try decode(vector(basis, language: language, kind: kind), index: index).links[0]
+                    precondition(link.canOpenTarget && link.importEvidence?.resolutionBasis == basis
+                        && link.importEvidence?.language == language && link.importEvidence?.kind == kind)
+                    precondition(link.source == reference.source && link.evidenceRange == reference.evidenceRange
+                        && link.specifierRange == reference.specifierRange && link.target == reference.target)
+                    precondition(link.label.contains("runtime binding is not resolved")
+                        && link.evidenceLabel.contains("not compiler resolved"))
+                }
+            }
+            for resolution in ["unavailable", "uncaptured", "outside-capture-scope", "missing", "ambiguous"] {
+                var value = vector(basis), row = (value["links"] as! [[String: Any]])[0]
+                row["resolution"] = resolution
+                let absentTarget = ["missing", "ambiguous"].contains(resolution)
+                for key in absentTarget ? targetFields : ["target_revision", "target_sha256", "target_bytes"] {
+                    row[key] = NSNull()
+                }
+                value["links"] = [row]
+                let link = try decode(value, index: index).links[0]
+                precondition(!link.canOpenTarget && link.evidenceRange == reference.evidenceRange)
+                precondition(absentTarget ? link.targetFile == nil : link.targetFile == 4)
+                if resolution == "missing" { precondition(link.label.contains("absent from the captured catalog")) }
+                if resolution == "ambiguous" { precondition(link.label.contains("Several package source candidates")) }
+            }
+            for resolution in ["external", "unresolved"] {
+                var value = vector(basis), row = (value["links"] as! [[String: Any]])[0]
+                row["resolution"] = resolution
+                for key in targetFields { row[key] = NSNull() }
+                value["links"] = [row]; refuse(value, index: index)
+            }
+        }
+        for destination in ["plain-name", "pkg/sub", "@scope/pkg", "@scope/pkg/sub", "#internal", "#internal/sub", "@scope/.hidden", "#.hidden", atComponentLimit] {
+            _ = try decode(vector(destination: destination), index: index)
+        }
+        for basis in AtlasProjectImportEvidence.packageBases {
+            var value = vector(basis), row = (value["links"] as! [[String: Any]])[0]
+            if AtlasProjectImportEvidence.packageUnresolvedBases.contains(basis) {
+                row["resolution"] = "unresolved"
+                for key in targetFields { row[key] = NSNull() }
+                value["links"] = [row]
+                let unresolved = try decode(value, index: index).links[0]
+                precondition(!unresolved.canOpenTarget && unresolved.targetFile == nil)
+                var forged = value, changed = row
+                changed["target_file_id"] = "4"; changed["target_path"] = ProjectLinksFixture.path("core/index.ts")
+                forged["links"] = [changed]; refuse(forged, index: index)
+            }
+            _ = try decode(value, index: index)
+            for (language, kind) in [("rust", "rust-use"), ("python", "python-import"), ("java", "java-import")] {
+                var bad = value, changed = row
+                changed["language"] = language; changed["lexical_import_kind"] = kind
+                bad["links"] = [changed]; refuse(bad, index: index)
+            }
+            for destination in ["", "./pkg", "../pkg", ".hidden", "/pkg", "@scope", "#", "#/pkg", "a//b", "a/../b",
+                "a/./b", "a/", "node:fs", "a*b", "a?b", "a#b", "a%b", "a\\b", "a\nb", "a~b", "é", overComponentLimit] {
+                var bad = value, changed = row; changed["destination"] = destination
+                bad["links"] = [changed]; refuse(bad, index: index)
+            }
+            var repeated = value; repeated.removeValue(forKey: "links"); repeated["relationship"] = row
+            try AtlasProjectImportEvidence.validateRoot(AtlasIndexWire.decode(ProjectLinksFixture.json(repeated)))
+            for version in ["v13", "v14", "v15", "v16", "v17", "v19"] {
+                var old = value, oldReader = repeated
+                old["resolver"] = "fcb-closed-catalog-imports-" + version
+                oldReader["resolver"] = "fcb-closed-catalog-imports-" + version
+                if ["v13", "v14"].contains(version) {
+                    old.removeValue(forKey: "cpp_angle_include_policy")
+                    oldReader.removeValue(forKey: "cpp_angle_include_policy")
+                }
+                refuse(old, index: index)
+                do {
+                    try AtlasProjectImportEvidence.validateRoot(AtlasIndexWire.decode(ProjectLinksFixture.json(oldReader)))
+                    preconditionFailure("Earlier resolver acquired package target authority")
+                } catch {}
+            }
+        }
+        for key in ["compiler_resolved", "semantic_complete"] {
+            var bad = valid; bad[key] = true; refuse(bad, index: index)
+        }
+        var missingPolicy = valid; missingPolicy.removeValue(forKey: "cpp_angle_include_policy")
+        refuse(missingPolicy, index: index)
+    }
+
     @MainActor static func main() async throws {
         try await scopedCaptureNavigation()
         try await scopedCaptureRefusals()
@@ -1744,6 +1855,7 @@ import Foundation
         try javascriptLoadWire(index)
         try typescriptSourceWire(index)
         try typescriptConfigWire(index)
+        try packageWire(index)
         try rustUseWire(index)
         try inlineRustUseWire(index)
         try rustPathModuleWire(index)

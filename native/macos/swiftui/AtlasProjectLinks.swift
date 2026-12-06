@@ -223,6 +223,31 @@ struct AtlasProjectImportEvidence: Equatable, Sendable {
 
     static let typeScriptConfigBases = ["typescript-config-path-candidate", "typescript-base-url-candidate",
         "typescript-config-context-unavailable", "typescript-config-pattern-ambiguous"]
+    static let packageCandidateBases = ["javascript-package-target", "javascript-package-field-candidate",
+        "javascript-package-subpath-candidate"]
+    static let packageUnresolvedBases = ["javascript-package-context-unavailable", "javascript-package-unmodeled",
+        "javascript-package-export-blocked"]
+    static let packageBases = packageCandidateBases + packageUnresolvedBases
+
+    /// Validate declared package names and private aliases only. A native
+    /// receipt never resolves its displayed specifier against live files.
+    static func acceptsPackageDestination(_ destination: String) -> Bool {
+        guard !destination.isEmpty, destination.utf8.count <= 1024 else { return false }
+        let bytes = Array(destination.utf8)
+        guard bytes.first != 46, bytes.first != 47 else { return false }
+        let scoped = bytes.first == 64
+        let privateAlias = bytes.first == 35
+        let body = scoped || privateAlias ? bytes.dropFirst() : bytes[...]
+        let components = body.split(separator: 47, omittingEmptySubsequences: false)
+        guard components.count <= 128, !scoped || components.count >= 2 else { return false }
+        return components.allSatisfy { component in
+            !component.isEmpty && !component.elementsEqual([46]) && !component.elementsEqual([46, 46])
+                && component.allSatisfy { byte in
+                    (48...57).contains(byte) || (65...90).contains(byte) || (97...122).contains(byte)
+                        || [45, 46, 95].contains(byte)
+                }
+        }
+    }
 
     /// Validate the wire spelling only; captured Rust configuration resolves
     /// the target. Relative, escaped and runtime-specific names cannot acquire
@@ -242,6 +267,9 @@ struct AtlasProjectImportEvidence: Equatable, Sendable {
         var requiresTypeScriptConfigResolver: Bool {
             AtlasProjectImportEvidence.typeScriptConfigBases.contains(resolution_basis)
         }
+        var requiresPackageResolver: Bool {
+            AtlasProjectImportEvidence.packageBases.contains(resolution_basis)
+        }
         var requiresProjectIncludeResolver: Bool {
             resolution_basis == "cpp-project-include-candidate"
                 || (lexical_import_kind == "cpp-angle-include" && resolution_basis == "ambiguous-catalog-target")
@@ -255,13 +283,16 @@ struct AtlasProjectImportEvidence: Equatable, Sendable {
               try w.text("evidence_precision") == "exact-import-source-range",
               try w.text("extractor") == "franken-markdown-d6fbd1d5/import-statements-v10",
               ["fcb-closed-catalog-imports-v13", "fcb-closed-catalog-imports-v14",
-               "fcb-closed-catalog-imports-v15", "fcb-closed-catalog-imports-v16", "fcb-closed-catalog-imports-v17"].contains(resolver),
+               "fcb-closed-catalog-imports-v15", "fcb-closed-catalog-imports-v16", "fcb-closed-catalog-imports-v17",
+               "fcb-closed-catalog-imports-v18"].contains(resolver),
               try w.text("extraction_policy") == "rust-inline-modules-file-includes-use-tree-js-literal-loads-python-cpp-go-java-v10",
               try !w.flag("compiler_resolved"), try !w.flag("semantic_complete") else {
             throw AtlasProjectLinksError.invalidResponse
         }
-        let projectIncludes = ["fcb-closed-catalog-imports-v15", "fcb-closed-catalog-imports-v16", "fcb-closed-catalog-imports-v17"].contains(resolver)
-        let typeScriptConfig = ["fcb-closed-catalog-imports-v16", "fcb-closed-catalog-imports-v17"].contains(resolver)
+        let projectIncludes = ["fcb-closed-catalog-imports-v15", "fcb-closed-catalog-imports-v16", "fcb-closed-catalog-imports-v17",
+            "fcb-closed-catalog-imports-v18"].contains(resolver)
+        let typeScriptConfig = ["fcb-closed-catalog-imports-v16", "fcb-closed-catalog-imports-v17", "fcb-closed-catalog-imports-v18"].contains(resolver)
+        let packages = resolver == "fcb-closed-catalog-imports-v18"
         if projectIncludes {
             guard try w.text("cpp_angle_include_policy") == "project-root-and-include-exact-candidates-v1" else {
                 throw AtlasProjectLinksError.invalidResponse
@@ -271,12 +302,13 @@ struct AtlasProjectImportEvidence: Equatable, Sendable {
         }
         // Inventory and repeated reader evidence use the same version boundary.
         // Earlier receipts cannot acquire newly introduced candidate authority.
-        if !projectIncludes || !typeScriptConfig {
+        if !projectIncludes || !typeScriptConfig || !packages {
             if w.fields.contains(AtlasIndexWire.Key("links")) {
                 let claims: [ResolverClaim] = try w.rows("links", limit: 128)
                 guard !claims.contains(where: {
                     (!projectIncludes && $0.requiresProjectIncludeResolver)
                         || (!typeScriptConfig && $0.requiresTypeScriptConfigResolver)
+                        || (!packages && $0.requiresPackageResolver)
                 }) else { throw AtlasProjectLinksError.invalidResponse }
             }
             if w.fields.contains(AtlasIndexWire.Key("relationship")) {
@@ -284,7 +316,8 @@ struct AtlasProjectImportEvidence: Equatable, Sendable {
                 let kind = try row.text("lexical_import_kind"), basis = try row.text("resolution_basis")
                 guard projectIncludes || (basis != "cpp-project-include-candidate"
                     && !(kind == "cpp-angle-include" && basis == "ambiguous-catalog-target")),
-                    typeScriptConfig || !typeScriptConfigBases.contains(basis) else {
+                    typeScriptConfig || !typeScriptConfigBases.contains(basis),
+                    packages || !packageBases.contains(basis) else {
                     throw AtlasProjectLinksError.invalidResponse
                 }
             }
@@ -321,7 +354,7 @@ struct AtlasProjectImportEvidence: Equatable, Sendable {
         default: throw AtlasProjectLinksError.invalidResponse
         }
         guard kinds.contains(kind),
-              ["exact-relative-path", "unique-relative-module-candidate", "typescript-source-extension-candidate",
+              (["exact-relative-path", "unique-relative-module-candidate", "typescript-source-extension-candidate",
                "typescript-config-path-candidate", "typescript-base-url-candidate", "typescript-config-context-unavailable",
                "typescript-config-pattern-ambiguous", "rust-path-attribute-candidate", "rust-include-file-candidate", "rust-module-file-candidate",
                "rust-use-module-file-candidate", "rust-use-module-prefix-candidate", "rust-use-inline-module-candidate", "ambiguous-rust-crate-root",
@@ -330,7 +363,7 @@ struct AtlasProjectImportEvidence: Equatable, Sendable {
                "go-module-package-file-candidate", "go-module-context-unavailable", "go-nested-module-boundary",
                "java-source-file-candidate", "java-enclosing-type-candidate", "unresolved-java-wildcard",
                "unresolved-cpp-include", "unresolved-rust-use", "external-specifier",
-               "unsupported-specifier", "no-catalog-target", "ambiguous-catalog-target"].contains(resolutionBasis) else {
+               "unsupported-specifier", "no-catalog-target", "ambiguous-catalog-target"] + Self.packageBases).contains(resolutionBasis) else {
             throw AtlasProjectLinksError.invalidResponse
         }
         let fileInclude = ["rust-include", "rust-include-str", "rust-include-bytes"].contains(kind)
@@ -359,9 +392,14 @@ struct AtlasProjectImportEvidence: Equatable, Sendable {
             && !["typescript", "tsx"].contains(language) {
             throw AtlasProjectLinksError.invalidResponse
         }
+        if Self.packageBases.contains(resolutionBasis)
+            && !["javascript", "typescript", "jsx", "tsx"].contains(language) {
+            throw AtlasProjectLinksError.invalidResponse
+        }
         if ["javascript", "typescript", "jsx", "tsx"].contains(language)
             && !(["exact-relative-path", "unique-relative-module-candidate", "typescript-source-extension-candidate", "external-specifier",
-                "unsupported-specifier", "no-catalog-target", "ambiguous-catalog-target"] + Self.typeScriptConfigBases).contains(resolutionBasis) {
+                "unsupported-specifier", "no-catalog-target", "ambiguous-catalog-target"] + Self.typeScriptConfigBases
+                    + Self.packageBases).contains(resolutionBasis) {
             throw AtlasProjectLinksError.invalidResponse
         }
         if language == "python" && !["python-relative-module-candidate", "python-absolute-module-candidate", "external-specifier",
@@ -435,6 +473,27 @@ struct AtlasProjectLink: Identifiable, Sendable, Equatable, Decodable {
     var label: String {
         let status: String
         if let basis = importEvidence?.resolutionBasis {
+            if basis == "javascript-package-context-unavailable" { return "Captured package.json context is unavailable or unsupported" }
+            if basis == "javascript-package-unmodeled" { return "Package mapping requires configuration outside the captured resolver's scope" }
+            if basis == "javascript-package-export-blocked" { return "Captured package exports do not expose this entry" }
+            if AtlasProjectImportEvidence.packageCandidateBases.contains(basis) {
+                let context: String
+                switch basis {
+                case "javascript-package-target": context = "captured package exports or private import mapping"
+                case "javascript-package-field-candidate": context = "declared package entry fields"
+                default: context = "explicit package subpath"
+                }
+                let outcome: String
+                switch resolution {
+                case "captured": outcome = "Captured package source candidate"
+                case "unavailable": outcome = "Package source candidate recorded without source bytes"
+                case "uncaptured": outcome = "Package source candidate is catalogued but was not captured"
+                case "outside-capture-scope": outcome = "Package source candidate is outside the retained capture scope"
+                case "missing": outcome = "Declared package target is absent from the captured catalog"
+                default: outcome = "Several package source candidates remain; no target selected"
+                }
+                return outcome + "; " + context + "; runtime binding is not resolved"
+            }
             if basis == "rust-dependency-context-unavailable" { return "Captured Cargo path dependency context is unavailable or unsupported" }
             if basis == "go-module-context-unavailable" { return "Captured go.mod context is unavailable or unsupported" }
             if basis == "typescript-config-context-unavailable" { return "Captured tsconfig.json context is unavailable or unsupported" }
@@ -579,16 +638,23 @@ struct AtlasProjectLink: Identifiable, Sendable, Equatable, Decodable {
                     "rust-path-dependency-file-candidate", "rust-path-dependency-prefix-candidate", "python-relative-module-candidate",
                     "python-absolute-module-candidate",
                     "cpp-source-relative-include-candidate", "cpp-project-include-candidate", "go-module-package-file-candidate",
-                    "java-source-file-candidate", "java-enclosing-type-candidate"]
-            case "missing": allowed = ["no-catalog-target"]
+                    "java-source-file-candidate", "java-enclosing-type-candidate"] + AtlasProjectImportEvidence.packageCandidateBases
+            case "missing": allowed = ["no-catalog-target"] + AtlasProjectImportEvidence.packageCandidateBases
             case "ambiguous": allowed = ["ambiguous-catalog-target", "ambiguous-rust-crate-root", "typescript-config-pattern-ambiguous"]
+                + AtlasProjectImportEvidence.packageCandidateBases
             case "external": allowed = ["external-specifier"]
             default: allowed = ["unresolved-rust-use", "unresolved-cpp-include", "unsupported-specifier", "rust-dependency-context-unavailable",
                 "go-module-context-unavailable", "go-nested-module-boundary", "unresolved-java-wildcard", "typescript-config-context-unavailable"]
+                + AtlasProjectImportEvidence.packageUnresolvedBases
             }
             guard allowed.contains(importEvidence.resolutionBasis) else { throw AtlasProjectLinksError.invalidResponse }
             if AtlasProjectImportEvidence.typeScriptConfigBases.contains(importEvidence.resolutionBasis) {
                 guard AtlasProjectImportEvidence.acceptsTypeScriptConfigDestination(destination) else {
+                    throw AtlasProjectLinksError.invalidResponse
+                }
+            }
+            if AtlasProjectImportEvidence.packageBases.contains(importEvidence.resolutionBasis) {
+                guard AtlasProjectImportEvidence.acceptsPackageDestination(destination) else {
                     throw AtlasProjectLinksError.invalidResponse
                 }
             }
@@ -675,7 +741,9 @@ struct AtlasProjectLinksCoverage: Equatable, Sendable {
                   try w.number("max_markdown_source_bytes") == 262_144 else { throw AtlasProjectLinksError.invalidResponse }
         } else {
             try AtlasProjectImportEvidence.validateRoot(w)
-            if try w.text("resolver") == "fcb-closed-catalog-imports-v17" {
+            if try w.text("resolver") == "fcb-closed-catalog-imports-v18" {
+                metadataManifestsPerSource = 5
+            } else if try w.text("resolver") == "fcb-closed-catalog-imports-v17" {
                 metadataManifestsPerSource = 4
             } else if try ["fcb-closed-catalog-imports-v14", "fcb-closed-catalog-imports-v15", "fcb-closed-catalog-imports-v16"].contains(w.text("resolver")) {
                 metadataManifestsPerSource = 2
@@ -692,6 +760,7 @@ struct AtlasProjectLinksCoverage: Equatable, Sendable {
               moduleBytes <= 32 * 1024 * 1024, parseBytes <= 32 * 1024 * 1024 - moduleBytes,
               // v14+ may additionally inspect one workspace manifest per source.
               // v17 TypeScript ancestry admits 256 KiB of metadata per source.
+              // v18 may retain a further 64 KiB package manifest per source.
               // Keep earlier resolver bounds and the independent global byte cap.
               moduleBytes <= (metadataManifestsPerSource * UInt64(scanned) + min(linksSeen, 4096)) * 65_536,
               parseBytes <= basis.sourceBytes, hashedBytes <= basis.sourceBytes,

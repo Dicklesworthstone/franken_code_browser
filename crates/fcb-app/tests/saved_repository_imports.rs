@@ -65,7 +65,7 @@ fn saved_workspace_dependencies_keep_utf16_evidence_and_offline_raw_paths() {
         let mut saved = f.open(58340 + u64::from(big) * 10);
         let page = prepare(&mut saved, 1);
         assert!(page.get("imports_complete").flag());
-        assert_eq!(page.get("resolver").text(), "fcb-closed-catalog-imports-v17");
+        assert_eq!(page.get("resolver").text(), "fcb-closed-catalog-imports-v18");
         assert_eq!(page.get("member_bytes_read").number(),
             (source.len() + manifest.len() + workspace.len() + dependency.len() + root.len() + target.len()) as u64);
         assert_eq!(page.get("peak_source_bytes").number(),
@@ -251,7 +251,7 @@ fn saved_inline_rust_modules_keep_exact_nested_evidence_and_offline_targets() {
     assert!(page.get("imports_complete").flag());
     assert_eq!(page.get("links_seen").number(), 3);
     assert_eq!(page.get("extractor").text(), "franken-markdown-d6fbd1d5/import-statements-v10");
-    assert_eq!(page.get("resolver").text(), "fcb-closed-catalog-imports-v17");
+    assert_eq!(page.get("resolver").text(), "fcb-closed-catalog-imports-v18");
     for (destination, statement, kind, basis) in [
         ("child", "mod child;", "rust-module", "rust-module-file-candidate"),
         ("self::child::Thing", "use self::child::Thing;", "rust-use", "rust-use-module-prefix-candidate"),
@@ -554,7 +554,7 @@ fn saved_cpp_angle_candidates_keep_exact_utf16_evidence_and_offline_target_reade
         let page = prepare(&mut saved, 1);
         assert!(page.get("imports_complete").flag());
         assert_eq!(page.get("links_seen").number(), 2);
-        assert_eq!(page.get("resolver").text(), "fcb-closed-catalog-imports-v17");
+        assert_eq!(page.get("resolver").text(), "fcb-closed-catalog-imports-v18");
         assert_eq!(page.get("cpp_angle_include_policy").text(), "project-root-and-include-exact-candidates-v1");
         assert!(!page.get("compiler_resolved").flag());
         let row = link(&page, b"src/\xff/main.cpp", "project/café.hpp");
@@ -581,7 +581,7 @@ fn saved_cpp_angle_candidates_keep_exact_utf16_evidence_and_offline_target_reade
         let (mut target, receipt) = saved.open_import_reader(owner(58402 + u64::from(big) * 10),
             1, id, Side::Target, || false).unwrap();
         let receipt = json(&receipt);
-        assert_eq!(receipt.get("resolver").text(), "fcb-closed-catalog-imports-v17");
+        assert_eq!(receipt.get("resolver").text(), "fcb-closed-catalog-imports-v18");
         assert_eq!(receipt.get("cpp_angle_include_policy").text(), "project-root-and-include-exact-candidates-v1");
         assert_eq!(receipt.get("source_digest").text(), Sha256::digest(header).to_hex());
         assert!(!receipt.get("live_source_reopened").flag());
@@ -714,7 +714,7 @@ fn saved_rust_use_tree_pages_preserve_leaf_identity_and_original_utf16_evidence(
         let result = prepare(&mut saved, 1);
         assert!(result.get("imports_complete").flag());
         assert_eq!(result.get("links_seen").number(), 5);
-        assert_eq!(result.get("resolver").text(), "fcb-closed-catalog-imports-v17");
+        assert_eq!(result.get("resolver").text(), "fcb-closed-catalog-imports-v18");
         let rows = result.get("links").array();
         for (index, (destination, spelling)) in [
             ("crate::shared", "self"), ("crate::shared::Thing", "Thing"),
@@ -797,7 +797,7 @@ fn shared_language_extractors_publish_exact_occurrences_and_metadata_only_revers
     assert_eq!(result.get("import_generation").number(), 7);
     assert_eq!(result.get("projection").text(), "lexical-source-imports");
     assert_eq!(result.get("evidence_precision").text(), "exact-import-source-range");
-    assert_eq!(result.get("resolver").text(), "fcb-closed-catalog-imports-v17");
+    assert_eq!(result.get("resolver").text(), "fcb-closed-catalog-imports-v18");
     assert_eq!(result.get("extraction_policy").text(), "rust-inline-modules-file-includes-use-tree-js-literal-loads-python-cpp-go-java-v10");
     assert_eq!(result.get("completeness_scope").text(), "parsed-source-imports-in-saved-manifest");
     assert!(!result.get("compiler_resolved").flag());
@@ -1662,4 +1662,186 @@ fn saved_typescript_nearest_unavailable_config_and_unavailable_targets_keep_dist
     let (mut reader, _) = saved.open_import_reader(owner(58534), 1,
         row.get("link_id").number(), Side::Evidence, || false).unwrap();
     assert_eq!(copy_all(&mut reader).get("original_hex").text(), hex(b"import '@tool';\n"));
+}
+
+#[test]
+fn saved_package_exports_keep_utf16_evidence_raw_paths_and_offline_readers() {
+    let manifest = br#"{"dependencies":{"@local/core":"file:../core"}}"#;
+    let dependency = br#"{"name":"@local/core","exports":{"./api":"./src/api.js"}}"#;
+    let statement = "import { value } from '@local/core/api';";
+    let target = b"export const value = 7;\n";
+    for big in [false, true] {
+        let source = utf16(&format!("// captured package \u{1f980}\r\n{statement}\r\n"), big);
+        let f = Fixture::new(&[entry(b"workspace/\xff/app/package.json", manifest),
+            entry(b"workspace/\xff/app/main.ts", &source),
+            entry(b"workspace/\xff/core/package.json", dependency),
+            entry(b"workspace/\xff/core/src/api.ts", target)], true);
+        let mut saved = f.open(58800 + u64::from(big) * 10);
+        let page = prepare(&mut saved, 1);
+        assert!(page.get("imports_complete").flag());
+        assert_eq!(page.get("resolver").text(), "fcb-closed-catalog-imports-v18");
+        assert_eq!(page.get("member_bytes_read").number(),
+            (source.len() + manifest.len() + dependency.len() + target.len()) as u64);
+        assert_eq!(page.get("peak_source_bytes").number(),
+            (source.len() + manifest.len() + dependency.len()) as u64);
+        let row = link(&page, b"workspace/\xff/app/main.ts", "@local/core/api");
+        assert_eq!(row.get("resolution").text(), "captured");
+        assert_eq!(row.get("resolution_basis").text(), "javascript-package-target");
+        assert_eq!(row.get("target_path").get("hex").text(), hex(b"workspace/\xff/core/src/api.ts"));
+        assert_eq!(row.get("target_digest").text(), Sha256::digest(target).to_hex());
+        assert_eq!(range(&source, row.get("evidence_range")), &utf16(statement, big)[2..]);
+        assert_eq!(range(&source, row.get("specifier_range")), &utf16("@local/core/api", big)[2..]);
+        let before = reads(&mut saved);
+        let incoming = json(&saved.import_page(1, Some(row.get("target_member").number().try_into().unwrap()),
+            Direction::Incoming, 0, 64, || false).unwrap());
+        assert_eq!(incoming.get("matching_links").number(), 1);
+        assert_eq!(reads(&mut saved), before);
+        let (mut evidence, _) = saved.open_import_reader(owner(58801 + u64::from(big) * 10), 1,
+            row.get("link_id").number(), Side::Evidence, || false).unwrap();
+        let (mut reader, receipt) = saved.open_import_reader(owner(58802 + u64::from(big) * 10), 1,
+            row.get("link_id").number(), Side::Target, || false).unwrap();
+        assert!(!json(&receipt).get("live_source_reopened").flag());
+        assert!(!json(&receipt).get("compiler_resolved").flag());
+        saved.clear_imports(2, || false).unwrap(); drop(saved);
+        fs::rename(&f.path, f.root.join("moved-package-navigation.fcbs")).unwrap();
+        assert_eq!(copy_all(&mut evidence).get("original_hex").text(), hex(&source));
+        assert_eq!(copy_all(&mut reader).get("original_hex").text(), hex(target));
+        assert!(!f.root.join("workspace").exists());
+    }
+}
+
+#[test]
+fn saved_typescript_alias_precedence_does_not_consume_unneeded_package_metadata() {
+    let manifest = br#"{"dependencies":{"@local/core":"file:../core"}}"#;
+    let dependency = br#"{"name":"@local/core","exports":"./index.ts"}"#;
+    let source = b"import '@local/core';\n";
+    let target = b"export const value = 7;\n";
+    let cases: &[(&[u8], &str, &str, bool)] = &[
+        (br#"{"compilerOptions":{"paths":{"@local/core":["missing.ts"]}}}"#,
+            "missing", "no-catalog-target", false),
+        (br#"{"compilerOptions":{"paths":{"@local/core":["one.ts","two.ts"]}}}"#,
+            "ambiguous", "ambiguous-catalog-target", false),
+        (br#"{"extends":"@unavailable/config"}"#,
+            "unresolved", "typescript-config-context-unavailable", false),
+        (br#"{"compilerOptions":{"paths":{"unrelated":["missing.ts"]}}}"#,
+            "captured", "javascript-package-target", true),
+    ];
+    for (ordinal, &(config, resolution, basis, package_parsed)) in cases.iter().enumerate() {
+        let f = Fixture::new(&[entry(b"app/tsconfig.json", config), entry(b"app/package.json", manifest),
+            entry(b"app/main.ts", source), entry(b"app/one.ts", b""), entry(b"app/two.ts", b""),
+            entry(b"core/package.json", dependency), entry(b"core/index.ts", target)], true);
+        let mut saved = f.open(58830 + ordinal as u64);
+        let page = prepare(&mut saved, 1);
+        let row = link(&page, b"app/main.ts", "@local/core");
+        assert_eq!(row.get("resolution").text(), resolution);
+        assert_eq!(row.get("resolution_basis").text(), basis);
+        assert_eq!(page.get("member_bytes_read").number(), (source.len() + config.len() + target.len()
+            + if package_parsed { manifest.len() + dependency.len() } else { 0 }) as u64);
+        if package_parsed {
+            assert_eq!(row.get("target_path").get("hex").text(), hex(b"core/index.ts"));
+        } else {
+            assert_eq!(row.get("target_member"), &Json::Null);
+            assert!(saved.open_import_reader(owner(58840 + ordinal as u64), 1,
+                row.get("link_id").number(), Side::Target, || false).is_err());
+        }
+    }
+}
+
+#[test]
+fn saved_package_quota_cancellation_and_corruption_preserve_accepted_navigation() {
+    let manifest = br#"{"dependencies":{"@local/core":"link:../core"}}"#;
+    let dependency = br#"{"name":"@local/core","exports":"./index.ts"}"#;
+    let source = b"import '@local/core';\nimport './zlocal';\n";
+    let target = b"export const value = 7;\n";
+    let f = Fixture::new(&[entry(b"app/package.json", manifest), entry(b"app/main.ts", source),
+        entry(b"app/zlocal.ts", b""), entry(b"core/package.json", dependency), entry(b"core/index.ts", target)], true);
+    let mut saved = f.open(58850);
+    let capped = json(&saved.prepare_imports(1, 64, (source.len() + manifest.len()) as u64, || false).unwrap());
+    assert_eq!(capped.get("member_bytes_read").number(), (source.len() + manifest.len()) as u64);
+    assert_eq!(link(&capped, b"app/main.ts", "@local/core").get("resolution_basis").text(),
+        "javascript-package-context-unavailable");
+    assert_eq!(link(&capped, b"app/main.ts", "./zlocal").get("resolution").text(), "captured");
+    let complete = json(&saved.prepare_imports(2, 64,
+        (source.len() + manifest.len() + dependency.len() + target.len()) as u64, || false).unwrap());
+    assert!(complete.get("imports_complete").flag());
+    let row = link(&complete, b"app/main.ts", "@local/core");
+    assert_eq!(row.get("resolution").text(), "captured");
+    let (mut retained, _) = saved.open_import_reader(owner(58851), 2,
+        row.get("link_id").number(), Side::Target, || false).unwrap();
+    let accepted = json(&saved.import_page(2, None, Direction::All, 0, 64, || false).unwrap());
+    assert!(matches!(saved.prepare_imports(3, 64, 4096, || true), Err(error) if error.is_canceled()));
+    assert_eq!(saved.import_generation(), Some(2));
+    let at = f.bytes.windows(dependency.len()).position(|bytes| bytes == dependency).unwrap();
+    let mut writer = OpenOptions::new().write(true).open(&f.path).unwrap();
+    writer.seek(SeekFrom::Start(at as u64)).unwrap(); writer.write_all(b"X").unwrap(); writer.flush().unwrap();
+    assert!(saved.prepare_imports(4, 64, 4096, || false).is_err());
+    assert_eq!(saved.import_generation(), Some(2));
+    assert_eq!(json(&saved.import_page(2, None, Direction::All, 0, 64, || false).unwrap()), accepted);
+    assert_eq!(copy_all(&mut retained).get("original_hex").text(), hex(target));
+}
+
+#[test]
+fn saved_nearest_package_boundary_and_unavailable_target_never_borrow_live_authority() {
+    let manifest = br#"{"dependencies":{"@local/core":"file:./core"}}"#;
+    let dependency = br#"{"name":"@local/core","exports":"./index.js"}"#;
+    let source = b"import '@local/core';\nimport './zlocal.js';\n";
+    let target = b"export const value = 7;\n";
+    let f = Fixture::new(&[entry(b"package.json", manifest),
+        SnapshotEntry { path: b"nested/package.json", observed_bytes: 64, data: SnapshotData::Unavailable("READ_DENIED") },
+        entry(b"nested/main.js", source), entry(b"nested/zlocal.js", b""),
+        entry(b"core/package.json", dependency), entry(b"core/index.js", target)], true);
+    let mut saved = f.open(58860);
+    let page = prepare(&mut saved, 1);
+    let row = link(&page, b"nested/main.js", "@local/core");
+    assert_eq!(row.get("resolution").text(), "unresolved");
+    assert_eq!(row.get("resolution_basis").text(), "javascript-package-context-unavailable");
+    assert_eq!(row.get("target_member"), &Json::Null);
+    assert_eq!(page.get("member_bytes_read").number(), (source.len() + target.len()) as u64);
+    assert_eq!(link(&page, b"nested/main.js", "./zlocal.js").get("resolution").text(), "captured");
+
+    let f = Fixture::new(&[entry(b"package.json", manifest), entry(b"main.js", b"import '@local/core';\n"),
+        entry(b"core/package.json", dependency),
+        SnapshotEntry { path: b"core/index.js", observed_bytes: 64, data: SnapshotData::Unavailable("READ_DENIED") }], true);
+    let mut saved = f.open(58861);
+    let page = prepare(&mut saved, 1);
+    let row = link(&page, b"main.js", "@local/core");
+    assert_eq!(row.get("resolution").text(), "unavailable");
+    assert_eq!(row.get("resolution_basis").text(), "javascript-package-target");
+    assert_ne!(row.get("target_member"), &Json::Null);
+    assert!(matches!(saved.open_import_reader(owner(58862), 1,
+        row.get("link_id").number(), Side::Target, || false), Err(Error::TargetUnavailable)));
+    let (mut evidence, _) = saved.open_import_reader(owner(58863), 1,
+        row.get("link_id").number(), Side::Evidence, || false).unwrap();
+    assert_eq!(copy_all(&mut evidence).get("original_hex").text(), hex(b"import '@local/core';\n"));
+}
+
+#[test]
+fn saved_package_overlap_counts_the_entire_inherited_typescript_chain() {
+    let config = br#"{"extends":"./base.json"}"#;
+    let base = br#"{"compilerOptions":{"paths":{"unrelated":["missing.ts"]}}}"#;
+    let manifest = br#"{"dependencies":{"@local/core":"file:../core"}}"#;
+    let dependency = br#"{"name":"@local/core","exports":"./index.ts"}"#;
+    let target = b"export const value = 7;\n";
+    for overflow in [0usize, 1] {
+        let metadata_bytes = config.len() + base.len() + manifest.len() + dependency.len();
+        let source_len = MAX_IMPORT_SOURCE_BYTES - metadata_bytes + overflow;
+        let tail = b"*/\nimport '@local/core';\n";
+        let mut source = b"/*".to_vec();
+        source.resize(source_len - tail.len(), b'x'); source.extend_from_slice(tail);
+        let f = Fixture::new(&[entry(b"app/tsconfig.json", config), entry(b"app/base.json", base),
+            entry(b"app/package.json", manifest), entry(b"app/main.ts", &source),
+            entry(b"core/package.json", dependency), entry(b"core/index.ts", target)], true);
+        let mut saved = f.open(58870 + overflow as u64);
+        let page = json(&saved.prepare_imports(1, 64, MAX_SAVED_IMPORT_SOURCE_BYTES, || false).unwrap());
+        let row = link(&page, b"app/main.ts", "@local/core");
+        assert_eq!(row.get("resolution").text(), if overflow == 0 { "captured" } else { "unresolved" });
+        assert_eq!(row.get("resolution_basis").text(), if overflow == 0 {
+            "javascript-package-target"
+        } else { "javascript-package-context-unavailable" });
+        let retained_metadata = config.len() + base.len() + manifest.len()
+            + if overflow == 0 { dependency.len() } else { 0 };
+        assert_eq!(page.get("peak_source_bytes").number(), (source.len() + retained_metadata) as u64);
+        assert!(page.get("peak_source_bytes").number() <= MAX_IMPORT_SOURCE_BYTES as u64);
+        assert_eq!(page.get("member_bytes_read").number(), (source.len() + retained_metadata + target.len()) as u64);
+    }
 }

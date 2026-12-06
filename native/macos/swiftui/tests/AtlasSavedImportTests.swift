@@ -717,7 +717,7 @@ private final class SavedImportPathFixture: @unchecked Sendable {
         precondition(ancestryAllowance.readCalls == 11 * AtlasSavedImportWire.maximumMemberReadCalls)
         inheritedConfig["member_read_calls"] = String(11 * AtlasSavedImportWire.maximumMemberReadCalls + 1)
         reject { _ = try decode(inheritedConfig) }
-        var unknown = workspace; unknown["resolver"] = "fcb-closed-catalog-imports-v18"
+        var unknown = workspace; unknown["resolver"] = "fcb-closed-catalog-imports-v19"
         reject { _ = try decode(unknown) }
 
         // Workspace metadata does not enlarge archive I/O or peak residency.
@@ -1099,7 +1099,7 @@ private final class SavedImportPathFixture: @unchecked Sendable {
             previousReader["resolver"] = "fcb-closed-catalog-imports-v16"
             _ = try decode(previous)
             try AtlasSavedImportWire.validateContract(Data(f.base.encode(previousReader).utf8))
-            for version in ["v13", "v14", "v15", "v18"] {
+            for version in ["v13", "v14", "v15", "v19"] {
                 var old = value, oldReader = repeated
                 old["resolver"] = "fcb-closed-catalog-imports-" + version
                 oldReader["resolver"] = "fcb-closed-catalog-imports-" + version
@@ -1511,6 +1511,113 @@ private final class SavedImportPathFixture: @unchecked Sendable {
         source.reader.close(); target.reader.close()
     }
 
+
+    private static func packageWire(_ f: SavedImportFixture, identity: AtlasSavedIdentity) throws {
+        let decode: ([String: Any]) throws -> AtlasSavedImports = {
+            try AtlasSavedImports.decode(f.base.encode($0), identity: identity, generation: 1,
+                direction: .all, member: nil, start: 0, limit: 64)
+        }
+        let atComponentLimit = Array(repeating: "a", count: 128).joined(separator: "/")
+        let overComponentLimit = Array(repeating: "a", count: 129).joined(separator: "/")
+        let targetFields = ["target_member", "target_file_id", "target_path", "target_revision", "target_digest", "target_bytes"]
+        func vector(_ basis: String = "javascript-package-target",
+            language: String = "typescript", kind: String = "javascript-import",
+            destination: String = "@local/core") -> [String: Any] {
+            var value = f.page(identity.owner, generation: 1), row = f.link(1)
+            row["language"] = language; row["lexical_import_kind"] = kind
+            row["destination"] = destination; row["resolution_basis"] = basis
+            row["source_path"] = f.base.path(Array("app/main.ts".utf8), "app/main.ts")
+            row["target_path"] = f.base.path(Array("core/index.ts".utf8), "core/index.ts")
+            value["resolver"] = "fcb-closed-catalog-imports-v18"
+            value["cpp_angle_include_policy"] = "project-root-and-include-exact-candidates-v1"
+            value["links"] = [row]; value["next_offset"] = NSNull()
+            for key in ["links_seen", "retained_links", "matching_links"] { value[key] = "1" }
+            return value
+        }
+        let valid = vector(), reference = try decode(valid).links[0]
+        for basis in AtlasSavedImportWire.packageCandidateBases {
+            for language in ["javascript", "jsx", "typescript", "tsx"] {
+                for kind in ["javascript-import", "javascript-export", "javascript-require", "javascript-dynamic-import"] {
+                    let link = try decode(vector(basis, language: language, kind: kind)).links[0]
+                    precondition(link.canOpenTarget && link.resolutionBasis == basis && link.language == language && link.kind == kind)
+                    precondition(link.sourceMember == reference.sourceMember && link.sourceFile == reference.sourceFile
+                        && link.sourceRevision == reference.sourceRevision && link.sourceDigest == reference.sourceDigest
+                        && link.sourceBytes == reference.sourceBytes && link.sourceOccurrence == reference.sourceOccurrence
+                        && link.evidence == reference.evidence && link.specifier == reference.specifier
+                        && link.targetPath?.bytes == Array("core/index.ts".utf8))
+                    precondition(link.resolutionLabel.contains("runtime binding is not resolved"))
+                }
+            }
+            for resolution in ["unavailable", "missing", "ambiguous"] {
+                var value = vector(basis), row = (value["links"] as! [[String: Any]])[0]
+                row["resolution"] = resolution
+                let absentTarget = resolution != "unavailable"
+                for key in absentTarget ? targetFields : ["target_revision", "target_digest", "target_bytes"] {
+                    row[key] = NSNull()
+                }
+                value["links"] = [row]
+                let link = try decode(value).links[0]
+                precondition(!link.canOpenTarget && link.evidence == reference.evidence)
+                precondition(absentTarget ? link.targetMember == nil : link.targetMember == 3)
+                if resolution == "missing" { precondition(link.resolutionLabel.contains("absent from the captured catalog")) }
+                if resolution == "ambiguous" { precondition(link.resolutionLabel.contains("Several package source candidates")) }
+            }
+            for resolution in ["external", "unresolved"] {
+                var value = vector(basis), row = (value["links"] as! [[String: Any]])[0]
+                row["resolution"] = resolution
+                for key in targetFields { row[key] = NSNull() }
+                value["links"] = [row]; reject { _ = try decode(value) }
+            }
+        }
+        for destination in ["plain-name", "pkg/sub", "@scope/pkg", "@scope/pkg/sub", "#internal", "#internal/sub",
+            "@scope/.hidden", "#.hidden", atComponentLimit] {
+            _ = try decode(vector(destination: destination))
+        }
+        for basis in AtlasSavedImportWire.packageBases {
+            var value = vector(basis), row = (value["links"] as! [[String: Any]])[0]
+            if AtlasSavedImportWire.packageUnresolvedBases.contains(basis) {
+                row["resolution"] = "unresolved"
+                for key in targetFields { row[key] = NSNull() }
+                value["links"] = [row]
+                let unresolved = try decode(value).links[0]
+                precondition(!unresolved.canOpenTarget && unresolved.targetMember == nil)
+                var forged = value, changed = row
+                changed["target_member"] = "3"; changed["target_file_id"] = "4"
+                changed["target_path"] = f.base.path(Array("core/index.ts".utf8), "core/index.ts")
+                forged["links"] = [changed]; reject { _ = try decode(forged) }
+            }
+            _ = try decode(value)
+            for (language, kind) in [("rust", "rust-use"), ("python", "python-import"), ("java", "java-import")] {
+                var bad = value, changed = row
+                changed["language"] = language; changed["lexical_import_kind"] = kind
+                bad["links"] = [changed]; reject { _ = try decode(bad) }
+            }
+            for destination in ["", "./pkg", "../pkg", ".hidden", "/pkg", "@scope", "#", "#/pkg", "a//b", "a/../b",
+                "a/./b", "a/", "node:fs", "a*b", "a?b", "a#b", "a%b", "a\\b", "a\nb", "a~b", "é", overComponentLimit] {
+                var bad = value, changed = row; changed["destination"] = destination
+                bad["links"] = [changed]; reject { _ = try decode(bad) }
+            }
+            var repeated = value; repeated.removeValue(forKey: "links"); repeated["relationship"] = row
+            try AtlasSavedImportWire.validateContract(Data(f.base.encode(repeated).utf8))
+            for version in ["v13", "v14", "v15", "v16", "v17", "v19"] {
+                var old = value, oldReader = repeated
+                old["resolver"] = "fcb-closed-catalog-imports-" + version
+                oldReader["resolver"] = "fcb-closed-catalog-imports-" + version
+                if ["v13", "v14"].contains(version) {
+                    old.removeValue(forKey: "cpp_angle_include_policy")
+                    oldReader.removeValue(forKey: "cpp_angle_include_policy")
+                }
+                reject { _ = try decode(old) }
+                reject { try AtlasSavedImportWire.validateContract(Data(f.base.encode(oldReader).utf8)) }
+            }
+        }
+        for key in ["compiler_resolved", "semantic_complete"] {
+            var bad = valid; bad[key] = true; reject { _ = try decode(bad) }
+        }
+        var missingPolicy = valid; missingPolicy.removeValue(forKey: "cpp_angle_include_policy")
+        reject { _ = try decode(missingPolicy) }
+    }
+
     @MainActor static func main() async throws {
         try await shortestPathWorkflow()
         try await largeSourceReaders()
@@ -1528,6 +1635,7 @@ private final class SavedImportPathFixture: @unchecked Sendable {
         try cppProjectIncludeWire(f, identity: identity)
         try typescriptSourceWire(f, identity: identity)
         try typescriptConfigWire(f, identity: identity)
+        try packageWire(f, identity: identity)
         try rustPathModuleWire(f, identity: identity)
         try goWire(f, identity: identity)
         try cargoDependencyWire(f, identity: identity)

@@ -24,6 +24,8 @@ mod go;
 mod java;
 pub mod graph;
 pub use resolve::{resolve_import, ImportResolution, ImportResolutionKind};
+pub use resolve::{CapturedPackageManifest, PackageManifestLocation, PackageDependencyLocation,
+    find_package_manifest, is_package_import, resolve_package_import, MAX_PACKAGE_MANIFEST_SOURCE_BYTES};
 pub use resolve::{CapturedTypeScriptConfig, TypeScriptConfigLocation,
     find_typescript_config, is_typescript_config_import, resolve_typescript_import,
     MAX_TYPESCRIPT_CONFIG_SOURCE_BYTES, MAX_TYPESCRIPT_CONFIG_CHAIN_FILES, MAX_TYPESCRIPT_CONFIG_CHAIN_BYTES};

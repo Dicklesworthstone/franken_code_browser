@@ -13,9 +13,10 @@ mod path;
 use std::mem::size_of;
 use fcb::ByteRange;
 use fcb::search::imports::graph::{ImportGraphError, ImportGraphFilter, ImportGraphMode, IMPORT_GRAPH_MAX_BYTES};
-use fcb::search::{CaptureRequest, imports::{CapturedCargoManifest, CapturedGoModule, CapturedTypeScriptConfig, TypeScriptConfigLocation, CapturedImports, ImportError, ImportKind,
+use fcb::search::{CaptureRequest, imports::{CapturedCargoManifest, CapturedGoModule, CapturedPackageManifest, CapturedTypeScriptConfig, TypeScriptConfigLocation, CapturedImports, ImportError, ImportKind,
     ImportLanguage, ImportResolutionKind, find_cargo_manifest, find_cargo_workspace_manifest, find_go_module, go_package_source, is_rust_dependency_import,
     find_typescript_config, is_typescript_config_import, resolve_typescript_import,
+    find_package_manifest, is_package_import, resolve_package_import, MAX_PACKAGE_MANIFEST_SOURCE_BYTES,
     resolve_go_import, resolve_import, resolve_rust_dependency_import_with_workspace,
     IMPORT_EXTRACTOR, IMPORT_POLICY, MAX_CARGO_MANIFEST_SOURCE_BYTES, MAX_GO_MODULE_SOURCE_BYTES,
     MAX_TYPESCRIPT_CONFIG_SOURCE_BYTES, MAX_TYPESCRIPT_CONFIG_CHAIN_FILES, MAX_TYPESCRIPT_CONFIG_CHAIN_BYTES,
@@ -252,6 +253,17 @@ impl SavedRepositorySession {
                 self.typescript_import_config(location.path(), location.target, length,
                     &mut admitted_bytes, &mut candidate, &mut canceled)?
             } else { None };
+            let typescript_bytes = typescript.as_ref().map_or(0, CapturedTypeScriptConfig::chain_source_bytes);
+            let package_location = {
+                let path = self.archive.directory().member(ordinal).ok_or(SavedImportError::MissingImport)?.path;
+                if imports.facts().iter().any(|fact| is_package_import(path, fact)) {
+                    find_package_manifest(path, |candidate| self.archive.directory().find_path(candidate))
+                } else { None }
+            };
+            // Load only when no TypeScript alias has claimed the statement.
+            // A missing or invalid nearest manifest never permits live reads.
+            let mut package = None;
+            let mut package_loaded = false;
             candidate.scanned += 1;
             if imports.diagnostics() > 0 { candidate.diagnostic_sources += 1; }
             candidate.diagnostics = candidate.diagnostics.checked_add(imports.diagnostics() as u64)
@@ -270,6 +282,36 @@ impl SavedRepositorySession {
                         let retained_bytes = length + cargo.as_ref().map_or(0, CapturedCargoManifest::source_len)
                             + workspace.as_ref().map_or(0, CapturedCargoManifest::source_len);
                         self.cargo_import_manifest(location.path(), member, retained_bytes,
+                            &mut admitted_bytes, &mut candidate, &mut canceled)?
+                    } else { None }
+                } else { None };
+                let typescript_resolution = {
+                    let path = self.archive.directory().member(ordinal).ok_or(SavedImportError::MissingImport)?.path;
+                    if typescript_location.is_some() && is_typescript_config_import(path, fact) {
+                        Some(resolve_typescript_import(path, fact, typescript.as_ref(),
+                            |candidate| self.archive.directory().find_path(candidate)))
+                    } else { None }
+                };
+                let use_package = {
+                    let path = self.archive.directory().member(ordinal).ok_or(SavedImportError::MissingImport)?.path;
+                    is_package_import(path, fact)
+                        && typescript_resolution.as_ref().is_none_or(|resolved| resolved.kind == ImportResolutionKind::External)
+                };
+                if use_package && !package_loaded {
+                    package_loaded = true;
+                    if let Some(location) = &package_location {
+                        package = self.package_import_manifest(location.path(), location.target, length + typescript_bytes,
+                            &mut admitted_bytes, &mut candidate, &mut canceled)?;
+                    }
+                }
+                let package_dependency_location = if use_package {
+                    let path = self.archive.directory().member(ordinal).ok_or(SavedImportError::MissingImport)?.path;
+                    package.as_ref().and_then(|manifest| manifest.dependency(path, fact))
+                } else { None };
+                let package_dependency = if let Some(location) = &package_dependency_location {
+                    if let Some(member) = self.archive.directory().find_path(location.path()) {
+                        let retained_bytes = length + typescript_bytes + package.as_ref().map_or(0, CapturedPackageManifest::source_len);
+                        self.package_import_manifest(location.path(), member, retained_bytes,
                             &mut admitted_bytes, &mut candidate, &mut canceled)?
                     } else { None }
                 } else { None };
@@ -299,10 +341,12 @@ impl SavedRepositorySession {
                 } else if is_rust_dependency_import(fact) {
                     resolve_rust_dependency_import_with_workspace(path, fact, cargo.as_ref(), workspace.as_ref(),
                         dependency.as_ref(), |candidate| self.archive.directory().find_path(candidate))
-                } else if typescript_location.is_some() && is_typescript_config_import(path, fact) {
-                    resolve_typescript_import(path, fact, typescript.as_ref(),
+                } else if use_package {
+                    resolve_package_import(path, fact, package.as_ref(), package_dependency.as_ref(),
+                        |candidate| self.archive.directory().find_path(candidate).is_some(),
                         |candidate| self.archive.directory().find_path(candidate))
-                } else { resolve_import(path, fact, |candidate| self.archive.directory().find_path(candidate)) };
+                } else if let Some(resolved) = typescript_resolution { resolved }
+                else { resolve_import(path, fact, |candidate| self.archive.directory().find_path(candidate)) };
                 if lookup_canceled { return Err(ImportError::Canceled.into()); }
                 let (resolution, target_member, target) = match resolved.kind {
                     ImportResolutionKind::Local => {
@@ -360,6 +404,36 @@ impl SavedRepositorySession {
         index.peak_source_bytes = index.peak_source_bytes.max((retained_source_bytes + byte_length) as u64);
         let request = CaptureRequest::new(proof.file, proof.revision).map_err(|_| AppError::InvalidRange)?;
         match CapturedCargoManifest::build(path, metadata.bytes(), request, &self.budget, parser_id, &mut *canceled) {
+            Ok(manifest) => Ok(Some(manifest)),
+            Err(ImportError::UnsupportedEncoding | ImportError::UnsupportedLexicalContext
+                | ImportError::InvalidEvidence | ImportError::SourceLimit) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Importer and dependency package metadata use verified archive members
+    /// under the same I/O quota. Count an inherited TypeScript configuration and
+    /// both package captures against the simultaneous source payload allowance.
+    fn package_import_manifest(&mut self, path: &[u8], ordinal: usize, retained_source_bytes: usize,
+        admitted_bytes: &mut u64, index: &mut AcceptedImports, canceled: &mut impl FnMut() -> bool)
+        -> Result<Option<CapturedPackageManifest>, SavedImportError> {
+        check(canceled)?;
+        let member = self.archive.directory().member(ordinal).ok_or(SavedImportError::MissingImport)?;
+        if member.path != path { return Err(SavedImportError::MissingImport); }
+        let PagedMemberData::Captured { byte_length, digest, .. } = member.data else { return Ok(None); };
+        if byte_length > MAX_PACKAGE_MANIFEST_SOURCE_BYTES
+            || byte_length > MAX_IMPORT_SOURCE_BYTES.saturating_sub(retained_source_bytes)
+            || byte_length as u64 > index.max_source_bytes.saturating_sub(*admitted_bytes) {
+            return Ok(None);
+        }
+        let proof = source_proof(self.owner(), ordinal, digest, byte_length as u64)?;
+        let [load_id, pin_id, parser_id] = self.allocations()?;
+        *admitted_bytes += byte_length as u64;
+        let metadata = PagedCapture::load(&mut self.archive, ordinal, proof.file, proof.revision,
+            &self.budget, [load_id, pin_id], &mut *canceled)?;
+        index.peak_source_bytes = index.peak_source_bytes.max((retained_source_bytes + byte_length) as u64);
+        let request = CaptureRequest::new(proof.file, proof.revision).map_err(|_| AppError::InvalidRange)?;
+        match CapturedPackageManifest::build(path, metadata.bytes(), request, &self.budget, parser_id, &mut *canceled) {
             Ok(manifest) => Ok(Some(manifest)),
             Err(ImportError::UnsupportedEncoding | ImportError::UnsupportedLexicalContext
                 | ImportError::InvalidEvidence | ImportError::SourceLimit) => Ok(None),
@@ -678,7 +752,7 @@ fn import_summary(out: &mut Output, index: &AcceptedImports) -> Result<(), Saved
 fn contract(out: &mut Output) -> Result<(), SavedImportError> {
     out.literal(",\"projection\":\"lexical-source-imports\",\"relationship_kind\":\"lexical-import\",\"evidence_precision\":\"exact-import-source-range\",\"resolution_domain\":\"declared-catalog-candidates\",\"compiler_resolved\":false,\"semantic_complete\":false,\"extractor\":")?;
     out.quoted(IMPORT_EXTRACTOR)?;
-    out.literal(",\"resolver\":\"fcb-closed-catalog-imports-v17\",\"extraction_policy\":")?; out.quoted(IMPORT_POLICY)?;
+    out.literal(",\"resolver\":\"fcb-closed-catalog-imports-v18\",\"extraction_policy\":")?; out.quoted(IMPORT_POLICY)?;
     out.literal(",\"cpp_angle_include_policy\":\"project-root-and-include-exact-candidates-v1\"")?;
     Ok(())
 }

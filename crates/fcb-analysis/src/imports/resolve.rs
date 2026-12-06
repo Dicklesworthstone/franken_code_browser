@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 //! A finite, explicit path policy over a caller's closed file catalog.
-//! No filesystem or URL is consulted. Separate Rust, Go and TypeScript metadata
+//! No filesystem or URL is consulted. Separate Rust, Go and JS/TS metadata
 //! routes accept only bounded captures explicitly supplied by callers.
 //! A local target is a navigable lexical candidate, not compiler resolution.
 use super::{ImportFact, ImportKind, ImportLanguage};
@@ -12,6 +12,9 @@ mod go;
 mod java;
 mod python;
 mod typescript;
+mod package;
+pub use package::{CapturedPackageManifest, PackageManifestLocation, PackageDependencyLocation,
+    find_package_manifest, is_package_import, resolve_package_import, MAX_PACKAGE_MANIFEST_SOURCE_BYTES};
 pub use typescript::{CapturedTypeScriptConfig, TypeScriptConfigLocation,
     find_typescript_config, is_typescript_config_import, resolve_typescript_import,
     MAX_TYPESCRIPT_CONFIG_SOURCE_BYTES, MAX_TYPESCRIPT_CONFIG_CHAIN_FILES, MAX_TYPESCRIPT_CONFIG_CHAIN_BYTES};

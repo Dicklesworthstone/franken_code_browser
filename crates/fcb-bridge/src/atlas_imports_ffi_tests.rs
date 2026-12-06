@@ -69,7 +69,7 @@ fn c_imports_open_exact_statement_and_target_from_frozen_captures() {
     assert_eq!(incoming.matches("\"link_id\":").count(), 1);
     assert!(incoming.contains("\"lexical_import_kind\":\"rust-use\""), "{incoming}");
     assert!(incoming.contains("\"resolution_basis\":\"rust-use-module-prefix-candidate\""));
-    assert!(incoming.contains("\"resolver\":\"fcb-closed-catalog-imports-v17\""));
+    assert!(incoming.contains("\"resolver\":\"fcb-closed-catalog-imports-v18\""));
     assert!(incoming.contains("\"source_bytes_read\":\"0\""));
     let id = number(&incoming, "link_id");
     fs::write(root.join("src/lib.rs"), b"mod changed;\n").unwrap();
@@ -308,6 +308,56 @@ fn c_large_imports_keep_late_utf16_evidence_after_project_and_index_close() {
         assert_eq!(fcb_atlas_close(handle), 1);
         assert!(take(retained_page).contains("\"destination\":\"child\""));
         assert!(take(fcb_reader_copy_range(reader, start, start + expected.len() as u64)).contains(&hex(&expected)));
+        assert_eq!(fcb_reader_close(reader), 1);
+    }
+}
+
+#[test]
+fn c_package_import_navigation_uses_captured_metadata_and_independent_source_handles() {
+    let _guard = FFI_TEST_LOCK.lock().unwrap();
+    let root = std::env::temp_dir().join(format!("fcb-package-imports-c-{}-{}", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    fs::create_dir_all(root.join("app")).unwrap();
+    fs::create_dir_all(root.join("core")).unwrap();
+    let manifest = br#"{"dependencies":{"@local/core":"file:../core"}}"#;
+    let dependency = br#"{"name":"@local/core","exports":"./index.ts"}"#;
+    let source = b"import { value } from '@local/core';\n";
+    let bytes = b"export const value = 7;\n";
+    fs::write(root.join("app/package.json"), manifest).unwrap();
+    fs::write(root.join("app/main.ts"), source).unwrap();
+    fs::write(root.join("core/package.json"), dependency).unwrap();
+    fs::write(root.join("core/index.ts"), bytes).unwrap();
+    let handle = fcb_atlas_create(); assert_ne!(handle, 0);
+    let path = CString::new(root.to_str().unwrap()).unwrap();
+    assert!(take(unsafe { fcb_atlas_open(handle, path.as_ptr(), 100) }).contains("\"status\":\"ok\""));
+    assert!(take(fcb_atlas_index_prepare(handle, 1, 100, 8192, 65536, 65536)).contains("\"capture_complete\":true"));
+    fs::write(root.join("app/package.json"), b"{}").unwrap();
+    fs::write(root.join("core/package.json"), b"{}").unwrap();
+    fs::write(root.join("app/main.ts"), b"import 'replacement';\n").unwrap();
+    fs::write(root.join("core/index.ts"), b"replacement bytes\n").unwrap();
+    assert!(begin(handle, 1).contains("\"status\":\"ok\""));
+    let complete = finish(handle, 1);
+    assert_eq!(number(&complete, "parsed_module_bytes"), (manifest.len() + dependency.len()) as u64);
+    let target_path = CString::new(hex(b"core/index.ts")).unwrap();
+    let incoming = take(unsafe { fcb_atlas_imports_page(handle, 1, 2, target_path.as_ptr(), 0, 64) });
+    assert_eq!(number(&incoming, "matching_links"), 1);
+    assert!(incoming.contains("\"resolver\":\"fcb-closed-catalog-imports-v18\""));
+    assert!(incoming.contains("\"resolution_basis\":\"javascript-package-target\""));
+    assert!(incoming.contains("\"destination\":\"@local/core\""));
+    assert!(incoming.contains("\"source_bytes_read\":\"0\""));
+    let link = number(&incoming, "link_id");
+    let evidence = fcb_reader_create(); let target = fcb_reader_create();
+    assert_ne!(evidence, 0); assert_ne!(target, 0);
+    for (reader, side) in [(evidence, 0), (target, 1)] {
+        let receipt = take(fcb_atlas_imports_open_reader(handle, reader, 1, link, side));
+        assert!(receipt.contains("\"status\":\"ok\""), "{receipt}");
+        assert!(receipt.contains("\"resolution_basis\":\"javascript-package-target\""));
+        assert!(receipt.contains("\"source_reopened\":false"));
+        assert!(receipt.contains("\"compiler_resolved\":false"));
+    }
+    assert_eq!(fcb_atlas_close(handle), 1);
+    for (reader, expected) in [(evidence, source.as_slice()), (target, bytes.as_slice())] {
+        assert!(take(fcb_reader_copy_range(reader, 0, expected.len() as u64)).contains(&hex(expected)));
         assert_eq!(fcb_reader_close(reader), 1);
     }
 }
