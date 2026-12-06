@@ -11,7 +11,7 @@ pub mod builder;
 use std::{mem::{size_of, take}, sync::Arc};
 use fcb_core::{ByteLength, FileId, ResourceAllocationId, ResourceBudget, ResourceLease};
 use fcb_source::CompleteCapture;
-use super::super::{EphemeralIndex, IndexError, IndexStatistics, MembershipState,
+use super::super::{CandidateIndex, EphemeralIndex, IndexError, IndexStatistics, MembershipState,
     SearchManifest, SearchManifestId, Segment, may_match_segment, segment_may_contain_literal, segment_uses_fallback};
 use crate::{SearchDocument, ParsedQuery, QueryOptions};
 use crate::indexed_query::QuerySource;
@@ -41,6 +41,7 @@ pub struct OwnedEphemeralIndex {
     unavailable: Vec<FileId>,
     segments: Vec<Segment>,
     grams: Vec<u32>,
+    candidates: CandidateIndex,
     statistics: IndexStatistics,
     source_bytes: u64,
     // Private allocation identity survives moves and cannot alias a replacement
@@ -96,6 +97,7 @@ impl EphemeralIndex<'_> {
         check(&mut canceled)?;
         Ok(OwnedEphemeralIndex { id: manifest.id, membership: manifest.membership,
             documents, unavailable, segments: self.segments, grams: self.grams,
+            candidates: self.candidates,
             statistics: self.statistics, source_bytes, query_identity: Arc::new(()),
             _source_lease: source_lease, _index_lease: self._lease })
     }
@@ -160,8 +162,10 @@ impl OwnedEphemeralIndex {
         let manifest = SearchManifest { id: self.id, documents: &documents,
             unavailable: &self.unavailable, membership: self.membership };
         let view = EphemeralIndex { manifest, segments: take(&mut self.segments),
-            grams: take(&mut self.grams), statistics: self.statistics, _lease: self._index_lease.clone() };
-        let restore = Restore { view, segments: &mut self.segments, grams: &mut self.grams };
+            grams: take(&mut self.grams), candidates: take(&mut self.candidates),
+            statistics: self.statistics, _lease: self._index_lease.clone() };
+        let restore = Restore { view, segments: &mut self.segments, grams: &mut self.grams,
+            candidates: &mut self.candidates };
         check(&mut canceled)?;
         let result = work(&restore.view);
         drop(restore);
@@ -176,6 +180,7 @@ impl QuerySource for OwnedEphemeralIndex {
     fn id(&self) -> SearchManifestId { self.id }
     fn membership(&self) -> MembershipState { self.membership }
     fn count(&self) -> usize { self.documents.len() }
+    fn candidates(&self) -> &CandidateIndex { &self.candidates }
     fn document(&self, ordinal: usize) -> SearchDocument<'_> {
         let doc = &self.documents[ordinal];
         SearchDocument::new(doc.file, &doc.path, &doc.capture)
@@ -193,11 +198,13 @@ struct Restore<'slot, 'source> {
     view: EphemeralIndex<'source>,
     segments: &'slot mut Vec<Segment>,
     grams: &'slot mut Vec<u32>,
+    candidates: &'slot mut CandidateIndex,
 }
 impl Drop for Restore<'_, '_> {
     fn drop(&mut self) {
         *self.segments = take(&mut self.view.segments);
         *self.grams = take(&mut self.view.grams);
+        *self.candidates = take(&mut self.view.candidates);
     }
 }
 fn check(canceled: &mut impl FnMut() -> bool) -> Result<(), IndexError> {

@@ -5,10 +5,13 @@
 //! machine. A step admits bounded documents and original source bytes, yielding
 //! inside large captures. This is worker work, not a fixed-duration UI callback.
 //! No filesystem calls, runtime, or per-step candidate-universe allocation occurs.
+//! Compatible inverted candidates can certify whole gaps of absent files;
+//! examined-file counters include those proofs without per-file descriptor reads.
 
 use std::{borrow::Cow, mem::size_of, sync::Arc};
 use fcb_core::{ByteLength, FileId, QueryGeneration, ResourceAllocationId, ResourceBudget, ResourceLease};
 use crate::index::{EphemeralIndex, IndexError, MembershipState, SearchManifestId};
+use crate::index::candidates::{CandidateAdvance, CandidateCursor, CandidateIndex, MAX_CANDIDATE_ADVANCE_WORK};
 use crate::index::export::OwnedEphemeralIndex;
 use crate::{CaptureQueryScan, MAX_CAPTURE_QUERY_STEP_BYTES, LangFilterKind, ParsedQuery, PathFilterKind, QueryOptions, ReferenceScanOracle,
     SearchCoverage, SearchDocument, SearchMatch, SearchResult};
@@ -94,6 +97,7 @@ pub(crate) trait QuerySource {
     fn id(&self) -> SearchManifestId;
     fn membership(&self) -> MembershipState;
     fn count(&self) -> usize;
+    fn candidates(&self) -> &CandidateIndex;
     fn source_lease(&self) -> Option<ResourceLease> { None }
     fn document(&self, ordinal: usize) -> SearchDocument<'_>;
     fn may_match(&self, ordinal: usize, query: &ParsedQuery, options: &QueryOptions) -> Result<bool, IndexError>;
@@ -103,6 +107,7 @@ impl QuerySource for EphemeralIndex<'_> {
     fn id(&self) -> SearchManifestId { self.manifest().id() }
     fn membership(&self) -> MembershipState { self.manifest().membership() }
     fn count(&self) -> usize { self.manifest().documents().len() }
+    fn candidates(&self) -> &CandidateIndex { self.candidate_index() }
     fn document(&self, ordinal: usize) -> SearchDocument<'_> { self.manifest().documents()[ordinal].clone() }
     fn may_match(&self, ordinal: usize, query: &ParsedQuery, options: &QueryOptions) -> Result<bool, IndexError> {
         EphemeralIndex::may_match(self, ordinal, query, options)
@@ -119,6 +124,7 @@ struct Execution<'source> {
     /// Optional admission-time projection of captured ordinals. Scope exclusion
     /// precedes gram selection, verification work, occurrence and byte quotas.
     selected_documents: Option<Vec<usize>>,
+    candidate_cursor: Option<CandidateCursor>,
     next_document: usize,
     active: Option<CaptureQueryScan>,
     active_source_lease: Option<ResourceLease>,
@@ -151,20 +157,33 @@ impl<'source> Execution<'source> {
         if options.generation.owner() != index.id().owner() { return Err(IndexError::OwnerMismatch); }
         ReferenceScanOracle::scan_collection(&[], query, &options)?;
         let document_count = selected_documents.as_ref().map_or(index.count(), Vec::len);
-        let mut hit_capacity = 0usize;
-        for selected in 0..document_count {
-            if canceled() { return Err(IndexError::Canceled); }
-            let ordinal = selected_documents.as_ref().map_or(selected, |ordinals| ordinals[selected]);
-            let doc = index.document(ordinal);
-            hit_capacity = hit_capacity.saturating_add(doc.capture.bytes().len()).min(options.max_matches);
-        }
+        let candidate_plan = if count_all_matches || options.max_matches > 0 {
+            index.candidates().plan(query, &options, &mut canceled)?
+        } else { None };
+        let source_bytes = if let Some(ordinals) = &selected_documents {
+            // Explicit predicates already require a membership projection.
+            // Keep its exact source bound: an excluded large capture must not
+            // inflate a small scope's retained-row admission.
+            let mut bytes = 0u64;
+            for &ordinal in ordinals {
+                if canceled() { return Err(IndexError::Canceled); }
+                bytes = bytes.saturating_add(index.document(ordinal).capture.bytes().len() as u64);
+            }
+            bytes
+        } else { index.candidates().source_bytes_bound(document_count) };
+        let hit_bytes = candidate_plan.map_or(source_bytes, |plan| plan.source_bytes().min(source_bytes));
+        let hit_capacity = usize::try_from(hit_bytes).unwrap_or(usize::MAX).min(options.max_matches);
+        let unsupported_capacity = index.candidates().unsupported_capacity(&options).min(document_count);
         // Charge only the possible original text of one occurrence, including
         // complete contributing scalars inside normalization expansions. A large
         // unrelated capture must not inflate every retained hit's reservation.
         let text_capacity_per_hit = crate::normalized::matched_text_capacity(
             &query.primary_needle, options.mode,
         )?;
-        let retained = output_bytes(hit_capacity, document_count, text_capacity_per_hit)?;
+        let candidate_bytes = candidate_plan.map(|plan| plan.allocation_bytes()).transpose()?.unwrap_or(0);
+        let retained = output_bytes(hit_capacity, unsupported_capacity, text_capacity_per_hit)?
+            .checked_add(u64::try_from(candidate_bytes).map_err(|_| IndexError::LimitExceeded)?)
+            .ok_or(IndexError::LimitExceeded)?;
         let unavailable_bytes = match &unavailable {
             Cow::Owned(ids) => ids.capacity().checked_mul(size_of::<FileId>()).ok_or(IndexError::LimitExceeded)?,
             Cow::Borrowed(_) => 0,
@@ -175,15 +194,17 @@ impl<'source> Execution<'source> {
             .ok_or(IndexError::LimitExceeded)?;
         let lease = budget.try_reserve_managed(index.id().owner(), allocation, ByteLength::new(reserved))
             .map_err(|_| IndexError::ResourceDenied)?;
+        let candidate_cursor = candidate_plan
+            .map(|plan| CandidateCursor::new(index.candidates(), plan, &mut canceled)).transpose()?;
         let mut results = SearchResult::empty(SearchCoverage::Exhaustive);
         results.matches.try_reserve_exact(hit_capacity).map_err(|_| IndexError::AllocationFailed)?;
-        results.unsupported_files.try_reserve_exact(document_count).map_err(|_| IndexError::AllocationFailed)?;
-        if results.matches.capacity() > hit_capacity || results.unsupported_files.capacity() > document_count {
+        results.unsupported_files.try_reserve_exact(unsupported_capacity).map_err(|_| IndexError::AllocationFailed)?;
+        if results.matches.capacity() > hit_capacity || results.unsupported_files.capacity() > unsupported_capacity {
             return Err(IndexError::ResourceDenied);
         }
         if canceled() { return Err(IndexError::Canceled); }
         let known_files = document_count.checked_add(unavailable.len()).ok_or(IndexError::LimitExceeded)?;
-        Ok(Self { options: options.clone(), selected_documents, next_document: 0, active: None, active_source_lease: None, active_fallback: false, scanner_bytes, count_all_matches,
+        Ok(Self { options: options.clone(), selected_documents, candidate_cursor, next_document: 0, active: None, active_source_lease: None, active_fallback: false, scanner_bytes, count_all_matches,
             hit_capacity, text_capacity_per_hit,
             report: IndexedSearchReport { manifest: index.id(), generation: options.generation, result_offset,
                 membership: index.membership(), unavailable, known_files, examined_files: 0,
@@ -223,10 +244,53 @@ impl<'source> Execution<'source> {
         if canceled() { self.cancel(); }
         if self.report.is_terminal() || document_budget == 0 || byte_budget == 0 { return Ok(()); }
         let mut remaining_bytes = byte_budget.min(MAX_CAPTURE_QUERY_STEP_BYTES);
+        let mut candidate_work = MAX_CANDIDATE_ADVANCE_WORK;
         let document_count = self.document_count(index);
-        let end = self.next_document.saturating_add(document_budget.min(MAX_QUERY_STEP_DOCUMENTS)).min(document_count);
-        while self.next_document < end {
+        for _ in 0..document_budget.min(MAX_QUERY_STEP_DOCUMENTS) {
+            if self.next_document == document_count { break; }
             if canceled() { self.cancel(); break; }
+            if self.active.is_none() && self.candidate_cursor.is_some() {
+                let minimum = self.selected_documents.as_ref()
+                    .map_or(self.next_document, |ordinals| ordinals[self.next_document]);
+                // Cursor mutation is private candidate work too. A panicking
+                // callback cannot leave partially advanced state resumable.
+                self.report.state = IndexedQueryState::Failed;
+                let advance = self.candidate_cursor.as_mut().unwrap()
+                    .advance_to(minimum, index.candidates(), &mut candidate_work, &mut canceled);
+                let candidate = match advance {
+                    Ok(CandidateAdvance::Ready(ordinal)) => Some(ordinal),
+                    Ok(CandidateAdvance::Exhausted) => None,
+                    Ok(CandidateAdvance::Pending) => {
+                        self.report.state = IndexedQueryState::Running;
+                        break;
+                    }
+                    Err(IndexError::Canceled) => {
+                        self.report.state = IndexedQueryState::Running;
+                        self.cancel();
+                        break;
+                    }
+                    Err(error) => { self.report.failure = Some(error); return Err(error); }
+                };
+                let position = candidate.map_or(document_count, |candidate| {
+                    self.selected_documents.as_ref().map_or(candidate.min(document_count), |ordinals|
+                        self.next_document + ordinals[self.next_document..]
+                            .partition_point(|&ordinal| ordinal < candidate))
+                });
+                // These selected documents have a negative necessary-term
+                // certificate. They count as examined without descriptor reads.
+                let skipped = position - self.next_document;
+                self.report.examined_files += skipped;
+                self.report.skipped_by_index += skipped;
+                self.next_document = position;
+                self.report.state = IndexedQueryState::Running;
+                if position == document_count { break; }
+                // A negative gap is one metadata-work item. Preserve a yield
+                // and cancellation boundary before the following verifier.
+                if skipped > 0 { continue; }
+                let ordinal = self.selected_documents.as_ref()
+                    .map_or(position, |ordinals| ordinals[position]);
+                if candidate != Some(ordinal) { continue; }
+            }
             let ordinal = self.selected_documents.as_ref()
                 .map_or(self.next_document, |ordinals| ordinals[self.next_document]);
             // A panicking verifier/cancellation callback cannot leave partially
@@ -307,7 +371,8 @@ impl<'source> Execution<'source> {
         let take = remaining.min(child.matches.len());
         if take > self.hit_capacity.saturating_sub(retained)
             || child.matches.iter().take(take).any(|hit| hit.matched_text.capacity() > self.text_capacity_per_hit)
-            || child.unsupported_files.len() > self.document_count(index).saturating_sub(self.report.results.unsupported_files.len()) {
+            || child.unsupported_files.len() > self.report.results.unsupported_files.capacity()
+                .saturating_sub(self.report.results.unsupported_files.len()) {
             return Err(IndexError::ResourceDenied);
         }
         self.report.results.scanned_bytes = scanned;

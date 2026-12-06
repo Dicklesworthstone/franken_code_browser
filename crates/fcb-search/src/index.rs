@@ -7,6 +7,9 @@
 //! Each file has an immutable sorted set of byte trigrams. A missing trigram is
 //! a negative certificate only for a fully indexed, compatible representation.
 //! Quota-refused files remain in the universe and take the direct-scan route.
+//! Bounded inverted posting runs select sparse candidates without walking every
+//! compatible file. Unknown representations and acceleration-quota refusals
+//! retain explicit fallback membership and still reach the existing verifier.
 //!
 //! Index construction and query steps belong on a source/search worker, not an
 //! interaction callback. Per-file sorting is bounded by the scratch admission;
@@ -14,8 +17,10 @@
 
 /// Immutable segment images for explicit, digest-bound persistence adapters.
 pub mod export;
+pub(crate) mod candidates;
 
 use std::mem::size_of;
+use candidates::CandidateIndex;
 
 use fcb_core::{
     ArenaOwnerId, ByteLength, FileId, ResourceAllocationId,
@@ -211,15 +216,16 @@ pub struct IndexStatistics {
 }
 
 /// A capture-bound collection of immutable per-file substring segments.
-/// Query preparation allocates no repository-sized candidate list. A bounded sample of
-/// trigrams per required positive term is probed per file, capped at the query
-/// token limit. Exact verification eliminates false positives. The metadata
-/// traversal is O(files), not a claimed global inverted index.
+/// Query preparation allocates no repository-sized candidate list. Bounded
+/// inverted runs select a necessary positive trigram; compatible candidates
+/// still pass per-file probes and exact verification. Short/incompatible terms
+/// and queries with path/language filters retain ordinary metadata traversal.
 #[derive(Debug)]
 pub struct EphemeralIndex<'a> {
     manifest: SearchManifest<'a>,
     segments: Vec<Segment>,
     grams: Vec<u32>,
+    candidates: CandidateIndex,
     statistics: IndexStatistics,
     // Last field: index buffers are destroyed before their reservation releases.
     _lease: ResourceLease,
@@ -260,6 +266,7 @@ impl<'a> EphemeralIndex<'a> {
         reserve(&mut segments, manifest.documents.len())?;
         reserve(&mut grams, gram_capacity)?;
         reserve(&mut scratch, scratch_capacity)?;
+        let mut candidates = CandidateIndex::new(manifest.documents.len(), gram_capacity)?;
         let actual = allocation_bytes(segments.capacity(), grams.capacity(), scratch.capacity())?;
         // try_reserve_exact may return extra allocator capacity. Do not publish
         // an allocation outside the admitted envelope under a smaller charge.
@@ -321,20 +328,24 @@ impl<'a> EphemeralIndex<'a> {
             } else {
                 statistics.indexed_files += 1;
             }
+            candidates.append(segments.len(), &segment,
+                &grams[segment.start..segment.start + segment.len], bytes.len(), &mut canceled)?;
             segments.push(segment);
         }
         if canceled() { return Err(IndexError::Canceled); }
+        candidates.finish(&mut canceled)?;
         statistics.unique_grams = grams.len();
         // No shrink_to_fit copy/overlap: charge the actual retained capacities.
         drop(scratch);
         statistics.retained_bytes = allocation_bytes(segments.capacity(), grams.capacity(), 0)?;
         lease.reconcile(ByteLength::new(statistics.retained_bytes))
             .map_err(|_| IndexError::ResourceDenied)?;
-        Ok(Self { manifest, segments, grams, statistics, _lease: lease })
+        Ok(Self { manifest, segments, grams, candidates, statistics, _lease: lease })
     }
 
     pub const fn manifest(&self) -> SearchManifest<'a> { self.manifest }
     pub const fn statistics(&self) -> IndexStatistics { self.statistics }
+    pub(crate) fn candidate_index(&self) -> &CandidateIndex { &self.candidates }
     pub fn segment_coverage(&self, file: FileId) -> Option<SegmentCoverage> {
         self.manifest.documents.binary_search_by_key(&file, |doc| doc.file_id)
             .ok().map(|index| self.segments[index].coverage)
@@ -557,9 +568,11 @@ fn reserve<T>(items: &mut Vec<T>, count: usize) -> Result<(), IndexError> {
     items.try_reserve_exact(count).map_err(|_| IndexError::AllocationFailed)
 }
 fn allocation_bytes(segments: usize, grams: usize, scratch: usize) -> Result<u64, IndexError> {
+    let candidates = CandidateIndex::allocation_bytes(segments, grams)?;
     let bytes = segments.checked_mul(size_of::<Segment>())
         .and_then(|n| grams.checked_add(scratch).and_then(|g| g.checked_mul(size_of::<u32>()))
             .and_then(|g| n.checked_add(g)))
+        .and_then(|n| n.checked_add(candidates))
         .and_then(|n| n.checked_add(size_of::<EphemeralIndex<'_>>()))
         .ok_or(IndexError::LimitExceeded)?;
     u64::try_from(bytes).map_err(|_| IndexError::LimitExceeded)

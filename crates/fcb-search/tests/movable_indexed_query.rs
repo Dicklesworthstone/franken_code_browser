@@ -248,8 +248,10 @@ fn one_step_does_not_revisit_repository_metadata_and_zero_is_inert() {
     assert_eq!(cursor.report().examined_files(), 0);
     let mut polls = 0;
     cursor.step(&index, 1, generation(10), || { polls += 1; false }).unwrap();
-    assert_eq!(cursor.report().examined_files(), 1);
-    assert!(polls <= 8, "one skip must not rebuild 1024 descriptors: {polls}");
+    assert_eq!(cursor.report().examined_files(), index.captured_files());
+    assert_eq!(cursor.report().skipped_by_index(), index.captured_files());
+    assert!(cursor.report().is_complete());
+    assert!(polls <= 8, "negative proof must not rebuild 1024 descriptors: {polls}");
     assert_eq!(cursor.report().capture_results().scanned_bytes, 0);
 }
 

@@ -3,7 +3,8 @@
 //! Incremental ownership around the existing single-file index builder. Each
 //! append uses EphemeralIndex::build, then appends its completed segment into an
 //! admitted aggregate. There is no second gram algorithm, source read, or hidden
-//! final whole-universe rebuild. Finalization moves already prepared storage.
+//! final whole-universe rebuild. Inverted posting runs are sorted as they fill;
+//! finalization sorts at most one bounded partial run and moves prepared storage.
 
 use super::*;
 use crate::index::{IndexLimits, ManifestLimits, allocation_bytes};
@@ -47,6 +48,7 @@ impl OwnedIndexBuilder {
         let index = OwnedEphemeralIndex { id, membership: MembershipState::Discovering,
             documents: reserve(retention.max_files)?, unavailable: reserve(retention.max_files)?,
             segments: reserve(retention.max_files)?, grams: reserve(gram_capacity)?,
+            candidates: CandidateIndex::new(retention.max_files, gram_capacity)?,
             statistics: IndexStatistics { retained_bytes: index_bytes, peak_reserved_bytes: index_bytes,
                 ..Default::default() }, source_bytes: 0, query_identity: Arc::new(()),
             _source_lease: source_lease, _index_lease: index_lease };
@@ -100,6 +102,8 @@ impl OwnedIndexBuilder {
         }
         segment.start = self.index.grams.len();
         self.index.grams.extend_from_slice(&child.grams);
+        self.index.candidates.append(self.index.segments.len(), &segment, &child.grams,
+            capture.bytes().len(), &mut canceled)?;
         self.index.segments.push(segment);
         self.index.documents.push(OwnedDocument { file: capture.request().file(), path: key, capture: capture.clone() });
         self.index.statistics.indexed_files += child.statistics.indexed_files;
@@ -129,10 +133,12 @@ impl OwnedIndexBuilder {
     /// Declare whether the host finished eligible membership. Finalization does
     /// not infer closure from a quota or from the last known successful capture.
     /// No source scan, descriptor array, gram rebuild, or buffer shrinking here.
+    /// Only the final partial inverted run (at most 4095 postings) is sorted.
     pub fn finish(mut self, membership: MembershipState, mut canceled: impl FnMut() -> bool)
         -> Result<OwnedEphemeralIndex, IndexError> {
         if self.failed { return Err(IndexError::InvalidManifest); }
         check(&mut canceled)?;
+        self.index.candidates.finish(&mut canceled)?;
         let metadata = self.index.documents.capacity().checked_mul(size_of::<OwnedDocument>() + 32)
             .and_then(|n| self.index.unavailable.capacity().checked_mul(size_of::<FileId>()).and_then(|m| n.checked_add(m)))
             .and_then(|n| n.checked_add(self.path_bytes))
