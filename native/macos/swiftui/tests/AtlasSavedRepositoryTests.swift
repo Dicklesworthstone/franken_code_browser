@@ -1261,6 +1261,9 @@ final class SavedRepositoryFixture: @unchecked Sendable {
         try await savedPreviewLinkIdentityAndRecovery()
         try await savedPreviewLateHandoffs()
         try await savedReaderHistoryIsBounded()
+        try await readerQueriesUseSavedSourceAndKeepHistory()
+        try await readerTextQueryKeepsExactSpellingAndOriginalRange()
+        try await readerQueriesRejectReplacedArchivesAndDrainCancellation()
         try await capturedHeadingNavigationAndFrozenReceipts()
         try await capturedSourceLineNavigationAndAlignment()
         await failedReplacementAndGenerationRecovery()
@@ -1269,6 +1272,123 @@ final class SavedRepositoryFixture: @unchecked Sendable {
         await invalidMetadataAndReceiptsRetireDestinations()
         await closedArchiveRejectsLateHandoffAndDrainsItsLease()
         print("Saved repository decoder, backlinks, raw names, retained navigation, replacement, stale identity and cancellation regressions passed.")
+    }
+
+    @MainActor private static func readerQueriesUseSavedSourceAndKeepHistory() async throws {
+        let f = SavedRepositoryFixture(searchVectors: true), model = await opened(f)
+        let source = try await model.openMember(model.members!.items[1], from: model.info!.identity,
+            readerTransport: f.readerTransport())
+        var history = AtlasSavedReaderHistory(source)
+        let identity = source.reader.page!.identity, navigation = source.reader.navigation
+        let declaration = try AtlasReaderSelectionQuery(identifier:
+            AtlasReaderIdentifier(identity: identity, start: 202, end: 208, text: "banana"), mode: .symbols)
+        model.searchCaseSensitive = false; model.searchNameMode = .contains; model.countAllMatches = false
+        precondition(model.canSearchFromReader(source) && model.searchFromReader(declaration, source: source))
+        precondition(model.searchMode == .symbols && model.searchNameMode == .exact
+            && model.searchInput == "banana" && model.searchCaseSensitive && !model.countAllMatches)
+        await wait("reader declaration query did not finish") { !model.busy }
+        let page = model.structurePage!
+        precondition(model.structureIsCurrent && page.mode == .symbols && page.hits.count == 1)
+        precondition(source.reader.page!.identity.matches(identity) && source.reader.navigation == navigation)
+
+        let result = try await model.openStructureHit(page.hits[0], from: page, readerTransport: f.readerTransport())
+        precondition(history.accept(result) && history.current.id == result.id)
+        history.back()
+        precondition(history.current.id == source.id && history.canForward)
+        precondition(source.reader.page!.identity.matches(identity) && source.reader.navigation == navigation)
+
+        // Equal path and source bytes in another reader do not authorize a
+        // selection supplied with that reader's distinct captured identity.
+        let foreign = try AtlasReaderSelectionQuery(identifier:
+            AtlasReaderIdentifier(identity: result.reader.page!.identity, start: 202, end: 208, text: "banana"), mode: .symbols)
+        let calls = f.calls.count
+        model.searchInput = "preserve this draft"
+        precondition(!model.searchFromReader(foreign, source: source))
+        precondition(model.searchInput == "preserve this draft" && f.calls.count == calls && !model.busy)
+
+        let occurrence = try AtlasReaderSelectionQuery(identifier:
+            AtlasReaderIdentifier(identity: identity, start: 0, end: 208, text: f.occurrenceNeedle), mode: .occurrences)
+        model.countAllMatches = true
+        precondition(model.searchFromReader(occurrence, source: source))
+        await wait("reader occurrence query did not finish") { !model.busy }
+        precondition(model.structureIsCurrent && model.structurePage?.mode == .occurrences
+            && model.structurePage?.hits.count == 2 && model.structurePage?.policy.countAllMatches == true)
+        precondition(history.current.id == source.id && history.canForward)
+
+        // A failed producer request preserves the selected scope and source,
+        // even when older accepted rows survive reconciliation.
+        let scope = AtlasSavedStructureScope.member(source.member.path.bytes)
+        model.structureScope = scope
+        f.corruptNext("structure")
+        precondition(model.searchFromReader(declaration, source: source))
+        precondition(model.structureScope == scope && model.countAllMatches)
+        await wait("failed scoped reader query did not drain") { !model.busy }
+        precondition(model.structureScope == scope && history.current.id == source.id)
+        precondition(source.reader.page!.identity.matches(identity) && source.reader.navigation == navigation)
+        precondition(!model.structureIsCurrent && !f.calls.contains("LIVE-OPEN"))
+        history.close(); model.close()
+    }
+
+    @MainActor private static func readerTextQueryKeepsExactSpellingAndOriginalRange() async throws {
+        let f = SavedRepositoryFixture(searchVectors: true), model = await opened(f)
+        let source = try await model.openMember(model.members!.items[2], from: model.info!.identity,
+            readerTransport: f.readerTransport())
+        let identity = source.reader.page!.identity
+        // The independent transport fixture contains UTF-16LE "ana" at these
+        // original bytes. Native positions and decoded UTF-8 offsets differ.
+        let selection = AtlasReaderTextSelection(id: UUID(), identity: identity,
+            pageStart: 2, pageEnd: UInt64(f.searchUTF16.count), nativeRange: NSRange(location: 202, length: 3),
+            utf8Start: 203, utf8End: 206, originalStart: 406, originalEnd: 412,
+            text: "ana", originalHex: "61006e006100", containsReplacements: false, withLocationText: "ana")
+        let query = try AtlasReaderSelectionQuery(selection: selection, mode: .text)
+        model.searchMode = .expression; model.searchCaseSensitive = false; model.countAllMatches = true
+        precondition(model.searchFromReader(query, source: source))
+        precondition(model.searchMode == .literal && model.searchInput == "ana"
+            && model.searchCaseSensitive && model.countAllMatches)
+        await wait("reader literal query did not finish") { !model.busy }
+        let page = model.searchPage!
+        precondition(model.searchIsCurrent && page.hits.count == 4 && page.counting.all && page.caseSensitive)
+        let hit = page.hits.first { $0.member == source.member.id }!
+        let result = try await model.openHit(hit, from: page, readerTransport: f.readerTransport())
+        precondition(result.match?.start == 406 && result.match?.end == 412)
+        precondition(result.match?.originalHex == "61006e006100" && source.reader.page!.identity.matches(identity))
+        let oldCalls = f.calls.count, oldInput = model.searchInput
+        let beyond = try AtlasReaderSelectionQuery(identifier:
+            AtlasReaderIdentifier(identity: identity, start: 0, end: identity.capturedBytes + 1, text: "banana"), mode: .symbols)
+        precondition(!model.searchFromReader(beyond, source: source) && f.calls.count == oldCalls
+            && model.searchInput == oldInput)
+        precondition(!f.calls.contains("LIVE-OPEN"))
+        result.reader.close(); source.reader.close(); model.close()
+    }
+
+    @MainActor private static func readerQueriesRejectReplacedArchivesAndDrainCancellation() async throws {
+        let f = SavedRepositoryFixture(searchVectors: true), model = await opened(f)
+        let source = try await model.openMember(model.members!.items[1], from: model.info!.identity,
+            readerTransport: f.readerTransport())
+        let identity = source.reader.page!.identity
+        let query = try AtlasReaderSelectionQuery(identifier:
+            AtlasReaderIdentifier(identity: identity, start: 202, end: 208, text: "banana"), mode: .symbols)
+        f.blockNextSearch()
+        precondition(model.searchFromReader(query, source: source))
+        await wait("reader query did not enter the saved worker") { f.entered.wait(timeout: .now()) == .success }
+        let calls = f.calls.count
+        precondition(!model.searchFromReader(query, source: source) && f.calls.count == calls)
+        model.cancel(); f.resume.signal()
+        await wait("canceled reader query did not drain") { !model.busy }
+        precondition(source.reader.page!.identity.matches(identity) && source.reader.canPin)
+
+        model.open(path: "/saved/equal-bytes-other-archive.fcbs", accessLease: nil)
+        await wait("reader query replacement archive did not open") { !model.busy }
+        precondition(model.info?.identity.owner == 41 && model.info?.identity.digest == f.archiveDigest)
+        model.searchInput = "keep replacement draft"
+        let replacedCalls = f.calls.count
+        precondition(!model.canSearchFromReader(source) && !model.searchFromReader(query, source: source))
+        precondition(model.searchInput == "keep replacement draft" && f.calls.count == replacedCalls)
+        model.closeArchive()
+        precondition(!model.searchFromReader(query, source: source))
+        precondition(source.reader.page!.identity.matches(identity) && source.reader.canPin)
+        precondition(!f.calls.contains("LIVE-OPEN"))
+        source.reader.close(); model.close()
     }
 
     private static func decoderContracts() throws {

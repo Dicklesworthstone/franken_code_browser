@@ -2096,6 +2096,37 @@ private final class AtlasSavedSession: @unchecked Sendable {
     func canFollowDocumentLinks(from source: AtlasSavedReaderCapture) -> Bool {
         canOperate && ownsDocumentSource(source)
     }
+    /// Selection/caret queries retain the reader's captured identity. They can
+    /// only search the archive which supplied that reader, with its current
+    /// explicit scope and counting policy; no working-tree path is reopened.
+    func canSearchFromReader(_ source: AtlasSavedReaderCapture) -> Bool {
+        canOperate && ownsDocumentSource(source)
+    }
+
+    @discardableResult
+    func searchFromReader(_ query: AtlasReaderSelectionQuery, source: AtlasSavedReaderCapture) -> Bool {
+        guard canSearchFromReader(source),
+              source.reader.page?.identity.matches(query.identity) == true,
+              query.originalStart < query.originalEnd,
+              query.originalEnd <= source.member.observedBytes,
+              AtlasSavedSearchWire.validNeedle(query.text) else { return false }
+        let mode: AtlasSavedSearchMode
+        switch query.mode {
+        case .text:
+            guard indexStateKnown else { return false }
+            mode = .literal
+        case .symbols: mode = .symbols
+        case .occurrences: mode = .occurrences
+        default: return false
+        }
+        searchInput = query.text
+        searchMode = mode
+        searchNameMode = .exact
+        searchCaseSensitive = true
+        search()
+        return busy
+    }
+
     private func ownsDocumentSource(_ source: AtlasSavedReaderCapture) -> Bool {
         guard !closed, source.supplementalTrailSource == nil, let archive = source.archiveIdentity, let info, let session,
               info.identity == archive, session.handle == archive.owner, source.owner == archive.owner,

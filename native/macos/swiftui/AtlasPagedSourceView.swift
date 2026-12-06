@@ -88,6 +88,7 @@ import AppKit
     private let openLocalLink: AtlasDocumentPreviewModel.LocalNavigation?
     private let project: AtlasProjectBrowserModel?
     private let searchProject: ((AtlasReaderSelectionQuery) -> Void)?
+    private let searchScopeName: String
     private let preferredPreviewRequest: UUID?
     private let returnedToSource: (() -> Void)?
     @State private var model: AtlasPagedReaderModel
@@ -126,6 +127,7 @@ import AppKit
          openLocalLink: AtlasDocumentPreviewModel.LocalNavigation? = nil,
          project: AtlasProjectBrowserModel? = nil,
          searchProject: ((AtlasReaderSelectionQuery) -> Void)? = nil,
+         searchScopeName: String = "project",
          preferredPreviewRequest: UUID? = nil, returnedToSource: (() -> Void)? = nil) {
         self.root = root
         self.path = path
@@ -140,6 +142,7 @@ import AppKit
         self.openLocalLink = openLocalLink
         self.project = project
         self.searchProject = searchProject
+        self.searchScopeName = searchScopeName
         self.preferredPreviewRequest = preferredPreviewRequest
         self.returnedToSource = returnedToSource
         _model = State(initialValue: AtlasPagedReaderModel(transport: .native, search: .native,
@@ -154,6 +157,7 @@ import AppKit
          openLocalLink: AtlasDocumentPreviewModel.LocalNavigation? = nil,
          project: AtlasProjectBrowserModel? = nil,
          searchProject: ((AtlasReaderSelectionQuery) -> Void)? = nil,
+         searchScopeName: String = "project",
          preferredPreviewRequest: UUID? = nil, returnedToSource: (() -> Void)? = nil) {
         root = ""; path = ""; accessLease = nil; initialLine = nil; initialLineConsumed = nil
         ownsModel = false; self.canPin = canPin; self.pin = pin
@@ -161,6 +165,7 @@ import AppKit
         self.openLocalLink = openLocalLink
         self.project = project
         self.searchProject = searchProject
+        self.searchScopeName = searchScopeName
         self.preferredPreviewRequest = preferredPreviewRequest
         self.returnedToSource = returnedToSource
         _model = State(initialValue: model)
@@ -321,7 +326,8 @@ import AppKit
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             AtlasPagedSourceView(model: capture.reader, canKeep: canKeep, keep: keep,
-                openLocalLink: capturedNavigation(from: capture), searchProject: linkedProjectSearch)
+                openLocalLink: capturedNavigation(from: capture), searchProject: linkedProjectSearch,
+                searchScopeName: searchScopeName)
         }
     }
 
@@ -498,18 +504,18 @@ import AppKit
                             }.disabled(!model.canFindSelectedOccurrences)
                             if let searchProject {
                                 Divider()
-                                Button("Find text in project scope") {
+                                Button("Find text in \(searchScopeName) scope") {
                                     if let query = model.selectionQuery(.text, selectionID: selected.id) { searchProject(query) }
                                 }.disabled(model.selectionQuery(.text, selectionID: selected.id) == nil)
-                                Button("Find declaration candidates in project scope") {
+                                Button("Find declaration candidates in \(searchScopeName) scope") {
                                     if let query = model.selectionQuery(.symbols, selectionID: selected.id) { searchProject(query) }
                                 }.disabled(model.selectionQuery(.symbols, selectionID: selected.id) == nil)
-                                Button("Find identifier occurrences in project scope") {
+                                Button("Find identifier occurrences in \(searchScopeName) scope") {
                                     if let query = model.selectionQuery(.occurrences, selectionID: selected.id) { searchProject(query) }
                                 }.disabled(model.selectionQuery(.occurrences, selectionID: selected.id) == nil)
                             }
                         }
-                        .help("Use the exact selected spelling. Declaration candidates use exact names; occurrence search requires one identifier and includes comments and literals. Project actions keep the search sidebar's location and file-type scope. Text with decoding replacements cannot seed a text query.")
+                        .help("Use the exact selected spelling. Declaration candidates use exact names; occurrence search requires one identifier and includes comments and literals. Scoped actions keep the current search location and applicable file-type filters. Text with decoding replacements cannot seed a text query.")
                         .accessibilityLabel("Search selected source text")
                         Menu("Copy selection") {
                             Button("Copy selected text") { copySelected(.text) }
@@ -776,15 +782,15 @@ import AppKit
                     }
                 if let searchProject {
                     Menu("Search at cursor") {
-                        Button("Find declaration candidates in project scope") {
+                        Button("Find declaration candidates in \(searchScopeName) scope") {
                             model.queryIdentifierAtCaret(.symbols, deliver: searchProject)
                         }
-                        Button("Find identifier occurrences in project scope") {
+                        Button("Find identifier occurrences in \(searchScopeName) scope") {
                             model.queryIdentifierAtCaret(.occurrences, deliver: searchProject)
                         }
                     }
                     .disabled(!model.canQueryIdentifierAtCaret)
-                    .help("Place the cursor within or immediately after an identifier. Uses its complete captured spelling, including across page edges, and keeps the search sidebar's location and file-type scope. Occurrences include comments and literals; declaration results are candidates.")
+                    .help("Place the cursor within or immediately after an identifier. Uses its complete captured spelling, including across page edges, and keeps the current search location and applicable file-type filters. Occurrences include comments and literals; declaration results are candidates.")
                 }
                 Button("Occurrences") { showsReferences = true }
                     .disabled(model.page == nil)

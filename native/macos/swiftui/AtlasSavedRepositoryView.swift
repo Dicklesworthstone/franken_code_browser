@@ -1804,12 +1804,207 @@ private final class AtlasSavedIndexRefreshAccess {
     }
 }
 
+/// A bounded result pane alongside retained saved source. It shares the archive's
+/// accepted-query model; editing a draft never grants authority to stale rows.
+@MainActor private struct AtlasSavedReaderSearchView: View {
+    @Bindable var archive: AtlasSavedRepositoryModel
+    let sourceCurrent: Bool
+    let available: Bool
+    let navigating: Bool
+    let openLiteral: (AtlasSavedHit, AtlasSavedSearchPage) -> Void
+    let openStructure: (AtlasSavedStructureHit, AtlasSavedStructurePage) -> Void
+    let close: () -> Void
+    private var enabled: Bool { available && !navigating }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("Search saved source").font(.headline)
+                Spacer()
+                Button("Hide", action: close).controlSize(.small)
+            }
+            TextField("Text or identifier", text: $archive.searchInput)
+                .textFieldStyle(.roundedBorder).disabled(!enabled)
+                .onSubmit { if enabled && archive.canSearch && archive.validSearchInput { archive.search() } }
+            HStack {
+                Picker("Search mode", selection: $archive.searchMode) {
+                    Text("Text").tag(AtlasSavedSearchMode.literal)
+                    Text("Declarations").tag(AtlasSavedSearchMode.symbols)
+                    Text("Occurrences").tag(AtlasSavedSearchMode.occurrences)
+                }.labelsHidden().disabled(!enabled)
+                Button("Search") { archive.search() }
+                    .disabled(!enabled || !archive.canSearch || !archive.validSearchInput)
+                if archive.busy && sourceCurrent {
+                    ProgressView().controlSize(.small)
+                    Button("Cancel") { archive.cancel() }
+                }
+            }.controlSize(.small)
+            HStack {
+                Toggle("Match case", isOn: $archive.searchCaseSensitive)
+                Toggle("Count all matches", isOn: $archive.countAllMatches)
+            }.toggleStyle(.checkbox).font(.caption).disabled(!enabled)
+            if archive.searchMode == .symbols {
+                Picker("Declaration names", selection: $archive.searchNameMode) {
+                    ForEach(AtlasSearchNameMode.allCases) { Text($0.label).tag($0) }
+                }.controlSize(.small).disabled(!enabled)
+            }
+            HStack {
+                Text(archive.structureScope.label).font(.caption).textSelection(.enabled)
+                Spacer()
+                if archive.structureScope != .archive {
+                    Button("Whole archive") { archive.structureScope = .archive }
+                        .controlSize(.small).disabled(!enabled)
+                }
+            }
+            Text(archive.searchMode == .symbols
+                ? "Declaration candidates use captured source; compiler binding is not established."
+                : archive.searchMode == .occurrences
+                    ? "Whole identifier spellings include comments and literals; they are not semantic references."
+                    : "Literal text is verified against saved source bytes.")
+                .font(.caption).foregroundStyle(.secondary)
+            if sourceCurrent && !archive.notice.isEmpty {
+                Text(verbatim: archive.notice).font(.caption).foregroundStyle(.secondary)
+                    .lineLimit(4).textSelection(.enabled)
+            }
+            Divider()
+            if !sourceCurrent {
+                Text("The originating archive is closed, replaced, or available only for this retained trail item. This reader remains available; new archive searches are disabled.")
+                    .font(.callout).foregroundStyle(.secondary)
+                Spacer()
+            } else if archive.searchMode == .literal, let page = archive.searchPage, !page.isRaw {
+                literalResults(page)
+            } else if archive.searchMode == .symbols || archive.searchMode == .occurrences,
+                      let page = archive.structurePage,
+                      page.mode == .symbols || page.mode == .occurrences {
+                structureResults(page)
+            } else {
+                Text(archive.busy ? "Searching the saved scope…" : "Select text or use the cursor menu in the reader, or enter a query above.")
+                    .font(.callout).foregroundStyle(.secondary)
+                Spacer()
+            }
+        }.padding(12)
+    }
+
+    private func acceptedQuery(_ needle: String, current: Bool, restore: @escaping () -> Void) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("Accepted query").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+            Text(verbatim: needle).font(.callout.monospaced()).lineLimit(3).textSelection(.enabled)
+            if !current {
+                Text("The draft or options differ from these results. Search again or restore the accepted query to open a row.")
+                    .font(.caption).foregroundStyle(.orange)
+                Button("Use accepted query", action: restore).controlSize(.small).disabled(!enabled)
+            }
+        }
+    }
+
+    private func literalResults(_ page: AtlasSavedSearchPage) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            acceptedQuery(page.needle, current: archive.searchIsCurrent) {
+                archive.searchInput = page.needle; archive.searchMode = .literal
+                archive.searchCaseSensitive = page.caseSensitive
+                archive.countAllMatches = page.counting.all; archive.structureScope = page.scope.scope
+            }
+            Text(page.complete ? "Complete text-search coverage" : "Partial text-search coverage")
+                .font(.caption.weight(.semibold)).foregroundStyle(page.complete ? Color.secondary : Color.orange)
+            Text(page.counting.summary(seen: page.seen, retained: page.retained, skipped: page.window.skipped))
+                .font(.caption)
+            Text(page.scope.scope.label).font(.caption)
+            Text("Unavailable: \(page.unavailable) · Unsupported decoding: \(page.unsupported) · \(page.sourceBytes) source bytes read")
+                .font(.caption).foregroundStyle(.secondary)
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 8) {
+                    if page.hits.isEmpty { emptyResults(complete: page.complete) }
+                    ForEach(page.hits) { hit in
+                        resultRow(hit, label: "Original bytes \(hit.start)..<\(hit.end)",
+                            enabled: enabled && archive.searchIsCurrent) { openLiteral(hit, page) }
+                    }
+                }
+            }.id("reader-search:\(page.identity.owner):\(page.generation):\(page.start)")
+            pages(start: page.start, next: page.next, enabled: enabled && archive.searchIsCurrent) {
+                archive.loadSearchResults(start: $0, from: page)
+            }
+            windows(page.window, retained: page.retained, enabled: enabled && archive.searchIsCurrent) {
+                archive.loadSearchWindow(offset: $0, from: page)
+            }
+        }
+    }
+
+    private func structureResults(_ page: AtlasSavedStructurePage) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            acceptedQuery(page.needle, current: archive.structureIsCurrent) {
+                archive.searchInput = page.needle; archive.searchMode = page.mode
+                archive.searchNameMode = page.nameMode; archive.structureScope = page.policy.scope
+                archive.searchCaseSensitive = page.policy.caseSensitive
+                archive.countAllMatches = page.policy.countAllMatches
+            }
+            Text(page.complete ? "Complete extraction processing" : "Partial extraction coverage")
+                .font(.caption.weight(.semibold)).foregroundStyle(page.complete ? Color.secondary : Color.orange)
+            Text("\(page.matchesSeenExact ? "" : "At least ")\(page.seen) matches · \(page.retained) retained")
+                .font(.caption)
+            Text(page.policy.scope.label).font(.caption)
+            Text("Unavailable: \(page.unavailable) · Unsupported: \(page.unsupported) · Source limits: \(page.sourceLimited) · Extraction limits: \(page.extractionLimited) · Metadata omitted: \(page.metadataOmitted)")
+                .font(.caption).foregroundStyle(.secondary)
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 8) {
+                    if page.hits.isEmpty { emptyResults(complete: page.complete) }
+                    ForEach(page.hits) { item in
+                        resultRow(item.hit, label: item.structure.displayName + " · " + item.structure.label,
+                            enabled: enabled && archive.structureIsCurrent) { openStructure(item, page) }
+                    }
+                }
+            }.id("reader-structure:\(page.identity.owner):\(page.generation):\(page.start)")
+            pages(start: page.start, next: page.next, enabled: enabled && archive.structureIsCurrent) {
+                archive.loadStructureResults(start: $0, from: page)
+            }
+            windows(page.window, retained: page.retained, enabled: enabled && archive.structureIsCurrent) {
+                archive.loadStructureWindow(offset: $0, from: page)
+            }
+        }
+    }
+
+    private func emptyResults(complete: Bool) -> some View {
+        Text(complete ? "No results in this retained window."
+            : "No retained results. Partial coverage does not establish absence.")
+            .font(.callout).foregroundStyle(.secondary).padding(.vertical, 8)
+    }
+    private func resultRow(_ hit: AtlasSavedHit, label: String, enabled: Bool, open: @escaping () -> Void) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(verbatim: hit.path.display).font(.callout.weight(.semibold)).lineLimit(2).textSelection(.enabled)
+            Text(verbatim: label).font(.caption).foregroundStyle(.secondary).lineLimit(3)
+            Button("Read source", action: open).controlSize(.small).disabled(!enabled)
+        }.padding(8).frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.primary.opacity(0.035)).clipShape(RoundedRectangle(cornerRadius: 7))
+    }
+    private func pages(start: UInt64, next: UInt64?, enabled: Bool, select: @escaping (UInt64) -> Void) -> some View {
+        HStack {
+            Button("Previous page") { select(start >= 64 ? start - 64 : 0) }.disabled(!enabled || start == 0)
+            Spacer()
+            Button("Next page") { if let next { select(next) } }.disabled(!enabled || next == nil)
+        }.controlSize(.small)
+    }
+    private func windows(_ window: AtlasSavedResultWindow, retained: UInt64,
+        enabled: Bool, select: @escaping (UInt64) -> Void) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Button("First matches") { select(0) }.disabled(!enabled || window.offset == 0)
+                Button("Earlier") { if let earlier = window.earlier { select(earlier) } }
+                    .disabled(!enabled || window.earlier == nil)
+                Spacer()
+                Button("Later") { if let next = window.next { select(next) } }
+                    .disabled(!enabled || window.next == nil || window.next == window.offset)
+            }.controlSize(.small)
+            Text(window.summary(retained: retained)).font(.caption).foregroundStyle(.secondary)
+        }
+    }
+}
+
 @MainActor private struct AtlasSavedReaderView: View {
     @Bindable var archive: AtlasSavedRepositoryModel
     @Bindable var desk: AtlasReadingDeskModel
     @Bindable var pins: AtlasPinnedReaders<AtlasPagedReaderModel>
     @Environment(\.dismiss) private var dismiss
     @State private var showsDesk = false
+    @State private var showsSavedSearch = false
     @State private var matchNotice = ""
     @State private var history: AtlasSavedReaderHistory
     @State private var linkTask: Task<Void, Never>?
@@ -1844,6 +2039,8 @@ private final class AtlasSavedIndexRefreshAccess {
                     do { trailDraft = try archive.trailDraft(from: capture) }
                     catch { linkNotice = (error as? AtlasSavedError)?.message ?? "This saved source cannot be added to a trail right now." }
                 }.disabled(linkTask != nil || !archive.canAuthorTrail(from: capture))
+                Button(showsSavedSearch ? "Hide search" : "Search archive", action: toggleSavedSearch)
+                    .disabled(!showsSavedSearch && (linkTask != nil || !archive.canSearchFromReader(capture)))
                 Button("Reading Desk") { showsDesk = true }
                 Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
             }.controlSize(.small).padding(.horizontal, 12).padding(.top, 12)
@@ -1893,9 +2090,28 @@ private final class AtlasSavedIndexRefreshAccess {
             HSplitView {
                 AtlasPagedSourceView(model: capture.reader, canPin: pins.canAdd, pin: { reader in
                     pins.pin(reader, root: pinGroup, label: capture.member.path.display)
-                }, canKeep: canKeep, keep: keep, openLocalLink: localNavigation)
+                }, canKeep: canKeep, keep: keep, openLocalLink: localNavigation,
+                    searchProject: savedSearch, searchScopeName: "saved")
                 .id(capture.id)
                 .frame(minWidth: 420, maxWidth: .infinity, maxHeight: .infinity)
+                if showsSavedSearch {
+                    AtlasSavedReaderSearchView(archive: archive,
+                        sourceCurrent: capture.archiveIdentity != nil && capture.supplementalTrailSource == nil
+                            && archive.info?.identity == capture.archiveIdentity,
+                        available: archive.canSearchFromReader(capture), navigating: linkTask != nil,
+                        openLiteral: { hit, page in
+                            openSearchResult {
+                                try await archive.openHit(hit, from: page,
+                                    readerTransport: .native, search: .native, outline: .native, document: .native)
+                            }
+                        }, openStructure: { item, page in
+                            openSearchResult {
+                                try await archive.openStructureHit(item, from: page,
+                                    readerTransport: .native, search: .native, outline: .native, document: .native)
+                            }
+                        }, close: { showsSavedSearch = false })
+                        .frame(minWidth: 360, idealWidth: 430, maxWidth: 560, maxHeight: .infinity)
+                }
                 if !pins.entries.isEmpty || pins.busy {
                     AtlasPinnedReadersView(readers: pins, canKeep: canKeep, keep: keep)
                         .frame(minWidth: 350, idealWidth: 480)
@@ -1903,7 +2119,7 @@ private final class AtlasSavedIndexRefreshAccess {
             }
             Text(capture.archiveIdentity != nil && archive.info?.identity == capture.archiveIdentity
                 ? "Markdown local links follow captured members in this archive. The first link may prepare its bounded link inventory. Back and Forward retain up to four readers; pin a source or keep it in the Desk to preserve it longer."
-                : "The originating archive is closed or replaced. Retained readers, Back, Forward, pinning and the Desk remain available; new local-link navigation is disabled.")
+                : "The originating archive is closed or replaced. Retained readers, Back, Forward, pinning and the Desk remain available; new archive searches and local-link navigation are disabled.")
                 .font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 12)
             Text(capture.match == nil
@@ -1919,6 +2135,48 @@ private final class AtlasSavedIndexRefreshAccess {
         .onDisappear {
             linkOperation = UUID(); linkTask?.cancel(); linkTask = nil
             history.close()
+        }
+    }
+    private func toggleSavedSearch() {
+        if showsSavedSearch { showsSavedSearch = false; return }
+        guard linkTask == nil, archive.canSearchFromReader(capture) else { return }
+        if archive.searchMode != .literal && archive.searchMode != .symbols && archive.searchMode != .occurrences {
+            archive.searchMode = .literal
+            archive.searchInput = ""
+        }
+        showsSavedSearch = true
+    }
+    private var savedSearch: ((AtlasReaderSelectionQuery) -> Void)? {
+        guard linkTask == nil, archive.canSearchFromReader(capture) else { return nil }
+        let source = capture
+        return { query in
+            guard linkTask == nil, history.current.id == source.id,
+                  archive.searchFromReader(query, source: source) else { return }
+            showsSavedSearch = true
+        }
+    }
+    private func openSearchResult(_ open: @escaping @MainActor () async throws -> AtlasSavedReaderCapture) {
+        let source = capture
+        guard linkTask == nil, archive.canSearchFromReader(source) else { return }
+        let ticket = UUID(); linkOperation = ticket
+        linkNotice = "Opening the verified saved search result…"
+        linkTask = Task {
+            defer { if linkOperation == ticket { linkTask = nil } }
+            do {
+                let candidate = try await open()
+                guard linkOperation == ticket, !Task.isCancelled, history.current.id == source.id,
+                      archive.canSearchFromReader(source), candidate.archiveIdentity == source.archiveIdentity,
+                      history.accept(candidate) else {
+                    candidate.reader.close(); return
+                }
+                matchNotice = ""
+                linkNotice = "Opened saved search result. Back restores the previous reader."
+            } catch {
+                guard linkOperation == ticket else { return }
+                linkNotice = Task.isCancelled ? "Search navigation canceled. The current reader remains available."
+                    : ((error as? AtlasSavedError)?.message ?? (error as? AtlasReaderError)?.message
+                        ?? "The saved result could not be opened. The current reader remains available.")
+            }
         }
     }
     private var localNavigation: AtlasDocumentPreviewModel.LocalNavigation? {
