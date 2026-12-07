@@ -4366,7 +4366,12 @@ struct AtlasCanvas: View {
     let retryPreviews: () -> Void
     let tiles: [AtlasTextTile]
 
-    @GestureState private var dragDelta: CGSize = .zero
+    private struct MapPress {
+        let frame: AtlasCatalogNavigation.Frame
+        let ordinal: Int?
+        let modifiers: NSEvent.ModifierFlags
+    }
+    @State private var mapPress: MapPress?
     @State private var viewport: CGSize = .zero
     @State private var initialFitPending = true
     @State private var presentedFrame = AtlasPresentedFrame()
@@ -4385,7 +4390,7 @@ struct AtlasCanvas: View {
                 AtlasRetainedView(tiles: tiles, revision: revision, scale: camera.scale,
                     offset: CGPoint(x: camera.offsetX, y: camera.offsetY),
                     selectedPath: selectedPath, hitPaths: hitPaths, matchRows: searchRows.isEmpty ? (selectedMatch?.rowRects ?? []) : searchRows,
-                    keyboardParcel: keyboardParcel, preparedMetadata: residency.displayGeometry, contentRevision: contentRevision,
+                    keyboardParcel: focusedParcel, preparedMetadata: residency.displayGeometry, contentRevision: contentRevision,
                     onPresentedContent: { acceptedLayout, acceptedContent, scale, offset in
                         guard active, acceptedLayout == revision, acceptedContent == contentRevision,
                               camera.acceptsNavigation(revision: revision) else { return }
@@ -4404,11 +4409,9 @@ struct AtlasCanvas: View {
             .clipped()
             .gesture(
                 DragGesture(minimumDistance: 0)
-                    .updating($dragDelta) { value, state, _ in
-                        state = value.translation
-                    }
                     .onChanged { value in
                         guard active, camera.acceptsNavigation(revision: revision) else { return }
+                        if !camera.isDragging { captureMapPress(at: value.startLocation) }
                         camera.drag(location: value.location, start: value.startLocation,
                                     now: ProcessInfo.processInfo.systemUptime)
                     }
@@ -4418,29 +4421,12 @@ struct AtlasCanvas: View {
                     }
             )
             .simultaneousGesture(
-                SpatialTapGesture(count: 2)
-                    .onEnded { value in
-                        guard active, camera.acceptsNavigation(revision: revision) else { return }
-                        guard !NSEvent.modifierFlags.contains(.option),
-                              !focusBeyondCameraLimit(by: 2.2, at: value.location) else { return }
-                        camera.steerZoom(by: 2.2, at: value.location)
-                    }
-            )
-            .simultaneousGesture(
-                SpatialTapGesture()
-                    .onEnded { value in
-                        guard active, camera.acceptsNavigation(revision: revision), dragDelta == .zero,
-                              let point = presentedFrame.worldPoint(at: value.location, revision: revision,
-                                  contentRevision: contentRevision),
-                              let file = residency.file(at: point, revision: revision) else {
-                            return
+                SpatialTapGesture(count: 2).exclusively(before: SpatialTapGesture())
+                    .onEnded { gesture in
+                        switch gesture {
+                        case .first(let tap): handleMapTap(at: tap.location, doubleClick: true)
+                        case .second(let tap): handleMapTap(at: tap.location, doubleClick: false)
                         }
-                        let modifiers = NSEvent.modifierFlags
-                        if modifiers.contains(.option) {
-                            if canFocusParcel {
-                                _ = onFocusParcel(file, modifiers.contains(.shift) ? .folder : .file, navigationFrame)
-                            }
-                        } else { onSelect(file) }
                     }
             )
             .overlay {
@@ -4478,7 +4464,7 @@ struct AtlasCanvas: View {
             .accessibilityElement(children: .ignore)
             .accessibilityLabel("2D source atlas")
             .accessibilityValue(fileNavigation.focusedRow?.label ?? "No focused file")
-            .accessibilityHint("Use arrow keys to explore nearby files. Press Return to read the focused file.")
+            .accessibilityHint("Use arrow keys to select nearby files. Press Return to read the selected file.")
             .accessibilityFocused($mapAccessibilityFocused)
             .accessibilityAction { _ = readMapFocus() }
             .accessibilityAction(named: Text("Move left")) { _ = moveMapFocus(.left) }
@@ -4536,7 +4522,12 @@ struct AtlasCanvas: View {
                 requestVisibleSource(in: size)
             }
             .overlay(alignment: .topLeading) {
-                if active && showsFileNavigation { fileNavigator }
+                if active {
+                    if showsFileNavigation { fileNavigator }
+                    else if let row = fileNavigation.focusedRow {
+                        selectionControls(row, frame: navigationFrame)
+                    }
+                }
             }
             .overlay(alignment: .bottomLeading) {
                 HStack(spacing: 8) {
@@ -4727,6 +4718,61 @@ struct AtlasCanvas: View {
         }
     }
 
+    private func selectionControls(_ row: AtlasCatalogNavigation.Row, frame: AtlasCatalogNavigation.Frame) -> some View {
+        let ready = fileNavigationReady(frame)
+        let entry = fileNavigation.entry(for: row.id, expected: frame, action: .reveal)
+        return VStack(alignment: .leading, spacing: 4) {
+            Text(verbatim: row.label)
+                .font(.system(.caption, design: .monospaced))
+                .lineLimit(1).truncationMode(.middle)
+                .help(row.label)
+            HStack {
+                Button("Read source") { readNavigationFile(row.id, expected: frame) }
+                    .disabled(!ready || !row.canRead)
+                Button("Fit selection") { revealNavigationFile(row.id, expected: frame) }
+                    .disabled(!ready || !row.canReveal)
+                Button("Focus folder") { focusNavigationFile(row.id, kind: .folder, expected: frame) }
+                    .disabled(!ready || !canFocusParcel || entry?.focusTarget(.folder) == nil)
+            }
+        }
+        .controlSize(.small)
+        .padding(8)
+        .frame(maxWidth: min(360, max(1, viewport.width - 24)), alignment: .leading)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
+        .padding(10)
+    }
+
+    // Single-click recognition waits for a possible second click. Keep the
+    // original modifier keys and reject a replaced frame or a different hit.
+    private func captureMapPress(at location: CGPoint) {
+        let frame = navigationFrame
+        guard fileNavigationReady(frame),
+              let point = presentedFrame.worldPoint(at: location, revision: revision, contentRevision: contentRevision) else {
+            mapPress = nil
+            return
+        }
+        mapPress = MapPress(frame: frame, ordinal: residency.hitOrdinal(at: point, revision: revision),
+                            modifiers: NSEvent.modifierFlags)
+    }
+
+    private func handleMapTap(at location: CGPoint, doubleClick: Bool) {
+        guard let press = mapPress, fileNavigationReady(press.frame),
+              let point = presentedFrame.worldPoint(at: location, revision: revision, contentRevision: contentRevision),
+              press.ordinal == residency.hitOrdinal(at: point, revision: revision) else { return }
+        let frame = press.frame, modifiers = press.modifiers
+        guard let ordinal = press.ordinal else {
+            if doubleClick && !modifiers.contains(.option) { camera.steerZoom(by: 2.2, at: location) }
+            return
+        }
+        guard fileNavigation.focusParcel(at: ordinal, expected: frame), let row = fileNavigation.focusedRow else { return }
+        mapFocused = true
+        if modifiers.contains(.option) {
+            focusNavigationFile(row.id, kind: modifiers.contains(.shift) ? .folder : .file, expected: frame)
+        } else if doubleClick {
+            revealNavigationFile(row.id, expected: frame)
+        }
+    }
+
     private var navigationFrame: AtlasCatalogNavigation.Frame {
         AtlasCatalogNavigation.Frame(layout: revision, content: contentRevision)
     }
@@ -4734,8 +4780,8 @@ struct AtlasCanvas: View {
         active && !showsFileNavigation && (mapFocused || mapAccessibilityFocused)
     }
 
-    private var keyboardParcel: CGRect? {
-        guard exploringMap, let row = fileNavigation.focusedRow,
+    private var focusedParcel: CGRect? {
+        guard active, let row = fileNavigation.focusedRow,
               let entry = fileNavigation.entry(for: row.id, expected: navigationFrame, action: .reveal) else { return nil }
         return AtlasViewportIndex.rect(entry)
     }
@@ -4755,12 +4801,12 @@ struct AtlasCanvas: View {
               let bottomRight = presentedFrame.worldPoint(at: CGPoint(x: viewport.width, y: viewport.height),
                   revision: revision, contentRevision: contentRevision) else { return false }
         let visible = CGRect(x: topLeft.x, y: topLeft.y, width: bottomRight.x - topLeft.x, height: bottomRight.y - topLeft.y)
-        let current = keyboardParcel
+        let current = focusedParcel
         let origin = current ?? visible
         guard let ordinal = residency.navigationOrdinal(at: CGPoint(x: origin.midX, y: origin.midY),
                   direction: current == nil ? nil : direction, revision: revision),
               fileNavigation.focusParcel(at: ordinal, expected: frame) else { return false }
-        if let rect = keyboardParcel, !visible.contains(CGPoint(x: rect.midX, y: rect.midY)) {
+        if let rect = focusedParcel, !visible.contains(CGPoint(x: rect.midX, y: rect.midY)) {
             camera.navigateCenter(CGPoint(x: rect.midX, y: rect.midY), viewport: viewport, revision: revision)
         }
         return true

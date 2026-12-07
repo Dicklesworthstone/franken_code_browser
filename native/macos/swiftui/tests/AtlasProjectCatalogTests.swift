@@ -338,6 +338,14 @@ import Foundation
         }
         let tied = AtlasViewportIndex(entries: [entry(0, 0, 0), entry(63, 10, 0), entry(126, 10, 0)])
         check(tied.ordinal(at: CGPoint(x: 1, y: 1), direction: .right) == 1, "Equal distance uses paint ordinal")
+        let overlap = [entry(63, 10, 0), entry(126, 10, 0)]
+        let hitIndex = AtlasViewportIndex(entries: overlap, readerOnly: [overlap[1].id])
+        let painted = CGPoint(x: 10.5, y: 0.5)
+        check(hitIndex.hitOrdinal(at: painted) == 1 && hitIndex.file(at: painted, query: .hit) == overlap[1].id,
+              "Pointer selection uses the topmost paint ordinal across preview and reader-only parcels")
+        let gutter = CGPoint(x: 9, y: 0.5)
+        check(hitIndex.hitOrdinal(at: gutter) == nil && hitIndex.ordinal(at: gutter, direction: nil) != nil,
+              "A pointer in a gutter cannot select the nearest keyboard target")
         let navigationFrame = AtlasCatalogNavigation.Frame(layout: UUID(), content: UUID())
         var nav = AtlasCatalogNavigation()
         nav.install(entries, frame: navigationFrame); nav.setActive(true)
@@ -345,6 +353,20 @@ import Foundation
         _ = nav.acknowledge(navigationFrame)
         check(nav.focusParcel(at: 19999, expected: navigationFrame) && nav.focusedOrdinal == 19999,
               "An off-page spatial destination becomes the focused list row")
+        let pointer = AtlasViewportIndex.rect(entries[19000])
+        let pointerOrdinal = index.hitOrdinal(at: CGPoint(x: pointer.midX, y: pointer.midY))
+        check(pointerOrdinal == 19000 && nav.focusParcel(at: pointerOrdinal!, expected: navigationFrame)
+              && nav.pageOffset == 18976 && nav.focusedRow?.id.rawPath == entries[19000].rawPath,
+              "Pointer selection binds the exact off-page path used by list, fit and read actions")
+        let oldRow = nav.focusedRow!.id
+        let next = AtlasCatalogNavigation.Frame(layout: navigationFrame.layout, content: UUID())
+        _ = nav.request(next)
+        check(!nav.focusParcel(at: 0, expected: navigationFrame)
+              && nav.entry(for: oldRow, expected: next, action: .read) == nil && nav.focusedRow?.id == oldRow,
+              "A pending replacement keeps selection while suppressing input until it is displayed")
+        _ = nav.acknowledge(next)
+        check(nav.entry(for: oldRow, expected: next, action: .read)?.rawPath == entries[19000].rawPath,
+              "Explicit Read resolves the selected original file after preview replacement")
     }
 
     @MainActor static func main() throws {

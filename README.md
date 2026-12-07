@@ -29,7 +29,7 @@ curl -fsSL https://raw.githubusercontent.com/Dicklesworthstone/franken_code_brow
 
 The shell installer downloads the current release and its SHA-256 sidecar, verifies the signed app and Gatekeeper assessment, and installs to `~/Applications`. It preserves an existing installation; use `--force` when you want to replace it and keep a dated backup. Run `bash scripts/install.sh --help` from a clone for version pinning, alternate destinations, and offline installation. The [release page](https://github.com/Dicklesworthstone/franken_code_browser/releases) has the checksum and release notes.
 
-Open FrankenCodeBrowser, choose a project folder, drag to pan, and scroll to zoom. Use `⌘F` to search exact text, click a file to read it, or choose a file-type filter from the toolbar (Markdown, Python, Rust, or custom extensions).
+Open FrankenCodeBrowser, choose a project folder, drag to pan, and scroll to zoom. Use `⌘F` to search exact text, click an atlas parcel to select it, double-click to fit it, and press Return or choose **Read source** to open it. Choose a file-type filter from the toolbar (Markdown, Python, Rust, or custom extensions).
 
 Retained readers also connect dragged text selections to exact captured byte
 ranges. Use **Copy selection** for logical text, text with source provenance, or

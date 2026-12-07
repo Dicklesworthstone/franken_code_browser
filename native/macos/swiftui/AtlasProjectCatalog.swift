@@ -784,6 +784,12 @@ struct AtlasViewportIndex: Sendable {
         leaf(at: point, query: query)?.id
     }
 
+    /// A pointer can select only a painted parcel. Keyboard seeding may
+    /// instead start from the nearest parcel, including across a gutter.
+    func hitOrdinal(at point: CGPoint) -> Int? {
+        leaf(at: point, query: .hit)?.ordinal
+    }
+
     func ordinal(at point: CGPoint, direction: Direction?) -> Int? {
         leaf(at: point, query: direction.map(PointQuery.neighbor) ?? .nearest)?.ordinal
     }

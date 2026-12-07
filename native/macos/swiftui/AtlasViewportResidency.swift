@@ -275,6 +275,11 @@ struct AtlasViewportLayout: Sendable {
         return entries[id]
     }
 
+    func hitOrdinal(at point: CGPoint, revision: UUID) -> Int? {
+        guard isInstalled, layoutRevision == revision else { return nil }
+        return index.hitOrdinal(at: point)
+    }
+
     func navigationOrdinal(at point: CGPoint, direction: AtlasViewportIndex.Direction?, revision: UUID) -> Int? {
         guard isInstalled, layoutRevision == revision else { return nil }
         return index.ordinal(at: point, direction: direction)
