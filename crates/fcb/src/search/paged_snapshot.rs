@@ -27,6 +27,7 @@ pub use fcb_store::paged_snapshot::{PagedSnapshot, PagedSnapshotError, PagedMemb
     SnapshotDirectory, SnapshotIoStats, VerifiedMember, SnapshotReadSession,
     MemberReader, MemberReadState, VerifiedMemberIdentity};
 pub use fcb_store::Sha256Digest;
+pub mod regex;
 mod member_search;
 pub(crate) use member_search::MemberSearch;
 

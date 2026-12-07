@@ -1,0 +1,139 @@
+#![forbid(unsafe_code)]
+
+//! Offline regex search with one verified member resident at a time.
+//! A match uses the same digest-qualified activation target as a literal hit.
+
+use std::{io::{Read, Seek}, mem::size_of};
+use fcb_core::{ByteLength, FileId, QueryGeneration, ResourceAllocationId, ResourceBudget,
+    ResourceLease, SourceRevision};
+use fcb_search::regex::{MAX_REGEX_MATCHES, MAX_REGEX_SOURCE_BYTES, RegexCoverage, RegexError,
+    RegexMatch, RegexOptions, RegexPattern, regex_workspace_bytes, scan_regex_capture};
+use super::{PagedHit, PagedMemberData, PagedSearchError, PagedSnapshot};
+use crate::search::snapshot_scope::SnapshotScope;
+
+#[derive(Clone, Copy, Debug)]
+pub struct SavedRegexHit {
+    pub target: PagedHit,
+    /// One-based ordinal within all fully searched members of this scope.
+    pub scope_occurrence: u64,
+    /// Member-local ordinal and coordinates in the original and decoded source.
+    pub matched: RegexMatch,
+}
+
+#[derive(Default, Debug)]
+pub struct SavedRegexStats {
+    pub members: usize,
+    pub captured: usize,
+    pub membership_complete: bool,
+    pub files_searched: usize,
+    pub byte_limited: usize,
+    pub decoded_limited: usize,
+    pub work_limited: usize,
+    pub unsupported: usize,
+    pub verified_bytes: u64,
+    pub scanned_bytes: u64,
+    pub transitions: u64,
+    pub matches_seen: u64,
+}
+
+pub struct SavedRegexReport {
+    stats: SavedRegexStats,
+    hits: Vec<SavedRegexHit>,
+    offset: u64,
+    _lease: ResourceLease,
+}
+impl SavedRegexReport {
+    pub fn stats(&self) -> &SavedRegexStats { &self.stats }
+    pub fn hits(&self) -> &[SavedRegexHit] { &self.hits }
+    pub fn is_complete(&self) -> bool {
+        self.stats.membership_complete && self.stats.files_searched == self.stats.members
+    }
+    pub fn skipped_matches(&self) -> u64 { self.offset.min(self.stats.matches_seen) }
+    pub fn has_more_matches(&self) -> bool {
+        self.stats.matches_seen.saturating_sub(self.offset) > self.hits.len() as u64
+    }
+    pub fn next_match_offset(&self) -> Option<u64> {
+        if self.hits.is_empty() || !self.has_more_matches() { return None; }
+        self.offset.checked_add(self.hits.len() as u64)
+    }
+}
+
+fn matcher_error(error: RegexError) -> PagedSearchError {
+    match error {
+        RegexError::AllocationFailed => PagedSearchError::ResourceDenied,
+        RegexError::InvalidRange => PagedSearchError::InvalidHit,
+        _ => PagedSearchError::InvalidLimits,
+    }
+}
+
+/// Run on a worker. Compile the pattern once before opening the archive.
+/// The byte limit applies to total verified input loaded by this scan. A
+/// too-large member is skipped whole, so anchors never match a cut-off prefix.
+/// The transition budget spans every member. With an incomplete scope, ordinals
+/// and pagination describe only positively verified occurrences.
+pub fn search<R: Read + Seek>(archive: &mut PagedSnapshot<R>, scope: SnapshotScope<'_>,
+    generation: QueryGeneration, pattern: &RegexPattern, options: RegexOptions,
+    budget: &ResourceBudget, allocations: [ResourceAllocationId; 3],
+    mut canceled: impl FnMut() -> bool) -> Result<SavedRegexReport, PagedSearchError> {
+    let owner = archive.directory().owner();
+    if generation.owner() != owner { return Err(PagedSearchError::OwnerMismatch); }
+    let [rows_id, source_id, scratch_id] = allocations;
+    if options.max_matches > MAX_REGEX_MATCHES || rows_id == source_id || rows_id == scratch_id || source_id == scratch_id {
+        return Err(PagedSearchError::InvalidLimits);
+    }
+    if canceled() { return Err(PagedSearchError::Canceled); }
+    let selection = scope.select(archive.directory())?;
+    let charge = size_of::<SavedRegexReport>() + options.max_matches * size_of::<SavedRegexHit>();
+    let lease = budget.try_reserve_managed(owner, rows_id, ByteLength::new(charge as u64))
+        .map_err(|_| PagedSearchError::ResourceDenied)?;
+    let mut hits = Vec::new();
+    hits.try_reserve_exact(options.max_matches).map_err(|_| PagedSearchError::ResourceDenied)?;
+    if hits.capacity() > options.max_matches { return Err(PagedSearchError::ResourceDenied); }
+    let mut stats = SavedRegexStats { members: selection.members.len(), captured: selection.captured,
+        membership_complete: selection.complete, ..Default::default() };
+    for ordinal in selection.members {
+        if canceled() { return Err(PagedSearchError::Canceled); }
+        let member = archive.directory().member(ordinal).ok_or(PagedSearchError::InvalidHit)?;
+        let PagedMemberData::Captured { byte_length, .. } = member.data else { continue; };
+        if byte_length > MAX_REGEX_SOURCE_BYTES || byte_length as u64 > options.max_bytes_scanned.saturating_sub(stats.verified_bytes) {
+            stats.byte_limited += 1;
+            continue;
+        }
+        let work = options.max_transitions.saturating_sub(stats.transitions);
+        if work == 0 { stats.work_limited += 1; continue; }
+        let local = RegexOptions { max_matches: options.max_matches - hits.len(),
+            skip_matches: options.skip_matches.saturating_sub(stats.matches_seen),
+            max_bytes_scanned: byte_length as u64, max_transitions: work };
+        let scratch = regex_workspace_bytes(byte_length, local.max_matches).map_err(matcher_error)?;
+        let _scratch = budget.try_reserve_managed(owner, scratch_id, ByteLength::new(scratch as u64))
+            .map_err(|_| PagedSearchError::ResourceDenied)?;
+        let source = archive.load(ordinal, budget, source_id, &mut canceled)?;
+        stats.verified_bytes += byte_length as u64;
+        let result = scan_regex_capture(source.bytes(), pattern, local, &mut canceled).map_err(matcher_error)?;
+        stats.scanned_bytes += result.scanned_bytes;
+        stats.transitions += result.transitions;
+        match result.coverage {
+            RegexCoverage::Complete => stats.files_searched += 1,
+            RegexCoverage::ByteLimit => { stats.byte_limited += 1; continue; }
+            RegexCoverage::DecodedLimit => { stats.decoded_limited += 1; continue; }
+            RegexCoverage::WorkLimit => { stats.work_limited += 1; continue; }
+            RegexCoverage::UnsupportedText => { stats.unsupported += 1; continue; }
+            RegexCoverage::Canceled => return Err(PagedSearchError::Canceled),
+        }
+        let serial = (ordinal as u64).checked_add(1).ok_or(PagedSearchError::IdentityExhausted)?;
+        let file = FileId::new(owner, serial).map_err(|_| PagedSearchError::IdentityExhausted)?;
+        let revision = SourceRevision::new(owner, serial).map_err(|_| PagedSearchError::IdentityExhausted)?;
+        for matched in result.matches {
+            if canceled() { return Err(PagedSearchError::Canceled); }
+            let scope_occurrence = stats.matches_seen.checked_add(matched.occurrence_id)
+                .ok_or(PagedSearchError::IdentityExhausted)?;
+            let target = PagedHit { ordinal, file, revision, generation, range: matched.original_byte_range,
+                archive: source.archive_digest(), source: source.source_digest() };
+            hits.push(SavedRegexHit { target, scope_occurrence, matched });
+        }
+        stats.matches_seen = stats.matches_seen.checked_add(result.matches_seen)
+            .ok_or(PagedSearchError::IdentityExhausted)?;
+    }
+    if canceled() { return Err(PagedSearchError::Canceled); }
+    Ok(SavedRegexReport { stats, hits, offset: options.skip_matches, _lease: lease })
+}

@@ -281,3 +281,64 @@ fn expression_singleton_partial_archives_and_cancellation_keep_membership_truth(
     }
     assert_eq!(source.load_stats().bytes_read, before.bytes_read);
 }
+
+#[test]
+fn saved_regex_pages_cross_verified_members_and_reopen_utf16_bytes() {
+    use fcb::search::paged_snapshot::regex::search;
+    use fcb::search::regex::{RegexOptions, RegexPattern};
+    let budget = budget();
+    let wide: Vec<u8> = [0xff, 0xfe].into_iter()
+        .chain("😀a44 a555".encode_utf16().flat_map(u16::to_le_bytes)).collect();
+    let entries = [entry(b"src/a", b"a1 a22 a333"), entry(b"src/b", &wide),
+        missing(b"src/missing"), entry(b"src2/no", b"a9")];
+    let mut saved = archive(&entries, true, &budget);
+    let pattern = RegexPattern::compile("a[0-9]+").unwrap();
+    let options = RegexOptions { skip_matches: 2, max_matches: 2, ..Default::default() };
+    let report = search(&mut saved, SnapshotScope::Directory(b"src"), generation(5),
+        &pattern, options, &budget, [id(4), id(5), id(6)], || false).unwrap();
+    assert_eq!((report.stats().members, report.stats().files_searched, report.stats().matches_seen), (3, 2, 5));
+    assert!(!report.is_complete());
+    assert_eq!(report.next_match_offset(), Some(4));
+    assert_eq!(report.hits().iter().map(|hit| hit.scope_occurrence).collect::<Vec<_>>(), [3, 4]);
+    let hit = report.hits()[1];
+    assert_eq!(hit.matched.occurrence_id, 1);
+    let capture = PagedCapture::open_hit(&mut saved, hit.target, generation(5),
+        &budget, [id(7), id(8)], || false).unwrap();
+    assert_eq!(capture.hit_bytes(hit.target).unwrap(), b"a\0\x34\0\x34\0");
+    assert!(matches!(PagedCapture::open_hit(&mut saved, hit.target, generation(6),
+        &budget, [id(9), id(10)], || false), Err(PagedSearchError::StaleQuery)));
+    drop(report);
+    let report = search(&mut saved, SnapshotScope::Directory(b"src"), generation(5), &pattern,
+        RegexOptions { skip_matches: 4, ..options }, &budget, [id(4), id(5), id(6)], || false).unwrap();
+    assert_eq!(report.hits()[0].scope_occurrence, 5);
+    assert_eq!(report.next_match_offset(), None);
+}
+
+#[test]
+fn saved_regex_skips_unadmitted_payloads_and_preserves_partial_counts() {
+    use fcb::search::paged_snapshot::regex::search;
+    use fcb::search::regex::{RegexOptions, RegexPattern};
+    let budget = budget();
+    let entries = [entry(b"a", b"too many bytes"), entry(b"b", &[0xff]),
+        entry(b"c", b"ok"), missing(b"d")];
+    let mut saved = archive(&entries, false, &budget);
+    let pattern = RegexPattern::compile("^ok$").unwrap();
+    let options = RegexOptions { max_bytes_scanned: 3, max_matches: 0, ..Default::default() };
+    let report = search(&mut saved, SnapshotScope::Archive, generation(2),
+        &pattern, options, &budget, [id(3), id(4), id(5)], || false).unwrap();
+    assert_eq!((report.stats().byte_limited, report.stats().unsupported, report.stats().verified_bytes), (1, 1, 3));
+    assert_eq!(report.stats().matches_seen, 1);
+    assert!(report.hits().is_empty() && report.next_match_offset().is_none() && !report.is_complete());
+    drop(report);
+    let report = search(&mut saved, SnapshotScope::Member(b"c"), generation(2),
+        &pattern, options, &budget, [id(3), id(4), id(5)], || false).unwrap();
+    assert!(report.is_complete());
+    assert_eq!(report.stats().matches_seen, 1);
+    drop(report);
+    let report = search(&mut saved, SnapshotScope::Member(b"c"), generation(2), &pattern,
+        RegexOptions { max_transitions: 1, ..options }, &budget, [id(3), id(4), id(5)], || false).unwrap();
+    assert_eq!(report.stats().work_limited, 1);
+    assert!(!report.is_complete());
+    assert!(matches!(search(&mut saved, SnapshotScope::Archive, generation(2),
+        &pattern, options, &budget, [id(6), id(7), id(8)], || true), Err(PagedSearchError::Canceled)));
+}
