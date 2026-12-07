@@ -5,7 +5,8 @@
 //! The pinned FrankenMarkdown lexer owns string/comment boundaries. This is a
 //! finite metadata policy, not Cargo resolution: explicitly declared workspace
 //! members may inherit local paths, but registry/git lookup, target/feature
-//! selection, macro expansion and compiler binding are not inferred.
+//! selection, macro expansion and compiler binding are not inferred. Package
+//! executable entry sources can also navigate their own linked library.
 //! Metadata owns its admitted UTF-8 text, so archive
 //! loaders can release temporary captures before loading another manifest.
 
@@ -24,6 +25,7 @@ use super::super::{ImportError, MAX_IMPORT_SPECIFIER_BYTES, Terminal, check, res
 pub const MAX_CARGO_MANIFEST_SOURCE_BYTES: usize = 64 * 1024;
 const MAX_DEPENDENCIES: usize = 256;
 const MAX_WORKSPACE_PATTERNS: usize = 256;
+const MAX_EXECUTABLE_TARGETS: usize = 128;
 const MAX_COMPONENTS: usize = 128;
 const MAX_ANCESTORS: usize = 64;
 const CONTEXT: &str = "rust-dependency-context-unavailable";
@@ -85,6 +87,32 @@ impl CargoDependencyLocation {
     pub const fn workspace_declaration(&self) -> Option<(CaptureRequest, ByteRange)> { self.workspace_declaration }
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum TargetKind { Bin, Test, Example, Bench }
+
+impl TargetKind {
+    fn from_table(name: &str) -> Option<Self> {
+        match name {
+            "bin" => Some(Self::Bin), "test" => Some(Self::Test),
+            "example" => Some(Self::Example), "bench" => Some(Self::Bench), _ => None,
+        }
+    }
+
+    fn conventional(path: &[u8]) -> Option<Self> {
+        if path == b"src/main.rs" { return Some(Self::Bin); }
+        for (prefix, kind) in [(b"src/bin/".as_slice(), Self::Bin), (b"tests/", Self::Test),
+            (b"examples/", Self::Example), (b"benches/", Self::Bench)] {
+            if let Some(rest) = path.strip_prefix(prefix) {
+                let name = rest.strip_suffix(b"/main.rs").or_else(|| rest.strip_suffix(b".rs"))?;
+                return (!name.is_empty() && !name.starts_with(b".") && !name.contains(&b'/')).then_some(kind);
+            }
+        }
+        None
+    }
+}
+
+struct ExecutableTarget { kind: TargetKind, name: Option<TextRange>, path: Option<TextRange> }
+
 pub struct CapturedCargoManifest {
     path: CatalogPath, text: String, request: CaptureRequest,
     package: Option<TextRange>, library_name: Option<TextRange>,
@@ -92,6 +120,8 @@ pub struct CapturedCargoManifest {
     linkable_library: Option<bool>, package_workspace: Option<TextRange>,
     workspace: bool, members_declared: bool, excludes_declared: bool,
     workspace_members: Vec<TextRange>, workspace_excludes: Vec<TextRange>,
+    auto_targets: [Option<bool>; 4], targets: Vec<ExecutableTarget>,
+    targets_limited: bool, modern_edition: bool,
     dependencies: Vec<Dependency>, _lease: ResourceLease,
 }
 impl CapturedCargoManifest {
@@ -118,6 +148,7 @@ impl CapturedCargoManifest {
         let charge = source.len().max(1).checked_mul(128)
             .and_then(|n| n.checked_add(MAX_DEPENDENCIES * size_of::<Dependency>()))
             .and_then(|n| n.checked_add(2 * MAX_WORKSPACE_PATTERNS * size_of::<TextRange>()))
+            .and_then(|n| n.checked_add(MAX_EXECUTABLE_TARGETS * size_of::<ExecutableTarget>()))
             .and_then(|n| n.checked_add(size_of::<Self>() + 16 * 1024))
             .ok_or(ImportError::ResourceDenied)?;
         let lease = budget.try_reserve_managed(request.file().owner(), allocation, ByteLength::new(charge as u64))
@@ -150,6 +181,8 @@ impl CapturedCargoManifest {
             library_name: None, library_path: None, library_declared: false, autolib: None, linkable_library: None,
             package_workspace: None, workspace: false, members_declared: false, excludes_declared: false,
             workspace_members: reserve(MAX_WORKSPACE_PATTERNS)?, workspace_excludes: reserve(MAX_WORKSPACE_PATTERNS)?,
+            auto_targets: [None; 4], targets: reserve(MAX_EXECUTABLE_TARGETS)?,
+            targets_limited: false, modern_edition: false,
             dependencies: reserve(MAX_DEPENDENCIES)?, _lease: lease };
         grammar::parse(text, &tokens, &mut manifest, &mut canceled)?;
         if manifest.package.is_none() && !manifest.workspace
@@ -162,6 +195,7 @@ impl CapturedCargoManifest {
         }
         drop(tokens); drop(spans);
         let retained = size_of::<Self>().checked_add(manifest.text.capacity())
+            .and_then(|n| n.checked_add(manifest.targets.capacity() * size_of::<ExecutableTarget>()))
             .and_then(|n| n.checked_add(manifest.dependencies.capacity() * size_of::<Dependency>()))
             .and_then(|n| n.checked_add(manifest.workspace_members.capacity() * size_of::<TextRange>()))
             .and_then(|n| n.checked_add(manifest.workspace_excludes.capacity() * size_of::<TextRange>()))
@@ -266,6 +300,35 @@ impl CapturedCargoManifest {
         }
         Ok(found)
     }
+    /// Accept exactly an executable target's entry source. A sibling helper
+    /// or arbitrary module under tests/, examples/ or src/bin/ has no such
+    /// evidence. Where a target of this kind is declared, require its explicit
+    /// path; a same-named target can replace the conventional entry.
+    fn executable_source(&self, source: &[u8]) -> bool {
+        if self.targets_limited { return false; }
+        let root = &self.path()[..self.path().len() - b"Cargo.toml".len()];
+        let Some(relative) = source.strip_prefix(root) else { return false; };
+        if self.targets.iter().filter(|target| target.name.is_some_and(|name| package_name(name.text(&self.text))))
+            .filter_map(|target| target.path).any(|range| {
+            let path = range.text(&self.text);
+            safe_relative_file(path) && CatalogPath::relative(self.path(), path.as_bytes())
+                .is_some_and(|candidate| candidate.bytes() == source)
+        }) { return true; }
+        let Some(kind) = TargetKind::conventional(relative) else { return false; };
+        let default = self.modern_edition || (self.targets.is_empty() && !self.library_declared);
+        self.auto_targets[kind as usize].unwrap_or(default) && !self.targets.iter().any(|row| row.kind == kind)
+    }
+
+    fn own_library(&self, source: &[u8], name: &str) -> Option<CatalogPath> {
+        let package = self.package?;
+        if !self.library_declared && self.autolib.is_none() && !self.modern_edition && !self.targets.is_empty() {
+            return None;
+        }
+        let declared = self.library_name.unwrap_or(package).text(&self.text);
+        if !alias_matches(declared, name) || !self.executable_source(source) { return None; }
+        self.library().filter(|path| path.bytes() != source)
+    }
+
     fn library(&self) -> Option<CatalogPath> {
         if self.autolib == Some(false) && !self.library_declared || self.linkable_library == Some(false) { return None; }
         let relative = self.library_path.map_or("src/lib.rs", |path| path.text(&self.text));
@@ -336,11 +399,24 @@ pub fn resolve_rust_dependency_import_with_workspace<T: Copy + Eq>(source: &[u8]
     if !valid_source_path(source) || ImportLanguage::from_path(source) != Some(ImportLanguage::Rust) {
         return unresolved();
     }
-    let Some((_, tail)) = dependency_parts(fact) else { return unresolved(); };
+    let Some((name, tail)) = dependency_parts(fact) else { return unresolved(); };
     let Some(importing) = importing else { return unresolved(); };
     let Some(boundary) = find_cargo_manifest(source, &mut lookup) else { return unresolved(); };
     if boundary.path() != importing.path() { return unresolved(); }
-    match importing.selected(fact) {
+    let selected = importing.selected(fact);
+    if let Some(library) = importing.own_library(source, name) {
+        if let Some(root) = lookup(library.bytes()) {
+            if !matches!(selected, Ok(None)) {
+                return ImportResolution::without(ImportResolutionKind::Ambiguous, "ambiguous-catalog-target");
+            }
+            if target.is_some() { return unresolved(); }
+            let Some(boundary) = find_cargo_manifest(library.bytes(), &mut lookup) else { return unresolved(); };
+            if boundary.path() != importing.path() { return unresolved(); }
+            return module_from_library(&library, root, tail, "rust-package-library-file-candidate",
+                "rust-package-library-prefix-candidate", &mut lookup);
+        }
+    }
+    match selected {
         Ok(Some(_)) => {},
         Err(()) => return ImportResolution::without(ImportResolutionKind::Ambiguous, "ambiguous-catalog-target"),
         Ok(None) => return unresolved(),
@@ -364,9 +440,16 @@ pub fn resolve_rust_dependency_import_with_workspace<T: Copy + Eq>(source: &[u8]
     let Some(library) = target.library() else { return unresolved(); };
     let Some(boundary) = find_cargo_manifest(library.bytes(), &mut lookup) else { return unresolved(); };
     if boundary.path() != target.path() { return unresolved(); }
-    let Some(mut containing) = lookup(library.bytes()) else {
+    let Some(root) = lookup(library.bytes()) else {
         return ImportResolution::without(ImportResolutionKind::Missing, "no-catalog-target");
     };
+    module_from_library(&library, root, tail, "rust-path-dependency-file-candidate",
+        "rust-path-dependency-prefix-candidate", &mut lookup)
+}
+
+fn module_from_library<T: Copy + Eq>(library: &CatalogPath, mut containing: T, tail: &str,
+    file_basis: &'static str, prefix_basis: &'static str, lookup: &mut impl FnMut(&[u8]) -> Option<T>)
+    -> ImportResolution<T> {
     let Some(mut path) = CatalogPath::parent(library.bytes()) else { return unresolved(); };
     for part in tail.split("::") {
         if part.is_empty() || part == "*" { break; }
@@ -377,17 +460,17 @@ pub fn resolve_rust_dependency_import_with_workspace<T: Copy + Eq>(source: &[u8]
         let nested = lookup(path.bytes()).is_some();
         path.len = base;
         if nested { return unresolved(); }
-        let candidate = candidates(&mut path, &[b".rs", b"/mod.rs"], "rust-path-dependency-file-candidate", &mut lookup);
+        let candidate = candidates(&mut path, &[b".rs", b"/mod.rs"], file_basis, &mut *lookup);
         match candidate.kind {
             ImportResolutionKind::Local => {
                 let Some(value) = candidate.target else { return unresolved(); };
                 containing = value;
             }
-            ImportResolutionKind::Missing => return ImportResolution::local(containing, "rust-path-dependency-prefix-candidate"),
+            ImportResolutionKind::Missing => return ImportResolution::local(containing, prefix_basis),
             _ => return candidate,
         }
     }
-    ImportResolution::local(containing, "rust-path-dependency-file-candidate")
+    ImportResolution::local(containing, file_basis)
 }
 
 fn package_name(name: &str) -> bool {

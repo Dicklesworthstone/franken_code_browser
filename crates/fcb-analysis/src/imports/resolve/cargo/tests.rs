@@ -563,3 +563,68 @@ fn raw_parent_paths_and_workspace_ambiguity_keep_catalog_identity() {
     assert_eq!(resolve_workspace(source, "my_core", &importer, Some(&workspace), &target, paths).kind, ImportResolutionKind::Ambiguous);
     assert!(importer.dependency_with_workspace(source, &fact("my_core"), Some(&workspace)).is_none());
 }
+
+#[test]
+fn package_executables_navigate_their_own_library_from_captured_manifest_topology() {
+    let budget = budget();
+    let manifest = build(b"pkg/\xff/Cargo.toml", b"[package]\nname='some-engine'\n", 1, &budget).unwrap();
+    let paths: &[&[u8]] = &[b"pkg/\xff/Cargo.toml", b"pkg/\xff/src/lib.rs", b"pkg/\xff/src/type/mod.rs"];
+    for source in [b"pkg/\xff/src/main.rs".as_slice(), b"pkg/\xff/src/bin/tool.rs",
+        b"pkg/\xff/src/bin/tool/main.rs", b"pkg/\xff/tests/basic.rs", b"pkg/\xff/tests/basic/main.rs",
+        b"pkg/\xff/examples/show.rs", b"pkg/\xff/benches/timing.rs"] {
+        for (name, target, basis) in [
+            ("some_engine", 1, "rust-package-library-file-candidate"),
+            ("::some_engine::r#type", 2, "rust-package-library-file-candidate"),
+            ("some_engine::r#type::Thing", 2, "rust-package-library-prefix-candidate"),
+        ] {
+            let result = resolve(source, name, Some(&manifest), None, paths);
+            assert_eq!(result.target, Some(target), "{source:?} {name}");
+            assert_eq!(result.basis, basis);
+        }
+    }
+    for source in [b"pkg/\xff/src/lib.rs".as_slice(), b"pkg/\xff/src/helpers.rs",
+        b"pkg/\xff/tests/common/mod.rs", b"pkg/\xff/src/bin/helper/task.rs"] {
+        assert_eq!(resolve(source, "some_engine", Some(&manifest), None, paths).kind,
+            ImportResolutionKind::Unresolved);
+    }
+}
+
+#[test]
+fn named_library_custom_targets_discovery_flags_and_boundaries_control_navigation() {
+    let budget = budget();
+    let text = b"[package]\nname='app'\nautobins=false\nautotests=false\n\
+        [lib]\nname='api'\npath='code/root.rs'\n\
+        [[test]]\nname='contract'\npath='spec/check.rs'\n";
+    let manifest = build(b"app/Cargo.toml", text, 1, &budget).unwrap();
+    let paths: &[&[u8]] = &[b"app/Cargo.toml", b"app/code/root.rs", b"app/code/sub.rs"];
+    let test = b"app/spec/check.rs";
+    assert_eq!(resolve(test, "api::sub::Name", Some(&manifest), None, paths).target, Some(2));
+    for (source, name) in [(test.as_slice(), "app"), (b"app/src/main.rs", "api"),
+        (b"app/tests/implicit.rs", "api"), (b"app/spec/elsewhere.rs", "api")] {
+        assert_eq!(resolve(source, name, Some(&manifest), None, paths).kind, ImportResolutionKind::Unresolved);
+    }
+    for extra in [b"app/spec/Cargo.toml".as_slice(), b"app/code/Cargo.toml", b"app/code/sub/Cargo.toml"] {
+        let catalog = [paths[0], paths[1], paths[2], extra];
+        assert_eq!(resolve(test, "api::sub", Some(&manifest), None, &catalog).kind,
+            ImportResolutionKind::Unresolved);
+    }
+    let catalog = [paths[0], paths[1], paths[2], b"app/code/sub/mod.rs"];
+    assert_eq!(resolve(test, "api::sub", Some(&manifest), None, &catalog).kind,
+        ImportResolutionKind::Ambiguous);
+}
+
+#[test]
+fn colliding_declared_dependency_and_own_library_never_select_either_target() {
+    let budget = budget();
+    let text = b"[package]\nname='engine'\n[dependencies]\nengine={path='../other'}\n";
+    let manifest = build(b"app/Cargo.toml", text, 1, &budget).unwrap();
+    let paths: &[&[u8]] = &[b"app/Cargo.toml", b"app/src/lib.rs", b"other/Cargo.toml", b"other/src/lib.rs"];
+    assert_eq!(resolve(b"app/tests/check.rs", "engine::Thing", Some(&manifest), None, paths).kind,
+        ImportResolutionKind::Ambiguous);
+    for field in ["autolib=false\n", "[lib]\ncrate-type=['cdylib']\n"] {
+        let text = format!("[package]\nname='bare'\n{field}");
+        let manifest = build(b"app/Cargo.toml", text.as_bytes(), 2, &budget).unwrap();
+        assert_eq!(resolve(b"app/tests/check.rs", "bare", Some(&manifest), None, paths).kind,
+            ImportResolutionKind::Unresolved);
+    }
+}

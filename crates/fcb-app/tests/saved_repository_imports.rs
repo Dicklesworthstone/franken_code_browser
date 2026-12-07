@@ -65,7 +65,7 @@ fn saved_workspace_dependencies_keep_utf16_evidence_and_offline_raw_paths() {
         let mut saved = f.open(58340 + u64::from(big) * 10);
         let page = prepare(&mut saved, 1);
         assert!(page.get("imports_complete").flag());
-        assert_eq!(page.get("resolver").text(), "fcb-closed-catalog-imports-v19");
+        assert_eq!(page.get("resolver").text(), "fcb-closed-catalog-imports-v20");
         assert_eq!(page.get("member_bytes_read").number(),
             (source.len() + manifest.len() + workspace.len() + dependency.len() + root.len() + target.len()) as u64);
         assert_eq!(page.get("peak_source_bytes").number(),
@@ -251,7 +251,7 @@ fn saved_inline_rust_modules_keep_exact_nested_evidence_and_offline_targets() {
     assert!(page.get("imports_complete").flag());
     assert_eq!(page.get("links_seen").number(), 3);
     assert_eq!(page.get("extractor").text(), "franken-markdown-d6fbd1d5/import-statements-v10");
-    assert_eq!(page.get("resolver").text(), "fcb-closed-catalog-imports-v19");
+    assert_eq!(page.get("resolver").text(), "fcb-closed-catalog-imports-v20");
     for (destination, statement, kind, basis) in [
         ("child", "mod child;", "rust-module", "rust-module-file-candidate"),
         ("self::child::Thing", "use self::child::Thing;", "rust-use", "rust-use-module-prefix-candidate"),
@@ -554,7 +554,7 @@ fn saved_cpp_angle_candidates_keep_exact_utf16_evidence_and_offline_target_reade
         let page = prepare(&mut saved, 1);
         assert!(page.get("imports_complete").flag());
         assert_eq!(page.get("links_seen").number(), 2);
-        assert_eq!(page.get("resolver").text(), "fcb-closed-catalog-imports-v19");
+        assert_eq!(page.get("resolver").text(), "fcb-closed-catalog-imports-v20");
         assert_eq!(page.get("cpp_angle_include_policy").text(), "project-root-and-include-exact-candidates-v1");
         assert!(!page.get("compiler_resolved").flag());
         let row = link(&page, b"src/\xff/main.cpp", "project/café.hpp");
@@ -581,7 +581,7 @@ fn saved_cpp_angle_candidates_keep_exact_utf16_evidence_and_offline_target_reade
         let (mut target, receipt) = saved.open_import_reader(owner(58402 + u64::from(big) * 10),
             1, id, Side::Target, || false).unwrap();
         let receipt = json(&receipt);
-        assert_eq!(receipt.get("resolver").text(), "fcb-closed-catalog-imports-v19");
+        assert_eq!(receipt.get("resolver").text(), "fcb-closed-catalog-imports-v20");
         assert_eq!(receipt.get("cpp_angle_include_policy").text(), "project-root-and-include-exact-candidates-v1");
         assert_eq!(receipt.get("source_digest").text(), Sha256::digest(header).to_hex());
         assert!(!receipt.get("live_source_reopened").flag());
@@ -714,7 +714,7 @@ fn saved_rust_use_tree_pages_preserve_leaf_identity_and_original_utf16_evidence(
         let result = prepare(&mut saved, 1);
         assert!(result.get("imports_complete").flag());
         assert_eq!(result.get("links_seen").number(), 5);
-        assert_eq!(result.get("resolver").text(), "fcb-closed-catalog-imports-v19");
+        assert_eq!(result.get("resolver").text(), "fcb-closed-catalog-imports-v20");
         let rows = result.get("links").array();
         for (index, (destination, spelling)) in [
             ("crate::shared", "self"), ("crate::shared::Thing", "Thing"),
@@ -797,7 +797,7 @@ fn shared_language_extractors_publish_exact_occurrences_and_metadata_only_revers
     assert_eq!(result.get("import_generation").number(), 7);
     assert_eq!(result.get("projection").text(), "lexical-source-imports");
     assert_eq!(result.get("evidence_precision").text(), "exact-import-source-range");
-    assert_eq!(result.get("resolver").text(), "fcb-closed-catalog-imports-v19");
+    assert_eq!(result.get("resolver").text(), "fcb-closed-catalog-imports-v20");
     assert_eq!(result.get("extraction_policy").text(), "rust-inline-modules-file-includes-use-tree-js-literal-loads-python-cpp-go-java-v10");
     assert_eq!(result.get("completeness_scope").text(), "parsed-source-imports-in-saved-manifest");
     assert!(!result.get("compiler_resolved").flag());
@@ -1679,7 +1679,7 @@ fn saved_package_exports_keep_utf16_evidence_raw_paths_and_offline_readers() {
         let mut saved = f.open(58800 + u64::from(big) * 10);
         let page = prepare(&mut saved, 1);
         assert!(page.get("imports_complete").flag());
-        assert_eq!(page.get("resolver").text(), "fcb-closed-catalog-imports-v19");
+        assert_eq!(page.get("resolver").text(), "fcb-closed-catalog-imports-v20");
         assert_eq!(page.get("member_bytes_read").number(),
             (source.len() + manifest.len() + dependency.len() + target.len()) as u64);
         assert_eq!(page.get("peak_source_bytes").number(),
@@ -1867,4 +1867,25 @@ fn saved_conditional_pattern_targets_open_the_selected_esm_or_commonjs_capture()
         assert!(!json(&receipt).get("live_source_reopened").flag());
         assert_eq!(copy_all(&mut reader).get("original_hex").text(), hex(bytes));
     }
+}
+
+#[test]
+fn integration_test_can_open_its_own_renamed_library_member_offline() {
+    let cargo = b"[package]\nname='example-pkg'\nedition='2021'\n[lib]\nname='example_api'\npath='code/root.rs'\n";
+    let source = utf16("use example_api::model::Event;", true);
+    let model = b"pub struct Event;";
+    let f = Fixture::new(&[entry(b"w/\xff/Cargo.toml", cargo), entry(b"w/\xff/tests/usage.rs", &source),
+        entry(b"w/\xff/code/root.rs", b"pub mod model;"), entry(b"w/\xff/code/model.rs", model)], true);
+    let mut saved = f.open(58996);
+    let page = prepare(&mut saved, 1);
+    let row = link(&page, b"w/\xff/tests/usage.rs", "example_api::model::Event");
+    assert_eq!(row.get("resolution_basis").text(), "rust-package-library-prefix-candidate");
+    assert_eq!(row.get("target_path").get("hex").text(), hex(b"w/\xff/code/model.rs"));
+    let incoming = json(&saved.import_page(1, Some(row.get("target_member").number().try_into().unwrap()),
+        Direction::Incoming, 0, 64, || false).unwrap());
+    assert!(incoming.get("links").array().iter().any(|hit| hit.get("link_id") == row.get("link_id")));
+    let (mut reader, receipt) = saved.open_import_reader(owner(58997), 1, row.get("link_id").number(),
+        Side::Target, || false).unwrap();
+    assert!(!json(&receipt).get("live_source_reopened").flag());
+    assert_eq!(copy_all(&mut reader).get("original_hex").text(), hex(model));
 }

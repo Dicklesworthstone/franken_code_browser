@@ -17,6 +17,7 @@ enum AtlasSavedImportWire {
     static let packageUnresolvedBases = ["javascript-package-context-unavailable", "javascript-package-unmodeled",
         "javascript-package-export-blocked"]
     static let packageBases = packageCandidateBases + packageUnresolvedBases
+    static let cargoLibraryBases = ["rust-package-library-file-candidate", "rust-package-library-prefix-candidate"]
 
     /// These are declared package names or exact private aliases, never paths
     /// supplied to a live file opener. Resolution remains in the captured host.
@@ -103,10 +104,10 @@ enum AtlasSavedImportWire {
               w.extraction_policy == "rust-inline-modules-file-includes-use-tree-js-literal-loads-python-cpp-go-java-v10",
               ["fcb-closed-catalog-imports-v13", "fcb-closed-catalog-imports-v14",
                "fcb-closed-catalog-imports-v15", "fcb-closed-catalog-imports-v16", "fcb-closed-catalog-imports-v17",
-               "fcb-closed-catalog-imports-v18", "fcb-closed-catalog-imports-v19"].contains(w.resolver),
+               "fcb-closed-catalog-imports-v18", "fcb-closed-catalog-imports-v19", "fcb-closed-catalog-imports-v20"].contains(w.resolver),
               !w.compiler_resolved, !w.semantic_complete else { throw AtlasSavedError.invalidResponse }
         if ["fcb-closed-catalog-imports-v15", "fcb-closed-catalog-imports-v16", "fcb-closed-catalog-imports-v17",
-            "fcb-closed-catalog-imports-v18", "fcb-closed-catalog-imports-v19"].contains(w.resolver) {
+            "fcb-closed-catalog-imports-v18", "fcb-closed-catalog-imports-v19", "fcb-closed-catalog-imports-v20"].contains(w.resolver) {
             guard w.cpp_angle_include_policy == "project-root-and-include-exact-candidates-v1" else {
                 throw AtlasSavedError.invalidResponse
             }
@@ -117,11 +118,17 @@ enum AtlasSavedImportWire {
         }
         // Both inventory rows and independent reader receipts require the
         // configuration-aware resolver before accepting these new claims.
-        if !["fcb-closed-catalog-imports-v16", "fcb-closed-catalog-imports-v17", "fcb-closed-catalog-imports-v18", "fcb-closed-catalog-imports-v19"].contains(w.resolver) {
+        if !["fcb-closed-catalog-imports-v16", "fcb-closed-catalog-imports-v17", "fcb-closed-catalog-imports-v18", "fcb-closed-catalog-imports-v19", "fcb-closed-catalog-imports-v20"].contains(w.resolver) {
             guard w.links?.contains(where: \.requiresTypeScriptConfigResolver) != true,
                   w.relationship?.requiresTypeScriptConfigResolver != true else { throw AtlasSavedError.invalidResponse }
         }
-        if !["fcb-closed-catalog-imports-v18", "fcb-closed-catalog-imports-v19"].contains(w.resolver) {
+        if w.resolver != "fcb-closed-catalog-imports-v20" {
+            guard w.links?.contains(where: { cargoLibraryBases.contains($0.resolution_basis) }) != true,
+                  w.relationship.map({ cargoLibraryBases.contains($0.resolution_basis) }) != true else {
+                throw AtlasSavedError.invalidResponse
+            }
+        }
+        if !["fcb-closed-catalog-imports-v18", "fcb-closed-catalog-imports-v19", "fcb-closed-catalog-imports-v20"].contains(w.resolver) {
             guard w.links?.contains(where: \.requiresPackageResolver) != true,
                   w.relationship?.requiresPackageResolver != true else { throw AtlasSavedError.invalidResponse }
         }
@@ -278,6 +285,11 @@ struct AtlasSavedImport: Decodable, Sendable, Identifiable {
             let availability = canOpenTarget ? "Captured representative Go package file" : "Representative Go package file has no captured bytes"
             return availability + "; build constraints are not evaluated"
         }
+        if AtlasSavedImportWire.cargoLibraryBases.contains(resolutionBasis) {
+            let location = resolutionBasis == "rust-package-library-prefix-candidate"
+                ? "Containing module in this target’s Cargo library" : "This target’s Cargo library source"
+            return location + (canOpenTarget ? " captured" : " recorded without source bytes")
+        }
         if ["rust-path-dependency-file-candidate", "rust-path-dependency-prefix-candidate"].contains(resolutionBasis) {
             let candidate = resolutionBasis == "rust-path-dependency-prefix-candidate"
                 ? "Containing module in Cargo path dependency" : "Cargo path dependency source candidate"
@@ -349,7 +361,7 @@ struct AtlasSavedImport: Decodable, Sendable, Identifiable {
                "go-module-package-file-candidate", "go-module-context-unavailable", "go-nested-module-boundary",
                "java-source-file-candidate", "java-enclosing-type-candidate", "unresolved-java-wildcard",
                "unresolved-cpp-include", "unresolved-rust-use", "external-specifier",
-               "unsupported-specifier", "no-catalog-target", "ambiguous-catalog-target"] + AtlasSavedImportWire.packageBases).contains(resolutionBasis) else {
+               "unsupported-specifier", "no-catalog-target", "ambiguous-catalog-target"] + AtlasSavedImportWire.packageBases + AtlasSavedImportWire.cargoLibraryBases).contains(resolutionBasis) else {
             throw AtlasSavedError.invalidResponse
         }
         let fileInclude = ["rust-include", "rust-include-str", "rust-include-bytes"].contains(kind)
@@ -364,7 +376,8 @@ struct AtlasSavedImport: Decodable, Sendable, Identifiable {
             throw AtlasSavedError.invalidResponse
         }
         if ["rust-use-module-file-candidate", "rust-use-module-prefix-candidate", "rust-use-inline-module-candidate", "ambiguous-rust-crate-root",
-            "rust-path-dependency-file-candidate", "rust-path-dependency-prefix-candidate", "rust-dependency-context-unavailable"]
+            "rust-path-dependency-file-candidate", "rust-path-dependency-prefix-candidate", "rust-dependency-context-unavailable",
+            "rust-package-library-file-candidate", "rust-package-library-prefix-candidate"]
             .contains(resolutionBasis) && (language != "rust" || kind != "rust-use") {
             throw AtlasSavedError.invalidResponse
         }
@@ -422,7 +435,7 @@ struct AtlasSavedImport: Decodable, Sendable, Identifiable {
             "rust-path-dependency-file-candidate", "rust-path-dependency-prefix-candidate",
             "python-relative-module-candidate", "python-absolute-module-candidate",
             "cpp-source-relative-include-candidate", "cpp-project-include-candidate", "go-module-package-file-candidate",
-            "java-source-file-candidate", "java-enclosing-type-candidate"] + AtlasSavedImportWire.packageCandidateBases
+            "java-source-file-candidate", "java-enclosing-type-candidate"] + AtlasSavedImportWire.packageCandidateBases + AtlasSavedImportWire.cargoLibraryBases
         case "missing": acceptedBases = ["no-catalog-target"] + AtlasSavedImportWire.packageCandidateBases
         case "ambiguous": acceptedBases = ["ambiguous-catalog-target", "ambiguous-rust-crate-root", "typescript-config-pattern-ambiguous"]
             + AtlasSavedImportWire.packageCandidateBases

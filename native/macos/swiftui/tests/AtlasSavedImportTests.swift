@@ -717,7 +717,7 @@ private final class SavedImportPathFixture: @unchecked Sendable {
         precondition(ancestryAllowance.readCalls == 11 * AtlasSavedImportWire.maximumMemberReadCalls)
         inheritedConfig["member_read_calls"] = String(11 * AtlasSavedImportWire.maximumMemberReadCalls + 1)
         reject { _ = try decode(inheritedConfig) }
-        var unknown = workspace; unknown["resolver"] = "fcb-closed-catalog-imports-v20"
+        var unknown = workspace; unknown["resolver"] = "fcb-closed-catalog-imports-v21"
         reject { _ = try decode(unknown) }
 
         // Workspace metadata does not enlarge archive I/O or peak residency.
@@ -1099,7 +1099,7 @@ private final class SavedImportPathFixture: @unchecked Sendable {
             previousReader["resolver"] = "fcb-closed-catalog-imports-v16"
             _ = try decode(previous)
             try AtlasSavedImportWire.validateContract(Data(f.base.encode(previousReader).utf8))
-            for version in ["v13", "v14", "v15", "v20"] {
+            for version in ["v13", "v14", "v15", "v21"] {
                 var old = value, oldReader = repeated
                 old["resolver"] = "fcb-closed-catalog-imports-" + version
                 oldReader["resolver"] = "fcb-closed-catalog-imports-" + version
@@ -1535,6 +1535,18 @@ private final class SavedImportPathFixture: @unchecked Sendable {
             return value
         }
         let valid = vector(), reference = try decode(valid).links[0]
+        for basis in AtlasSavedImportWire.cargoLibraryBases {
+            var cargo = vector(basis, language: "rust", kind: "rust-use", destination: "cargo_api::Token")
+            var row = (cargo["links"] as! [[String: Any]])[0]
+            row["source_path"] = f.base.path(Array("tests/use_api.rs".utf8), "tests/use_api.rs")
+            row["target_path"] = f.base.path(Array("src/lib.rs".utf8), "src/lib.rs")
+            cargo["links"] = [row]
+            cargo["resolver"] = "fcb-closed-catalog-imports-v20"
+            let candidate = try decode(cargo).links[0]
+            precondition(candidate.canOpenTarget)
+            cargo["resolver"] = "fcb-closed-catalog-imports-v19"
+            reject { _ = try decode(cargo) }
+        }
         var previous = valid
         previous["resolver"] = "fcb-closed-catalog-imports-v18"
         _ = try decode(previous)
@@ -1602,7 +1614,7 @@ private final class SavedImportPathFixture: @unchecked Sendable {
             }
             var repeated = value; repeated.removeValue(forKey: "links"); repeated["relationship"] = row
             try AtlasSavedImportWire.validateContract(Data(f.base.encode(repeated).utf8))
-            for version in ["v13", "v14", "v15", "v16", "v17", "v20"] {
+            for version in ["v13", "v14", "v15", "v16", "v17", "v21"] {
                 var old = value, oldReader = repeated
                 old["resolver"] = "fcb-closed-catalog-imports-" + version
                 oldReader["resolver"] = "fcb-closed-catalog-imports-" + version

@@ -45,7 +45,7 @@ fn workspace_cargo_dependencies_use_captured_root_paths_and_retained_targets() {
     fs::write(f.root.join("dep/code/model.rs"), b"pub struct Replacement;\n").unwrap();
     let page = f.prepare(1, 1);
     assert!(page.get("relationships_complete").flag());
-    assert_eq!(page.get("resolver").text(), "fcb-closed-catalog-imports-v19");
+    assert_eq!(page.get("resolver").text(), "fcb-closed-catalog-imports-v20");
     assert_eq!(page.get("parsed_module_bytes").number(),
         (manifest.len() + workspace.len() + dependency.len()) as u64);
     let row = link(&page, b"app/src/main.rs", "dep_alias::model::Thing");
@@ -189,7 +189,7 @@ fn inline_rust_modules_resolve_nested_candidates_from_retained_captures() {
     assert!(page.get("relationships_complete").flag());
     assert_eq!(page.get("links_seen").number(), 3);
     assert_eq!(page.get("extractor").text(), "franken-markdown-d6fbd1d5/import-statements-v10");
-    assert_eq!(page.get("resolver").text(), "fcb-closed-catalog-imports-v19");
+    assert_eq!(page.get("resolver").text(), "fcb-closed-catalog-imports-v20");
     for (destination, statement, kind, basis) in [
         ("child", b"mod child;".as_slice(), "rust-module", "rust-module-file-candidate"),
         ("self::child::Thing", b"use self::child::Thing;", "rust-use", "rust-use-module-prefix-candidate"),
@@ -399,7 +399,7 @@ fn coverage(page: &Json) {
     assert_eq!(page.get("relationship_kind").text(), "lexical-import");
     assert_eq!(page.get("resolution_domain").text(), "declared-catalog-candidates");
     assert_eq!(page.get("extractor").text(), "franken-markdown-d6fbd1d5/import-statements-v10");
-    assert_eq!(page.get("resolver").text(), "fcb-closed-catalog-imports-v19");
+    assert_eq!(page.get("resolver").text(), "fcb-closed-catalog-imports-v20");
     assert_eq!(page.get("extraction_policy").text(), "rust-inline-modules-file-includes-use-tree-js-literal-loads-python-cpp-go-java-v10");
     assert!(!page.get("compiler_resolved").flag()); assert!(!page.get("semantic_complete").flag());
     assert_eq!(page.get("source_files").number(), page.get("captured_source_files").number()
@@ -617,7 +617,7 @@ fn cpp_angle_headers_navigate_unique_catalog_candidates_and_keep_ambiguity_expli
     f.build(1);
     let page = f.prepare(1, 1);
     assert!(page.get("relationships_complete").flag());
-    assert_eq!(page.get("resolver").text(), "fcb-closed-catalog-imports-v19");
+    assert_eq!(page.get("resolver").text(), "fcb-closed-catalog-imports-v20");
     assert_eq!(page.get("cpp_angle_include_policy").text(), "project-root-and-include-exact-candidates-v1");
     assert!(!page.get("compiler_resolved").flag());
     assert_eq!(page.get("links_seen").number(), 5);
@@ -663,7 +663,7 @@ fn cpp_angle_headers_navigate_unique_catalog_candidates_and_keep_ambiguity_expli
     assert_eq!(evidence.capture().bytes(), source);
     let (target, receipt) = f.search.open_import_reader(&f.atlas, owner(73042), 1, id, Side::Target, || false).unwrap();
     let receipt = json(&receipt);
-    assert_eq!(receipt.get("resolver").text(), "fcb-closed-catalog-imports-v19");
+    assert_eq!(receipt.get("resolver").text(), "fcb-closed-catalog-imports-v20");
     assert_eq!(receipt.get("cpp_angle_include_policy").text(), "project-root-and-include-exact-candidates-v1");
     assert_eq!(receipt.get("source_sha256").text(), Sha256::digest(project_header).to_hex());
     assert_eq!(receipt.get("additional_source_bytes_read").number(), 0);
@@ -1293,7 +1293,7 @@ fn python_relative_imports_share_incoming_navigation_and_exact_retained_readers(
     let page = f.prepare(1, 1);
     assert!(page.get("relationships_complete").flag(), "{page:?}");
     assert_eq!(page.get("retained_links").number(), 5);
-    assert_eq!(page.get("resolver").text(), "fcb-closed-catalog-imports-v19");
+    assert_eq!(page.get("resolver").text(), "fcb-closed-catalog-imports-v20");
 
     let row = link(&page, b"pkg/main.py", ".worker");
     assert_eq!(row.get("language").text(), "python");
@@ -1902,4 +1902,18 @@ fn package_patterns_navigate_captured_targets_and_preserve_private_exclusions() 
     }
     assert_eq!(link(&page, b"src/main.ts", "app/internal/work").get("resolution_basis").text(),
         "javascript-package-export-blocked");
+}
+
+#[test]
+fn package_binary_follows_its_captured_library_after_manifest_replacement() {
+    let manifest = b"[package]\nname='my-api'\nedition='2024'\n";
+    let mut f = Fixture::new(&[("Cargo.toml", manifest), ("src/bin/demo/main.rs", b"use my_api::records::Key;"),
+        ("src/lib.rs", b"pub mod records;"), ("src/records.rs", b"pub struct Key;")]);
+    f.build(1);
+    fs::write(f.root.join("Cargo.toml"), b"[package]\nname='replacement'\n").unwrap();
+    let page = f.prepare(1, 1);
+    let hit = link(&page, b"src/bin/demo/main.rs", "my_api::records::Key");
+    assert_eq!(hit.get("resolution").text(), "captured");
+    assert_eq!(hit.get("resolution_basis").text(), "rust-package-library-prefix-candidate");
+    assert_eq!(hit.get("target_path").get("hex").text(), hex(b"src/records.rs"));
 }

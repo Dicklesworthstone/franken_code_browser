@@ -3,7 +3,8 @@
 //! Finite Cargo metadata grammar over the pinned TOML lexical terminals.
 //! Unsupported source never authorizes a partial path-dependency binding.
 
-use super::{CapturedCargoManifest, Dependency, DependencyScope, ImportError, MAX_DEPENDENCIES,
+use super::{CapturedCargoManifest, Dependency, DependencyScope, ExecutableTarget, ImportError,
+    TargetKind, MAX_DEPENDENCIES, MAX_EXECUTABLE_TARGETS,
     MAX_WORKSPACE_PATTERNS, Terminal, TextRange, Tok, check, package_name};
 
 const MAX_KEYS: usize = 8;
@@ -23,7 +24,7 @@ impl Keys {
     fn name<'a>(&self, index: usize, text: &'a str) -> &'a str { self.parts[index].text(text) }
 }
 #[derive(Clone, Copy)]
-enum Table { Other, Package, Library, Workspace, Dependencies(DependencyScope), Dependency(usize) }
+enum Table { Other, Package, Library, Workspace, Executable(usize), Dependencies(DependencyScope), Dependency(usize) }
 struct Grammar<'a> { text: &'a str, tokens: &'a [Terminal] }
 impl<'a> Grammar<'a> {
     fn word(&self, at: usize) -> &'a str {
@@ -122,6 +123,7 @@ pub(super) fn parse(text: &str, tokens: &[Terminal], manifest: &mut CapturedCarg
     canceled: &mut impl FnMut() -> bool) -> Result<(), ImportError> {
     let grammar = Grammar { text, tokens };
     let mut table = Table::Other;
+    let mut edition_seen = false;
     let (mut package_seen, mut library_seen, mut dependencies_seen) = (false, false, false);
     let (mut workspace_seen, mut workspace_dependencies_seen) = (false, false);
     let mut at = 0;
@@ -148,7 +150,18 @@ pub(super) fn parse(text: &str, tokens: &[Terminal], manifest: &mut CapturedCarg
                 return Err(ImportError::InvalidEvidence);
             }
             if first == "workspace" { manifest.workspace = true; }
-            table = if array { Table::Other }
+            table = if array && keys.len == 1 {
+                if let Some(kind) = TargetKind::from_table(first) {
+                    if manifest.targets.len() == MAX_EXECUTABLE_TARGETS {
+                        manifest.targets_limited = true;
+                        Table::Other
+                    } else {
+                        let index = manifest.targets.len();
+                        manifest.targets.push(ExecutableTarget { kind, name: None, path: None });
+                        Table::Executable(index)
+                    }
+                } else { Table::Other }
+            } else if array { Table::Other }
                 else if keys.len == 1 && first == "package" {
                     if package_seen { return Err(ImportError::InvalidEvidence); }
                     package_seen = true; Table::Package
@@ -203,6 +216,28 @@ pub(super) fn parse(text: &str, tokens: &[Terminal], manifest: &mut CapturedCarg
                         "true" => true, "false" => false, _ => return Err(ImportError::InvalidEvidence),
                     });
                 }
+            }
+            Table::Package if key == "edition" => {
+                let modern = keys.len == 1 && grammar.string(value, end).ok().is_some_and(|range|
+                    matches!(range.text(text), "2018" | "2021" | "2024"));
+                // Inherited or unrecognized editions cannot imply a modern
+                // target-discovery default without another captured policy.
+                manifest.modern_edition = !edition_seen && modern;
+                edition_seen = true;
+            }
+            Table::Executable(index) if matches!(key, "path" | "name") => {
+                if keys.len != 1 { return Err(ImportError::UnsupportedLexicalContext); }
+                let target = &mut manifest.targets[index];
+                let field = if key == "name" { &mut target.name } else { &mut target.path };
+                set_string(field, grammar.string(value, end)?)?;
+            }
+            Table::Package if matches!(key, "autobins" | "autotests" | "autoexamples" | "autobenches") => {
+                let kind = match key { "autobins" => TargetKind::Bin, "autotests" => TargetKind::Test,
+                    "autoexamples" => TargetKind::Example, _ => TargetKind::Bench };
+                let setting = &mut manifest.auto_targets[kind as usize];
+                if keys.len != 1 || end != value + 1 || setting.is_some() { return Err(ImportError::InvalidEvidence); }
+                *setting = Some(match grammar.word(value) { "true" => true, "false" => false,
+                    _ => return Err(ImportError::InvalidEvidence) });
             }
             Table::Library if matches!(key, "name" | "path" | "crate-type" | "crate_type") => {
                 if keys.len != 1 { return Err(ImportError::UnsupportedLexicalContext); }
