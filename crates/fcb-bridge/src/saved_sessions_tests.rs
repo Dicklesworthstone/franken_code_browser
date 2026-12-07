@@ -88,6 +88,12 @@ fn destination_admission_happens_before_source_reads_and_loaded_readers_cannot_b
 fn canceling_query_keeps_old_results_archive_and_attached_index_usable() {
     let f = fixture(b"old needle needle"); let table = SavedSessions::new(); let handle = open(&table, &f);
     attach(&table, handle, &f); query(&table, handle, 1, "old");
+    let scanned = table.execute(handle, Command::RegexPage { scope: SnapshotScope::Member(b"a.rs"),
+        generation: 1, pattern: "needl[ae]", limit: 2, max_scan_bytes: 4096, skip_matches: 0 }, || false).unwrap();
+    assert_eq!(number(scanned.as_str(), "matches_seen"), 2);
+    assert!(scanned.as_str().contains("\"index_used\":false"));
+    assert_eq!(number(&page(&table, handle, 1), "index_generation"), 1);
+    assert_eq!(number(table.execute(handle, Command::Info, || false).unwrap().as_str(), "accepted_index_generation"), 1);
     let mut polls = 0;
     let failed = table.execute(handle, Command::Search { generation: 2, needle: "needle", limit: 10 }, || {
         polls += 1; if polls == 6 { table.cancel(handle).unwrap(); } false

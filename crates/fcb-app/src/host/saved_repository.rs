@@ -36,6 +36,7 @@ const INDEX_CACHE_PAGES: usize = 4;
 pub enum SavedRepositoryError {
     App(AppError), Archive(PagedSnapshotError), Catalog(CatalogError), Query(PagedSearchError),
     Index(PagedPostingError), Reader(ReaderSessionError), Structure(StructureError),
+    Regex(fcb::search::regex::RegexError),
     InvalidLimits, MissingQuery, StaleQuery, MissingHit, StaleIndex, MissingIndexBuild, StaleIndexBuild,
     MissingCatalogWrite, StaleCatalogWrite,
     IdentityExhausted, Canceled,
@@ -64,6 +65,7 @@ impl std::fmt::Display for SavedRepositoryError {
             Self::App(e) => write!(f, "{e}"), Self::Archive(e) => write!(f, "{e}"), Self::Catalog(e) => write!(f, "{e}"),
             Self::Query(e) => write!(f, "{e}"), Self::Index(e) => write!(f, "{e}"),
             Self::Reader(e) => write!(f, "{e}"), Self::Structure(e) => write!(f, "{e}"),
+            Self::Regex(e) => write!(f, "{e}"),
             Self::InvalidLimits => f.write_str("SAVED_SESSION_INVALID_LIMITS"),
             Self::MissingQuery => f.write_str("SAVED_SESSION_NO_QUERY"),
             Self::StaleQuery => f.write_str("SAVED_SESSION_STALE_QUERY"),
@@ -164,6 +166,7 @@ pub struct SavedRepositorySession {
     trail_export: Option<trail::export::RetainedTrailExport>,
     path: PathBuf,
     last_query_attempt: u64,
+    last_regex_attempt: u64,
     last_expression_attempt: u64,
     last_structure_attempt: u64,
     last_index_attempt: u64,
@@ -220,7 +223,7 @@ impl SavedRepositorySession {
         check(&mut canceled)?;
         Ok(Self { archive, archive_limits: limits, catalog_open, catalog_write: None,
             index: None, index_build: None, query: None, expression: None, structure: None, relationships: None, imports: None, paths: None, trail: None, trail_write: None, trail_export: None, path, last_query_attempt: 0,
-            last_expression_attempt: 0, last_structure_attempt: 0,
+            last_regex_attempt: 0, last_expression_attempt: 0, last_structure_attempt: 0,
             last_index_attempt: 0, last_index_build_attempt: 0, last_catalog_write_attempt: 0,
             last_relationship_attempt: 0, last_import_attempt: 0, last_path_attempt: 0, last_trail_attempt: 0, last_trail_write_attempt: 0, last_trail_export_attempt: 0, next_allocation, budget, _lease: lease })
     }
@@ -752,6 +755,8 @@ fn copy_text(text: &str) -> Result<String, SavedRepositoryError> {
     if copy.capacity() > text.len() { return Err(AppError::Admission.into()); }
     copy.push_str(text); Ok(copy)
 }
+
+mod regex;
 
 /// Verified saved members and search hits transferred into persistent readers.
 pub mod desk;

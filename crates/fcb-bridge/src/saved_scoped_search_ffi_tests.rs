@@ -44,8 +44,11 @@ fn scoped_search_signatures_match_the_public_c_contract() {
         *const u8, u64) -> *mut c_char = fcb_saved_search_scoped_page;
     let _: unsafe extern "C" fn(u64, u64, *const c_char, u64, u64, u64, u64, u64, u64,
         *const u8, u64) -> *mut c_char = fcb_saved_expression_search_scoped_page;
+    let _: unsafe extern "C" fn(u64, u64, *const c_char, u64, u64, u64, u64,
+        *const u8, u64) -> *mut c_char = fcb_saved_search_regex_scoped_page;
     let header = include_str!("../include/fcb_saved_repository.h");
-    for name in ["fcb_saved_search_scoped_page(", "fcb_saved_expression_search_scoped_page("] {
+    for name in ["fcb_saved_search_scoped_page(", "fcb_saved_expression_search_scoped_page(",
+        "fcb_saved_search_regex_scoped_page("] {
         assert_eq!(header.matches(name).count(), 1, "missing or duplicate {name}");
     }
 }
@@ -111,6 +114,74 @@ fn scoped_windows_count_only_members_and_keep_raw_paths_and_utf16_reader_proof()
             .contains("\"original_hex\":\"6e006500650064006c006500\""));
         assert_eq!(crate::reader_ffi::fcb_reader_close(reader), 1);
     }
+}
+
+#[test]
+fn regex_page_carries_verified_original_ranges_across_members_without_replacing_literal_results() {
+    let _guard = crate::reader_ffi::FFI_TEST_LOCK.lock().unwrap();
+    let raw_path = b"src/\xff.txt";
+    let utf16: Vec<_> = "\u{feff}x22y".encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let (_, path) = fixture(true, &[
+        entry(b"outside", b"9999"),
+        entry(b"src/a", b"id1 id123"),
+        entry(raw_path, &utf16),
+    ]);
+    let handle = fcb_saved_create();
+    assert_ne!(handle, 0);
+    take(unsafe { fcb_saved_open(handle, path.as_ptr()) });
+    let literal = CString::new("id").unwrap();
+    take(unsafe { fcb_saved_search_scoped_page(handle, 1, literal.as_ptr(), 1, 1, 2,
+        0, 0, std::ptr::null(), 0) });
+
+    let pattern = CString::new("[0-9]+").unwrap();
+    let scan = |generation, count, bytes, offset| take(unsafe {
+        fcb_saved_search_regex_scoped_page(handle, generation, pattern.as_ptr(), count,
+            bytes, offset, 1, b"src".as_ptr(), 3)
+    });
+    let first = scan(1, 1, 1024, 1);
+    scope(&first, "saved-directory", "737263", 2, true);
+    assert!(first.contains("\"command\":\"regex-search\"") && first.contains("\"match_count_complete\":true"), "{first}");
+    assert_eq!(field(&first, "matches_seen"), 3);
+    assert_eq!(field(&first, "scope_occurrence_id"), 2);
+    assert_eq!(field(&first, "occurrence_id"), 2);
+    assert_eq!(field(&first, "next_match_offset"), 2);
+    let last = scan(2, 1, 1024, 2);
+    assert_eq!(field(&last, "member_ordinal"), 2);
+    assert_eq!(field(&last, "occurrence_id"), 1);
+    assert_eq!(field(&last, "scope_occurrence_id"), 3);
+    assert_eq!(field(&last, "observed_bytes"), utf16.len() as u64);
+    assert!(last.contains("\"hex\":\"7372632fff2e747874\"")
+        && last.contains("\"original_range\":{\"start\":\"4\",\"end\":\"8\"}")
+        && last.contains("\"next_match_offset\":null"), "{last}");
+    let reader = crate::reader_ffi::fcb_reader_create();
+    let opened = take(fcb_saved_open_member_reader(handle, reader, 2));
+    let digest = last.split("\"source_digest\":\"").nth(1).unwrap().split('"').next().unwrap();
+    assert_eq!(digest.len(), 64);
+    assert!(opened.contains(&format!("\"source_digest\":\"{digest}\"")));
+    assert!(take(crate::reader_ffi::fcb_reader_copy_range(reader, 4, 8))
+        .contains("\"original_hex\":\"32003200\""));
+
+    let counted = scan(3, 0, 1024, 0);
+    assert_eq!(field(&counted, "retained_hits"), 0);
+    assert!(counted.contains("\"has_more_matches\":true") && counted.contains("\"next_match_offset\":null"));
+    let limited = scan(4, 2, 9, 0);
+    assert_eq!(field(&limited, "files_searched"), 1);
+    assert_eq!(field(&limited, "byte_limited_files"), 1);
+    assert_eq!(field(&limited, "matches_seen"), 2);
+    assert!(limited.contains("\"match_count_complete\":false"));
+    assert!(scan(4, 2, 9, 0).contains("SAVED_SESSION_STALE_QUERY"));
+    assert!(scan(5, 129, 1024, 0).contains("SAVED_SESSION_INVALID_LIMITS"));
+    assert!(scan(6, 1, u64::MAX, 0).contains("SAVED_SESSION_INVALID_LIMITS"));
+    let nullable = CString::new("a*").unwrap();
+    assert!(take(unsafe { fcb_saved_search_regex_scoped_page(handle, 7, nullable.as_ptr(), 1, 1024,
+        0, 0, std::ptr::null(), 0) }).contains("REGEX_NULLABLE_PATTERN"));
+    let beyond = scan(8, 1, 1024, u64::MAX);
+    assert_eq!(field(&beyond, "skipped_matches"), 3);
+    assert_eq!(field(&beyond, "retained_hits"), 0);
+    assert!(beyond.contains("\"has_more_matches\":false"));
+    assert_eq!(field(&take(fcb_saved_results(handle, 1, 0, 2)), "retained_hits"), 2);
+    assert_eq!(crate::reader_ffi::fcb_reader_close(reader), 1);
+    assert_eq!(fcb_saved_close(handle), 1);
 }
 
 #[test]
@@ -207,6 +278,8 @@ fn scoped_query_cancellation_keeps_previously_accepted_rows_and_scope() {
         generation: 1, query: "needle required", max_hits: 10, max_scan_bytes: 4096,
         case_sensitive: true, count_all_matches: true, skip_matches: 0 }, || false).unwrap();
     for command in [
+        Command::RegexPage { scope: SnapshotScope::Directory(b"src"), generation: 2,
+            pattern: "n[a-z]+", limit: 10, max_scan_bytes: 4096, skip_matches: 1 },
         Command::SearchScopedPage { scope: SnapshotScope::Archive, generation: 2, needle: "needle",
             limit: 10, case_sensitive: true, count_all_matches: true, skip_matches: 1 },
         Command::ExpressionSearchScopedPage { scope: SnapshotScope::Member(b"src/a.rs"), generation: 2,

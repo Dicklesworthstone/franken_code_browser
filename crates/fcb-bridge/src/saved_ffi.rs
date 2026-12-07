@@ -196,6 +196,24 @@ pub unsafe extern "C" fn fcb_saved_search_scoped_page(handle: u64, generation: u
             count_all_matches: count_all_matches == 1, skip_matches }, || false)
     }))
 }
+/// Scan one occurrence window in the verified saved scope. Cancellation uses
+/// the saved handle's existing epoch; returned JSON has independent ownership.
+/// # Safety
+/// pattern is null or readable, stable NUL-terminated UTF-8. Directory/member
+/// paths are readable for path_bytes until return. Archive scope requires
+/// null/zero. Release each non-null reply once with fcb_free_string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fcb_saved_search_regex_scoped_page(handle: u64, generation: u64,
+    pattern: *const c_char, max_matches: u64, max_scan_bytes: u64, skip_matches: u64,
+    scope_kind: u64, path: *const u8, path_bytes: u64) -> *mut c_char {
+    reply(|| answer(handle, |sessions| {
+        let scope = unsafe { search_scope(scope_kind, path, path_bytes) }?;
+        let pattern = unsafe { cstr(pattern) }.ok_or(AccessError::InvalidArgument)?;
+        sessions.execute(handle, Command::RegexPage { scope, generation, pattern,
+            limit: number(max_matches)?, max_scan_bytes, skip_matches }, || false)
+    }))
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn fcb_saved_results(handle: u64, generation: u64, start: u64, limit: u64) -> *mut c_char {
     reply(|| answer(handle, |sessions| sessions.execute(handle,

@@ -92,6 +92,8 @@ pub(super) enum Command<'a> {
         case_sensitive: bool, count_all_matches: bool, skip_matches: u64 },
     SearchRawScopedPage { scope: SnapshotScope<'a>, generation: u64, needle: &'a [u8], limit: usize,
         count_all_matches: bool, skip_matches: u64 },
+    RegexPage { scope: SnapshotScope<'a>, generation: u64, pattern: &'a str,
+        limit: usize, max_scan_bytes: u64, skip_matches: u64 },
     Results { generation: u64, start: usize, limit: usize },
     Clear { generation: u64 },
     ExpressionSearch { generation: u64, query: &'a str, max_hits: usize, max_scan_bytes: u64 },
@@ -320,6 +322,9 @@ impl SavedSessions {
                     skip_matches, scope, &mut stop).map_err(AccessError::from),
             Command::SearchRawScopedPage { scope, generation, needle, limit, count_all_matches, skip_matches } =>
                 session.search_raw_scoped_page(generation, needle, limit, count_all_matches,
+                    skip_matches, scope, &mut stop).map_err(AccessError::from),
+            Command::RegexPage { scope, generation, pattern, limit, max_scan_bytes, skip_matches } =>
+                session.search_regex_scoped_page(generation, pattern, limit, max_scan_bytes,
                     skip_matches, scope, &mut stop).map_err(AccessError::from),
             Command::Results { generation, start, limit } => session.results(generation, start, limit, &mut stop).map_err(AccessError::from),
             Command::Clear { generation } => session.clear_results(generation, &mut stop).map_err(AccessError::from),

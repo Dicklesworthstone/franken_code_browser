@@ -550,6 +550,26 @@ char *fcb_saved_search_raw_scoped_page(uint64_t handle, uint64_t generation,
     const uint8_t *needle, uint64_t needle_bytes, uint64_t count_all_matches,
     uint64_t max_matches, uint64_t skip_matches, uint64_t scope_kind,
     const uint8_t *path, uint64_t path_bytes);
+/* One regex occurrence window from verified saved member payloads. Uses the
+ * scoped-search path framing above and an independent increasing generation.
+ * pattern is a borrowed, case-sensitive UTF-8 C string (1..1024 bytes).
+ * max_matches is 0..128 (zero counts only); max_scan_bytes is 0..268435456.
+ * The scan admits whole members up to 1 MiB with a shared 67108864-transition
+ * limit. Coverage fields distinguish byte/work limits, decoding and incomplete
+ * membership. Offsets count verified occurrences within the selected scope.
+ * Requery with next_match_offset and a new generation for another page.
+ *
+ * The reply owns metadata only. Each hit carries the original member ordinal,
+ * byte path, digest, observed size, exact half-open original byte range and
+ * one-based member/scope occurrence numbers. Open that saved member with
+ * fcb_saved_open_member_reader and check the archive/member/digest before
+ * seeking. Literal results, expression results and index attachment survive
+ * this operation. Cancel with fcb_saved_cancel; release replies with
+ * fcb_free_string.
+ */
+char *fcb_saved_search_regex_scoped_page(uint64_t handle, uint64_t generation,
+    const char *pattern, uint64_t max_matches, uint64_t max_scan_bytes,
+    uint64_t skip_matches, uint64_t scope_kind, const uint8_t *path, uint64_t path_bytes);
 char *fcb_saved_results(uint64_t handle, uint64_t generation,
     uint64_t start, uint64_t limit);
 char *fcb_saved_clear_results(uint64_t handle, uint64_t generation);
