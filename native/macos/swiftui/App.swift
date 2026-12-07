@@ -4371,6 +4371,7 @@ struct AtlasCanvas: View {
         let ordinal: Int?
         let modifiers: NSEvent.ModifierFlags
     }
+    @AppStorage("fcb.atlas.trackpadZoom") private var trackpadZoom = false
     @State private var mapPress: MapPress?
     @State private var viewport: CGSize = .zero
     @State private var initialFitPending = true
@@ -4429,20 +4430,6 @@ struct AtlasCanvas: View {
                         }
                     }
             )
-            .overlay {
-                if active {
-                AtlasInputOverlay(onZoom: { factor, point, immediate in
-                    guard camera.acceptsNavigation(revision: revision) else { return }
-                    guard !focusBeyondCameraLimit(by: factor, at: point) else { return }
-                    camera.steerZoom(by: factor, at: point, immediate: immediate)
-                }, onWheel: { delta, point, precise in
-                    guard camera.acceptsNavigation(revision: revision) else { return }
-                    guard !focusBeyondCameraLimit(by: AtlasCamera.wheelZoomFactor(delta: delta, precise: precise),
-                        at: point) else { return }
-                    camera.steerWheelZoom(delta: delta, precise: precise, at: point)
-                })
-                }
-            }
             .focusable(active && !showsFileNavigation)
             .focused($mapFocused)
             .onKeyPress(keys: [.leftArrow, .rightArrow, .upArrow, .downArrow], phases: [.down, .repeat]) { press in
@@ -4523,9 +4510,9 @@ struct AtlasCanvas: View {
             }
             .overlay(alignment: .topLeading) {
                 if active {
-                    if showsFileNavigation { fileNavigator }
+                    if showsFileNavigation { fileNavigator.atlasInputControl() }
                     else if let row = fileNavigation.focusedRow {
-                        selectionControls(row, frame: navigationFrame)
+                        selectionControls(row, frame: navigationFrame).atlasInputControl()
                     }
                 }
             }
@@ -4582,6 +4569,7 @@ struct AtlasCanvas: View {
                 .buttonStyle(.bordered)
                 .padding(10)
                 .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
+                .atlasInputControl()
             }
             .overlay(alignment: .bottomTrailing) {
                 VStack(alignment: .trailing, spacing: 4) {
@@ -4597,7 +4585,30 @@ struct AtlasCanvas: View {
                 .foregroundStyle(.secondary)
                 .padding(6)
                 .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 6))
+                .atlasInputControl()
                 .padding(10)
+            }
+            .overlayPreferenceValue(AtlasInputControlBounds.self) { anchors in
+                if active {
+                    GeometryReader { proxy in
+                        AtlasInputOverlay(controls: anchors.map { proxy[$0] }, trackpadZoom: trackpadZoom,
+                            onPinch: { factor, point in
+                                guard camera.acceptsNavigation(revision: revision),
+                                      !focusBeyondCameraLimit(by: factor, at: point) else { return }
+                                camera.steerZoom(by: factor, at: point, immediate: true)
+                            }, onWheel: { delta, point, precise in
+                                guard camera.acceptsNavigation(revision: revision),
+                                      !focusBeyondCameraLimit(by: AtlasCamera.wheelZoomFactor(delta: delta, precise: precise),
+                                          at: point) else { return }
+                                camera.steerWheelZoom(delta: delta, precise: precise, at: point)
+                            }, onPan: { dx, dy in
+                                guard camera.acceptsNavigation(revision: revision) else { return }
+                                camera.scroll(dx: dx, dy: dy)
+                            })
+                    }
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+                }
             }
         }
     }
@@ -4953,46 +4964,87 @@ struct HitRow: View {
 
 // MARK: - Native scroll and magnification, in Canvas top-left coordinates
 
+private struct AtlasInputControlBounds: PreferenceKey {
+    static var defaultValue: [Anchor<CGRect>] { [] }
+    static func reduce(value: inout [Anchor<CGRect>], nextValue: () -> [Anchor<CGRect>]) {
+        value.append(contentsOf: nextValue())
+    }
+}
+
+private extension View {
+    func atlasInputControl() -> some View {
+        anchorPreference(key: AtlasInputControlBounds.self, value: .bounds) { [$0] }
+    }
+}
+
 struct AtlasInputOverlay: NSViewRepresentable {
-    let onZoom: (Double, CGPoint, Bool) -> Void
+    let controls: [CGRect]
+    let trackpadZoom: Bool
+    let onPinch: (Double, CGPoint) -> Void
     let onWheel: (Double, CGPoint, Bool) -> Void
+    let onPan: (Double, Double) -> Void
 
     final class Holder: NSView {
         var monitor: Any?
-        var onZoom: (Double, CGPoint, Bool) -> Void = { _, _, _ in }
-        var onWheel: (Double, CGPoint, Bool) -> Void = { _, _, _ in }
+        var input: AtlasInputOverlay?
+        private var scrollRoute = AtlasGestureRoute()
+        private var pinchRoute = AtlasGestureRoute()
         override var isFlipped: Bool { true }
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
         func stop() {
             if let monitor { NSEvent.removeMonitor(monitor) }
             monitor = nil
+            scrollRoute = AtlasGestureRoute()
+            pinchRoute = AtlasGestureRoute()
         }
         override func viewDidMoveToWindow() {
             stop()
             guard window != nil else { return }
             monitor = NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel, .magnify]) { [weak self] event in
-                guard let self, event.window === self.window else { return event }
+                guard let self, let window = self.window, event.window === window, let input = self.input else { return event }
                 let point = self.convert(event.locationInWindow, from: nil)
-                guard self.bounds.contains(point) else { return event }
+                let overMap = self.bounds.contains(point) && !input.controls.contains { $0.contains(point) }
+                let step = Self.step(for: event)
                 if event.type == .magnify {
-                    self.onZoom(exp(Double(event.magnification)), point, true)
+                    guard self.pinchRoute.action(at: step, underPointer: overMap ? .zoom : .pass) == .zoom else { return event }
+                    if event.magnification != 0 { input.onPinch(exp(Double(event.magnification)), point) }
                 } else {
-                    self.onWheel(Double(event.scrollingDeltaY), point, event.hasPreciseScrollingDeltas)
+                    let modified = !event.modifierFlags.intersection([.command, .control]).isEmpty
+                    let candidate = AtlasGestureRoute.wheel(overMap: overMap, precise: event.hasPreciseScrollingDeltas,
+                                                           modified: modified, trackpadZoom: input.trackpadZoom)
+                    let dx = Double(event.scrollingDeltaX), dy = Double(event.scrollingDeltaY)
+                    switch self.scrollRoute.action(at: step, underPointer: candidate) {
+                    case .pass: return event
+                    case .pan:
+                        // AppKit has applied the user's scrolling direction and
+                        // supplies momentum deltas in the same screen points.
+                        if dx != 0 || dy != 0 { input.onPan(dx, dy) }
+                    case .zoom:
+                        if dy != 0 { input.onWheel(dy, point, event.hasPreciseScrollingDeltas) }
+                    }
                 }
                 return nil
             }
         }
+
+        private static func step(for event: NSEvent) -> AtlasGestureRoute.Step {
+            let momentum = event.momentumPhase
+            if !momentum.isEmpty {
+                return momentum.contains(.ended) || momentum.contains(.cancelled) ? .momentumEnd : .momentum
+            }
+            let phase = event.phase
+            if phase.contains(.cancelled) { return .cancel }
+            if phase.contains(.ended) { return .end }
+            if phase.contains(.began) || phase.contains(.mayBegin) { return .begin }
+            return phase.isEmpty ? .discrete : .update
+        }
     }
     func makeNSView(context: Context) -> Holder {
         let view = Holder()
-        view.onZoom = onZoom
-        view.onWheel = onWheel
+        view.input = self
         return view
     }
-    func updateNSView(_ view: Holder, context: Context) {
-        view.onZoom = onZoom
-        view.onWheel = onWheel
-    }
+    func updateNSView(_ view: Holder, context: Context) { view.input = self }
     static func dismantleNSView(_ view: Holder, coordinator: ()) { view.stop() }
 }
 
@@ -5009,6 +5061,7 @@ extension AtlasDeskApplicationDelegate {
     @NSApplicationDelegateAdaptor(AtlasDeskApplicationDelegate.self) private var applicationDelegate
     @AppStorage("fcb.appearance") private var appearance = AtlasAppearancePreference.system.rawValue
     @AppStorage("fcb.increasedContrast") private var increasedContrast = false
+    @AppStorage("fcb.atlas.trackpadZoom") private var trackpadZoom = false
     var body: some Scene {
         WindowGroup("FrankenCodeBrowser", id: "browser") {
             ContentView()
@@ -5016,6 +5069,9 @@ extension AtlasDeskApplicationDelegate {
         }
         .commands {
             AtlasNativeOpenCommands()
+            CommandGroup(after: .toolbar) {
+                Toggle("Zoom with Two-Finger Scrolling in Atlas", isOn: $trackpadZoom)
+            }
             CommandMenu("Appearance") {
                 Picker("Appearance", selection: $appearance) {
                     ForEach(AtlasAppearancePreference.allCases) { preference in

@@ -1,6 +1,48 @@
 import Foundation
 import Observation
 
+/// A native scroll sequence keeps both its surface and its operation through
+/// finger lift and AppKit momentum, even when the pointer or modifiers move.
+struct AtlasGestureRoute {
+    enum Action: Equatable { case pass, pan, zoom }
+    enum Step: Equatable { case discrete, begin, update, end, cancel, momentum, momentumEnd }
+    private var touching: Action?
+    private var released: Action?
+
+    static func wheel(overMap: Bool, precise: Bool, modified: Bool, trackpadZoom: Bool) -> Action {
+        guard overMap else { return .pass }
+        return !precise || modified || trackpadZoom ? .zoom : .pan
+    }
+
+    mutating func action(at step: Step, underPointer: Action) -> Action {
+        switch step {
+        case .discrete:
+            touching = nil
+            released = nil
+            return underPointer
+        case .begin:
+            touching = underPointer
+            released = nil
+            return underPointer
+        case .update:
+            let owner = touching ?? underPointer
+            touching = owner
+            released = nil
+            return owner
+        case .end, .cancel:
+            let owner = touching ?? underPointer
+            touching = nil
+            released = step == .end ? owner : nil
+            return owner
+        case .momentum, .momentumEnd:
+            let owner = released ?? touching ?? .pass
+            touching = nil
+            released = step == .momentum ? owner : nil
+            return owner
+        }
+    }
+}
+
 /// A camera location relative to one accepted file parcel. The owner keeps the
 /// original root-relative file path separately and resolves new parcel geometry
 /// before restoring. Zoom is relative to fitting that parcel in the viewport;

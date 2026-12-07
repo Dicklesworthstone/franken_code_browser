@@ -6,6 +6,49 @@ import Foundation
         precondition(abs(a - b) <= tolerance, "\(message): \(a) != \(b)")
         count += 1
     }
+    static func trackpadRouting() {
+        typealias Route = AtlasGestureRoute
+        var route = Route()
+        let pan = Route.wheel(overMap: true, precise: true, modified: false, trackpadZoom: false)
+        precondition(pan == .pan)
+        precondition(Route.wheel(overMap: true, precise: true, modified: true, trackpadZoom: false) == .zoom)
+        precondition(Route.wheel(overMap: true, precise: false, modified: false, trackpadZoom: false) == .zoom)
+        precondition(Route.wheel(overMap: true, precise: true, modified: false, trackpadZoom: true) == .zoom)
+        precondition(Route.wheel(overMap: false, precise: false, modified: true, trackpadZoom: true) == .pass)
+
+        let camera = AtlasCamera(), origin = CGPoint(x: 40, y: 60)
+        camera.offsetX = origin.x
+        camera.offsetY = origin.y
+        let scale = camera.scale
+        let samples: [(Route.Step, Route.Action, Double, Double)] = [
+            (.begin, pan, 4, -1), (.update, .zoom, 7, 0), (.end, .pass, 0, 2),
+            (.momentum, .pass, -1, 3), (.momentumEnd, .pass, 0, 1)
+        ]
+        for (step, candidate, dx, dy) in samples {
+            precondition(route.action(at: step, underPointer: candidate) == .pan,
+                         "Map pan survives modifier changes, crossing controls and finger lift")
+            camera.scroll(dx: dx, dy: dy)
+        }
+        camera.tick(now: 10, viewport: CGSize(width: 500, height: 400))
+        near(camera.offsetX, origin.x + 10, "horizontal pan uses signed native points")
+        near(camera.offsetY, origin.y + 5, "momentum applies once even after crossing a control")
+        near(camera.scale, scale, "unmodified two-finger panning never zooms")
+        precondition(!camera.isAnimating && route.action(at: .momentum, underPointer: pan) == .pass)
+
+        precondition(route.action(at: .begin, underPointer: .pass) == .pass)
+        precondition(route.action(at: .update, underPointer: pan) == .pass)
+        precondition(route.action(at: .end, underPointer: .zoom) == .pass)
+        precondition(route.action(at: .momentumEnd, underPointer: pan) == .pass,
+                     "Scroll begun in the navigator stays with the navigator over the map")
+        precondition(route.action(at: .begin, underPointer: .zoom) == .zoom)
+        precondition(route.action(at: .cancel, underPointer: pan) == .zoom)
+        precondition(route.action(at: .momentum, underPointer: pan) == .pass,
+                     "A canceled gesture cannot lend a camera to later momentum")
+        precondition(route.action(at: .discrete, underPointer: .zoom) == .zoom)
+        precondition(route.action(at: .discrete, underPointer: .pass) == .pass,
+                     "Independent mouse-wheel events are routed at the current hit")
+    }
+
     static func semanticFolderPlaces() {
         let revision = UUID(), replacement = UUID()
         let viewport = CGSize(width: 800, height: 600)
@@ -143,6 +186,7 @@ import Foundation
     }
 
     static func main() {
+        trackpadRouting()
         fileFocusAtZoomLimit()
         semanticFolderPlaces()
         let receipt = AtlasPresentedFrame()
