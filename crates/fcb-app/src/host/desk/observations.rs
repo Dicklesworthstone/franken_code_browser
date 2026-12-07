@@ -18,22 +18,43 @@ impl DeskSession {
     /// the desk stores only the selected bytes and decoder context, never an
     /// invented complete file. Existing notes, checkpoints and exports apply.
     pub fn import_reader_passage(&mut self, expected: u64, attempt: u64,
-        passage: &crate::host::reader::ReaderRetainedPassage<'_>, mut canceled: impl FnMut() -> bool)
+        passage: &crate::host::reader::ReaderRetainedPassage<'_>, canceled: impl FnMut() -> bool)
         -> Result<DeskObservationChange, DeskSessionError> {
+        self.import_reader_passage_kind(expected, attempt, passage, DeskObservedPassageKind::DecodedText, canceled)
+    }
+
+    /// Keep exact original bytes from a complete retained reader, including
+    /// selections inside BOMs, scalars and malformed units. The source owns
+    /// the immutable excerpt and its provenance; the desk neither decodes it
+    /// nor retains the whole file. Notes, recovery and export preserve its kind.
+    pub fn import_reader_byte_passage(&mut self, expected: u64, attempt: u64,
+        passage: &crate::host::reader::ReaderRetainedPassage<'_>, canceled: impl FnMut() -> bool)
+        -> Result<DeskObservationChange, DeskSessionError> {
+        self.import_reader_passage_kind(expected, attempt, passage, DeskObservedPassageKind::OriginalBytes, canceled)
+    }
+
+    fn import_reader_passage_kind(&mut self, expected: u64, attempt: u64,
+        passage: &crate::host::reader::ReaderRetainedPassage<'_>, kind: DeskObservedPassageKind,
+        mut canceled: impl FnMut() -> bool) -> Result<DeskObservationChange, DeskSessionError> {
         self.validate_mutation(expected, attempt)?;
         check(&mut canceled)?;
         let allocation = self.next_id()?;
         let first_source_identity = self.claim_source_identity()?;
         #[cfg(unix)] {
             use std::os::unix::ffi::OsStrExt;
-            let changed = self.desk.import_observation(expected, attempt, &passage.extent,
-                passage.path.as_os_str().as_bytes(), passage.encoding, passage.selection,
-                first_source_identity, allocation, canceled)?;
+            let changed = match kind {
+                DeskObservedPassageKind::DecodedText => self.desk.import_observation(expected, attempt, &passage.extent,
+                    passage.path.as_os_str().as_bytes(), passage.encoding, passage.selection,
+                    first_source_identity, allocation, canceled)?,
+                DeskObservedPassageKind::OriginalBytes => self.desk.import_observation_bytes(expected, attempt, &passage.extent,
+                    passage.path.as_os_str().as_bytes(), passage.encoding, passage.selection,
+                    first_source_identity, allocation, canceled)?,
+            };
             self.next_source = self.next_source.max(changed.next_source_identity);
             Ok(changed)
         }
         #[cfg(not(unix))] {
-            let _ = (allocation, first_source_identity, passage);
+            let _ = (allocation, first_source_identity, passage, kind);
             Err(crate::AppError::UnsupportedPlatform.into())
         }
     }

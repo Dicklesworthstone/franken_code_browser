@@ -141,6 +141,19 @@ pub extern "C" fn fcb_desk_import_reader_passage(handle: u64, expected: u64, att
         desks.import_reader_passage(handle, readers, reader, expected, attempt, start, end, || false)
     }))
 }
+/// Keep <=256 KiB of exact original bytes from a complete retained reader.
+/// Partial UTF-8/UTF-16 units, BOM bytes and malformed data retain an explicit
+/// original-bytes passage kind, with no invented text. The admitted excerpt
+/// preserves capture provenance without reopening a source path. Both handles
+/// remain alive through return; reconcile canceled/lost replies with desk state.
+#[unsafe(no_mangle)]
+pub extern "C" fn fcb_desk_import_reader_byte_passage(handle: u64, expected: u64, attempt: u64,
+    reader: u64, start: u64, end: u64) -> *mut c_char {
+    reply(|| answer(handle, |desks| {
+        let readers = super::reader_ffi::registry().ok_or(AccessError::InvalidArgument)?;
+        desks.import_reader_byte_passage(handle, readers, reader, expected, attempt, start, end, || false)
+    }))
+}
 /// Keep a verified selection from one retained bounded observation. Both opaque
 /// handles must remain alive through return; no source path or text is supplied.
 /// Canceled/lost mutation replies require state reconciliation before retry.

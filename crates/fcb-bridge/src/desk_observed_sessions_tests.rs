@@ -247,3 +247,56 @@ fn retained_passage_commit_survives_lost_delivery_and_is_reconciled_without_repl
     assert!(desks.import_reader_passage(desk, &readers, desk, 1, 2, 0, 5, || false).is_err());
     assert_eq!(desks.execute(desk, Command::State, || false).unwrap().as_str(), accepted.as_str());
 }
+
+#[test]
+fn retained_byte_passage_transfer_covers_both_cancel_epochs_and_preserves_kind() {
+    for cancel_reader in [true, false] {
+        let (desks, desk, readers, reader) = populated_retained();
+        let mut polls = 0;
+        let rejected = desks.import_reader_byte_passage(desk, &readers, reader, 0, 1, 0, 5, || {
+            polls += 1;
+            if polls == 2 {
+                if cancel_reader { readers.cancel(reader).unwrap(); } else { desks.cancel(desk).unwrap(); }
+            }
+            false
+        });
+        assert!(rejected.is_err_and(AccessError::canceled));
+        let unchanged = desks.execute(desk, Command::State, || false).unwrap();
+        assert_eq!(field(unchanged.as_str(), "model_revision"), 0);
+        assert!(unchanged.as_str().contains("\"observed_passages\":[]"));
+        let accepted = desks.import_reader_byte_passage(desk, &readers, reader, 0, 2, 0, 5, || false).unwrap();
+        assert!(accepted.as_str().contains("\"passage_kind\":\"original-bytes\""));
+        assert!(accepted.as_str().contains("\"consistency\":\"host-supplied-sequence\""));
+        let passage = field(accepted.as_str(), "passage");
+        readers.close(reader).unwrap();
+        let read = desks.execute(desk, Command::ObservedPassage { expected: 2, passage }, || false).unwrap();
+        assert!(read.as_str().contains("\"original_hex\":\"6578616374\""));
+        assert!(read.as_str().contains("\"text\":null"));
+        assert!(read.as_str().contains("\"contains_replacements\":null"));
+        assert!(read.as_str().contains("\"text_unavailable_reason\":\"original-bytes\""));
+        assert!(read.as_str().contains("\"additional_source_bytes_read\":\"0\""));
+    }
+}
+
+#[test]
+fn retained_byte_passage_lost_reply_preserves_one_note_and_rejects_attempt_replay() {
+    let (desks, desk, readers, reader) = populated_retained();
+    let lost = desks.with_session(desk, || false, |session, desk_stop| {
+        readers.with_retained_mut(reader, |source, source_stop| {
+            let passage = source.retained_passage(range(0, 5)?, &mut *source_stop)
+                .map_err(reader_sessions::AccessError::from)?;
+            session.import_reader_byte_passage(0, 1, &passage, &mut *source_stop)?;
+            readers.cancel(reader)?;
+            Ok(session.state(|| false)?)
+        }, &mut *desk_stop)
+    });
+    assert!(lost.is_err_and(AccessError::canceled));
+    let accepted = desks.execute(desk, Command::State, || false).unwrap();
+    assert_eq!(field(accepted.as_str(), "model_revision"), 1);
+    assert_eq!(field(accepted.as_str(), "last_attempt"), 1);
+    assert_eq!(accepted.as_str().matches("\"passage\":").count(), 1);
+    assert!(accepted.as_str().contains("\"passage_kind\":\"original-bytes\""));
+    assert!(desks.import_reader_byte_passage(desk, &readers, reader, 1, 1, 0, 5, || false).is_err());
+    assert!(desks.import_reader_byte_passage(desk, &readers, desk, 1, 2, 0, 5, || false).is_err());
+    assert_eq!(desks.execute(desk, Command::State, || false).unwrap().as_str(), accepted.as_str());
+}

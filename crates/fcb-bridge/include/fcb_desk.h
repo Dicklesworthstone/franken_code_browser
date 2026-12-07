@@ -144,6 +144,16 @@ char *fcb_desk_import_reader(uint64_t handle, uint64_t expected, uint64_t attemp
  * Free every non-null response with fcb_free_string. */
 char *fcb_desk_import_reader_passage(uint64_t handle, uint64_t expected, uint64_t attempt,
     uint64_t reader, uint64_t start, uint64_t end);
+/* Explicit original-byte variant of retained reader passage Keep. Admits a
+ * nonempty selection <=256 KiB inside the same immutable reader capture,
+ * including partial UTF-8/UTF-16 units, BOM bytes and malformed input. It
+ * retains a bounded host-supplied excerpt, never reopens a path or imports the
+ * full capture. Saved passage_kind is original-bytes, with text:null and
+ * contains_replacements:null on observed-passage reads. Notes, checkpoint
+ * recovery and original-byte export preserve that kind. Handle lifetime,
+ * mutation attempts and returned-string ownership match the text API above. */
+char *fcb_desk_import_reader_byte_passage(uint64_t handle, uint64_t expected, uint64_t attempt,
+    uint64_t reader, uint64_t start, uint64_t end);
 /* Open a retained pane in an ALREADY CREATED EMPTY fcb_reader destination.
  * Copies <=4 MiB of exact original bytes under independent reader admission.
  * No path lookup, disk refresh, source grant or desk mutation is involved.

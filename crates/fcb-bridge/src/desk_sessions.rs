@@ -297,6 +297,22 @@ impl DeskSessions {
             }, &mut *desk_stop)
         })
     }
+    /// Keep original bytes from a complete retained reader under both handle
+    /// epochs. The existing passage capability supplies a bounded captured
+    /// extent; the byte API never applies decoded-text endpoint requirements.
+    pub(super) fn import_reader_byte_passage(&self, handle: u64, readers: &ReaderSessions, reader: u64,
+        expected: u64, attempt: u64, start: u64, end: u64, canceled: impl FnMut() -> bool)
+        -> Result<HostResponse, AccessError> {
+        let selected = range(start, end)?;
+        self.with_session(handle, canceled, |desk, desk_stop| {
+            readers.with_retained_mut(reader, |source, source_stop| {
+                let passage = source.retained_passage(selected, &mut *source_stop)
+                    .map_err(reader_sessions::AccessError::from)?;
+                desk.import_reader_byte_passage(expected, attempt, &passage, &mut *source_stop)?;
+                Ok(desk.state(&mut *source_stop)?)
+            }, &mut *desk_stop)
+        })
+    }
     /// Retain selected observed bytes without treating an extent as a complete
     /// capture. The source handle supplies provenance, decoder and exact data;
     /// no caller-provided display text or pathname authorizes this transfer.

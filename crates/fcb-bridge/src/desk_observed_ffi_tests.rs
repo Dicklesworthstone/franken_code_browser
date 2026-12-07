@@ -216,3 +216,52 @@ fn c_retained_passage_keeps_large_capture_offsets_after_reader_close_and_live_re
     assert!(read.contains("\"source_reopened\":false"));
     assert!(read.contains("\"whole_file_immutable\":false"));
 }
+
+#[test]
+fn c_retained_byte_passage_keeps_partial_scalar_from_large_capture_after_source_close() {
+    use crate::reader_ffi;
+    let _guard = reader_ffi::FFI_TEST_LOCK.lock().unwrap();
+    let desk = fcb_desk_create(); assert_ne!(desk, 0); ok(fcb_desk_start(desk));
+    let reader = reader_ffi::fcb_reader_create(); assert_ne!(reader, 0);
+    let root = std::env::temp_dir().join(format!("fcb-desk-retained-byte-abi-{}-{reader}", std::process::id()));
+    fs::create_dir(&root).unwrap(); let path = root.join("binary-source");
+    let start = 5 * 1024 * 1024;
+    let mut bytes = vec![b'x'; start]; bytes.extend_from_slice(b"\xf0\x9f\xa6\x80\x00\xff");
+    fs::write(&path, &bytes).unwrap();
+    let cpath = CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+    ok(unsafe { reader_ffi::fcb_reader_open(reader, cpath.as_ptr(), 32 * 1024 * 1024) });
+    fs::write(&path, b"unrelated current source").unwrap();
+    for (source, from, to) in [(desk, start as u64 + 1, start as u64 + 3),
+        (reader, 0, 256 * 1024 + 1), (reader, 2, 2), (reader, 0, u64::MAX)] {
+        assert!(consume(fcb_desk_import_reader_byte_passage(desk, 0, 1, source, from, to))
+            .contains("\"status\":\"error\""));
+    }
+    assert!(ok(fcb_desk_state(desk)).contains("\"observed_passages\":[]"));
+    // Text import preserves scalar validation and consumes its attempted
+    // generation before rejecting this endpoint. Raw Keep uses a fresh attempt.
+    assert!(consume(fcb_desk_import_reader_passage(desk, 0, 1, reader,
+        start as u64 + 1, start as u64 + 3)).contains("\"status\":\"error\""));
+    let failed_text = ok(fcb_desk_state(desk));
+    assert_eq!(field(&failed_text, "model_revision"), 0);
+    assert_eq!(field(&failed_text, "last_attempt"), 1);
+    let imported = ok(fcb_desk_import_reader_byte_passage(desk, 0, 2, reader,
+        start as u64 + 1, start as u64 + 3));
+    assert!(imported.contains("\"passage_kind\":\"original-bytes\""));
+    assert!(field(&imported, "retained_source_bytes") <= 18);
+    assert_eq!(field(&imported, "origin_owner"), reader);
+    let passage = field(&imported, "passage");
+    assert_eq!(reader_ffi::fcb_reader_close(reader), 1);
+    let pending = fcb_desk_observed_passage(desk, 2, passage);
+    assert_eq!(fcb_desk_close(desk), 1);
+    let saved = ok(pending);
+    assert!(saved.contains("\"original_hex\":\"9fa6\""));
+    assert!(saved.contains("\"text\":null"));
+    assert!(saved.contains("\"contains_replacements\":null"));
+    assert!(saved.contains("\"text_unavailable_reason\":\"original-bytes\""));
+    assert!(saved.contains("\"consistency\":\"host-supplied-sequence\""));
+    assert_eq!(field(&saved, "observed_length"), bytes.len() as u64);
+    assert!(saved.contains(&format!("\"selection\":{{\"start\":\"{}\",\"end\":\"{}\"}}", start + 1, start + 3)));
+    assert!(saved.contains("\"source_reopened\":false"));
+    assert!(saved.contains("\"additional_source_bytes_read\":\"0\""));
+    assert!(!saved.contains("unrelated current source"));
+}

@@ -26,8 +26,9 @@ impl ReaderRetainedPassage<'_> {
 impl ReaderSession {
     /// Retain at most 256 KiB of selected original bytes plus eight bytes of
     /// decoder context on either side. Capacity is admitted before the bounded
-    /// copy. The desk's shared extent decoder subsequently requires exact
-    /// scalar/CRLF boundaries; this method never rounds the user's selection.
+    /// copy. This method never rounds the user's selection. Text imports then
+    /// require exact scalar/CRLF boundaries; explicit original-byte imports
+    /// preserve the selected endpoints without invoking a decoder.
     pub fn retained_passage(&mut self, selection: ByteRange,
         mut canceled: impl FnMut() -> bool) -> Result<ReaderRetainedPassage<'_>, ReaderSessionError> {
         check(&mut canceled)?;
