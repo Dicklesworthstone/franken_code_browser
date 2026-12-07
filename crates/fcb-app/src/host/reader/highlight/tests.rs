@@ -112,6 +112,29 @@ fn optional_cache_admission_preserves_the_largest_readable_window() {
     drop(response);
     drop(pressure);
     assert_eq!(reader.budget.accounting().active_allocations(), 2, "fallback retains no optional allocations");
+    // Source remains readable during pressure, and a subsequent page can
+    // restore coloring without reopening or replacing the retained capture.
+    let capture = *reader.capture.request();
+    highlighted(reader.read_window(MAX_READER_WINDOW_BYTES as u64, 64, || false).unwrap().as_str());
+    assert_eq!(*reader.capture.request(), capture);
+    assert_eq!(ready(&reader).tokens.runs.len(), 1);
+}
+
+#[test]
+fn canceled_admission_retry_preserves_plain_page_and_can_retry_again() {
+    let bytes = "// retained source\nfn still_here() {}\n";
+    let mut reader = source(9642, "source.rs", bytes.as_bytes());
+    reader.highlight = Some(CaptureHighlight::Plain {
+        language: "rust", state: State::AdmissionDenied,
+    });
+    let before = reader.budget.accounting().reserved();
+    let mut polls = 0;
+    assert_eq!(reader.prepare_highlight(&mut || { polls += 1; polls == 3 }).err(),
+        Some(ReaderSessionError::Canceled));
+    assert!(matches!(reader.highlight,
+        Some(CaptureHighlight::Plain { state: State::AdmissionDenied, .. })));
+    assert_eq!(reader.budget.accounting().reserved(), before);
+    highlighted(reader.read_window(0, 64, || false).unwrap().as_str());
 }
 
 #[test]

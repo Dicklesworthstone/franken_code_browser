@@ -2,7 +2,7 @@
 //! One exact source observation plus upstream lexical roles for native drawing.
 use std::path::Path;
 use fcb::{ByteLength};
-use fcb::document::source_highlight::{source_highlight, SourceHighlightError};
+use fcb::document::source_highlight::{source_highlight_with_cancel, SourceHighlightError};
 use crate::{AppError, MANAGED_BYTES, allocation, owner};
 use crate::output::{Output, MAX_RESPONSE_BYTES};
 use super::{HostError, HostResponse, MAX_HOST_TEXT_BYTES};
@@ -14,11 +14,12 @@ pub fn read(path: &Path, mut canceled: impl FnMut() -> bool) -> Result<HostRespo
 
 pub(super) fn render(path: &Path, source: &super::HostText, mut canceled: impl FnMut() -> bool) -> Result<HostResponse, HostError> {
     let budget = crate::managed_budget(owner(), ByteLength::new(MANAGED_BYTES)).map_err(|_| AppError::Admission)?;
-    let syntax = source_highlight(source.as_str(), path.extension().and_then(|s| s.to_str()).unwrap_or(""),
-        &budget, allocation(95), owner()).map_err(|error| match error {
+    let syntax = source_highlight_with_cancel(source.as_str(), path.extension().and_then(|s| s.to_str()).unwrap_or(""),
+        &budget, allocation(95), owner(), &mut canceled).map_err(|error| match error {
             SourceHighlightError::Limit => AppError::InputLimit,
             SourceHighlightError::Admission => AppError::Admission,
             SourceHighlightError::InvalidSpans => AppError::InvalidRange,
+            SourceHighlightError::Canceled => AppError::Canceled,
         })?;
     if canceled() { return Err(AppError::Canceled.into()); }
     // Encoder + retained String + C/native handoff overlap remain admitted.

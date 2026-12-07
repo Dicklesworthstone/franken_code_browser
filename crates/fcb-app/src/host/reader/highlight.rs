@@ -7,7 +7,7 @@
 //! This bounded worker adapter is not an incremental lexer.
 
 use std::{borrow::Cow, mem::size_of, ops::Range, sync::Arc};
-use fcb::document::source_highlight::{canonical_language, source_highlight,
+use fcb::document::source_highlight::{canonical_language, source_highlight_with_cancel,
     SourceHighlight, SourceHighlightError, SourceTokenRun, MAX_SOURCE_HIGHLIGHT_BYTES};
 use fcb::source::{CaptureEncodingMap, MappingSpan, SpanKind, StatefulChunkDecoder};
 use fcb_core::{ArenaOwnerId, ResourceAllocationId, ResourceBudget, ResourceLease};
@@ -57,7 +57,14 @@ impl ReaderSession {
     pub(super) fn prepare_highlight(&mut self, canceled: &mut impl FnMut() -> bool)
         -> Result<(), ReaderSessionError> {
         check(canceled)?;
-        if self.highlight.is_some() { return Ok(()); }
+        // Memory pressure is temporary. A later explicit page request may
+        // retry optional coloring after other readers or work release their
+        // leases. Definitive language/source outcomes and accepted roles stay
+        // cached; no retry runs in a native redraw or appearance callback.
+        if self.highlight.as_ref().is_some_and(|highlight| !matches!(highlight,
+            CaptureHighlight::Plain { state: State::AdmissionDenied, .. })) {
+            return Ok(());
+        }
         let language = canonical_language(self.path.extension().and_then(|s| s.to_str()).unwrap_or(""));
         let plain = |state| CaptureHighlight::Plain { language, state };
         let candidate = if self.encoding == DetectedEncoding::Unsupported {
@@ -131,15 +138,18 @@ fn prepare_capture(bytes: &[u8], encoding: DetectedEncoding, language: &'static 
         Ok(source) => source, Err(state) => return Ok(plain(state)),
     };
     if language == "plain" { return Ok(plain(State::Plain)); }
-    // The existing upstream operation is bounded but opaque; cancellation
-    // brackets it, not a deadline. No lexical implementation is copied here.
+    // Upstream classification remains an opaque bounded worker call. The
+    // adapter additionally polls while validating and converting its output;
+    // cancellation is not a deadline on the upstream classifier itself.
     check(canceled)?;
-    let tokens = source_highlight(&source.text, language, budget, tokens_id, owner);
+    let tokens = source_highlight_with_cancel(&source.text, language, budget, tokens_id, owner,
+        &mut *canceled);
     check(canceled)?;
     let tokens = match tokens {
         Err(SourceHighlightError::Limit) => return Ok(plain(State::SourceLimit)),
         Err(SourceHighlightError::Admission) => return Ok(plain(State::AdmissionDenied)),
         Err(SourceHighlightError::InvalidSpans) => return Ok(plain(State::InvalidSpans)),
+        Err(SourceHighlightError::Canceled) => return Err(ReaderSessionError::Canceled),
         Ok(tokens) if !tokens.syntax_supported => return Ok(plain(State::Plain)),
         Ok(tokens) => tokens,
     };

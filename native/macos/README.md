@@ -3675,6 +3675,15 @@ alignment rules; only actual EOF can resolve a shortened final line window.
 This bounds line-location work, while optional syntax preparation retains its
 existing separate admission limits.
 
+Optional syntax coloring uses the shared FrankenMarkdown whole-source classifier;
+both the original capture and its decoded UTF-8 text must fit the existing 4 MiB
+limit. Temporary lexical spans are released after conversion, and the retained
+lexical charge covers the coalesced native color runs and result overhead. If
+resource pressure prevents coloring, the source remains readable and a later
+page request retries preparation. Cancellation publishes no partial color
+result. Span validation and UTF-16 conversion check cancellation in bounded
+batches; the upstream whole-source classification call has no cancellation hook.
+
 The additive `requested_range_complete` line-response field distinguishes a
 fully located original range from a proven prefix. Older responses retain their
 previous complete-range meaning. Rust retained-reader and native decoder
