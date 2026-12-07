@@ -713,6 +713,9 @@ struct AtlasViewportIndex: Sendable {
     }
     private struct Node: Sendable {
         let bounds: CGRect
+        // Union bounds include gutters. These retained leaf maxima decide
+        // whether any individual parcel can admit a readable source preview.
+        let largestWidth, largestHeight: CGFloat
         let first, last: Int
         let children: [Int]
         let leaves: [Leaf]
@@ -727,8 +730,11 @@ struct AtlasViewportIndex: Sendable {
             // Roots are nonempty; internal nodes split at least nine leaves.
             let first = members[0]
             var bounds = first.rect, lowest = first.ordinal, highest = first.ordinal
+            var largestWidth = first.rect.width, largestHeight = first.rect.height
             for leaf in members.dropFirst() {
                 bounds = bounds.union(leaf.rect)
+                largestWidth = max(largestWidth, leaf.rect.width)
+                largestHeight = max(largestHeight, leaf.rect.height)
                 lowest = min(lowest, leaf.ordinal); highest = max(highest, leaf.ordinal)
             }
             let children: [Int], leaves: [Leaf]
@@ -745,7 +751,8 @@ struct AtlasViewportIndex: Sendable {
                 children = [build(Array(ordered[..<middle])), build(Array(ordered[middle...]))]
                 leaves = []
             }
-            result.append(Node(bounds: bounds, first: lowest, last: highest, children: children, leaves: leaves))
+            result.append(Node(bounds: bounds, largestWidth: largestWidth, largestHeight: largestHeight,
+                first: lowest, last: highest, children: children, leaves: leaves))
             return result.count - 1
         }
         var preview: [Leaf] = [], metadataOnly: [Leaf] = []
@@ -827,17 +834,38 @@ struct AtlasViewportIndex: Sendable {
         if let readerOnlyRoot { visit(readerOnlyRoot) }
         return file
     }
+    struct CandidateMetrics {
+        var visitedNodes = 0
+        var examinedLeaves = 0
+    }
+
     func candidates(in viewport: CGRect, scale: Double, eligible: (UInt64) -> Bool) -> [UInt64] {
+        var metrics = CandidateMetrics()
+        return candidates(in: viewport, scale: scale, metrics: &metrics, eligible: eligible)
+    }
+
+    /// Work counts describe this query only, including branches rejected at
+    /// their root; they do not require source payloads or a renderer.
+    func candidates(in viewport: CGRect, scale: Double, metrics: inout CandidateMetrics,
+        eligible: (UInt64) -> Bool) -> [UInt64] {
+        metrics = CandidateMetrics()
         guard let previewRoot else { return [] }
-        var stack = [previewRoot], result: [UInt64] = [], visits = 0
-        while let index = stack.popLast(), visits < 16_384, result.count < 4096 {
-            visits += 1
+        var stack = [previewRoot], result: [UInt64] = []
+        while let index = stack.popLast(), metrics.visitedNodes < 16_384, result.count < 4096 {
+            metrics.visitedNodes += 1
             let node = nodes[index], bounds = node.bounds
             guard bounds.intersects(viewport), bounds.width * scale >= 48, bounds.height * scale >= 32,
                   bounds.width * scale * bounds.height * scale >= 4096 else { continue }
+            // Keep the leaf predicate's multiplication order at threshold
+            // boundaries. Independent maxima can overestimate a parcel, but
+            // never reject an admissible one, even when they come from
+            // different leaves. Do not reassociate as area * scale * scale.
+            guard node.largestWidth * scale >= 48, node.largestHeight * scale >= 32,
+                  node.largestWidth * scale * node.largestHeight * scale >= 4096 else { continue }
             if node.children.isEmpty {
                 for leaf in node.leaves {
                     guard result.count < 4096 else { break }
+                    metrics.examinedLeaves += 1
                     let rect = leaf.rect
                     guard rect.intersects(viewport), rect.width * scale >= 48, rect.height * scale >= 32,
                           rect.width * scale * rect.height * scale >= 4096 else { continue }
