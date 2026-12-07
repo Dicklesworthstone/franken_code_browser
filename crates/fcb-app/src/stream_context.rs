@@ -152,6 +152,20 @@ pub(crate) fn encode(out: &mut Output, context: Context<'_>, budget: &ResourceBu
     if canceled() { return Err(AppError::Canceled); }
     context.validate()?;
     let decoded = context.decode(budget, ids, canceled)?;
+    encode_projection(out, context, decoded, canceled)
+}
+
+/// Preserve raw match context without manufacturing a Unicode spelling or
+/// selection. Every retained byte remains available even with no decoder guard.
+pub(crate) fn encode_raw(out: &mut Output, context: Context<'_>,
+    canceled: &mut impl FnMut() -> bool) -> Result<(), AppError> {
+    if canceled() { return Err(AppError::Canceled); }
+    context.validate()?;
+    encode_projection(out, context, Decoded::Unavailable("raw-bytes"), canceled)
+}
+
+fn encode_projection(out: &mut Output, context: Context<'_>, decoded: Decoded,
+    canceled: &mut impl FnMut() -> bool) -> Result<(), AppError> {
     out.literal(",\"context\":{\"state\":\"retained\",\"requested_range\":")?;
     out.range(context.requested)?;
     out.literal(",\"original_range\":")?; out.range(context.original)?;

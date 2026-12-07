@@ -266,6 +266,37 @@ char *fcb_observed_reader_find_page(uint64_t handle, uint64_t generation,
     uint64_t count_all_matches, uint64_t start_after, uint64_t max_matches,
     uint64_t max_scan_bytes, fcb_observed_reader_poll poll, void *context);
 
+/* Exact original-byte Find. The needle is a byte pointer and length, not a
+ * C string or hexadecimal text: embedded NUL, BOMs, malformed text and partial
+ * Unicode units are all searchable. needle_bytes is 1..1024; null, empty and
+ * oversized needles are refused before dereferencing. The admitted bytes must
+ * remain readable and stable through return, including cancellation callbacks.
+ *
+ * encoding remains 1/2/3 for a later explicit decoded display; it never changes
+ * byte matching. count_all_matches is exactly 0/1. start_after, max_matches,
+ * max_scan_bytes, query generations, cancellation and live-rescan semantics
+ * match find_page. Existing text entry points keep their modes and ABI.
+ *
+ * Reports use requested_mode/realized_mode="raw-bytes", exact case policy,
+ * needle=null and canonical lowercase needle_hex. literal_text and the selected
+ * search-hit text are null; original_range/original_hex are authoritative.
+ * Empty result sets still retain the exact needle_hex. A raw search can complete
+ * on malformed text because it does not require Unicode decoding.
+ *
+ * search_excerpt and observe_hit open raw hits as explicit original-byte pages:
+ * text_kind="original-bytes", text=null, has_replacements=null,
+ * text_unavailable_reason="raw-bytes", and find_hit.decoded_utf8_range=null.
+ * visible_range/original_hex equal the exact byte_window; boundaries_adjusted
+ * is false and first_physical_line is null. They must not be presented as a
+ * decoded text selection. Captured excerpts require no extra source read even
+ * when a byte-limited scan stopped inside a scalar. Fresh context still verifies
+ * the retained original bytes before publishing a new observation.
+ */
+char *fcb_observed_reader_find_bytes_page(uint64_t handle, uint64_t generation,
+    const uint8_t *needle, uint64_t needle_bytes, uint64_t encoding,
+    uint64_t count_all_matches, uint64_t start_after, uint64_t max_matches,
+    uint64_t max_scan_bytes, fcb_observed_reader_poll poll, void *context);
+
 /* Zero-based hit_index must belong to the current accepted query generation.
  * Returns the retained literal text/bytes and original-byte range, plus bounded
  * context captured by the same search, with no source reread. Each result admits

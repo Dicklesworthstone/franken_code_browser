@@ -6,7 +6,7 @@
 
 use std::{ffi::{c_char, c_void}, path::Path, sync::OnceLock};
 use fcb_app::host::{HostResponse, observed_reader::{ObservedReaderEncoding, ObservedReaderSearchKind,
-    MAX_OBSERVED_READER_NEEDLE_BYTES}};
+    MAX_OBSERVED_READER_NEEDLE_BYTES, MAX_OBSERVED_READER_RAW_NEEDLE_BYTES}};
 use super::{reply, string_out, SearchCancellationCallback};
 use super::observed_reader_sessions::{AccessError, Command, ObservedReaderSessions};
 
@@ -315,6 +315,34 @@ pub unsafe extern "C" fn fcb_observed_reader_find_page(handle: u64, generation: 
     }))
 }
 
+/// Search exact original bytes without passing a binary needle through UTF-8
+/// or a C-string terminator. Encoding applies only to explicit later display;
+/// matching always uses the shared raw-byte scanner and exact case policy.
+/// # Safety
+/// For an admitted length (1..=MAX_OBSERVED_READER_RAW_NEEDLE_BYTES), needle points
+/// to that many readable bytes stable through return. Null, empty and oversized
+/// inputs are rejected before a slice is made. No borrowed pointer survives.
+/// poll/context obey the worker lifetime contract of fcb_observed_reader_find.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fcb_observed_reader_find_bytes_page(handle: u64, generation: u64,
+    needle: *const u8, needle_bytes: u64, encoding: u64, count_all_matches: u64,
+    start_after: u64, max_matches: u64, max_scan_bytes: u64,
+    poll: Option<SearchCancellationCallback>, context: *mut c_void) -> *mut c_char {
+    reply(|| answer(handle, |readers| {
+        if count_all_matches > 1 || needle.is_null() || needle_bytes == 0
+            || needle_bytes > MAX_OBSERVED_READER_RAW_NEEDLE_BYTES as u64 {
+            return Err(AccessError::InvalidArgument);
+        }
+        let encoding = decode_encoding(encoding)?;
+        let length = usize::try_from(needle_bytes).map_err(|_| AccessError::InvalidArgument)?;
+        let max_matches = usize::try_from(max_matches).map_err(|_| AccessError::InvalidArgument)?;
+        let needle = unsafe { std::slice::from_raw_parts(needle, length) };
+        readers.execute(handle, Command::FindBytesPage { generation, needle, encoding,
+            count_all_matches: count_all_matches == 1, start_after, max_matches, max_scan_bytes },
+            || poll.is_some_and(|poll| unsafe { poll(context) != 0 }))
+    }))
+}
+
 /// Return the accepted query's retained match and bounded context. No source I/O and
 /// no silent substitution from current file contents or another query.
 #[unsafe(no_mangle)]
@@ -372,6 +400,10 @@ mod tests;
 #[cfg(all(test, unix))]
 #[path = "observed_reader_search_ffi_tests.rs"]
 mod search_tests;
+
+#[cfg(all(test, unix))]
+#[path = "observed_reader_raw_search_ffi_tests.rs"]
+mod raw_search_tests;
 
 #[cfg(all(test, unix))]
 #[path = "observed_reader_lines_ffi_tests.rs"]

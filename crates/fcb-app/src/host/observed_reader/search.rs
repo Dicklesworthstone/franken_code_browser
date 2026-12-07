@@ -19,6 +19,8 @@ use super::{HostResponse, ObservedReaderEncoding, ObservedReaderError,
     ObservedReaderSession, Observation, MAX_OBSERVED_READER_WINDOW_BYTES, check, decode, extent_sha256};
 
 pub const MAX_OBSERVED_READER_NEEDLE_BYTES: usize = 4096;
+/// Explicit original-byte needles have their own bounded binary ABI.
+pub const MAX_OBSERVED_READER_RAW_NEEDLE_BYTES: usize = 1024;
 pub const MAX_OBSERVED_READER_MATCHES: usize = 256;
 pub const MAX_OBSERVED_READER_SCAN_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 pub const MAX_OBSERVED_READER_SEARCH_CALLS: u64 = 1_048_576;
@@ -30,13 +32,14 @@ pub const MAX_OBSERVED_READER_OCCURRENCE_BYTES: usize = MAX_IDENTIFIER_BYTES;
 /// Expressions use the shared bounded parser and same-observation predicates;
 /// their primary term supplies exact witnesses, without retaining the file.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ObservedReaderSearchKind { Text, Occurrences, Expression }
+pub enum ObservedReaderSearchKind { Text, Occurrences, Expression, RawBytes }
 impl ObservedReaderSearchKind {
     pub const fn requested(self) -> &'static str {
-        match self { Self::Text => "text", Self::Occurrences => "occurrences", Self::Expression => "expression" }
+        match self { Self::Text => "text", Self::Occurrences => "occurrences", Self::Expression => "expression", Self::RawBytes => "raw-bytes" }
     }
     pub const fn realized(self, case_sensitive: bool) -> &'static str {
         match self {
+            Self::RawBytes => "raw-bytes",
             Self::Occurrences => "whole-token-occurrences",
             Self::Expression => "decoded-text-expression",
             Self::Text if case_sensitive => "exact-decoded-text",
@@ -44,6 +47,9 @@ impl ObservedReaderSearchKind {
         }
     }
 }
+
+#[derive(Clone, Copy)]
+enum SearchNeedle<'a> { Text(&'a str), Bytes(&'a [u8]) }
 
 pub(super) struct AcceptedSearch {
     request: CaptureRequest,
@@ -65,6 +71,7 @@ pub(super) struct AcceptedSearch {
     max_matches: usize,
     max_scan_bytes: u64,
     literal_text: String,
+    raw_needle: Vec<u8>,
     literal_bytes: Vec<u8>,
     sha256: Option<Sha256Digest>,
     witnesses: Vec<SearchWitness>,
@@ -90,8 +97,7 @@ pub(super) struct FindHit {
     hit_index: usize,
     occurrence: u64,
     original_range: ByteRange,
-    decoded_start: u64,
-    decoded_end: u64,
+    decoded: Option<(u64, u64)>,
     retained_context: Option<RetainedContextOrigin>,
 }
 
@@ -153,7 +159,7 @@ impl ObservedReaderSession {
     pub fn search(&mut self, generation: u64, needle: &str, encoding: ObservedReaderEncoding,
         max_matches: usize, max_scan_bytes: u64, canceled: impl FnMut() -> bool)
         -> Result<HostResponse, ObservedReaderError> {
-        self.search_inner(generation, needle, encoding, ObservedReaderSearchKind::Text,
+        self.search_inner(generation, SearchNeedle::Text(needle), encoding, ObservedReaderSearchKind::Text,
             max_matches, max_scan_bytes, true, false, 0, canceled)
     }
 
@@ -162,7 +168,7 @@ impl ObservedReaderSession {
     pub fn search_counted(&mut self, generation: u64, needle: &str, encoding: ObservedReaderEncoding,
         max_matches: usize, max_scan_bytes: u64, canceled: impl FnMut() -> bool)
         -> Result<HostResponse, ObservedReaderError> {
-        self.search_inner(generation, needle, encoding, ObservedReaderSearchKind::Text,
+        self.search_inner(generation, SearchNeedle::Text(needle), encoding, ObservedReaderSearchKind::Text,
             max_matches, max_scan_bytes, true, true, 0, canceled)
     }
 
@@ -187,7 +193,7 @@ impl ObservedReaderSession {
         kind: ObservedReaderSearchKind, case_sensitive: bool, count_all_matches: bool,
         max_matches: usize, max_scan_bytes: u64, canceled: impl FnMut() -> bool)
         -> Result<HostResponse, ObservedReaderError> {
-        self.search_inner(generation, needle, encoding, kind, max_matches, max_scan_bytes,
+        self.search_inner(generation, SearchNeedle::Text(needle), encoding, kind, max_matches, max_scan_bytes,
             case_sensitive, count_all_matches, 0, canceled)
     }
 
@@ -200,11 +206,21 @@ impl ObservedReaderSession {
         kind: ObservedReaderSearchKind, case_sensitive: bool, count_all_matches: bool,
         start_after: u64, max_matches: usize, max_scan_bytes: u64,
         canceled: impl FnMut() -> bool) -> Result<HostResponse, ObservedReaderError> {
-        self.search_inner(generation, needle, encoding, kind, max_matches, max_scan_bytes,
+        self.search_inner(generation, SearchNeedle::Text(needle), encoding, kind, max_matches, max_scan_bytes,
             case_sensitive, count_all_matches, start_after, canceled)
     }
 
-    fn search_inner(&mut self, generation: u64, needle: &str, encoding: ObservedReaderEncoding,
+    /// Find exact original bytes in this opened file without decoding the
+    /// pattern or input. Encoding is frozen only as a later display preference.
+    /// Pages rescan from byte zero with fresh observation/generation identities.
+    pub fn find_bytes_page(&mut self, generation: u64, needle: &[u8], encoding: ObservedReaderEncoding,
+        count_all_matches: bool, start_after: u64, max_matches: usize, max_scan_bytes: u64,
+        canceled: impl FnMut() -> bool) -> Result<HostResponse, ObservedReaderError> {
+        self.search_inner(generation, SearchNeedle::Bytes(needle), encoding, ObservedReaderSearchKind::RawBytes,
+            max_matches, max_scan_bytes, true, count_all_matches, start_after, canceled)
+    }
+
+    fn search_inner(&mut self, generation: u64, needle: SearchNeedle<'_>, encoding: ObservedReaderEncoding,
         kind: ObservedReaderSearchKind, max_matches: usize, max_scan_bytes: u64,
         case_sensitive: bool, count_all_matches: bool, start_after: u64,
         mut canceled: impl FnMut() -> bool)
@@ -217,24 +233,37 @@ impl ObservedReaderSession {
         let generation = QueryGeneration::new(self.owner(), generation)
             .map_err(|_| ObservedReaderError::IdentityExhausted)?;
         check(&mut canceled)?;
-        if (kind != ObservedReaderSearchKind::Expression
-                && (needle.is_empty() || needle.len() > MAX_OBSERVED_READER_NEEDLE_BYTES))
-            || max_matches > MAX_OBSERVED_READER_MATCHES || max_scan_bytes > MAX_OBSERVED_READER_SCAN_BYTES {
+        let (text_needle, raw_needle) = match needle {
+            SearchNeedle::Text(text) => (Some(text), None),
+            SearchNeedle::Bytes(bytes) => (None, Some(bytes)),
+        };
+        let raw = kind == ObservedReaderSearchKind::RawBytes;
+        let invalid_pattern = match needle {
+            SearchNeedle::Text(text) => raw || (kind != ObservedReaderSearchKind::Expression
+                && (text.is_empty() || text.len() > MAX_OBSERVED_READER_NEEDLE_BYTES)),
+            SearchNeedle::Bytes(bytes) => !raw || !case_sensitive
+                || bytes.is_empty() || bytes.len() > MAX_OBSERVED_READER_RAW_NEEDLE_BYTES,
+        };
+        if invalid_pattern || max_matches > MAX_OBSERVED_READER_MATCHES
+            || max_scan_bytes > MAX_OBSERVED_READER_SCAN_BYTES {
             return Err(ObservedReaderError::InvalidLimits);
         }
+        let text_needle = text_needle.unwrap_or("");
         // Reserve representable cumulative accounting before any payload read.
         // A canceled/failed attempt still spends every actual native read call.
         self.source_bytes_read.checked_add(max_scan_bytes).ok_or(ObservedReaderError::IdentityExhausted)?;
         self.read_calls.checked_add(MAX_OBSERVED_READER_SEARCH_CALLS).ok_or(ObservedReaderError::IdentityExhausted)?;
         let [pattern_id, worker_id, result_id, expression_id, context_id] = self.allocations()?;
         let expression = if kind == ObservedReaderSearchKind::Expression {
-            Some(Arc::new(FrozenExpression::admit(needle, self.owner(), &self.budget, expression_id)?))
+            Some(Arc::new(FrozenExpression::admit(text_needle, self.owner(), &self.budget, expression_id)?))
         } else { None };
         let pattern = match kind {
+            ObservedReaderSearchKind::RawBytes => StreamingNeedle::raw(self.owner(),
+                raw_needle.ok_or(ObservedReaderError::InvalidRange)?, &self.budget, pattern_id),
             ObservedReaderSearchKind::Text =>
-                StreamingNeedle::text_matching(self.owner(), needle, case_sensitive, &self.budget, pattern_id),
+                StreamingNeedle::text_matching(self.owner(), text_needle, case_sensitive, &self.budget, pattern_id),
             ObservedReaderSearchKind::Occurrences =>
-                StreamingNeedle::identifier_matching(self.owner(), needle, case_sensitive, &self.budget, pattern_id),
+                StreamingNeedle::identifier_matching(self.owner(), text_needle, case_sensitive, &self.budget, pattern_id),
             ObservedReaderSearchKind::Expression => StreamingNeedle::expression(self.owner(),
                 &expression.as_ref().ok_or(ObservedReaderError::InvalidRange)?.parsed,
                 case_sensitive, &self.budget, pattern_id),
@@ -242,11 +271,11 @@ impl ObservedReaderSession {
         let request = CaptureRequest::new(self.reader.file_id(), revision)?;
         let options = StreamReadOptions { generation, max_matches, max_bytes: max_scan_bytes,
             max_read_calls: MAX_OBSERVED_READER_SEARCH_CALLS,
-            encoding: Some(match encoding {
+            encoding: if raw { None } else { Some(match encoding {
                 ObservedReaderEncoding::Utf8 => DetectedEncoding::Utf8 { has_bom: true },
                 ObservedReaderEncoding::Utf16Le => DetectedEncoding::Utf16Le,
                 ObservedReaderEncoding::Utf16Be => DetectedEncoding::Utf16Be,
-            }) };
+            }) } };
         check(&mut canceled)?;
         let file = self.search_file.try_clone().map_err(|_| AppError::Io)?;
         let (scanned, io) = scan(file, request, &pattern, options, &self.budget, [worker_id, context_id],
@@ -255,7 +284,7 @@ impl ObservedReaderSession {
         self.read_calls += io.read_calls;
         let report = scanned?;
         let candidate = Arc::new(AcceptedSearch::retain(&report, encoding, max_matches, max_scan_bytes,
-            expression, &self.budget, result_id, &mut canceled)?);
+            expression, raw_needle, &self.budget, result_id, &mut canceled)?);
         // The temporary report/compiled query need not overlap output encoding.
         // The retained occurrence table and witness own their independent lease.
         drop(report);
@@ -281,12 +310,17 @@ impl ObservedReaderSession {
         out.literal(",\"index\":")?; out.integer(position as u64)?;
         out.literal(",\"occurrence_id\":")?; out.integer(hit.occurrence_id())?;
         out.literal(",\"original_range\":")?; out.range(hit.original_range())?;
-        out.literal(",\"text\":")?; out.quoted(text)?;
+        out.literal(",\"text\":")?;
+        if let Some(text) = text { out.quoted(text)?; } else { out.literal("null")?; }
         out.literal(",\"original_hex\":")?; out.hex(bytes)?;
         out.literal(",\"witness_sha256\":")?;
         out.quoted(&digest.to_hex())?;
-        let context_ids = self.allocations()?;
-        stream_context::encode(&mut out, query.context(position)?, &self.budget, context_ids, &mut canceled)?;
+        if query.kind == ObservedReaderSearchKind::RawBytes {
+            stream_context::encode_raw(&mut out, query.context(position)?, &mut canceled)?;
+        } else {
+            let context_ids = self.allocations()?;
+            stream_context::encode(&mut out, query.context(position)?, &self.budget, context_ids, &mut canceled)?;
+        }
         out.literal(",\"additional_source_bytes_read\":\"0\",\"additional_read_calls\":\"0\"}\n")?;
         self.finish_output(out, EXIT_OK, &mut canceled)
     }
@@ -303,7 +337,9 @@ impl ObservedReaderSession {
             .ok_or(ObservedReaderError::StaleQuery)?.clone();
         let hit = *query.hits.get(hit_index).ok_or(ObservedReaderError::MissingHit)?;
         let context = query.context(hit_index)?;
-        let visible = context.visible_range()?.ok_or(ObservedReaderError::SearchContextUnavailable)?;
+        let raw = query.kind == ObservedReaderSearchKind::RawBytes;
+        let visible = if raw { context.original }
+            else { context.visible_range()?.ok_or(ObservedReaderError::SearchContextUnavailable)? };
         let requested_bytes = context.bytes.len().max(4);
         if requested_bytes > MAX_OBSERVED_READER_WINDOW_BYTES { return Err(ObservedReaderError::InvalidLimits); }
         let [extent_id, decode_id, clipped_decode_id] = self.allocations()?;
@@ -313,18 +349,32 @@ impl ObservedReaderSession {
         let mut candidate = Observation { extent, plan: ExtentWindowRequest { visible, capture: context.original },
             requested_bytes, encoding: query.encoding, sha256, io: ExtentReadStats::default(),
             find_hit: None, line_navigation: None, position_navigation: None };
+        if raw {
+            let (_, witness, _) = query.witness(hit_index)?;
+            if candidate.extent.range_bytes(hit.original_range()).ok() != Some(witness) {
+                return Err(ObservedReaderError::SearchContextUnavailable);
+            }
+            candidate.find_hit = Some(FindHit { expression: None, kind: query.kind,
+                case_sensitive: true, generation, search_observation: query.request.revision().get(),
+                page_start_after: query.page_start_after, hit_index, occurrence: hit.occurrence_id(),
+                original_range: hit.original_range(), decoded: None,
+                retained_context: Some(RetainedContextOrigin { requested: context.requested, original: context.original }) });
+            let response = self.page_response("search-excerpt", &candidate, false, &mut canceled)?;
+            self.accept_observation(candidate);
+            return Ok(response);
+        }
         let text = decode(&candidate, &self.budget, [decode_id, clipped_decode_id], &mut canceled)?;
         let matched = text.source_to_text(hit.original_range()).map_err(|_| ObservedReaderError::SearchContextUnavailable)?;
         let selection = text.text_selection(matched).map_err(|_| ObservedReaderError::SearchContextUnavailable)?;
         let (spelling, original, _) = query.witness(hit_index)?;
         if selection.original_range != hit.original_range() || selection.original_bytes != original
-            || selection.text != spelling || selection.contains_replacements {
+            || Some(selection.text) != spelling || selection.contains_replacements {
             return Err(ObservedReaderError::SearchContextUnavailable);
         }
         candidate.find_hit = Some(FindHit { expression: query.expression.clone(), kind: query.kind,
             case_sensitive: query.case_sensitive, generation, search_observation: query.request.revision().get(),
             page_start_after: query.page_start_after, hit_index, occurrence: hit.occurrence_id(),
-            original_range: hit.original_range(), decoded_start: matched.start().get(), decoded_end: matched.end().get(),
+            original_range: hit.original_range(), decoded: Some((matched.start().get(), matched.end().get())),
             retained_context: Some(RetainedContextOrigin { requested: context.requested, original: context.original }) });
         let response = self.page_response_decoded("search-excerpt", &candidate, &text, false, &mut canceled)?;
         self.accept_observation(candidate);
@@ -348,30 +398,45 @@ impl ObservedReaderSession {
         // Scalar/CRLF floors can move both visible edges. Occurrences also
         // require both adjacent scalars (or a qualified input boundary); zero
         // requested context must not skip whole-token revalidation.
+        let raw = query.kind == ObservedReaderSearchKind::RawBytes;
         let occurrences = query.kind == ObservedReaderSearchKind::Occurrences;
-        let slack = if occurrences { 24 } else { 8 };
+        let slack = if raw { 0 } else if occurrences { 24 } else { 8 };
         if !(4..=MAX_OBSERVED_READER_WINDOW_BYTES).contains(&window_bytes)
             || context_bytes > MAX_OBSERVED_READER_WINDOW_BYTES
             || witness_bytes.checked_add(slack).is_none_or(|need| need > window_bytes) {
             return Err(ObservedReaderError::InvalidLimits);
         }
-        let prefix = if occurrences {
+        let prefix = if raw {
+            context_bytes.min(window_bytes - witness_bytes)
+        } else if occurrences {
             context_bytes.max(8).min(window_bytes - witness_bytes - 16)
         } else {
             context_bytes.min(window_bytes - witness_bytes - 8)
         } as u64;
         let offset = hit.original_range().start().get().saturating_sub(prefix);
         let mut candidate = self.capture_window(revision, super::WindowAnchor::Offset(offset), window_bytes, query.encoding, &mut canceled)?;
-        let [decode_id, clipped_decode_id] = self.allocations()?;
-        let text = decode(&candidate, &self.budget, [decode_id, clipped_decode_id], &mut canceled)?;
         let original = hit.original_range();
         if candidate.extent.range_bytes(original).ok() != Some(witness) {
             return Err(ObservedReaderError::SearchHitChanged);
         }
+        if raw {
+            if original.start() < candidate.plan.visible.start() || original.end() > candidate.plan.visible.end() {
+                return Err(ObservedReaderError::SearchHitChanged);
+            }
+            candidate.find_hit = Some(FindHit { expression: None, kind: query.kind, case_sensitive: true,
+                generation, search_observation: query.request.revision().get(),
+                page_start_after: query.page_start_after, hit_index, occurrence: hit.occurrence_id(),
+                original_range: original, decoded: None, retained_context: None });
+            let response = self.page_response("observe-hit", &candidate, true, &mut canceled)?;
+            self.accept_observation(candidate);
+            return Ok(response);
+        }
+        let [decode_id, clipped_decode_id] = self.allocations()?;
+        let text = decode(&candidate, &self.budget, [decode_id, clipped_decode_id], &mut canceled)?;
         let decoded = text.source_to_text(original).map_err(|_| ObservedReaderError::SearchHitChanged)?;
         let selection = text.text_selection(decoded).map_err(|_| ObservedReaderError::SearchHitChanged)?;
         if selection.original_range != original || selection.original_bytes != witness
-            || selection.text != witness_text || selection.contains_replacements {
+            || Some(selection.text) != witness_text || selection.contains_replacements {
             return Err(ObservedReaderError::SearchHitChanged);
         }
         if occurrences {
@@ -387,7 +452,7 @@ impl ObservedReaderSession {
             generation, search_observation: query.request.revision().get(),
             page_start_after: query.page_start_after,
             hit_index, occurrence: hit.occurrence_id(), original_range: original,
-            decoded_start: decoded.start().get(), decoded_end: decoded.end().get(), retained_context: None });
+            decoded: Some((decoded.start().get(), decoded.end().get())), retained_context: None });
         let response = self.page_response_decoded("observe-hit", &candidate, &text, true, &mut canceled)?;
         self.accept_observation(candidate);
         Ok(response)
@@ -399,10 +464,13 @@ impl ObservedReaderSession {
         let mut out = self.output("find")?;
         encode_query(&mut out, query)?;
         out.literal(",\"literal_text\":")?;
-        out.quoted(&query.literal_text)?;
+        if query.kind == ObservedReaderSearchKind::RawBytes { out.literal("null")?; }
+        else { out.quoted(&query.literal_text)?; }
         // Additive native aliases preserve every existing search receipt field.
         out.literal(",\"search_kind\":\"continuous-open-file-observation\",\"needle\":")?;
-        out.quoted(query.expression.as_ref().map_or(query.literal_text.as_str(), |expression| expression.parsed.raw_query.as_str()))?;
+        if query.kind == ObservedReaderSearchKind::RawBytes { out.literal("null")?; }
+        else { out.quoted(query.expression.as_ref().map_or(query.literal_text.as_str(),
+            |expression| expression.parsed.raw_query.as_str()))?; }
         out.literal(",\"literal_original_hex\":")?;
         if query.hits.is_empty() || !query.case_sensitive { out.literal("null")?; } else { out.hex(&query.literal_bytes)?; }
         out.literal(",\"literal_sha256\":")?;
@@ -471,9 +539,12 @@ pub(super) fn encode_find_hit(out: &mut Output, hit: Option<&FindHit>) -> Result
     out.literal(",\"hit_index\":")?; out.integer(hit.hit_index as u64)?;
     out.literal(",\"occurrence_id\":")?; out.integer(hit.occurrence)?;
     out.literal(",\"original_range\":")?; out.range(hit.original_range)?;
-    out.literal(",\"decoded_utf8_range\":{\"start\":")?; out.integer(hit.decoded_start)?;
-    out.literal(",\"end\":")?; out.integer(hit.decoded_end)?;
-    out.literal("},\"witness_verified\":true,\"verification\":")?;
+    out.literal(",\"decoded_utf8_range\":")?;
+    if let Some((start, end)) = hit.decoded {
+        out.literal("{\"start\":")?; out.integer(start)?;
+        out.literal(",\"end\":")?; out.integer(end)?; out.literal("}")?;
+    } else { out.literal("null")?; }
+    out.literal(",\"witness_verified\":true,\"verification\":")?;
     out.quoted(if hit.retained_context.is_some() { "retained-original-search-bytes" }
         else { "equal-original-bytes-in-new-observation" })?;
     encode_mode(out, hit.kind, hit.case_sensitive)?;
@@ -485,6 +556,10 @@ pub(super) fn encode_find_hit(out: &mut Output, hit: Option<&FindHit>) -> Result
     }
     out.literal("}")?;
     Ok(())
+}
+
+pub(super) fn is_raw_hit(hit: Option<&FindHit>) -> bool {
+    hit.is_some_and(|hit| hit.kind == ObservedReaderSearchKind::RawBytes)
 }
 
 pub(super) fn copied_context_bytes(hit: Option<&FindHit>) -> u64 {
@@ -525,12 +600,17 @@ pub(super) fn encode_search_info(out: &mut Output, query: Option<&AcceptedSearch
 
 impl AcceptedSearch {
     fn retain(report: &FileSearchReport<'_>, encoding: ObservedReaderEncoding,
-        max_matches: usize, max_scan_bytes: u64, expression: Option<Arc<FrozenExpression>>, budget: &ResourceBudget,
+        max_matches: usize, max_scan_bytes: u64, expression: Option<Arc<FrozenExpression>>, raw_needle: Option<&[u8]>, budget: &ResourceBudget,
         allocation: ResourceAllocationId, canceled: &mut impl FnMut() -> bool)
         -> Result<Self, ObservedReaderError> {
         check(canceled)?;
         let search = report.search();
-        let text = search.text_literal().ok_or(ObservedReaderError::InvalidRange)?;
+        let raw = search.mode() == StreamingMode::OriginalBytes;
+        if raw != raw_needle.is_some() || (raw && (search.text_literal().is_some() || search.encoding().is_some())) {
+            return Err(ObservedReaderError::InvalidRange);
+        }
+        let text = if raw { "" } else { search.text_literal().ok_or(ObservedReaderError::InvalidRange)? };
+        let raw_needle = raw_needle.unwrap_or(&[]);
         if search.is_expression() != expression.is_some()
             || expression.as_ref().is_some_and(|expression| expression.parsed.primary_needle != text) {
             return Err(ObservedReaderError::InvalidRange);
@@ -540,11 +620,14 @@ impl AcceptedSearch {
             StreamingMode::LowercaseText => (ObservedReaderSearchKind::Text, false),
             StreamingMode::Identifier => (ObservedReaderSearchKind::Occurrences, true),
             StreamingMode::LowercaseIdentifier => (ObservedReaderSearchKind::Occurrences, false),
-            StreamingMode::OriginalBytes => return Err(ObservedReaderError::InvalidRange),
+            StreamingMode::OriginalBytes => (ObservedReaderSearchKind::RawBytes, true),
         };
         let kind = if expression.is_some() { ObservedReaderSearchKind::Expression } else { kind };
         let witness = if search.hits().is_empty() || !case_sensitive { &[][..] }
             else { search.witness_bytes(0).map_err(AppError::from)? };
+        if raw && !search.hits().is_empty() && witness != raw_needle {
+            return Err(ObservedReaderError::InvalidRange);
+        }
         let mut per_hit_charge = 0usize;
         if !case_sensitive {
             for (ordinal, _) in search.hits().iter().enumerate() {
@@ -555,6 +638,7 @@ impl AcceptedSearch {
         }
         let charge = search.hits().len().checked_mul(size_of::<StreamingHit>() + size_of::<HitContext>())
             .and_then(|n| n.checked_add(text.len()))
+            .and_then(|n| n.checked_add(raw_needle.len()))
             .and_then(|n| n.checked_add(witness.len()))
             .and_then(|n| n.checked_add(per_hit_charge))
             .and_then(|n| n.checked_add(search.retained_context_bytes()))
@@ -565,6 +649,8 @@ impl AcceptedSearch {
         literal_text.try_reserve_exact(text.len()).map_err(|_| AppError::Admission)?;
         if literal_text.capacity() > text.len() { return Err(AppError::Admission.into()); }
         literal_text.push_str(text);
+        let mut retained_raw_needle = reserve(raw_needle.len())?;
+        retained_raw_needle.extend_from_slice(raw_needle);
         let mut literal_bytes = reserve(witness.len())?;
         literal_bytes.extend_from_slice(witness);
         let mut hits = reserve(search.hits().len())?;
@@ -604,7 +690,7 @@ impl AcceptedSearch {
             expression, expression_qualified: search.expression_qualified(),
             page_start_after: search.page_start_after(),
             unsupported_at: search.unsupported_at(), max_matches, max_scan_bytes,
-            literal_text, literal_bytes, sha256, witnesses, hits, hit_contexts, context_bytes, _lease: lease })
+            literal_text, raw_needle: retained_raw_needle, literal_bytes, sha256, witnesses, hits, hit_contexts, context_bytes, _lease: lease })
     }
     fn context(&self, ordinal: usize) -> Result<stream_context::Context<'_>, ObservedReaderError> {
         let hit = self.hits.get(ordinal).ok_or(ObservedReaderError::MissingHit)?;
@@ -618,16 +704,18 @@ impl AcceptedSearch {
             ObservedReaderEncoding::Utf16Be => DetectedEncoding::Utf16Be,
         };
         Ok(stream_context::Context { request: self.request, generation: self.generation,
-            observed_length: self.observed_length, encoding: Some(encoding), requested: context.requested,
+            observed_length: self.observed_length,
+            encoding: if self.kind == ObservedReaderSearchKind::RawBytes { None } else { Some(encoding) }, requested: context.requested,
             original: context.original, matched: hit.original_range(), bytes })
     }
-    fn witness(&self, ordinal: usize) -> Result<(&str, &[u8], Sha256Digest), ObservedReaderError> {
+    fn witness(&self, ordinal: usize) -> Result<(Option<&str>, &[u8], Sha256Digest), ObservedReaderError> {
         self.hits.get(ordinal).ok_or(ObservedReaderError::MissingHit)?;
         if self.case_sensitive {
-            Ok((&self.literal_text, &self.literal_bytes, self.sha256.ok_or(ObservedReaderError::MissingHit)?))
+            Ok(((self.kind != ObservedReaderSearchKind::RawBytes).then_some(self.literal_text.as_str()),
+                &self.literal_bytes, self.sha256.ok_or(ObservedReaderError::MissingHit)?))
         } else {
             let witness = self.witnesses.get(ordinal).ok_or(ObservedReaderError::MissingHit)?;
-            Ok((&witness.text, &witness.bytes, witness.sha256))
+            Ok((Some(witness.text.as_str()), &witness.bytes, witness.sha256))
         }
     }
     fn witness_bytes(&self) -> usize {
@@ -677,6 +765,9 @@ fn encode_mode(out: &mut Output, kind: ObservedReaderSearchKind, case_sensitive:
 
 fn encode_query(out: &mut Output, query: &AcceptedSearch) -> Result<(), ObservedReaderError> {
     encode_mode(out, query.kind, query.case_sensitive)?;
+    if query.kind == ObservedReaderSearchKind::RawBytes {
+        out.literal(",\"needle_hex\":")?; out.hex(&query.raw_needle)?;
+    }
     if let Some(expression) = &query.expression {
         expression.encode(out, "same-observed-stream", query.expression_qualified)?;
     }
@@ -687,7 +778,10 @@ fn encode_query(out: &mut Output, query: &AcceptedSearch) -> Result<(), Observed
     out.literal(",\"page_has_more_matches\":")?;
     out.boolean(query.matches_seen.saturating_sub(query.page_start_after) > query.hits.len() as u64)?;
     out.literal(",\"encoding\":")?; out.quoted(query.encoding.code())?;
-    out.literal(",\"encoding_basis\":\"explicit-for-this-search\",\"retention\":\"literal-witnesses-and-bounded-context\",\"context_before_bytes\":")?;
+    out.literal(",\"encoding_basis\":")?;
+    out.quoted(if query.kind == ObservedReaderSearchKind::RawBytes { "display-only-for-raw-search" }
+        else { "explicit-for-this-search" })?;
+    out.literal(",\"retention\":\"literal-witnesses-and-bounded-context\",\"context_before_bytes\":")?;
     out.integer(stream_context::BEFORE_BYTES as u64)?;
     out.literal(",\"context_after_bytes\":")?; out.integer(stream_context::AFTER_BYTES as u64)?;
     out.literal(",\"retained_context_bytes\":")?; out.integer(query.context_bytes.len() as u64)?;

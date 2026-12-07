@@ -30,7 +30,8 @@ mod selection;
 pub use lines::{MAX_OBSERVED_READER_LINES, MAX_OBSERVED_READER_LINE_READ_CALLS,
     MAX_OBSERVED_READER_LINE_SCAN_BYTES};
 pub use search::{ObservedReaderSearchKind, MAX_OBSERVED_READER_MATCHES, MAX_OBSERVED_READER_NEEDLE_BYTES,
-    MAX_OBSERVED_READER_OCCURRENCE_BYTES, MAX_OBSERVED_READER_SCAN_BYTES, MAX_OBSERVED_READER_SEARCH_CALLS};
+    MAX_OBSERVED_READER_OCCURRENCE_BYTES, MAX_OBSERVED_READER_RAW_NEEDLE_BYTES,
+    MAX_OBSERVED_READER_SCAN_BYTES, MAX_OBSERVED_READER_SEARCH_CALLS};
 
 use std::{fs, mem::size_of, path::{Path, PathBuf}, sync::Arc};
 use fcb::{ArenaOwnerId, BrowserSession, ByteLength, ByteOffset, ByteRange, FileId, SourceRevision};
@@ -403,9 +404,36 @@ impl ObservedReaderSession {
     fn page_response(&mut self, command: &str, page: &Observation, new_read: bool,
         canceled: &mut impl FnMut() -> bool) -> Result<HostResponse, ObservedReaderError> {
         check(canceled)?;
+        if search::is_raw_hit(page.find_hit.as_ref()) {
+            return self.byte_page_response(command, page, new_read, canceled);
+        }
         let [decode_id, clipped_decode_id] = self.allocations()?;
         let text = decode(page, &self.budget, [decode_id, clipped_decode_id], canceled)?;
         self.page_response_decoded(command, page, &text, new_read, canceled)
+    }
+    /// Raw Find pages never invent text or require scalar boundary context.
+    /// The byte window is clipped to the actual retained observation, including
+    /// a search excerpt whose suffix stopped at a scan allowance.
+    fn byte_page_response(&mut self, command: &str, page: &Observation, new_read: bool,
+        canceled: &mut impl FnMut() -> bool) -> Result<HostResponse, ObservedReaderError> {
+        check(canceled)?;
+        let available = page.extent.range();
+        let visible = range(page.plan.visible.start().get().max(available.start().get()),
+            page.plan.visible.end().get().min(available.end().get()))?;
+        let bytes = page.extent.range_bytes(visible)?;
+        let mut out = self.output(command)?;
+        encode_observation(&mut out, page, new_read)?;
+        out.literal(",\"text_kind\":\"original-bytes\",\"visible_range\":")?; out.range(visible)?;
+        out.literal(",\"boundaries_adjusted\":false,\"first_physical_line\":null,\"text\":null,\"original_hex\":")?;
+        out.hex(bytes)?;
+        out.literal(",\"has_replacements\":null,\"text_unavailable_reason\":\"raw-bytes\",\"next_offset\":")?;
+        if !visible.is_empty() && visible.end().get() < page.extent.observed_length().get() {
+            out.integer(visible.end().get())?;
+        } else { out.literal("null")?; }
+        search::encode_find_hit(&mut out, page.find_hit.as_ref())?;
+        super::byte_window::encode(&mut out, page.plan.visible, &page.extent)?;
+        out.literal("}\n")?;
+        self.finish_output(out, if whole_observation(&page.extent) { EXIT_OK } else { EXIT_PARTIAL }, canceled)
     }
     fn page_response_decoded(&mut self, command: &str, page: &Observation, text: &ExtentText,
         new_read: bool, canceled: &mut impl FnMut() -> bool) -> Result<HostResponse, ObservedReaderError> {
@@ -480,6 +508,9 @@ fn capture(reader: &mut FileRangeReader, request: CaptureRequest, budget: &Resou
 
 fn decode(page: &Observation, budget: &ResourceBudget, ids: [ResourceAllocationId; 2],
     canceled: &mut impl FnMut() -> bool) -> Result<ExtentText, ObservedReaderError> {
+    // A byte-only page has no accepted Unicode selection map. Callers must use
+    // exact original-byte copy; selection/Desk APIs cannot reinterpret it.
+    if search::is_raw_hit(page.find_hit.as_ref()) { return Err(ObservedReaderError::InvalidRange); }
     let owner = page.extent.request().file().owner();
     let generation = QueryGeneration::new(owner, page.extent.request().revision().get())
         .map_err(|_| ObservedReaderError::IdentityExhausted)?;
