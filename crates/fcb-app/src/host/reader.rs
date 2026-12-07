@@ -224,6 +224,33 @@ impl ReaderSession {
     pub fn open(owner: ArenaOwnerId, path: &Path, max_source_bytes: usize,
         mut canceled: impl FnMut() -> bool) -> Result<Self, ReaderSessionError> {
         let raw = super::read_bytes_with_limit(path, max_source_bytes, MAX_READER_SOURCE_BYTES, &mut canceled)?;
+        Self::from_observation(owner, path, raw, canceled)
+    }
+
+    /// Explicit project startup uses root-relative native names and never
+    /// falls back to the ordinary absolute-path reader after a refusal.
+    pub fn open_project_file(owner: ArenaOwnerId, root: &Path, relative: &[u8],
+        max_source_bytes: usize, mut canceled: impl FnMut() -> bool) -> Result<Self, ReaderSessionError> {
+        check(&mut canceled)?;
+        let root_bytes = root.as_os_str().as_encoded_bytes();
+        if root_bytes.first() != Some(&b'/') || root_bytes.contains(&0)
+            || (root_bytes != b"/" && root_bytes[1..].split(|b| *b == b'/')
+                .any(|s| s.is_empty() || s == b"." || s == b".."))
+            || root_bytes.len().saturating_add(usize::from(root_bytes != b"/"))
+                .saturating_add(relative.len()) > 16_384
+            || relative.split(|b| *b == b'/').count() > 256 {
+            return Err(ReaderSessionError::InvalidRange);
+        }
+        let mut names = relative.split(|b| *b == b'/');
+        let mut selected = fcb::source::NormalizedPath::from_dirent_name(names.next().ok_or(ReaderSessionError::InvalidRange)?)?;
+        for name in names { check(&mut canceled)?; selected = selected.join_segment(name)?; }
+        let raw = super::read_regular_bytes(max_source_bytes, MAX_READER_SOURCE_BYTES,
+            || crate::input::open_scoped_regular(root, &selected), &mut canceled)?;
+        Self::from_observation(owner, &root.join(selected.raw().to_path_buf()), raw, canceled)
+    }
+
+    fn from_observation(owner: ArenaOwnerId, path: &Path, raw: super::HostBytes,
+        mut canceled: impl FnMut() -> bool) -> Result<Self, ReaderSessionError> {
         let mut session = Self::from_bytes(owner, path, &raw.bytes, &mut canceled)?;
         session.source_bytes_read = raw.bytes.len() as u64;
         session.read_calls = raw.read_calls;

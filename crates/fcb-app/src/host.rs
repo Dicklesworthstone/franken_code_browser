@@ -93,6 +93,12 @@ fn read_bytes(path: &Path, max_bytes: usize, canceled: impl FnMut() -> bool)
 /// the caller's requested limit. Legacy strings and retained reader captures
 /// share the read guarantees without sharing a payload-size policy.
 fn read_bytes_with_limit(path: &Path, max_bytes: usize, admission_limit: usize,
+    canceled: impl FnMut() -> bool) -> Result<HostBytes, HostError> {
+    read_regular_bytes(max_bytes, admission_limit, || input::open_regular(&input::absolute(path)?), canceled)
+}
+
+fn read_regular_bytes(max_bytes: usize, admission_limit: usize,
+    open: impl FnOnce() -> Result<(std::fs::File, std::fs::Metadata), AppError>,
     mut canceled: impl FnMut() -> bool)
     -> Result<HostBytes, HostError> {
     if max_bytes == 0 || max_bytes > admission_limit { return Err(AppError::InputLimit.into()); }
@@ -103,8 +109,7 @@ fn read_bytes_with_limit(path: &Path, max_bytes: usize, admission_limit: usize,
         .ok_or(AppError::Admission)?;
     let lease = budget.try_reserve_managed(owner(), allocation(90), ByteLength::new(charge as u64))
         .map_err(|_| AppError::Admission)?;
-    let path = input::absolute(path)?;
-    let (file, before) = input::open_regular(&path)?;
+    let (file, before) = open()?;
     if before.len() > max_bytes as u64 { return Err(AppError::InputLimit.into()); }
     let modified = before.modified().map_err(|_| AppError::SourceChanged)?;
     let observer = file.try_clone().map_err(|_| AppError::Io)?;

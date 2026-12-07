@@ -402,6 +402,29 @@ fn maximum_window_clips_expanded_scalar_start_and_copy_refuses_unknown_holes() {
 }
 
 #[test]
+fn project_reader_keeps_granted_root_spelling_and_opens_nested_native_bytes() {
+    let fixture = Fixture::new();
+    let physical = fixture.0.join("physical");
+    let project = physical.join("project");
+    fs::create_dir_all(project.join("src")).unwrap();
+    let alias = fixture.0.join("alias");
+    std::os::unix::fs::symlink(&physical, &alias).unwrap();
+    let granted = alias.join("project");
+    let path = OsString::from_vec(b"src/name-\xff.rs".to_vec());
+    fs::write(project.join(&path), b"exact").unwrap();
+
+    let owner = ArenaOwnerId::new(64_807).unwrap();
+    let mut reader = ObservedReaderSession::open(owner, &granted, path.as_bytes(), || false).unwrap();
+    let page = read(&mut reader, 0, 5);
+    assert_eq!(page.get("path").get("hex").text(), hex(granted.join(&path).as_os_str().as_bytes()));
+    assert_eq!(page.get("text").text(), "exact");
+
+    let link_root = fixture.0.join("project-link");
+    std::os::unix::fs::symlink(&project, &link_root).unwrap();
+    assert!(ObservedReaderSession::open(owner, &link_root, path.as_bytes(), || false).is_err());
+}
+
+#[test]
 fn path_admission_rejects_traversal_and_symlinks_without_opening_an_ambient_source() {
     let fixture = Fixture::new(); fixture.write(b"source");
     let owner = ArenaOwnerId::new(63_001).unwrap();

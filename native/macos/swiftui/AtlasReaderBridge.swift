@@ -5,6 +5,9 @@ import CryptoKit
 private func fcb_reader_create() -> UInt64
 @_silgen_name("fcb_reader_open")
 private func fcb_reader_open(_ handle: UInt64, _ path: UnsafePointer<CChar>?, _ bytes: UInt64) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("fcb_reader_open_project_file")
+private func fcb_reader_open_project_file(_ handle: UInt64, _ root: UnsafePointer<CChar>?,
+    _ relative: UnsafePointer<CChar>?, _ bytes: UInt64) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("fcb_reader_window")
 private func fcb_reader_window(_ handle: UInt64, _ offset: UInt64, _ bytes: UInt64) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("fcb_reader_lines")
@@ -72,6 +75,22 @@ extension AtlasReaderTransport {
                 ranges.before.end, ranges.after.start, ranges.after.end, edits, work))
         }), references: .native, textSelection: .native,
         matchingDelimiter: { take(fcb_reader_matching_delimiter($0, $1, $2)) })
+
+    /// Bind this worker route to the exact startup operands. Every operation
+    /// after opening uses the same retained native reader and capabilities.
+    static func scopedProjectFile(root: String, relativePath: String) -> Self {
+        var transport = native
+        transport.open = { handle, requested, bytes in
+            guard let input = try? AtlasReaderInput(root: root, path: relativePath),
+                  input.fullPath.utf8.elementsEqual(requested.utf8) else { return nil }
+            return root.withCString { rootPointer in
+                relativePath.withCString { member in
+                    take(fcb_reader_open_project_file(handle, rootPointer, member, bytes))
+                }
+            }
+        }
+        return transport
+    }
 
     private static func take(_ pointer: UnsafeMutablePointer<CChar>?) -> String? {
         guard let pointer else { return nil }

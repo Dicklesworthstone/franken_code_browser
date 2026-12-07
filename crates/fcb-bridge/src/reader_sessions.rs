@@ -286,6 +286,10 @@ impl ReaderSessions {
         canceled: impl FnMut() -> bool) -> Result<HostResponse, AccessError> {
         self.initialize(handle, |owner, stop| ReaderSession::open(owner, path, limit, stop), canceled)
     }
+    pub(super) fn open_project_file(&self, handle: u64, root: &Path, relative: &[u8], limit: usize,
+        canceled: impl FnMut() -> bool) -> Result<HostResponse, AccessError> {
+        self.initialize(handle, |owner, stop| ReaderSession::open_project_file(owner, root, relative, limit, stop), canceled)
+    }
     fn initialize(&self, handle: u64,
         build: impl FnOnce(ArenaOwnerId, &mut dyn FnMut() -> bool) -> Result<ReaderSession, ReaderSessionError>,
         canceled: impl FnMut() -> bool) -> Result<HostResponse, AccessError> {

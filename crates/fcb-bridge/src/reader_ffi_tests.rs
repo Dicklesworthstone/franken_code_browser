@@ -229,6 +229,7 @@ fn c_cancellation_keeps_the_capture_available_and_strings_outlive_close() {
 fn c_symbol_function_types_match_the_public_header() {
     let _: extern "C" fn() -> u64 = fcb_reader_create;
     let _: unsafe extern "C" fn(u64, *const c_char, u64) -> *mut c_char = fcb_reader_open;
+    let _: unsafe extern "C" fn(u64, *const c_char, *const c_char, u64) -> *mut c_char = fcb_reader_open_project_file;
     let _: extern "C" fn(u64) -> *mut c_char = fcb_reader_info;
     let _: extern "C" fn(u64, u64, u64) -> *mut c_char = fcb_reader_window;
     let _: extern "C" fn(u64, u64, u64, u64) -> *mut c_char = fcb_reader_lines;

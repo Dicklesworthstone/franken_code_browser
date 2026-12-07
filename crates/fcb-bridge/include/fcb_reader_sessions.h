@@ -50,6 +50,11 @@ extern "C" {
  */
 uint64_t fcb_reader_create(void); /* 0 on admission/identity failure. */
 char *fcb_reader_open(uint64_t handle, const char *path, uint64_t max_source_bytes);
+/* Capture a UTF-8 project member using a no-follow open at the selected root
+ * and every descendant. relative contains raw Unix component spelling joined
+ * by '/'. The complete capture and handle follow fcb_reader_open ownership. */
+char *fcb_reader_open_project_file(uint64_t handle, const char *root,
+    const char *relative, uint64_t max_source_bytes);
 char *fcb_reader_info(uint64_t handle);
 
 /* Original-byte windows: 4 <= bytes <= MAX_WINDOW_BYTES. Text uses the shared

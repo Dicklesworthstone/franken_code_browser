@@ -30,6 +30,14 @@ char *fcb_reader_open(uint64_t handle, const char *path, uint64_t length) {
     (void)handle; (void)path; (void)length;
     assert(0 && "supplied reader must not live-open"); return NULL;
 }
+char *fcb_reader_open_project_file(uint64_t handle, const char *root,
+    const char *relative, uint64_t length) {
+    assert(handle == fixture_handle && !strcmp(root, "/project"));
+    assert(!strcmp(relative, "guides/e\xcc\x81.md") && length == 4096);
+    ++calls;
+    char *result = strdup("{\"scoped\":true}");
+    assert(result); ++allocated; return result;
+}
 char *fcb_reader_window(uint64_t handle, uint64_t offset, uint64_t length) {
     (void)handle; (void)offset; (void)length; return NULL;
 }

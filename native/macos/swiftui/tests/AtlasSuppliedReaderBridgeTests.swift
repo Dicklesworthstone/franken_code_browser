@@ -145,7 +145,16 @@ import Foundation
             precondition(suppliedCalls() == before + 1 && suppliedLive() == 0,
                          "range comparison ABI lost full-width inputs or response ownership")
         }
+        let member = "guides/e\u{301}.md"
+        let scoped = AtlasReaderTransport.scopedProjectFile(root: "/project", relativePath: member)
+        let before = suppliedCalls()
+        let receipt = await Task.detached { scoped.open(handle, "/project/" + member, 4096) }.value
+        precondition(receipt == "{\"scoped\":true}")
+        precondition(scoped.open(handle, "/project/guides/é.md", 4096) == nil)
+        precondition(scoped.open(handle, "/project2/" + member, 4096) == nil)
+        precondition(suppliedCalls() == before + 1 && suppliedLive() == 0)
+        precondition(scoped.comparison?.domain == comparison.domain)
         precondition(AtlasReaderTransport.native.close(handle))
-        print("AtlasSuppliedReaderBridgeTests: exact raw buffer, SHA, empty capture, limits, pair/position/occurrence/bracket arguments and allocation checks passed")
+        print("AtlasSuppliedReaderBridgeTests: scoped project handoff, exact raw buffer, SHA, empty capture, limits, pair/position/occurrence/bracket arguments and allocation checks passed")
     }
 }

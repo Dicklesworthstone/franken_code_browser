@@ -186,9 +186,11 @@ impl ObservedReaderSession {
         let metadata = fs::symlink_metadata(&root).map_err(|_| AppError::Io)?;
         if metadata.file_type().is_symlink() { return Err(AppError::Symlink.into()); }
         if !metadata.is_dir() { return Err(ObservedReaderError::InvalidPath); }
+        // Preserve the original root spelling in receipts and existing
+        // diagnostics. The descriptor open independently enforces the scope.
         let path = workspace::checked_source_path(&root, &selected)?;
         check(&mut canceled)?;
-        let (file, metadata) = input::open_regular(&path)?;
+        let (file, metadata) = input::open_scoped_regular(&root, &selected)?;
         Self::from_opened_file(owner, path, file, metadata, budget, lease, &mut canceled)
     }
 

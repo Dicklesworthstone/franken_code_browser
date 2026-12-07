@@ -49,6 +49,21 @@ pub unsafe extern "C" fn fcb_reader_open(handle: u64, path: *const c_char, max_s
     }))
 }
 
+/// Capture a regular member of an explicitly named project directory.
+///
+/// # Safety
+/// root and relative must be null or valid, stable NUL-terminated UTF-8
+/// strings for this call. Release the response with fcb_free_string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fcb_reader_open_project_file(handle: u64, root: *const c_char,
+    relative: *const c_char, max_source_bytes: u64) -> *mut c_char {
+    reply(|| answer(handle, |readers| {
+        let root = unsafe { cstr(root) }.ok_or(AccessError::InvalidArgument)?;
+        let relative = unsafe { cstr(relative) }.ok_or(AccessError::InvalidArgument)?;
+        readers.open_project_file(handle, Path::new(root), relative.as_bytes(), number(max_source_bytes)?, || false)
+    }))
+}
+
 /// Information about the pinned source and accepted query generation. All
 /// returned strings follow the same fcb_free_string ownership convention.
 #[unsafe(no_mangle)]

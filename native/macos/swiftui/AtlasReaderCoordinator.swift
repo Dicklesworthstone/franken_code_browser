@@ -13,7 +13,7 @@ struct AtlasReaderTransport: Sendable {
         let sha256: String
     }
     let create: @Sendable () -> UInt64
-    let open: @Sendable (UInt64, String, UInt64) -> String?
+    var open: @Sendable (UInt64, String, UInt64) -> String?
     let window: @Sendable (UInt64, UInt64, UInt64) -> String?
     let lines: @Sendable (UInt64, UInt64, UInt64, UInt64) -> String?
     let position: (@Sendable (UInt64, UInt64, UInt64, UInt64, UInt64) -> String?)?
