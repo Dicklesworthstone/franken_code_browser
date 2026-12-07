@@ -27,6 +27,10 @@ import SwiftUI
                     ProgressView().controlSize(.small)
                     Button("Cancel", action: comparison.cancel)
                 } else {
+                    if comparison.canReturnToComparison {
+                        Button("Back to comparison") { comparison.returnToComparison(before: before, after: after) }
+                            .disabled(before.busy || after.busy)
+                    }
                     Button("Compare") { comparison.compare(before: before, after: after) }
                         .disabled(!before.canCompare || !after.canCompare)
                     AtlasComparePassagesMenu(before: before, after: after) { input in
@@ -81,6 +85,9 @@ import SwiftUI
                                         Text("\(span.before.start)..<\(span.before.end) → \(span.after.start)..<\(span.after.end)")
                                             .font(.system(.caption, design: .monospaced)).lineLimit(1)
                                         Spacer()
+                                        if span.kind == .unresolved {
+                                            refinementControl(for: span, generation: report.generation)
+                                        }
                                         Button("Open pair") { comparison.open(spanID: span.id, before: before, after: after) }
                                             .disabled(before.busy || after.busy || comparison.busy)
                                             .accessibilityLabel("Open both sides of \(span.label.lowercased()), before byte \(span.before.start), after byte \(span.after.start)")
@@ -114,6 +121,27 @@ import SwiftUI
         .onChange(of: before.page?.identity) { _, _ in comparison.validate(before: before.page?.identity, after: after.page?.identity) }
         .onChange(of: after.page?.identity) { _, _ in comparison.validate(before: before.page?.identity, after: after.page?.identity) }
         .onDisappear { comparison.close() }
+    }
+
+    @ViewBuilder private func refinementControl(for span: AtlasReaderComparisonReport.Span, generation: UInt64) -> some View {
+        if span.fitsPassage {
+            Button("Refine range") {
+                comparison.inspect(span.id, generation: generation, portion: .entire, before: before, after: after)
+            }
+            .disabled(!comparison.canInspect(span.id, generation: generation, portion: .entire, before: before, after: after))
+            .help("Compare just these original bytes with the larger edit and work allowance")
+        } else {
+            Menu("Compare part") {
+                Button("Leading bytes of both sides") {
+                    comparison.inspect(span.id, generation: generation, portion: .leading, before: before, after: after)
+                }
+                Button("Trailing bytes of both sides") {
+                    comparison.inspect(span.id, generation: generation, portion: .trailing, before: before, after: after)
+                }
+            }
+            .disabled(!comparison.canInspect(span.id, generation: generation, portion: .leading, before: before, after: after))
+            .help("Compare up to 1 MiB per side from the chosen edge of this unresolved range")
+        }
     }
 
     private func sideLabel(_ role: String, path: String) -> some View {

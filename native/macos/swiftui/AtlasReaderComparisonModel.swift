@@ -97,6 +97,18 @@ extension AtlasReaderComparisonInput {
     private(set) var notice = ""
     private(set) var selectedSpanID: UInt64?
     var showsEqual = false
+    private struct Previous {
+        let report: AtlasReaderComparisonReport
+        let selectedSpanID: UInt64?
+        let showsEqual: Bool
+    }
+    private enum Publication {
+        case replace, retry
+        case inspect(Previous)
+    }
+    private var previousReports: [Previous] = []
+    var canReturnToComparison: Bool { !busy && !previousReports.isEmpty }
+    private static let detailedLimits = AtlasReaderComparisonLimits(editDistance: 512, work: 64 * 1024 * 1024)
     @ObservationIgnored private var task: Task<Void, Never>?
     @ObservationIgnored private var operation = UUID()
     @ObservationIgnored private var sources: (AtlasReaderIdentity, AtlasReaderIdentity)?
@@ -112,7 +124,7 @@ extension AtlasReaderComparisonInput {
             let input = report.ranges.map { AtlasReaderComparisonInput(
                 before: report.before, after: report.after, ranges: $0) }
             start(before: before, after: after, input: input,
-                limits: .init(editDistance: 512, work: 64 * 1024 * 1024))
+                limits: Self.detailedLimits, publication: .retry)
         } else { start(before: before, after: after, input: nil, limits: .init()) }
     }
 
@@ -135,8 +147,55 @@ extension AtlasReaderComparisonInput {
             : before.canCompareRanges && after.canCompareRanges
     }
 
+    private func spanInput(_ spanID: UInt64, generation: UInt64, portion: AtlasReaderComparisonReport.SpanPortion,
+                           before: AtlasPagedReaderModel, after: AtlasPagedReaderModel) -> AtlasReaderComparisonInput? {
+        guard !busy, previousReports.count < 8, before !== after, before.canCompareRanges, after.canCompareRanges,
+              let domain = before.retainedRegistryDomain, domain == after.retainedRegistryDomain,
+              let report, report.generation == generation, report.matches(before: before.page?.identity, after: after.page?.identity),
+              report.beforeSHA256 == before.retainedCaptureSHA256, report.afterSHA256 == after.retainedCaptureSHA256,
+              spanID < UInt64(report.spans.count),
+              let ranges = report.spans[Int(spanID)].refinementRanges(portion),
+              ranges.isValid(before: report.before, after: report.after) else { return nil }
+        let current = report.ranges ?? .init(before: .init(start: 0, end: report.before.capturedBytes),
+            after: .init(start: 0, end: report.after.capturedBytes))
+        guard ranges != current || report.limits != Self.detailedLimits else { return nil }
+        return .init(before: report.before, after: report.after, ranges: ranges)
+    }
+
+    func canInspect(_ spanID: UInt64, generation: UInt64, portion: AtlasReaderComparisonReport.SpanPortion,
+                    before: AtlasPagedReaderModel, after: AtlasPagedReaderModel) -> Bool {
+        spanInput(spanID, generation: generation, portion: portion, before: before, after: after) != nil
+    }
+
+    func inspect(_ spanID: UInt64, generation: UInt64, portion: AtlasReaderComparisonReport.SpanPortion,
+                 before: AtlasPagedReaderModel, after: AtlasPagedReaderModel) {
+        guard let report, let input = spanInput(spanID, generation: generation, portion: portion,
+                before: before, after: after) else { return }
+        let parent = Previous(report: report, selectedSpanID: selectedSpanID, showsEqual: showsEqual)
+        start(before: before, after: after, input: input, limits: Self.detailedLimits, publication: .inspect(parent))
+    }
+
+    func returnToComparison(before: AtlasPagedReaderModel, after: AtlasPagedReaderModel) {
+        guard canReturnToComparison, let parent = previousReports.last,
+              parent.report.matches(before: before.page?.identity, after: after.page?.identity),
+              parent.report.beforeSHA256 == before.retainedCaptureSHA256,
+              parent.report.afterSHA256 == after.retainedCaptureSHA256 else { return }
+        previousReports.removeLast()
+        report = parent.report; showsEqual = parent.showsEqual
+        // Keep the parent's pair highlight only if both readers still show it.
+        // Returning from a detail never moves an independently navigated reader.
+        selectedSpanID = parent.selectedSpanID.flatMap { id -> UInt64? in
+            guard id < UInt64(parent.report.spans.count) else { return nil }
+            let span = parent.report.spans[Int(id)]
+            return before.currentComparisonSelection?.range == span.before
+                && after.currentComparisonSelection?.range == span.after ? id : nil
+        }
+        notice = parent.report.summary
+    }
+
     private func start(before: AtlasPagedReaderModel, after: AtlasPagedReaderModel,
-                       input: AtlasReaderComparisonInput?, limits: AtlasReaderComparisonLimits) {
+                       input: AtlasReaderComparisonInput?, limits: AtlasReaderComparisonLimits,
+                       publication: Publication = .replace) {
         guard !busy, before !== after,
               (input == nil ? before.canCompare && after.canCompare : before.canCompareRanges && after.canCompareRanges),
               let beforeIdentity = before.page?.identity, let afterIdentity = after.page?.identity else {
@@ -162,6 +221,15 @@ extension AtlasReaderComparisonInput {
                 guard let self, self.operation == ticket, !Task.isCancelled else { return }
                 guard result.matches(before: before.page?.identity, after: after.page?.identity) else {
                     throw AtlasReaderError.canceled
+                }
+                switch publication {
+                case .replace: self.previousReports.removeAll()
+                case .retry: break
+                case .inspect(let parent):
+                    guard self.report?.generation == parent.report.generation,
+                          result.beforeSHA256 == parent.report.beforeSHA256,
+                          result.afterSHA256 == parent.report.afterSHA256 else { throw AtlasReaderError.invalidResponse }
+                    self.previousReports.append(parent)
                 }
                 self.report = result
                 self.selectedSpanID = nil
@@ -264,6 +332,7 @@ extension AtlasReaderComparisonInput {
             report = nil
             selectedSpanID = nil
             self.sources = nil
+            previousReports.removeAll()
             notice = "A retained source changed or closed. Compare the current retained captures to continue."
             return
         }
@@ -287,6 +356,7 @@ extension AtlasReaderComparisonInput {
         report = nil
         selectedSpanID = nil
         sources = nil
+        previousReports.removeAll()
         notice = ""
     }
 }

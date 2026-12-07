@@ -187,12 +187,33 @@ struct AtlasReaderComparisonReport: Sendable {
         let end: UInt64
         var length: UInt64 { end - start }
     }
+    enum SpanPortion { case entire, leading, trailing }
     enum Kind: String, Sendable { case equal, changed, unresolved }
     struct Span: Identifiable, Sendable {
         let id: UInt64
         let kind: Kind
         let before: Range
         let after: Range
+        var fitsPassage: Bool {
+            before.length <= AtlasReaderComparisonRanges.maximumBytes && after.length <= AtlasReaderComparisonRanges.maximumBytes
+        }
+        func refinementRanges(_ portion: SpanPortion) -> AtlasReaderComparisonRanges? {
+            guard kind == .unresolved else { return nil }
+            let limit = AtlasReaderComparisonRanges.maximumBytes
+            func portionOf(_ range: Range) -> Range {
+                let bytes = min(range.length, limit)
+                switch portion {
+                case .entire: return range
+                case .leading: return Range(start: range.start, end: range.start + bytes)
+                case .trailing: return Range(start: range.end - bytes, end: range.end)
+                }
+            }
+            switch portion {
+            case .entire: guard fitsPassage else { return nil }
+            case .leading, .trailing: guard !fitsPassage else { return nil }
+            }
+            return .init(before: portionOf(before), after: portionOf(after))
+        }
         var label: String {
             switch kind {
             case .equal: return "Equal bytes"

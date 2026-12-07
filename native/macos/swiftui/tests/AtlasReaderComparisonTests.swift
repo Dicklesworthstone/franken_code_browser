@@ -58,6 +58,7 @@ private final class Driver: @unchecked Sendable {
     private var calls: [String] = []
     private var blocked = false
     private var limited = false
+    private var keepOuterBytes = false
     private var corruption: String?
     private var blockedWindow: UInt64?
     private var blockedWindowOffset: UInt64?
@@ -77,7 +78,9 @@ private final class Driver: @unchecked Sendable {
     init(bytes: [UInt8]? = nil) { sourceBytes = bytes }
     var log: [String] { lock.lock(); defer { lock.unlock() }; return calls }
     func blockCompare() { lock.lock(); blocked = true; lock.unlock() }
-    func limitCompare() { lock.lock(); limited = true; lock.unlock() }
+    func limitCompare(keepingOuterBytes: Bool = false) {
+        lock.lock(); limited = true; keepOuterBytes = keepingOuterBytes; lock.unlock()
+    }
     func corrupt(_ kind: String) { lock.lock(); corruption = kind; lock.unlock() }
     func blockWindow(_ owner: UInt64, offset: UInt64? = nil) {
         lock.lock(); blockedWindow = owner; blockedWindowOffset = offset; lock.unlock()
@@ -163,7 +166,8 @@ private final class Driver: @unchecked Sendable {
         lock.lock()
         let old = captures[before], new = captures[after]
         let pause = blocked, partial = limited, corrupt = corruption
-        blocked = false; limited = false; corruption = nil
+        let keepEdges = keepOuterBytes
+        blocked = false; limited = false; keepOuterBytes = false; corruption = nil
         calls.append("compare:\(before):\(after):\(generation)")
         if let ranges {
             calls.append("ranges:\(before):\(after):\(generation):\(ranges.before.start)-\(ranges.before.end):\(ranges.after.start)-\(ranges.after.end)")
@@ -188,6 +192,13 @@ private final class Driver: @unchecked Sendable {
                span(2, "changed", 4, 6, 4, 5), span(3, "equal", 6, 7, 5, 6),
                span(4, "changed", 7, 8, 6, 8), span(5, "equal", 8, 9, 8, 9),
                span(6, "changed", 9, 10, 9, 9)]
+        if keepEdges {
+            precondition(incomplete && ranges == nil && min(old.bytes.count, new.bytes.count) >= 3
+                && old.bytes.first == new.bytes.first && old.bytes.last == new.bytes.last)
+            spans = [span(0, "equal", 0, 1, 0, 1),
+                span(1, "unresolved", 1, old.bytes.count - 1, 1, new.bytes.count - 1),
+                span(2, "equal", old.bytes.count - 1, old.bytes.count, new.bytes.count - 1, new.bytes.count)]
+        }
         var distance = identical ? 0 : 13
         if let ranges {
             let a = Int(ranges.before.start), b = Int(ranges.before.end)
@@ -514,6 +525,7 @@ private final class Driver: @unchecked Sendable {
         testCompareSelections()
         testCompareEncodedSelections()
         testSelectedPassages()
+        testInspectUnresolvedSpan()
         testSelectedPassageAdmission()
         testSelectedPassageLifetime()
         testPairedNavigation()
@@ -719,6 +731,62 @@ private final class Driver: @unchecked Sendable {
             && driver.log.filter { $0.hasPrefix("compare:") || $0.hasPrefix("ranges:") } == comparisons,
               "frozen passage input silently retargeted a replacement source")
         model.close(); before.close(); after.close()
+    }
+
+    private static func testInspectUnresolvedSpan() {
+        let driver = Driver(bytes: Array("^old!".utf8)), before = opened(driver, path: "before")
+        driver.setLive(Array("^newer!".utf8))
+        let after = opened(driver, path: "after")
+        driver.limitCompare(keepingOuterBytes: true)
+        let model = readyComparison(before, after), parent = model.report!
+        model.showsEqual = true
+        check(parent.changes.count == 1 && parent.changes[0].id == 1, "missing unresolved middle")
+        check(!model.canInspect(0, generation: parent.generation, portion: .entire, before: before, after: after)
+            && !model.canInspect(1, generation: parent.generation + 1, portion: .entire, before: before, after: after),
+            "equal span or stale generation accepted")
+        model.open(spanID: 1, before: before, after: after)
+        wait("unresolved pair did not open") { !model.busy }
+        let oldNavigation = before.navigation, newNavigation = after.navigation
+        driver.corrupt("range-start")
+        model.inspect(1, generation: parent.generation, portion: .entire, before: before, after: after)
+        wait("malformed detail did not finish") { !model.busy }
+        check(model.report?.generation == parent.generation && !model.canReturnToComparison && model.selectedSpanID == 1,
+              "malformed detail replaced its parent")
+        model.inspect(1, generation: parent.generation, portion: .entire, before: before, after: after)
+        wait("range detail did not finish") { !model.busy }
+        let detail = model.report!
+        check(detail.ranges == .init(before: .init(start: 1, end: 4), after: .init(start: 1, end: 6))
+            && detail.quality == "exact" && detail.limits.editDistance == 512 && model.canReturnToComparison,
+            "detail widened the unresolved span or lost its allowance")
+        check(before.navigation == oldNavigation && after.navigation == newNavigation, "refinement moved a reader")
+        model.showsEqual = false
+        let beforeReturn = driver.log
+        model.returnToComparison(before: before, after: after)
+        check(model.report?.generation == parent.generation && model.selectedSpanID == 1 && model.showsEqual
+            && !model.canReturnToComparison && driver.log == beforeReturn, "return reissued comparison or lost position")
+
+        driver.blockCompare()
+        model.inspect(1, generation: parent.generation, portion: .entire, before: before, after: after)
+        wait("pending detail never entered") { driver.entered.wait(timeout: .now()) == .success }
+        model.cancel(); driver.gate.signal()
+        check(model.report?.generation == parent.generation && !model.canReturnToComparison, "canceled detail changed history")
+        model.close(); before.close(); after.close()
+
+        let limit = AtlasReaderComparisonRanges.maximumBytes, total = limit + 99
+        let big = Driver(bytes: Array(repeating: 120, count: Int(total)))
+        let left = opened(big, path: "before"), right = opened(big, path: "after")
+        big.limitCompare()
+        let ranges = readyComparison(left, right), generation = ranges.report!.generation
+        check(!ranges.canInspect(0, generation: generation, portion: .entire, before: left, after: right),
+              "oversized span admitted as a complete passage")
+        ranges.inspect(0, generation: generation, portion: .trailing, before: left, after: right)
+        wait("trailing detail did not finish") { !ranges.busy }
+        check(ranges.report?.ranges == .init(before: .init(start: 99, end: total), after: .init(start: 99, end: total))
+            && ranges.canReturnToComparison, "trailing span lost its absolute scope")
+        right.close()
+        ranges.validate(before: left.page?.identity, after: right.page?.identity)
+        check(ranges.report == nil && !ranges.canReturnToComparison, "closed pair retained an actionable parent report")
+        ranges.close(); left.close()
     }
 
     private static func testSelectedPassageAdmission() {
