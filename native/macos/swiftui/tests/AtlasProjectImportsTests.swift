@@ -427,7 +427,7 @@ import Foundation
         precondition(packageAllowance.coverage.moduleBytes == 80 * 65_536)
         packages["parsed_module_bytes"] = String(80 * 65_536 + 1)
         refuse(packages, index: index)
-        var unknown = workspace; unknown["resolver"] = "fcb-closed-catalog-imports-v19"
+        var unknown = workspace; unknown["resolver"] = "fcb-closed-catalog-imports-v20"
         refuse(unknown, index: index)
 
         // Enough retained uses make the per-manifest allowance exceed 32 MiB;
@@ -990,7 +990,7 @@ import Foundation
             previousReader["resolver"] = "fcb-closed-catalog-imports-v16"
             _ = try decode(previous, index: index)
             try AtlasProjectImportEvidence.validateRoot(AtlasIndexWire.decode(ProjectLinksFixture.json(previousReader)))
-            for version in ["v13", "v14", "v15", "v19"] {
+            for version in ["v13", "v14", "v15", "v20"] {
                 var old = value, oldReader = repeated
                 old["resolver"] = "fcb-closed-catalog-imports-" + version
                 oldReader["resolver"] = "fcb-closed-catalog-imports-" + version
@@ -1741,13 +1741,16 @@ import Foundation
             row["destination"] = destination; row["resolution_basis"] = basis
             row["source_path"] = ProjectLinksFixture.path("app/main.ts")
             row["target_path"] = ProjectLinksFixture.path("core/index.ts")
-            value["resolver"] = "fcb-closed-catalog-imports-v18"
+            value["resolver"] = "fcb-closed-catalog-imports-v19"
             value["cpp_angle_include_policy"] = "project-root-and-include-exact-candidates-v1"
             value["links"] = [row]; value["next_offset"] = NSNull()
             for key in ["links_seen", "retained_links", "matching_links"] { value[key] = "1" }
             return value
         }
         let valid = vector(), reference = try decode(valid, index: index).links[0]
+        var previous = valid
+        previous["resolver"] = "fcb-closed-catalog-imports-v18"
+        _ = try decode(previous, index: index)
         for basis in AtlasProjectImportEvidence.packageCandidateBases {
             for language in ["javascript", "jsx", "typescript", "tsx"] {
                 for kind in ["javascript-import", "javascript-export", "javascript-require", "javascript-dynamic-import"] {
@@ -1809,7 +1812,7 @@ import Foundation
             }
             var repeated = value; repeated.removeValue(forKey: "links"); repeated["relationship"] = row
             try AtlasProjectImportEvidence.validateRoot(AtlasIndexWire.decode(ProjectLinksFixture.json(repeated)))
-            for version in ["v13", "v14", "v15", "v16", "v17", "v19"] {
+            for version in ["v13", "v14", "v15", "v16", "v17", "v20"] {
                 var old = value, oldReader = repeated
                 old["resolver"] = "fcb-closed-catalog-imports-" + version
                 oldReader["resolver"] = "fcb-closed-catalog-imports-" + version

@@ -78,7 +78,7 @@ fn self_references_and_private_imports_follow_only_selected_literal_targets() {
     local(resolve(paths[0], "@acme/app/worker", Some((paths[1], package)), None, paths), 3, TARGET);
     local(resolve(paths[0], "#domain", Some((paths[1], package)), None, paths), 4, TARGET);
     unresolved(resolve(paths[0], "#blocked", Some((paths[1], package)), None, paths), BLOCKED);
-    unresolved(resolve(paths[0], "#conditional", Some((paths[1], package)), None, paths), UNMODELED);
+    local(resolve(paths[0], "#conditional", Some((paths[1], package)), None, paths), 2, TARGET);
     unresolved(resolve(paths[0], "#external", Some((paths[1], package)), None, paths), UNMODELED);
     local(resolve(paths[0], "#feature/hidden", Some((paths[1], package)), None, paths), 5, TARGET);
     unresolved(resolve(paths[0], "@acme/app/hidden", Some((paths[1], package)), None, paths), BLOCKED);
@@ -131,9 +131,8 @@ fn exports_block_fallbacks_even_when_main_and_unselected_files_exist() {
         unresolved(resolve(paths[0], "core", Some((paths[1], app)), Some((paths[2], core)), paths), BLOCKED);
     }
     for core in [
-        br#"{"exports":{"import":"./index.js","require":"./hidden.js"},"main":"./index.js"}"#.as_slice(),
+        br#"{"exports":{"browser":"./hidden.js","default":"./index.js"},"main":"./index.js"}"#.as_slice(),
         br#"{"exports":["./index.js"],"main":"./index.js"}"#,
-        br#"{"exports":{".":{"default":"./index.js"}},"main":"./index.js"}"#,
         br#"{"exports":"../outside.js","main":"./index.js"}"#,
         br#"{"exports":"./../outside.js","main":"./index.js"}"#,
         br#"{"exports":"./src/../index.js","main":"./index.js"}"#,
@@ -333,4 +332,45 @@ fn unsafe_or_oversize_expansion_never_becomes_a_catalog_lookup() {
     unresolved(resolve(paths[0], "a/modules", Some((paths[1], pkg)), None, paths), UNMODELED);
     let long = format!("a/{}", "z".repeat(600));
     unresolved(resolve(paths[0], &long, Some((paths[1], pkg)), None, paths), UNMODELED);
+}
+
+#[test]
+fn ordered_conditional_targets_use_the_written_import_form_and_never_guess_platforms() {
+    let src = b"import 'app'; export { value } from 'app'; import('app'); require('app');";
+    let statements = imports(src, b"src/start.ts");
+    assert_eq!(statements.facts().len(), 4);
+    let paths: &[&[u8]] = &[b"package.json", b"src/start.ts", b"lib/esm.ts", b"lib/cjs.cjs", b"default.js"];
+    let check = |metadata: &[u8], expected: &[Option<usize>; 4], unresolved_basis| {
+        let package = manifest(paths[0], metadata, 2).unwrap();
+        for (fact, target) in statements.facts().iter().zip(expected) {
+            let result = resolve_package_import(paths[1], fact, Some(&package), None,
+                |path| paths.contains(&path), |path| paths.iter().position(|candidate| *candidate == path));
+            if let Some(target) = target { local(result, *target, TARGET); }
+            else { unresolved(result, unresolved_basis); }
+        }
+    };
+    check(br#"{"name":"app","exports":{"require":"./lib/cjs.cjs","import":"./lib/esm.js"}}"#,
+        &[Some(2), Some(2), Some(2), Some(3)], BLOCKED);
+    check(br#"{"name":"app","exports":{".":{"default":"./default.js","import":"./lib/esm.js"}}}"#,
+        &[Some(4); 4], BLOCKED);
+    check(br#"{"name":"app","exports":{"import":{"require":"./lib/cjs.cjs"},"default":"./default.js"}}"#,
+        &[Some(4); 4], BLOCKED);
+    check(br#"{"name":"app","exports":{"require":null,"import":{"default":"./lib/esm.js"},"default":"./default.js"}}"#,
+        &[Some(2), Some(2), Some(2), None], BLOCKED);
+    check(br#"{"name":"app","exports":{"require":"./lib/cjs.cjs","browser":"./default.js","default":"./lib/esm.js"}}"#,
+        &[None, None, None, Some(3)], UNMODELED);
+    check(br#"{"name":"app","exports":{"import":["./default.js"],"require":"./lib/cjs.cjs"}}"#,
+        &[None, None, None, Some(3)], UNMODELED);
+}
+
+#[test]
+fn duplicate_integer_and_deep_condition_objects_refuse_partial_results() {
+    for text in [
+        r##"{"imports":{"#x":{"import":"./a","import":"./b"}}}"##,
+        r##"{"imports":{"#x":{"default":"./a","0":"./b"}}}"##,
+        r#"{"exports":{"0":"./a","default":"./b"}}"#,
+    ] { assert!(manifest(b"package.json", text.as_bytes(), 2).is_err(), "{text}"); }
+    let nested = format!("{{\"exports\":{{\".\":{}\"./a\"{}}}}}",
+        "{\"default\":".repeat(40), "}".repeat(40));
+    assert!(manifest(b"package.json", nested.as_bytes(), 2).is_err());
 }

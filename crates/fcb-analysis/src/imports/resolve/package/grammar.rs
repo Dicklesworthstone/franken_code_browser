@@ -4,13 +4,18 @@
 //! Ignored metadata is validated but never executed. Unsupported selected
 //! exports/imports remain a boundary instead of enabling a fallback target.
 
-use super::{CapturedPackageManifest, Dependency, ImportError, Mapping, PackageTarget,
+use super::{CapturedPackageManifest, Dependency, ImportError, Mapping, PackageLeaf, PackageTarget,
     TextRange, Terminal, Tok, MAX_DEPENDENCIES, MAX_MAPPINGS, check, package_name,
     private_specifier, relative_target, valid_components};
 
 const MAX_DEPTH: usize = 32;
 
-struct Grammar<'a> { text: &'a str, tokens: &'a [Terminal], at: usize }
+struct Grammar<'a> {
+    text: &'a str, tokens: &'a [Terminal], at: usize,
+    // Reuse one bounded ledger across open condition objects. Finishing a
+    // child restores its parent's duplicate-key boundary.
+    keys: [TextRange; MAX_MAPPINGS], key_count: usize,
+}
 impl<'a> Grammar<'a> {
     fn word(&self) -> &'a str { self.tokens.get(self.at).map_or("", |token| token.text(self.text)) }
     fn take(&mut self, word: &str) -> bool {
@@ -68,20 +73,44 @@ impl<'a> Grammar<'a> {
         let scalar = &self.text[self.tokens[first].start..self.tokens[self.at - 1].end];
         if number(scalar.as_bytes()) { Ok(()) } else { Err(ImportError::InvalidEvidence) }
     }
-    fn target(&mut self, require_dot: bool, canceled: &mut impl FnMut() -> bool)
+    fn target(&mut self, require_dot: bool, depth: usize, canceled: &mut impl FnMut() -> bool)
         -> Result<PackageTarget, ImportError> {
-        if self.take("null") { return Ok(PackageTarget::Blocked); }
+        check(canceled)?;
+        if depth > MAX_DEPTH { return Err(ImportError::InvalidEvidence); }
+        if self.take("null") { return Ok(PackageTarget::leaf(PackageLeaf::Blocked)); }
+        if require_dot && self.take("{") {
+            let mut target = PackageTarget::default();
+            let first = self.key_count;
+            if !self.take("}") {
+                loop {
+                    if self.key_count == self.keys.len() { return Err(ImportError::SourceLimit); }
+                    let name = self.key()?;
+                    let key = name.text(self.text);
+                    if !condition_key(key) || self.keys[first..self.key_count].iter().any(|seen| seen.text(self.text) == key) {
+                        return Err(ImportError::InvalidEvidence);
+                    }
+                    self.keys[self.key_count] = name;
+                    self.key_count += 1;
+                    self.expect(":")?;
+                    let child = self.target(true, depth + 1, canceled)?;
+                    target.append_condition(key, child);
+                    if !self.separator("}")? { break; }
+                }
+            }
+            self.key_count = first;
+            return Ok(target);
+        }
         if self.tokens.get(self.at).is_some_and(|token| token.kind == Tok::Str) {
             let value = self.string()?;
-            return Ok(if relative_target(value.text(self.text), require_dot) {
-                PackageTarget::Literal(value)
+            return Ok(PackageTarget::leaf(if relative_target(value.text(self.text), require_dot) {
+                PackageLeaf::Literal(value)
             } else if require_dot && value.text(self.text).strip_prefix("./").is_some_and(|body|
                 body.contains('*') && valid_components(body, false, true)) {
-                PackageTarget::Template(value)
-            } else { PackageTarget::Unsupported });
+                PackageLeaf::Template(value)
+            } else { PackageLeaf::Unsupported }));
         }
-        self.value(2, canceled)?;
-        Ok(PackageTarget::Unsupported)
+        self.value(depth, canceled)?;
+        Ok(PackageTarget::leaf(PackageLeaf::Unsupported))
     }
     fn dependencies(&mut self, manifest: &mut CapturedPackageManifest,
         canceled: &mut impl FnMut() -> bool) -> Result<(), ImportError> {
@@ -129,16 +158,34 @@ impl<'a> Grammar<'a> {
             } else {
                 conditions = true;
             }
-            let target = self.target(true, canceled)?;
+            let target = self.target(true, 2, canceled)?;
             entries.push(Mapping { name, target });
             if !self.separator("}")? { break; }
         }
         if !private {
             if conditions && subpaths { return Err(ImportError::InvalidEvidence); }
-            manifest.export_conditions = conditions;
+            if conditions {
+                let mut root = PackageTarget::default();
+                for entry in &manifest.exports {
+                    let key = entry.name.text(self.text);
+                    if !condition_key(key) { return Err(ImportError::InvalidEvidence); }
+                    root.append_condition(key, entry.target);
+                }
+                manifest.export_root = Some(root);
+                manifest.exports.clear();
+            }
         }
         Ok(())
     }
+}
+
+// Integer property keys are reordered before ordinary keys by JavaScript.
+// Refuse that input rather than treating its source order as condition order.
+fn condition_key(value: &str) -> bool {
+    let index = (value == "0" || !value.starts_with('0'))
+        && value.bytes().all(|byte| byte.is_ascii_digit())
+        && value.parse::<u32>().is_ok_and(|number| number < u32::MAX);
+    !value.starts_with('.') && !index
 }
 
 fn export_key(value: &str) -> bool {
@@ -180,7 +227,8 @@ fn number(bytes: &[u8]) -> bool {
 
 pub(super) fn parse(text: &str, tokens: &[Terminal], manifest: &mut CapturedPackageManifest,
     canceled: &mut impl FnMut() -> bool) -> Result<(), ImportError> {
-    let mut grammar = Grammar { text, tokens, at: 0 };
+    let mut grammar = Grammar { text, tokens, at: 0,
+        keys: [TextRange { start: 0, end: 0 }; MAX_MAPPINGS], key_count: 0 };
     grammar.expect("{")?;
     let mut fields = 0u16;
     if !grammar.take("}") {
@@ -206,13 +254,13 @@ pub(super) fn parse(text: &str, tokens: &[Terminal], manifest: &mut CapturedPack
                 16 => {
                     manifest.exports_present = true;
                     if grammar.word() == "{" { grammar.mappings(manifest, false, canceled)?; }
-                    else { manifest.export_root = Some(grammar.target(true, canceled)?); }
+                    else { manifest.export_root = Some(grammar.target(true, 1, canceled)?); }
                 }
                 32 => {
                     manifest.imports_present = true;
                     grammar.mappings(manifest, true, canceled)?;
                 }
-                64 | 128 | 256 | 512 => manifest.entries.push(grammar.target(false, canceled)?),
+                64 | 128 | 256 | 512 => manifest.entries.push(grammar.target(false, 1, canceled)?),
                 _ => grammar.value(1, canceled)?,
             }
             if !grammar.separator("}")? { break; }

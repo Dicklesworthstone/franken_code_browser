@@ -69,7 +69,7 @@ fn c_imports_open_exact_statement_and_target_from_frozen_captures() {
     assert_eq!(incoming.matches("\"link_id\":").count(), 1);
     assert!(incoming.contains("\"lexical_import_kind\":\"rust-use\""), "{incoming}");
     assert!(incoming.contains("\"resolution_basis\":\"rust-use-module-prefix-candidate\""));
-    assert!(incoming.contains("\"resolver\":\"fcb-closed-catalog-imports-v18\""));
+    assert!(incoming.contains("\"resolver\":\"fcb-closed-catalog-imports-v19\""));
     assert!(incoming.contains("\"source_bytes_read\":\"0\""));
     let id = number(&incoming, "link_id");
     fs::write(root.join("src/lib.rs"), b"mod changed;\n").unwrap();
@@ -341,7 +341,7 @@ fn c_package_import_navigation_uses_captured_metadata_and_independent_source_han
     let target_path = CString::new(hex(b"core/index.ts")).unwrap();
     let incoming = take(unsafe { fcb_atlas_imports_page(handle, 1, 2, target_path.as_ptr(), 0, 64) });
     assert_eq!(number(&incoming, "matching_links"), 1);
-    assert!(incoming.contains("\"resolver\":\"fcb-closed-catalog-imports-v18\""));
+    assert!(incoming.contains("\"resolver\":\"fcb-closed-catalog-imports-v19\""));
     assert!(incoming.contains("\"resolution_basis\":\"javascript-package-target\""));
     assert!(incoming.contains("\"destination\":\"@local/core\""));
     assert!(incoming.contains("\"source_bytes_read\":\"0\""));

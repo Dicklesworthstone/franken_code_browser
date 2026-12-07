@@ -103,10 +103,10 @@ enum AtlasSavedImportWire {
               w.extraction_policy == "rust-inline-modules-file-includes-use-tree-js-literal-loads-python-cpp-go-java-v10",
               ["fcb-closed-catalog-imports-v13", "fcb-closed-catalog-imports-v14",
                "fcb-closed-catalog-imports-v15", "fcb-closed-catalog-imports-v16", "fcb-closed-catalog-imports-v17",
-               "fcb-closed-catalog-imports-v18"].contains(w.resolver),
+               "fcb-closed-catalog-imports-v18", "fcb-closed-catalog-imports-v19"].contains(w.resolver),
               !w.compiler_resolved, !w.semantic_complete else { throw AtlasSavedError.invalidResponse }
         if ["fcb-closed-catalog-imports-v15", "fcb-closed-catalog-imports-v16", "fcb-closed-catalog-imports-v17",
-            "fcb-closed-catalog-imports-v18"].contains(w.resolver) {
+            "fcb-closed-catalog-imports-v18", "fcb-closed-catalog-imports-v19"].contains(w.resolver) {
             guard w.cpp_angle_include_policy == "project-root-and-include-exact-candidates-v1" else {
                 throw AtlasSavedError.invalidResponse
             }
@@ -117,11 +117,11 @@ enum AtlasSavedImportWire {
         }
         // Both inventory rows and independent reader receipts require the
         // configuration-aware resolver before accepting these new claims.
-        if !["fcb-closed-catalog-imports-v16", "fcb-closed-catalog-imports-v17", "fcb-closed-catalog-imports-v18"].contains(w.resolver) {
+        if !["fcb-closed-catalog-imports-v16", "fcb-closed-catalog-imports-v17", "fcb-closed-catalog-imports-v18", "fcb-closed-catalog-imports-v19"].contains(w.resolver) {
             guard w.links?.contains(where: \.requiresTypeScriptConfigResolver) != true,
                   w.relationship?.requiresTypeScriptConfigResolver != true else { throw AtlasSavedError.invalidResponse }
         }
-        if w.resolver != "fcb-closed-catalog-imports-v18" {
+        if !["fcb-closed-catalog-imports-v18", "fcb-closed-catalog-imports-v19"].contains(w.resolver) {
             guard w.links?.contains(where: \.requiresPackageResolver) != true,
                   w.relationship?.requiresPackageResolver != true else { throw AtlasSavedError.invalidResponse }
         }

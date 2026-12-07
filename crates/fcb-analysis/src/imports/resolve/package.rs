@@ -3,9 +3,10 @@
 //! Bounded JS/TS package navigation from captured package.json metadata.
 //!
 //! This finite policy recognizes explicit local file:/link: dependencies,
-//! package self-references and exact or single-star exports/imports mappings. It does not
+//! package self-references, exact or single-star exports/imports mappings, and
+//! ordered import/require/default conditions from the written load form. It does not
 //! perform node_modules discovery, workspace:* discovery, installation,
-//! conditional target evaluation, or Node/TypeScript compiler binding.
+//! platform/custom condition inference, or Node/TypeScript compiler binding.
 //! FrankenMarkdown owns lexical boundaries. Every successful result is a
 //! closed-catalog navigation candidate backed by independently captured bytes.
 
@@ -56,7 +57,32 @@ pub fn find_package_manifest<T>(source: &[u8], mut lookup: impl FnMut(&[u8]) -> 
 struct TextRange { start: usize, end: usize }
 impl TextRange { fn text(self, source: &str) -> &str { &source[self.start..self.end] } }
 #[derive(Clone, Copy)]
-enum PackageTarget { Literal(TextRange), Template(TextRange), Blocked, Unsupported }
+enum PackageLeaf { Literal(TextRange), Template(TextRange), Blocked, Unsupported }
+
+/// Evaluate a conditional object in written order for each lexical load form.
+/// None means this object had no active branch, so its parent can continue.
+/// An explicit null, unsupported array or unknowable environment condition
+/// instead settles the branch and precludes fallback to a different target.
+#[derive(Clone, Copy, Default)]
+struct PackageTarget { import: Option<PackageLeaf>, require: Option<PackageLeaf> }
+impl PackageTarget {
+    fn leaf(value: PackageLeaf) -> Self { Self { import: Some(value), require: Some(value) } }
+
+    fn append_condition(&mut self, key: &str, child: Self) {
+        let choose = |form: &str, branch: Option<PackageLeaf>| {
+            if key == "default" || key == form { branch }
+            else if matches!(key, "import" | "require") { None }
+            else { branch.map(|_| PackageLeaf::Unsupported) }
+        };
+        self.import = self.import.or_else(|| choose("import", child.import));
+        self.require = self.require.or_else(|| choose("require", child.require));
+    }
+
+    fn selected(self, kind: ImportKind) -> PackageLeaf {
+        (if kind == ImportKind::JavaScriptRequire { self.require } else { self.import })
+            .unwrap_or(PackageLeaf::Blocked)
+    }
+}
 struct Mapping { name: TextRange, target: PackageTarget }
 struct Dependency { name: TextRange, target: TextRange }
 
@@ -68,7 +94,7 @@ impl PackageDependencyLocation { pub fn path(&self) -> &[u8] { self.path.bytes()
 pub struct CapturedPackageManifest {
     path: CatalogPath, text: String, request: CaptureRequest,
     name: Option<TextRange>, dependencies: Vec<Dependency>, entries: Vec<PackageTarget>,
-    exports_present: bool, export_root: Option<PackageTarget>, export_conditions: bool,
+    exports_present: bool, export_root: Option<PackageTarget>,
     exports: Vec<Mapping>, imports_present: bool, imports: Vec<Mapping>,
     _lease: ResourceLease,
 }
@@ -90,7 +116,8 @@ impl CapturedPackageManifest {
         let path = copied_path(path).ok_or(ImportError::InvalidEvidence)?;
         let capacity = text.len().max(1);
         let fixed = size_of::<Self>() + MAX_DEPENDENCIES * size_of::<Dependency>()
-            + 2 * MAX_MAPPINGS * size_of::<Mapping>() + 4 * size_of::<PackageTarget>();
+            + 2 * MAX_MAPPINGS * size_of::<Mapping>() + 4 * size_of::<PackageTarget>()
+            + MAX_MAPPINGS * size_of::<TextRange>();
         let charge = capacity.checked_mul(128).and_then(|bytes| bytes.checked_add(fixed))
             .ok_or(ImportError::ResourceDenied)?;
         let lease = budget.try_reserve_managed(request.file().owner(), allocation, ByteLength::new(charge as u64))
@@ -107,7 +134,7 @@ impl CapturedPackageManifest {
         owned.push_str(text);
         let mut manifest = Self {
             path, text: owned, request, name: None, dependencies: reserve(MAX_DEPENDENCIES)?,
-            entries: reserve(4)?, exports_present: false, export_root: None, export_conditions: false,
+            entries: reserve(4)?, exports_present: false, export_root: None,
             exports: reserve(MAX_MAPPINGS)?, imports_present: false, imports: reserve(MAX_MAPPINGS)?,
             // The original lease was declared before the lexer buffers.
             // Keep it alive through parsing so an error or panic cannot
@@ -311,11 +338,11 @@ fn candidates<T: Copy + Eq>(path: CatalogPath, typed: bool, extensionless: bool,
 
 /// Substitute raw UTF-8 bytes in a fixed-size buffer. A selected mapping never
 /// consults the catalog until the complete expansion passes component validation.
-fn mapped_path(manifest: &CapturedPackageManifest, target: PackageTarget, capture: Option<&str>)
+fn mapped_path(manifest: &CapturedPackageManifest, target: PackageLeaf, capture: Option<&str>)
     -> Option<CatalogPath> {
     match target {
-        PackageTarget::Literal(value) => join(manifest.path(), value.text(&manifest.text), false),
-        PackageTarget::Template(value) => {
+        PackageLeaf::Literal(value) => join(manifest.path(), value.text(&manifest.text), false),
+        PackageLeaf::Template(value) => {
             let replacement = capture?.as_bytes();
             let mut bytes = [0u8; MAX_IMPORT_SPECIFIER_BYTES];
             let mut used = 0;
@@ -331,13 +358,13 @@ fn mapped_path(manifest: &CapturedPackageManifest, target: PackageTarget, captur
             }
             join(manifest.path(), std::str::from_utf8(&bytes[..used]).ok()?, false)
         }
-        PackageTarget::Blocked | PackageTarget::Unsupported => None,
+        PackageLeaf::Blocked | PackageLeaf::Unsupported => None,
     }
 }
 
-fn selected_target<T: Copy + Eq>(manifest: &CapturedPackageManifest, target: PackageTarget,
+fn selected_target<T: Copy + Eq>(manifest: &CapturedPackageManifest, target: PackageLeaf,
     capture: Option<&str>, typed: bool, lookup: &mut impl FnMut(&[u8]) -> Option<T>) -> ImportResolution<T> {
-    if matches!(target, PackageTarget::Blocked) {
+    if matches!(target, PackageLeaf::Blocked) {
         return ImportResolution::without(ImportResolutionKind::Unresolved, BLOCKED);
     }
     if capture.is_some_and(|part| !valid_relative(part, false)) {
@@ -353,9 +380,9 @@ fn selected_target<T: Copy + Eq>(manifest: &CapturedPackageManifest, target: Pac
     matches.finish(TARGET)
 }
 fn mapping<T: Copy + Eq>(manifest: &CapturedPackageManifest, entries: &[Mapping], key: &str,
-    typed: bool, lookup: &mut impl FnMut(&[u8]) -> Option<T>) -> ImportResolution<T> {
+    kind: ImportKind, typed: bool, lookup: &mut impl FnMut(&[u8]) -> Option<T>) -> ImportResolution<T> {
     if let Some(entry) = entries.iter().find(|entry| entry.name.text(&manifest.text) == key) {
-        return selected_target(manifest, entry.target, None, typed, lookup);
+        return selected_target(manifest, entry.target.selected(kind), None, typed, lookup);
     }
     // Node subpath keys have exactly one star. Compare matching keys by
     // prefix length then total length, independently of declaration order.
@@ -368,18 +395,15 @@ fn mapping<T: Copy + Eq>(manifest: &CapturedPackageManifest, entries: &[Mapping]
         Some(((prefix.len(), pattern.len()), entry.target, capture))
     }).max_by_key(|(rank, _, _)| *rank);
     match best {
-        Some((_, target, capture)) => selected_target(manifest, target, Some(capture), typed, lookup),
+        Some((_, target, capture)) => selected_target(manifest, target.selected(kind), Some(capture), typed, lookup),
         None => ImportResolution::without(ImportResolutionKind::Unresolved, BLOCKED),
     }
 }
 fn package_target<T: Copy + Eq>(manifest: &CapturedPackageManifest, subpath: Option<&str>,
-    typed: bool, lookup: &mut impl FnMut(&[u8]) -> Option<T>) -> ImportResolution<T> {
+    kind: ImportKind, typed: bool, lookup: &mut impl FnMut(&[u8]) -> Option<T>) -> ImportResolution<T> {
     if manifest.exports_present {
-        if manifest.export_conditions {
-            return ImportResolution::without(ImportResolutionKind::Unresolved, UNMODELED);
-        }
         if let Some(root) = manifest.export_root {
-            return if subpath.is_none() { selected_target(manifest, root, None, typed, lookup) }
+            return if subpath.is_none() { selected_target(manifest, root.selected(kind), None, typed, lookup) }
                 else { ImportResolution::without(ImportResolutionKind::Unresolved, BLOCKED) };
         }
         if let Some(subpath) = subpath {
@@ -388,9 +412,9 @@ fn package_target<T: Copy + Eq>(manifest: &CapturedPackageManifest, subpath: Opt
             key[2..subpath.len() + 2].copy_from_slice(subpath.as_bytes());
             // The prefix and original UTF-8 subpath preserve encoding.
             let key = std::str::from_utf8(&key[..subpath.len() + 2]).unwrap_or("");
-            return mapping(manifest, &manifest.exports, key, typed, lookup);
+            return mapping(manifest, &manifest.exports, key, kind, typed, lookup);
         }
-        return mapping(manifest, &manifest.exports, ".", typed, lookup);
+        return mapping(manifest, &manifest.exports, ".", kind, typed, lookup);
     }
     let mut matches = Matches::new();
     if let Some(subpath) = subpath {
@@ -411,7 +435,7 @@ fn package_target<T: Copy + Eq>(manifest: &CapturedPackageManifest, subpath: Opt
         }
     } else {
         for entry in &manifest.entries {
-            let PackageTarget::Literal(value) = entry else {
+            let PackageLeaf::Literal(value) = entry.selected(kind) else {
                 return ImportResolution::without(ImportResolutionKind::Unresolved, UNMODELED);
             };
             let Some(path) = join(manifest.path(), value.text(&manifest.text), false) else {
@@ -449,10 +473,10 @@ pub fn resolve_package_import<T: Copy + Eq>(
     };
     let typed = matches!(ImportLanguage::from_path(source_path), Some(ImportLanguage::TypeScript | ImportLanguage::Tsx));
     if specifier.private {
-        return if manifest.imports_present { mapping(manifest, &manifest.imports, specifier.name, typed, &mut lookup) }
+        return if manifest.imports_present { mapping(manifest, &manifest.imports, specifier.name, fact.kind(), typed, &mut lookup) }
             else { ImportResolution::without(ImportResolutionKind::Unresolved, BLOCKED) };
     }
-    if manifest.is_self(specifier.name) { return package_target(manifest, specifier.subpath, typed, &mut lookup); }
+    if manifest.is_self(specifier.name) { return package_target(manifest, specifier.subpath, fact.kind(), typed, &mut lookup); }
     if !manifest.declared_dependency(specifier.name) {
         return ImportResolution::without(ImportResolutionKind::External, "external-specifier");
     }
@@ -463,7 +487,7 @@ pub fn resolve_package_import<T: Copy + Eq>(
         && dependency.request.file().owner() == manifest.request.file().owner() && exists(dependency.path())) else {
         return ImportResolution::without(ImportResolutionKind::Unresolved, CONTEXT);
     };
-    package_target(dependency, specifier.subpath, typed, &mut lookup)
+    package_target(dependency, specifier.subpath, fact.kind(), typed, &mut lookup)
 }
 
 /// Validate FMD string boundaries and the complete JSON token coverage.

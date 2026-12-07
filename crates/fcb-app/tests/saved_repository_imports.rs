@@ -65,7 +65,7 @@ fn saved_workspace_dependencies_keep_utf16_evidence_and_offline_raw_paths() {
         let mut saved = f.open(58340 + u64::from(big) * 10);
         let page = prepare(&mut saved, 1);
         assert!(page.get("imports_complete").flag());
-        assert_eq!(page.get("resolver").text(), "fcb-closed-catalog-imports-v18");
+        assert_eq!(page.get("resolver").text(), "fcb-closed-catalog-imports-v19");
         assert_eq!(page.get("member_bytes_read").number(),
             (source.len() + manifest.len() + workspace.len() + dependency.len() + root.len() + target.len()) as u64);
         assert_eq!(page.get("peak_source_bytes").number(),
@@ -251,7 +251,7 @@ fn saved_inline_rust_modules_keep_exact_nested_evidence_and_offline_targets() {
     assert!(page.get("imports_complete").flag());
     assert_eq!(page.get("links_seen").number(), 3);
     assert_eq!(page.get("extractor").text(), "franken-markdown-d6fbd1d5/import-statements-v10");
-    assert_eq!(page.get("resolver").text(), "fcb-closed-catalog-imports-v18");
+    assert_eq!(page.get("resolver").text(), "fcb-closed-catalog-imports-v19");
     for (destination, statement, kind, basis) in [
         ("child", "mod child;", "rust-module", "rust-module-file-candidate"),
         ("self::child::Thing", "use self::child::Thing;", "rust-use", "rust-use-module-prefix-candidate"),
@@ -554,7 +554,7 @@ fn saved_cpp_angle_candidates_keep_exact_utf16_evidence_and_offline_target_reade
         let page = prepare(&mut saved, 1);
         assert!(page.get("imports_complete").flag());
         assert_eq!(page.get("links_seen").number(), 2);
-        assert_eq!(page.get("resolver").text(), "fcb-closed-catalog-imports-v18");
+        assert_eq!(page.get("resolver").text(), "fcb-closed-catalog-imports-v19");
         assert_eq!(page.get("cpp_angle_include_policy").text(), "project-root-and-include-exact-candidates-v1");
         assert!(!page.get("compiler_resolved").flag());
         let row = link(&page, b"src/\xff/main.cpp", "project/café.hpp");
@@ -581,7 +581,7 @@ fn saved_cpp_angle_candidates_keep_exact_utf16_evidence_and_offline_target_reade
         let (mut target, receipt) = saved.open_import_reader(owner(58402 + u64::from(big) * 10),
             1, id, Side::Target, || false).unwrap();
         let receipt = json(&receipt);
-        assert_eq!(receipt.get("resolver").text(), "fcb-closed-catalog-imports-v18");
+        assert_eq!(receipt.get("resolver").text(), "fcb-closed-catalog-imports-v19");
         assert_eq!(receipt.get("cpp_angle_include_policy").text(), "project-root-and-include-exact-candidates-v1");
         assert_eq!(receipt.get("source_digest").text(), Sha256::digest(header).to_hex());
         assert!(!receipt.get("live_source_reopened").flag());
@@ -714,7 +714,7 @@ fn saved_rust_use_tree_pages_preserve_leaf_identity_and_original_utf16_evidence(
         let result = prepare(&mut saved, 1);
         assert!(result.get("imports_complete").flag());
         assert_eq!(result.get("links_seen").number(), 5);
-        assert_eq!(result.get("resolver").text(), "fcb-closed-catalog-imports-v18");
+        assert_eq!(result.get("resolver").text(), "fcb-closed-catalog-imports-v19");
         let rows = result.get("links").array();
         for (index, (destination, spelling)) in [
             ("crate::shared", "self"), ("crate::shared::Thing", "Thing"),
@@ -797,7 +797,7 @@ fn shared_language_extractors_publish_exact_occurrences_and_metadata_only_revers
     assert_eq!(result.get("import_generation").number(), 7);
     assert_eq!(result.get("projection").text(), "lexical-source-imports");
     assert_eq!(result.get("evidence_precision").text(), "exact-import-source-range");
-    assert_eq!(result.get("resolver").text(), "fcb-closed-catalog-imports-v18");
+    assert_eq!(result.get("resolver").text(), "fcb-closed-catalog-imports-v19");
     assert_eq!(result.get("extraction_policy").text(), "rust-inline-modules-file-includes-use-tree-js-literal-loads-python-cpp-go-java-v10");
     assert_eq!(result.get("completeness_scope").text(), "parsed-source-imports-in-saved-manifest");
     assert!(!result.get("compiler_resolved").flag());
@@ -1679,7 +1679,7 @@ fn saved_package_exports_keep_utf16_evidence_raw_paths_and_offline_readers() {
         let mut saved = f.open(58800 + u64::from(big) * 10);
         let page = prepare(&mut saved, 1);
         assert!(page.get("imports_complete").flag());
-        assert_eq!(page.get("resolver").text(), "fcb-closed-catalog-imports-v18");
+        assert_eq!(page.get("resolver").text(), "fcb-closed-catalog-imports-v19");
         assert_eq!(page.get("member_bytes_read").number(),
             (source.len() + manifest.len() + dependency.len() + target.len()) as u64);
         assert_eq!(page.get("peak_source_bytes").number(),
@@ -1843,5 +1843,28 @@ fn saved_package_overlap_counts_the_entire_inherited_typescript_chain() {
         assert_eq!(page.get("peak_source_bytes").number(), (source.len() + retained_metadata) as u64);
         assert!(page.get("peak_source_bytes").number() <= MAX_IMPORT_SOURCE_BYTES as u64);
         assert_eq!(page.get("member_bytes_read").number(), (source.len() + retained_metadata + target.len()) as u64);
+    }
+}
+
+#[test]
+fn saved_conditional_pattern_targets_open_the_selected_esm_or_commonjs_capture() {
+    let manifest = br##"{"imports":{"#api/*":{"import":"./esm/*.js","require":"./cjs/*.cjs"}}}"##;
+    let f = Fixture::new(&[entry(b"package.json", manifest),
+        entry(b"client.mts", &utf16("import '#api/codec';", false)),
+        entry(b"server.cjs", b"require('#api/codec');"), entry(b"esm/codec.ts", b"export const esm = 1;"),
+        entry(b"cjs/codec.cjs", b"module.exports = 2;")], true);
+    let mut saved = f.open(58986);
+    let page = prepare(&mut saved, 1);
+    for (index, (source, path, bytes)) in [
+        (b"client.mts".as_slice(), b"esm/codec.ts".as_slice(), b"export const esm = 1;".as_slice()),
+        (b"server.cjs", b"cjs/codec.cjs", b"module.exports = 2;"),
+    ].into_iter().enumerate() {
+        let row = link(&page, source, "#api/codec");
+        assert_eq!(row.get("target_path").get("hex").text(), hex(path));
+        assert_eq!(row.get("target_digest").text(), Sha256::digest(bytes).to_hex());
+        let (mut reader, receipt) = saved.open_import_reader(owner(58987 + index as u64), 1,
+            row.get("link_id").number(), Side::Target, || false).unwrap();
+        assert!(!json(&receipt).get("live_source_reopened").flag());
+        assert_eq!(copy_all(&mut reader).get("original_hex").text(), hex(bytes));
     }
 }
