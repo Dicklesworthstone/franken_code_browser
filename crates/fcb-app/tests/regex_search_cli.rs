@@ -204,7 +204,8 @@ mod named {
         assert!(result.get("match_count_complete").flag());
         assert!(result.get("unavailable_files").array().is_empty());
         assert!(result.get("incomplete_files").array().is_empty());
-        for hit in result.get("hits").array() {
+        for (position, hit) in result.get("hits").array().iter().enumerate() {
+            assert_eq!(hit.get("scope_occurrence_id").number(), position as u64 + 1);
             let path = hit.get("path").get("display").text();
             let kind = [0, 2, 3].into_iter().find(|kind| path.ends_with(&format!("source-{kind}.rs"))).unwrap();
             let needle = if hit.get("occurrence_id").number() == 1 { "foo42" } else { "bar7" };
@@ -215,6 +216,14 @@ mod named {
             assert_eq!(hit.get("capture_sha256").text(), sha256(&bytes));
             assert_eq!(hit.get("capture_byte_length").number(), bytes.len() as u64);
         }
+        let (exit, result) = search(&root, &["--workspace", "--regex", "(foo|bar)[0-9]+", "--limit", "3", "--json"]);
+        assert_eq!(exit, EXIT_PARTIAL);
+        assert!(result.get("workspace_complete").flag());
+        assert_eq!(result.get("matches_seen").number(), 6);
+        assert_eq!(result.get("stored_hits").number(), 3);
+        let last = &result.get("hits").array()[2];
+        assert_eq!(last.get("scope_occurrence_id").number(), 3);
+        assert_eq!(last.get("occurrence_id").number(), 1, "source-local replay identity is unchanged");
         let (exit, result) = search(&root, &["--workspace", "--regex", "(foo|bar)[0-9]+", "--count-all", "--limit", "0", "--json"]);
         assert_eq!(exit, EXIT_PARTIAL);
         assert_eq!(result.get("matches_seen").number(), 6);

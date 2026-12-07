@@ -20,12 +20,18 @@
 //! allocate a string for every matched source range.
 
 mod capture;
+mod collection;
 mod engine;
+mod manifest;
 mod parser;
 
 use fcb_core::{ByteRange, DecodedUtf8Range};
 pub use capture::{regex_workspace_bytes, scan_regex_capture};
+pub use collection::{RegexAccumulator, RegexCollectionStats, RegexMemberResult};
 pub use engine::scan_regex_text;
+pub use manifest::{ManifestRegexQuery, RegexManifestReport, RegexQueryError,
+    RegexQueryHit, RegexQueryPlan, RegexQueryState, RegexIncompleteFile,
+    MAX_REGEX_QUERY_STEP_FILES};
 
 pub const MAX_REGEX_SOURCE_BYTES: usize = 1024 * 1024;
 pub const MAX_REGEX_PATTERN_BYTES: usize = 1024;

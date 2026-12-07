@@ -4,18 +4,19 @@
 //! fcb-search; source acquisition and window decoding are the same services
 //! used by literal search. No literal-only candidate index is consulted.
 
-use std::{io::Read, mem::size_of};
+use std::io::Read;
 
 use fcb::{BrowserSession, ByteLength, ByteRange, FileId};
-use fcb::search::{ExtentQueryError, ResourceBudget};
+use fcb::search::{ExtentQueryError, IndexError, ResourceBudget};
 use fcb::search::regex::{RegexCoverage, RegexMatch, RegexOptions, RegexPattern, RegexResult,
-    DEFAULT_REGEX_TRANSITIONS, MAX_REGEX_SOURCE_BYTES, REGEX_PATTERN_WORKSPACE_BYTES,
-    regex_workspace_bytes, scan_regex_capture, scan_regex_text};
+    ManifestRegexQuery, RegexQueryError, RegexQueryPlan, RegexQueryState,
+    DEFAULT_REGEX_TRANSITIONS, MAX_REGEX_SOURCE_BYTES,
+    regex_workspace_bytes, scan_regex_text};
 use fcb::search::workspace::{WorkspaceCaptures, WorkspaceCatalog, WorkspaceStage};
 use fcb::source::CancelFlag;
 use fcb::store::{Sha256, Sha256Digest};
 
-use crate::{AppError, EXIT_NO_MATCH, EXIT_OK, EXIT_PARTIAL, allocation, owner, revision};
+use crate::{AppError, EXIT_NO_MATCH, EXIT_OK, EXIT_PARTIAL, allocation, generation, owner, revision};
 use crate::args::{Arguments, Needle};
 use crate::input::{self, Loaded};
 use crate::output::Output;
@@ -24,15 +25,13 @@ use crate::{services, workspace};
 pub(crate) fn execute(args: &Arguments, stdin: &mut impl Read, out: &mut Output,
     budget: &ResourceBudget, canceled: &mut impl FnMut() -> bool) -> Result<u8, AppError> {
     let Some(Needle::Regex(expression)) = args.needle.as_ref() else { return Err(AppError::InvalidRange); };
-    let _pattern_lease = budget.try_reserve_managed(owner(), allocation(81),
-        ByteLength::new(REGEX_PATTERN_WORKSPACE_BYTES as u64)).map_err(|_| AppError::Admission)?;
     // Reject unsupported patterns before source I/O, directory discovery or
     // stdin consumption. --text and --query retain their existing semantics.
-    let pattern = RegexPattern::compile(expression)?;
+    let plan = RegexQueryPlan::compile(owner(), expression, budget, allocation(81)).map_err(query_error)?;
     if canceled() { return Err(AppError::Canceled); }
-    if args.workspace { return workspace_search(args, &pattern, expression, out, budget, canceled); }
+    if args.workspace { return workspace_search(args, &plan, expression, out, budget, canceled); }
     let loaded = input::load(args, stdin, budget, canceled)?;
-    window_search(args, &loaded, &pattern, expression, out, budget, canceled)
+    window_search(args, &loaded, plan.pattern(), expression, out, budget, canceled)
 }
 
 fn window_search(args: &Arguments, loaded: &Loaded, pattern: &RegexPattern,
@@ -94,14 +93,7 @@ fn window_search(args: &Arguments, loaded: &Loaded, pattern: &RegexPattern,
     Ok(exit(whole, truncated, result.matches_seen))
 }
 
-struct WorkspaceResult {
-    file: FileId,
-    result: RegexResult,
-    preceding_matches: u64,
-    digest: Option<Sha256Digest>,
-}
-
-fn workspace_search(args: &Arguments, pattern: &RegexPattern, expression: &str,
+fn workspace_search(args: &Arguments, plan: &RegexQueryPlan, expression: &str,
     out: &mut Output, budget: &ResourceBudget, canceled: &mut impl FnMut() -> bool)
     -> Result<u8, AppError> {
     let (root, mut catalog) = workspace::open_catalog(args, budget)?;
@@ -120,61 +112,23 @@ fn workspace_search(args: &Arguments, pattern: &RegexPattern, expression: &str,
         })?;
     }
     let count = catalog.entries().len();
-    let charge = count.checked_mul(size_of::<WorkspaceResult>())
-        .and_then(|n| args.limit.checked_mul(size_of::<RegexMatch>()).and_then(|rows| n.checked_add(rows)))
-        .and_then(|n| n.checked_add(size_of::<Vec<WorkspaceResult>>())).ok_or(AppError::Admission)?;
-    // This lease owns every retained result vector after per-file decoder/NFA
-    // scratch is released. Total stored rows never exceed the user's one limit.
-    let _results_lease = budget.try_reserve_managed(owner(), allocation(83), ByteLength::new(charge as u64))
-        .map_err(|_| AppError::Admission)?;
-    let mut results = Vec::new();
-    results.try_reserve_exact(count).map_err(|_| AppError::Admission)?;
-    if results.capacity() > count { return Err(AppError::Admission); }
-    let mut scanned_bytes = 0u64;
-    let mut transitions = 0u64;
-    let mut matches_seen = 0u64;
-    let mut stored = 0usize;
-    let mut unavailable = 0usize;
-    let mut incomplete = 0usize;
-    for ordinal in 0..count {
-        if canceled() { return Err(AppError::Canceled); }
-        let file = catalog.file_id(ordinal).ok_or(AppError::InvalidRange)?;
-        let Some(capture) = captures.capture(file) else {
-            unavailable += 1;
-            continue;
-        };
-        let row_limit = args.limit.saturating_sub(stored);
-        let charge = regex_workspace_bytes(capture.bytes().len(), row_limit)?;
-        let _scratch = budget.try_reserve_managed(owner(), allocation(82), ByteLength::new(charge as u64))
-            .map_err(|_| AppError::Admission)?;
-        let mut result = scan_regex_capture(capture.bytes(), pattern, RegexOptions {
-            max_matches: row_limit, skip_matches: args.skip_matches.saturating_sub(matches_seen),
-            max_bytes_scanned: args.max_scan_bytes.saturating_sub(scanned_bytes).min(MAX_REGEX_SOURCE_BYTES as u64),
-            max_transitions: DEFAULT_REGEX_TRANSITIONS.saturating_sub(transitions),
-            ..RegexOptions::default()
-        }, &mut *canceled)?;
-        if canceled() || result.coverage == RegexCoverage::Canceled { return Err(AppError::Canceled); }
-        scanned_bytes = scanned_bytes.checked_add(result.scanned_bytes).ok_or(AppError::InvalidRange)?;
-        transitions = transitions.checked_add(result.transitions).ok_or(AppError::InvalidRange)?;
-        let preceding_matches = matches_seen;
-        matches_seen = matches_seen.checked_add(result.matches_seen).ok_or(AppError::InvalidRange)?;
-        stored = stored.checked_add(result.matches.len()).ok_or(AppError::InvalidRange)?;
-        if stored > args.limit { return Err(AppError::InvalidRange); }
-        if !result.is_complete() { incomplete += 1; }
-        // The engine reserves a bounded page even for a no-match input. Retain
-        // only populated rows across files, rather than one full page per file.
-        // Both vectors are covered by the current file's scratch reservation.
-        let mut rows = Vec::new();
-        rows.try_reserve_exact(result.matches.len()).map_err(|_| AppError::Admission)?;
-        if rows.capacity() > result.matches.len() { return Err(AppError::Admission); }
-        rows.extend_from_slice(&result.matches);
-        result.matches = rows;
-        let digest = if result.matches.is_empty() { None } else { Some(digest(capture.bytes(), canceled)?) };
-        results.push(WorkspaceResult { file, result, preceding_matches, digest });
+    let inputs = captures.search_inputs(budget, allocation(84))?;
+    let manifest = inputs.manifest()?;
+    let options = RegexOptions { max_matches: args.limit, skip_matches: args.skip_matches,
+        max_bytes_scanned: args.max_scan_bytes, max_transitions: DEFAULT_REGEX_TRANSITIONS };
+    let mut query = ManifestRegexQuery::new(manifest, plan, generation(), options,
+        budget, allocation(83)).map_err(query_error)?;
+    while !query.report().is_terminal() {
+        catalog.validate_active()?;
+        query.step(1, generation(), budget, allocation(82), &mut *canceled).map_err(query_error)?;
     }
+    let report = query.into_report();
+    if canceled() || report.state() == RegexQueryState::Canceled { return Err(AppError::Canceled); }
+    report.validate_delivery(catalog.id(), generation()).map_err(query_error)?;
     catalog.validate_active()?;
-    let complete = catalog.discovery_complete() && unavailable == 0 && incomplete == 0;
-    let truncated = matches_seen > stored as u64;
+    let stats = report.stats();
+    let complete = report.is_complete();
+    let truncated = report.rows_truncated();
     if args.json {
         workspace::common(out, "search", &catalog, &root)?;
         matching_fields(out, expression, args.count_all, "whole-captured-member")?;
@@ -182,36 +136,38 @@ fn workspace_search(args: &Arguments, pattern: &RegexPattern, expression: &str,
         out.boolean(complete)?;
         out.literal(",\"match_count_complete\":")?; out.boolean(complete)?;
         out.literal(",\"truncated\":")?; out.boolean(truncated)?;
-        out.literal(",\"matches_seen\":")?; out.integer(matches_seen)?;
-        out.literal(",\"stored_hits\":")?; out.integer(stored as u64)?;
-        window(out, true, args.skip_matches, matches_seen, stored)?;
-        out.literal(",\"scanned_input_bytes\":")?; out.integer(scanned_bytes)?;
+        out.literal(",\"matches_seen\":")?; out.integer(stats.matches_seen)?;
+        out.literal(",\"stored_hits\":")?; out.integer(stats.stored_hits as u64)?;
+        window(out, true, args.skip_matches, stats.matches_seen, stats.stored_hits)?;
+        out.literal(",\"scanned_input_bytes\":")?; out.integer(stats.scanned_bytes)?;
         out.literal(",\"max_scan_bytes\":")?; out.integer(args.max_scan_bytes)?;
-        out.literal(",\"transitions\":")?; out.integer(transitions)?;
+        out.literal(",\"transitions\":")?; out.integer(stats.transitions)?;
         out.literal(",\"max_transitions\":")?; out.integer(DEFAULT_REGEX_TRANSITIONS)?;
         out.literal(",\"payload_bytes_read\":")?; out.integer(io.bytes)?;
         out.literal(",\"read_calls\":")?; out.integer(io.calls)?;
         out.literal(",\"captured_bytes\":")?; out.integer(captures.captured_bytes() as u64)?;
-        out.literal(",\"examined_files\":")?; out.integer(results.len() as u64)?;
+        out.literal(",\"examined_files\":")?; out.integer(stats.members_examined as u64)?;
         out.literal(",\"hits\":[")?;
-        let mut first = true;
-        for file in &results {
-            let capture = captures.capture(file.file).ok_or(AppError::InvalidRange)?;
-            for hit in &file.result.matches {
-                if canceled() { return Err(AppError::Canceled); }
-                if !first { out.literal(",")?; } first = false;
-                file_record(out, &catalog, file.file)?;
-                out.literal(",\"revision\":")?; out.integer(capture.request().revision().get())?;
-                out.literal(",\"occurrence_id\":")?; out.integer(hit.occurrence_id)?;
-                out.literal(",\"scope_occurrence_id\":")?;
-                out.integer(file.preceding_matches.checked_add(hit.occurrence_id).ok_or(AppError::InvalidRange)?)?;
-                out.literal(",\"capture_sha256\":")?;
-                out.quoted(&file.digest.ok_or(AppError::InvalidRange)?.to_hex())?;
-                out.literal(",\"capture_byte_length\":")?; out.integer(capture.bytes().len() as u64)?;
-                out.literal(",\"original_range\":")?; out.range(hit.original_byte_range)?;
-                out.literal(",\"decoded_utf8_range\":")?; decoded_range(out, hit)?;
-                out.literal("}")?;
+        let mut last_digest: Option<(FileId, Sha256Digest)> = None;
+        for (position, hit) in report.hits().iter().enumerate() {
+            if canceled() { return Err(AppError::Canceled); }
+            let capture = report.capture_for_hit(hit).map_err(query_error)?;
+            if last_digest.is_none_or(|(file, _)| file != hit.file_id()) {
+                last_digest = Some((hit.file_id(), digest(capture.bytes(), canceled)?));
             }
+            if position != 0 { out.literal(",")?; }
+            file_record(out, &catalog, hit.file_id())?;
+            out.literal(",\"revision\":")?; out.integer(hit.revision().get())?;
+            // Keep the existing source-local wire ordinal for compatibility;
+            // collection ordering is explicit and never replaces replay identity.
+            out.literal(",\"occurrence_id\":")?; out.integer(hit.source_occurrence_id())?;
+            out.literal(",\"scope_occurrence_id\":")?; out.integer(hit.occurrence_id())?;
+            out.literal(",\"capture_sha256\":")?;
+            out.quoted(&last_digest.ok_or(AppError::InvalidRange)?.1.to_hex())?;
+            out.literal(",\"capture_byte_length\":")?; out.integer(capture.bytes().len() as u64)?;
+            out.literal(",\"original_range\":")?; out.range(hit.original_byte_range())?;
+            out.literal(",\"decoded_utf8_range\":")?; decoded_range(out, &hit.source_match())?;
+            out.literal("}")?;
         }
         out.literal("],\"unavailable_files\":[")?;
         let mut first = true;
@@ -224,14 +180,13 @@ fn workspace_search(args: &Arguments, pattern: &RegexPattern, expression: &str,
         }
         out.literal("],\"incomplete_files\":[")?;
         let mut first = true;
-        for file in &results {
+        for file in report.incomplete_files() {
             if canceled() { return Err(AppError::Canceled); }
-            if file.result.is_complete() { continue; }
             if !first { out.literal(",")?; } first = false;
-            file_record(out, &catalog, file.file)?;
-            out.literal(",\"coverage\":")?; out.quoted(coverage_name(file.result.coverage))?;
-            out.literal(",\"scanned_input_bytes\":")?; out.integer(file.result.scanned_bytes)?;
-            out.literal(",\"transitions\":")?; out.integer(file.result.transitions)?;
+            file_record(out, &catalog, file.file_id)?;
+            out.literal(",\"coverage\":")?; out.quoted(coverage_name(file.coverage))?;
+            out.literal(",\"scanned_input_bytes\":")?; out.integer(file.scanned_bytes)?;
+            out.literal(",\"transitions\":")?; out.integer(file.transitions)?;
             out.literal("}")?;
         }
         out.literal("]}\n")?;
@@ -239,21 +194,29 @@ fn workspace_search(args: &Arguments, pattern: &RegexPattern, expression: &str,
         workspace::rule_output::human(out, &catalog)?;
         out.literal(if complete { "Complete captured-workspace regex search\n" } else { "PARTIAL captured-workspace regex search\n" })?;
         out.literal("Case-sensitive, leftmost-longest nonoverlapping matches; ^ and $ anchor each complete captured member.\n")?;
-        human_count(out, matches_seen, stored, complete)?;
-        for file in &results {
-            for hit in &file.result.matches {
-                if canceled() { return Err(AppError::Canceled); }
-                out.path(&catalog.entry(file.file).ok_or(AppError::InvalidRange)?.path().raw().to_path_buf())?;
-                out.literal(" ")?; human_range(out, hit.original_byte_range)?;
-            }
+        human_count(out, stats.matches_seen, stats.stored_hits, complete)?;
+        for hit in report.hits() {
+            if canceled() { return Err(AppError::Canceled); }
+            out.path(&catalog.entry(hit.file_id()).ok_or(AppError::InvalidRange)?.path().raw().to_path_buf())?;
+            out.literal(" ")?; human_range(out, hit.original_byte_range())?;
         }
-        out.literal("Unavailable captures: ")?; out.literal(&unavailable.to_string())?;
-        out.literal("; incomplete regex scans: ")?; out.literal(&incomplete.to_string())?; out.literal("\n")?;
-        window(out, false, args.skip_matches, matches_seen, stored)?;
+        out.literal("Unavailable captures: ")?; out.literal(&report.unavailable_files().len().to_string())?;
+        out.literal("; incomplete regex scans: ")?; out.literal(&report.incomplete_files().len().to_string())?; out.literal("\n")?;
+        window(out, false, args.skip_matches, stats.matches_seen, stats.stored_hits)?;
         if truncated { out.literal("The retained window omits occurrences included in the count.\n")?; }
     }
     catalog.validate_active()?;
-    Ok(exit(complete, truncated, matches_seen))
+    Ok(exit(complete, truncated, stats.matches_seen))
+}
+
+fn query_error(error: RegexQueryError) -> AppError {
+    match error {
+        RegexQueryError::Pattern(error) => error.into(),
+        RegexQueryError::OwnerMismatch => IndexError::OwnerMismatch.into(),
+        RegexQueryError::StaleQuery => IndexError::StaleQuery.into(),
+        RegexQueryError::ResourceDenied | RegexQueryError::AllocationFailed => AppError::Admission,
+        _ => AppError::InvalidRange,
+    }
 }
 
 fn matching_fields(out: &mut Output, expression: &str, count_requested: bool, scope: &str)
