@@ -40,22 +40,35 @@ transpose those SAME trusted complete segments into a sorted table of
 `(gram, member ordinal)` pairs. Construction adds no source parser or matcher.
 Each query locates three groups of necessary trigram lists, chooses the smallest
 group union, and checks membership in the other groups. Exact text can use
-UTF-8/UTF-16 encoding alternatives; ASCII lowercase matching can use case variants.
+UTF-8/UTF-16 encoding alternatives; lowercase matching uses case variants for
+ASCII rows and safe encoded pairs for qualified UTF-16 rows.
 It does not walk file ordinals that the posting lists already exclude.
 
 Candidate preparation allocates no file-universe-sized vector or bitset. A
 resumable step inspects at most one driver posting and one fallback-list member,
-with at most 24 binary membership lookups. Fallbacks merge in the original
+with at most 24 binary membership lookups for lowercase queries without UTF-16
+alternatives, or 36 when safe UTF-16 alternatives are included. Each group has
+at most eight ASCII variants plus four UTF-16 variants. Fallbacks merge in the original
 member order. Thus the first retained hits and limit lookahead do not change
 because a different trigram list was selected. Co-occurring grams are only
 candidates: every candidate still receives member-digest and exact-match checks.
 
 Semantics version 3 preserves raw-byte postings and adds validated UTF-16 LE/BE
 coverage. Exact text probes bounded necessary UTF-8 and UTF-16 spellings without
-allocating decoded source copies. Malformed, legacy unqualified, uncovered and
-case-insensitive UTF-16 members remain in fallback lists. Needles shorter than
-three UTF-8 bytes scan captured membership; single BMP scalars also retain UTF-16
-fallback. Versions 1 and 2 remain readable with their original qualifications.
+allocating decoded source copies. Lowercase ASCII queries of at least three
+bytes can also prune UTF-16 members when the query contains an adjacent pair
+excluding `i` and `k` in either case. Such pairs have only ASCII source spellings
+under the existing Unicode lowercase matcher, and their low-byte/zero/low-byte
+gram occurs in both UTF-16 byte orders. Unicode elsewhere in the member is
+allowed. Queries such as `KEY` can probe `ey` and still find `Key`; queries with
+no safe pair retain UTF-16 fallback. Existing version 3 artifacts need no rebuild
+or format migration for this query optimization.
+
+Malformed, legacy unqualified and uncovered members remain in fallback lists.
+Lowercase queries also retain non-ASCII UTF-8 fallback. Needles shorter than
+three UTF-8 bytes scan captured membership; non-ASCII lowercase queries and
+exact single BMP scalars retain UTF-16 fallback. Versions 1 and 2 remain readable
+with their original qualifications.
 Byte search continues to query original-byte postings. Unavailable members and
 unfinished saved discovery continue to prevent false completeness.
 

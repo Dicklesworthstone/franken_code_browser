@@ -2058,17 +2058,36 @@ including forward FCBI segments, resident FCBO postings and demand-paged FCBD
 postings. `SavedRepositorySession::search_matching_page` exposes the same route
 to native hosts. Fresh index builds certify ASCII source rows and intersect
 bounded unions of upper/lowercase trigram variants before loading candidates.
+Validated UTF-16 LE/BE rows also qualify when an ASCII needle of at least three
+bytes contains an adjacent pair excluding `i` and `k` in either case. Other
+Unicode characters elsewhere in the source do not disable this pruning. The
+pair restriction preserves Unicode lowercase expansions and equivalents:
+`KEY` can use its safe `ey` pair while still finding `Key`; a query such as
+`KIK` retains UTF-16 fallback. The same original-byte gram covers either byte
+order, without allocating decoded source or changing the saved index format.
 Every candidate still goes through the existing exact source-digest check and
 Unicode scalar-lowercase matcher. Match order, original byte ranges, total
 counts and `next_match_offset` keep their existing meaning.
 
-Unicode sources, UTF-16, malformed text, short or non-ASCII needles, and uncovered
-members keep the verified fallback route. Older semantics 1 indexes remain
-readable and usable for exact search; their original coverage records are not
-silently promoted into ASCII certificates. Build a fresh index to gain the new
-pruning. A refresh that reuses old records preserves their conservative fallback.
+Non-ASCII UTF-8 sources, malformed text, short or non-ASCII needles, uncovered
+members and UTF-16 queries without a safe pair keep the verified fallback route.
+Older semantics 1 and 2 indexes remain readable with their original coverage;
+unqualified records are not silently promoted into ASCII or UTF-16 certificates.
+Rebuilding can add those certificates; refresh that reuses old records preserves
+their conservative fallback. Existing semantics 3 UTF-16 coverage supports the
+new query optimization without a rebuild. ASCII-only indexes use at most 24
+probe keys; adding safe UTF-16 alternatives raises the bound to 36. The paged
+cursor still loads at most one posting page and consumes at most one driver
+posting per step.
 Receipts identify `ascii-case-variants-with-source-fallback` and retain separate
 candidate, fallback, source-read and completeness accounting.
+
+Regression sources compare all three layouts with direct scans, including
+mixed-Unicode UTF-16 in both byte orders, `K`/`İ`, surrogate boundaries, exact
+source-read elimination, legacy fallback and one-page cache resumption. A
+regression enumerates every Unicode scalar in the pinned Rust toolchain to
+check the safe-pair property. Independent compilation and executable
+verification remain pending.
 
 ## Retain and recover observed passages
 

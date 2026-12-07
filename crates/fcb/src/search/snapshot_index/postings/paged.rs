@@ -128,7 +128,7 @@ pub struct PagedPostings<R: Read + Seek> {
     rows: Vec<Row>,
     pages: Vec<PageMeta>,
     captured: Vec<u32>, raw_fallback: Vec<u32>, text_fallback: Vec<u32>,
-    utf8_fallback: Vec<u32>, lowercase_fallback: Vec<u32>,
+    utf8_fallback: Vec<u32>, lowercase_fallback: Vec<u32>, lowercase_text_fallback: Vec<u32>,
     total: usize, body_offset: u64, file_bytes: u64,
     cache: Vec<u8>, slots: Vec<Option<usize>>, replacement: usize,
     stats: SavedIndexStats, io: PostingPageIo,
@@ -223,11 +223,12 @@ impl<R: Read + Seek> PagedPostings<R> {
         if input.seek(SeekFrom::End(0)).map_err(|_| PagedPostingError::Io)? != file_bytes {
             return Err(SnapshotIndexError::Format.into());
         }
-        let (captured, raw_fallback, text_fallback, utf8_fallback, lowercase_fallback) = fallbacks(&rows, &mut canceled)?;
+        let (captured, raw_fallback, text_fallback, utf8_fallback, lowercase_fallback, lowercase_text_fallback) = fallbacks(&rows, &mut canceled)?;
         let mut cache = reserve(cache_pages * POSTING_PAGE_BYTES)?; cache.resize(cache_pages * POSTING_PAGE_BYTES, 0);
         let mut slots = reserve(cache_pages)?; slots.resize(cache_pages, None);
         if canceled() { return Err(SnapshotIndexError::Canceled.into()); }
-        Ok(Self { input, owner: directory.owner(), archive, pin, rows, pages, captured, raw_fallback, text_fallback, utf8_fallback, lowercase_fallback,
+        Ok(Self { input, owner: directory.owner(), archive, pin, rows, pages, captured, raw_fallback, text_fallback,
+            utf8_fallback, lowercase_fallback, lowercase_text_fallback,
             total, body_offset: (HEADER_BYTES + manifest_len) as u64, file_bytes, cache, slots, replacement: 0,
             stats, io, failed: None, _lease: lease })
     }
@@ -346,6 +347,7 @@ impl<R: Read + Seek> PairSource for PagedPostings<R> {
             MatchPolicy::Utf8Text => &self.utf8_fallback,
             MatchPolicy::ExactText => &self.text_fallback,
             MatchPolicy::AsciiLowercase => &self.lowercase_fallback,
+            MatchPolicy::AsciiLowercaseText => &self.lowercase_text_fallback,
         } }
     }
     fn captured_count(&self) -> usize { self.captured.len() }

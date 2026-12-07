@@ -26,7 +26,7 @@ impl LowerBound {
 pub struct PagedPostingCandidates<'index> {
     source: &'index mut dyn PairSource,
     probes: GramProbes, lists: [Range<usize>; MAX_PROBE_KEYS],
-    drivers: [Range<usize>; 8], heads: [Option<usize>; 8], driver_count: usize,
+    drivers: [Range<usize>; MAX_GROUP_KEYS], heads: [Option<usize>; MAX_GROUP_KEYS], driver_count: usize,
     prepared: usize, fallback_next: usize, policy: MatchPolicy, last_examined: Option<usize>,
     bound: Option<LowerBound>, checking: Option<usize>, check_group: usize, check_key: usize,
     check_position: Option<usize>, stats: PostingProbeStats,
@@ -38,7 +38,7 @@ impl<'index> PagedPostingCandidates<'index> {
         let stats = PostingProbeStats { list_lookups: probes.count, ..Default::default() };
         let failure = source.failure();
         Self { source, probes, lists: std::array::from_fn(|_| 0..0),
-            drivers: std::array::from_fn(|_| 0..0), heads: [None; 8], driver_count: 0,
+            drivers: std::array::from_fn(|_| 0..0), heads: [None; MAX_GROUP_KEYS], driver_count: 0,
             prepared: 0, fallback_next: 0, policy, last_examined: None,
             bound: None, checking: None, check_group: 0, check_key: 0, check_position: None,
             stats, failure }

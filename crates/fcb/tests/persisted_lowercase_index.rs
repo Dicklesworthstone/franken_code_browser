@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 #![cfg(feature = "snapshot")]
 
-//! Saved ASCII pruning is only a necessary condition. These tests compare all
+//! Saved lowercase pruning is only a necessary condition. These tests compare all
 //! three index layouts with the existing unfiltered Unicode source verifier.
 
 use std::{cell::Cell, io::{self, Cursor, Read, Seek, SeekFrom}, rc::Rc};
@@ -77,8 +77,8 @@ fn run(archive: &mut PagedSnapshot<Cursor<Vec<u8>>>, route: Route<'_>, text: &st
 
 #[test]
 fn all_layouts_preserve_unicode_fallback_counts_original_ranges_and_result_offsets() {
-    let little = utf16("bEaCoN BaNaNa Key", false);
-    let big = utf16("BEACON İ", true);
+    let little = utf16("😀bEaCoN BaNaNa Key abİ KIK ſſſ", false);
+    let big = utf16("BEACON İ KeY ABİ kIK 😀", true);
     let entries = [entry(b"a", b"BEACON beacon BeAcOn BaNaNa a-b"),
         entry(b"b", "Key İ i\u{307} beacon".as_bytes()), entry(b"c", &little), entry(b"d", &big),
         entry(b"e", b"malformed\xffBEACON"), entry(b"f", b"unrelated"), entry(b"g", b""),
@@ -90,7 +90,7 @@ fn all_layouts_preserve_unicode_fallback_counts_original_ranges_and_result_offse
         let bytes = inverse.encode_paged(&b, id(7), || false).unwrap();
         let mut paged = PagedPostings::open_pinned(Cursor::new(bytes.bytes().to_vec()), bytes.digest(),
             source.directory(), 1, &b, id(8), || false).unwrap();
-        for text in ["BEACON", "ana", "KEY", "i\u{307}", "i", "a-b", "absent"] {
+        for text in ["BEACON", "ana", "KEY", "ABI", "KIK", "iii", "SSS", "i\u{307}", "i", "a-b", "absent"] {
             for (limit, skip, count) in [(32, 0, true), (1, 1, true), (0, 0, true), (1, 2, false)] {
                 let expected = run(&mut source, Route::Direct, text, limit, skip, count, &b).0;
                 assert_eq!(run(&mut source, Route::Segments(&forward), text, limit, skip, count, &b).0, expected);
@@ -98,6 +98,41 @@ fn all_layouts_preserve_unicode_fallback_counts_original_ranges_and_result_offse
                 assert_eq!(run(&mut source, Route::Paged(&mut paged), text, limit, skip, count, &b).0, expected,
                     "text={text:?}, limit={limit}, skip={skip}, count={count}, limits={limits:?}");
             }
+        }
+    }
+}
+
+#[test]
+fn utf16_case_variants_prune_mixed_unicode_source_after_all_layout_roundtrips() {
+    let names: Vec<_> = (0..256).map(|i| format!("file-{i:03}")).collect();
+    let contents: Vec<_> = (0..256).map(|i| utf16(if i >= 254 {
+        "😀BEACON beacon BeAcOn K İ😀"
+    } else { "K İ 😀 unrelated source payload" }, i % 2 == 1)).collect();
+    let entries: Vec<_> = names.iter().zip(&contents).map(|(name, bytes)| entry(name.as_bytes(), bytes)).collect();
+    let b = budget(); let mut source = archive(&entries, &b);
+    let built = SnapshotIndex::build(&mut source, IndexLimits::default(), &b,
+        [id(2), id(3), id(4), id(5)], || false).unwrap();
+    let encoded = built.encode(&b, id(6), || false).unwrap(); drop(built);
+    let forward = SnapshotIndex::decode_pinned(encoded.bytes(), encoded.digest(), source.directory(), &b, id(2), || false).unwrap();
+    let inverted = forward.invert(&b, id(7), || false).unwrap();
+    let encoded_inverse = inverted.encode(&b, id(8), || false).unwrap(); drop(inverted);
+    let inverse = SnapshotPostings::decode_pinned(encoded_inverse.bytes(), encoded_inverse.digest(),
+        source.directory(), &b, id(7), || false).unwrap();
+    let encoded_pages = inverse.encode_paged(&b, id(9), || false).unwrap();
+    let mut paged = PagedPostings::open_pinned(Cursor::new(encoded_pages.bytes().to_vec()), encoded_pages.digest(),
+        source.directory(), 1, &b, id(10), || false).unwrap();
+    let (expected, _, direct_bytes) = run(&mut source, Route::Direct, "beacon", 10, 0, true, &b);
+    assert_eq!(expected.seen, 6);
+    for route in [Route::Segments(&forward), Route::Postings(&inverse), Route::Paged(&mut paged)] {
+        let (actual, stats, read) = run(&mut source, route, "beacon", 10, 0, true, &b);
+        assert_eq!(actual, expected);
+        assert_eq!(read, (contents[254].len() + contents[255].len()) as u64);
+        assert!(read < direct_bytes);
+        assert_eq!(stats.files_searched, 2); assert_eq!(stats.index_candidates, 2);
+        assert_eq!(stats.index_eliminated_files, 254); assert_eq!(stats.index_fallback_files, 0);
+        if stats.posting_list_lookups > 0 {
+            assert_eq!(stats.members_visited, 2); assert_eq!(stats.posting_list_lookups, 36);
+            assert!(stats.posting_entries_visited <= 24); assert!(stats.posting_cursor_complete);
         }
     }
 }
@@ -138,13 +173,16 @@ impl Seek for Counted {
     fn seek(&mut self, position: SeekFrom) -> io::Result<u64> { self.input.seek(position) }
 }
 #[test]
-fn one_page_cache_resumes_ascii_unions_without_allocating_or_loading_multiple_pages_per_step() {
+fn one_page_cache_resumes_mixed_encoding_unions_without_allocating_or_loading_multiple_pages_per_step() {
     let mut state = 0x714821u64;
     let noise: Vec<_> = (0..24_000).map(|_| {
         state ^= state << 13; state ^= state >> 7; state ^= state << 17; b' ' + (state % 95) as u8
     }).collect();
+    let little = utf16("😀BEACON beacon BeAcOn bEaCoN BEacon beACON", false);
+    let big = utf16("BEACON beacon BeAcOn bEaCoN BEacon beACON😀", true);
     let b = budget(); let mut source = archive(&[entry(b"a", &noise),
-        entry(b"b", b"BEACON beacon BeAcOn bEaCoN BEacon beACON")], &b);
+        entry(b"b", b"BEACON beacon BeAcOn bEaCoN BEacon beACON"),
+        entry(b"c", &little), entry(b"d", &big)], &b);
     let forward = SnapshotIndex::build(&mut source, IndexLimits::default(), &b,
         [id(2), id(3), id(4), id(5)], || false).unwrap();
     let inverse = forward.invert(&b, id(6), || false).unwrap();
@@ -158,6 +196,7 @@ fn one_page_cache_resumes_ascii_unions_without_allocating_or_loading_multiple_pa
         PostingStep::Finished => break, PostingStep::Pending => {} } }
     let baseline = b.accounting().reserved().get(); let mut actual = Vec::new();
     let mut cursor = paged.text_candidates_matching("beacon", false);
+    assert_eq!(cursor.stats().list_lookups, 36);
     for _ in 0..100_000 {
         let before = reads.get(); let visited = cursor.stats().posting_entries_visited;
         let step = cursor.step(|| false).unwrap();

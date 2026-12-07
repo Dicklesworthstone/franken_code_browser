@@ -174,10 +174,12 @@ fn surrogate_matches_cross_source_and_decoder_chunks_without_offset_changes() {
     let encoded = inverse.encode_paged(&b, id(7), || false).unwrap();
     let mut paged = PagedPostings::open_pinned(Cursor::new(encoded.bytes().to_vec()), encoded.digest(),
         source.directory(), 1, &b, id(8), || false).unwrap();
-    let expected = run(&mut source, Route::Direct, "😀needle".as_bytes(), Some(true), 10, 0, true, &b).0;
-    assert_eq!(expected.hits, [(0, 65_534, 65_550), (1, 65_534, 65_550)]);
-    for route in [Route::Segments(&forward), Route::Postings(&inverse), Route::Paged(&mut paged)] {
-        assert_eq!(run(&mut source, route, "😀needle".as_bytes(), Some(true), 10, 0, true, &b).0, expected);
+    for (needle, case, start) in [("😀needle", true, 65_534), ("NEEDLE", false, 65_538)] {
+        let expected = run(&mut source, Route::Direct, needle.as_bytes(), Some(case), 10, 0, true, &b).0;
+        assert_eq!(expected.hits, [(0, start, 65_550), (1, start, 65_550)]);
+        for route in [Route::Segments(&forward), Route::Postings(&inverse), Route::Paged(&mut paged)] {
+            assert_eq!(run(&mut source, route, needle.as_bytes(), Some(case), 10, 0, true, &b).0, expected);
+        }
     }
 }
 
@@ -232,13 +234,23 @@ fn old_semantics_keep_utf16_unqualified_through_reopen_and_digest_reuse() {
             legacy[76] = 3; let pin = resign(&mut legacy);
             let old = SnapshotIndex::decode_pinned(&legacy, pin, source.directory(), &b, id(20), || false).unwrap();
             assert_eq!(old.text_decision(0, Some("absent")), IndexDecision::Fallback);
+            assert_eq!(old.text_decision_matching(0, Some("absent"), false), IndexDecision::Fallback);
             assert_eq!(old.raw_decision(0, &[b'n', 0, b'e']), IndexDecision::Verify);
+            let expected = run(&mut source, Route::Direct, b"NEEDLE", Some(false), 10, 0, true, &b).0;
+            let (actual, stats, _) = run(&mut source, Route::Segments(&old), b"NEEDLE", Some(false), 10, 0, true, &b);
+            assert_eq!(actual, expected); assert_eq!(stats.index_fallback_files, 1);
+            if SnapshotPostings::is_encoded(&legacy) {
+                let global = SnapshotPostings::decode_pinned(&legacy, pin, source.directory(), &b, id(26), || false).unwrap();
+                let (actual, stats, _) = run(&mut source, Route::Postings(&global), b"NEEDLE", Some(false), 10, 0, true, &b);
+                assert_eq!(actual, expected); assert_eq!(stats.index_fallback_files, 1);
+            }
             let before = source.load_stats().bytes_read;
             let refreshed = old.refresh(&mut source,
                 IndexLimits { max_source_bytes_total: 0, max_scratch_bytes: 0, ..Default::default() },
                 &b, [id(21), id(22), id(23), id(24), id(25)], || false).unwrap();
             assert_eq!(refreshed.stats().reused_files, 1); assert_eq!(source.load_stats().bytes_read, before);
             assert_eq!(refreshed.index().text_decision(0, Some("absent")), IndexDecision::Fallback);
+            assert_eq!(refreshed.index().text_decision_matching(0, Some("absent"), false), IndexDecision::Fallback);
         }
         let mut legacy = pages.bytes().to_vec(); legacy[88..92].copy_from_slice(&version.to_le_bytes());
         let end = 32 + pages.manifest_bytes();
@@ -248,12 +260,17 @@ fn old_semantics_keep_utf16_unqualified_through_reopen_and_digest_reuse() {
         legacy[120] = 3; let pin = resign(&mut legacy[32..end]);
         let mut old = PagedPostings::open_pinned(Cursor::new(legacy), pin, source.directory(),
             1, &b, id(20), || false).unwrap();
-        let mut cursor = old.text_candidates("absent"); let mut found = Vec::new();
-        for _ in 0..1000 { match cursor.step(|| false).unwrap() {
-            PostingStep::Candidate { ordinal, decision } => found.push((ordinal, decision)),
-            PostingStep::Finished => break, PostingStep::Pending => {},
-        } }
-        assert!(cursor.is_finished()); assert_eq!(found, [(0, IndexDecision::Fallback)]);
-        assert_eq!(cursor.excluded_files(), Some(0));
+        for case in [true, false] {
+            let mut cursor = old.text_candidates_matching("absent", case); let mut found = Vec::new();
+            for _ in 0..1000 { match cursor.step(|| false).unwrap() {
+                PostingStep::Candidate { ordinal, decision } => found.push((ordinal, decision)),
+                PostingStep::Finished => break, PostingStep::Pending => {},
+            } }
+            assert!(cursor.is_finished()); assert_eq!(found, [(0, IndexDecision::Fallback)]);
+            assert_eq!(cursor.excluded_files(), Some(0));
+        }
+        let expected = run(&mut source, Route::Direct, b"NEEDLE", Some(false), 10, 0, true, &b).0;
+        let (actual, stats, _) = run(&mut source, Route::Paged(&mut old), b"NEEDLE", Some(false), 10, 0, true, &b);
+        assert_eq!(actual, expected); assert_eq!(stats.index_fallback_files, 1);
     }
 }

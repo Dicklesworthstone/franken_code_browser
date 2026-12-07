@@ -41,7 +41,7 @@ const ROW_BYTES: usize = 1 + 8 + 32 + 8;
 const PREFIX_BYTES: usize = 32 + 4 + 8 + 8;
 
 mod case_probe;
-use case_probe::{GramProbes, MatchPolicy, MAX_PROBE_KEYS};
+use case_probe::{GramProbes, MatchPolicy, MAX_GROUP_KEYS, MAX_PROBE_KEYS};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SnapshotIndexError {
@@ -145,8 +145,9 @@ impl SnapshotIndex {
     pub fn text_decision(&self, ordinal: usize, text: Option<&str>) -> IndexDecision {
         self.text_decision_matching(ordinal, text, true)
     }
-    /// Lowercase text can exclude only ASCII-qualified rows and ASCII needles
-    /// at least three bytes long. Every other captured member retains fallback.
+    /// Lowercase ASCII needles of at least three bytes can exclude ASCII rows.
+    /// Validated UTF-16 rows also qualify when the needle has an ASCII pair
+    /// whose Unicode lowercase sources are ASCII. Other rows retain fallback.
     pub fn text_decision_matching(&self, ordinal: usize, text: Option<&str>, case_sensitive: bool) -> IndexDecision {
         let Some(row) = self.rows.get(ordinal) else { return IndexDecision::Fallback; };
         let Some(text) = text else { return IndexDecision::Fallback; };

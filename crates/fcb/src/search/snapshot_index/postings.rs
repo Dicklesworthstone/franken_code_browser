@@ -2,7 +2,7 @@
 
 //! A global inverse of the existing trusted per-member trigram segments.
 //! Construction transposes keys, never reparses source or invents coverage.
-//! Query preparation performs at most 24 binary range lookups and allocates nothing;
+//! Query preparation performs at most 36 binary range lookups and allocates nothing;
 //! each step inspects at most one posting and one fallback member. Results stay
 //! in original member order so result limits and source identities are stable.
 //!
@@ -33,6 +33,7 @@ pub struct SnapshotPostings {
     text_fallback: Vec<u32>,
     utf8_fallback: Vec<u32>,
     lowercase_fallback: Vec<u32>,
+    lowercase_text_fallback: Vec<u32>,
     stats: SavedIndexStats,
     _lease: ResourceLease,
 }
@@ -55,10 +56,11 @@ impl SnapshotIndex {
             }
         }
         pairs.sort_unstable(); // Bounded worker operation; no UI callback claim.
-        let (captured, raw_fallback, text_fallback, utf8_fallback, lowercase_fallback) = fallbacks(&rows, &mut canceled)?;
+        let (captured, raw_fallback, text_fallback, utf8_fallback, lowercase_fallback, lowercase_text_fallback) = fallbacks(&rows, &mut canceled)?;
         if canceled() { return Err(SnapshotIndexError::Canceled); }
         Ok(SnapshotPostings { owner: self.owner, archive: self.archive, rows, pairs,
-            captured, raw_fallback, text_fallback, utf8_fallback, lowercase_fallback, stats: self.stats, _lease: lease })
+            captured, raw_fallback, text_fallback, utf8_fallback, lowercase_fallback, lowercase_text_fallback,
+            stats: self.stats, _lease: lease })
     }
 }
 
@@ -78,8 +80,8 @@ impl SnapshotPostings {
     }
     pub fn raw_candidates(&self, needle: &[u8]) -> PostingCandidates<'_> { self.candidates(needle, false) }
     pub fn text_candidates(&self, needle: &str) -> PostingCandidates<'_> { self.candidates(needle.as_bytes(), true) }
-    /// Compatible ASCII case variants intersect without dropping non-ASCII,
-    /// legacy, short-query or otherwise uncovered source members.
+    /// ASCII case variants and safe UTF-16 spellings intersect without dropping
+    /// incompatible Unicode, legacy, short-query or uncovered source members.
     pub fn text_candidates_matching(&self, needle: &str, case_sensitive: bool) -> PostingCandidates<'_> {
         self.candidates_matching(needle.as_bytes(), true, case_sensitive)
     }
@@ -116,6 +118,7 @@ impl SnapshotPostings {
             MatchPolicy::Utf8Text => &self.utf8_fallback,
             MatchPolicy::ExactText => &self.text_fallback,
             MatchPolicy::AsciiLowercase => &self.lowercase_fallback,
+            MatchPolicy::AsciiLowercaseText => &self.lowercase_text_fallback,
         } }
     }
     fn gram_range(&self, gram: u32) -> Range<usize> {
@@ -227,10 +230,10 @@ impl SnapshotPostings {
         }
         if rows.iter().any(|row| row.start != row.count) { return Err(SnapshotIndexError::Format); }
         reader.finish()?;
-        let (captured, raw_fallback, text_fallback, utf8_fallback, lowercase_fallback) = fallbacks(&rows, &mut canceled)?;
+        let (captured, raw_fallback, text_fallback, utf8_fallback, lowercase_fallback, lowercase_text_fallback) = fallbacks(&rows, &mut canceled)?;
         if canceled() { return Err(SnapshotIndexError::Canceled); }
         Ok(Self { owner: directory.owner(), archive, rows, pairs, captured, raw_fallback, text_fallback,
-            utf8_fallback, lowercase_fallback, stats, _lease: lease })
+            utf8_fallback, lowercase_fallback, lowercase_text_fallback, stats, _lease: lease })
     }
 
     /// Compatibility for the existing refresh engine. Decodes a pinned inverse
@@ -273,15 +276,16 @@ pub enum PostingStep {
 }
 
 /// Allocation-free intersection of three complete gram groups, ordered by
-/// source member. Each group contains necessary encoding alternatives or at
-/// most eight ASCII case variants. The smallest group's union drives candidate verification;
+/// source member. Each group contains necessary encoding alternatives or up to
+/// eight ASCII and four safe UTF-16 case spellings. The smallest group's union
+/// drives candidate verification;
 /// duplicate posting/fallback members emit once and consume one posting per
 /// step. Unsupported queries never claim index exclusions.
 pub struct PostingCandidates<'index> {
     index: &'index SnapshotPostings,
     probes: GramProbes,
     lists: [Range<usize>; MAX_PROBE_KEYS],
-    drivers: [Range<usize>; 8],
+    drivers: [Range<usize>; MAX_GROUP_KEYS],
     driver_count: usize,
     fallback: &'index [u32],
     fallback_next: usize,
@@ -343,19 +347,20 @@ fn encoded_length(count: usize, postings: usize) -> Result<usize, SnapshotIndexE
 fn charge(owner: ArenaOwnerId, count: usize, postings: usize, conversion: bool,
     budget: &ResourceBudget, allocation: ResourceAllocationId) -> Result<ResourceLease, SnapshotIndexError> {
     encoded_length(count, postings)?;
-    let bytes = count.checked_mul(size_of::<Row>() + 5 * size_of::<u32>())
+    let bytes = count.checked_mul(size_of::<Row>() + 6 * size_of::<u32>())
         .and_then(|n| postings.checked_mul(if conversion { 12 } else { 8 }).and_then(|p| n.checked_add(p)))
         .and_then(|n| n.checked_add(size_of::<SnapshotPostings>() + size_of::<SnapshotIndex>()))
         .ok_or(SnapshotIndexError::Limits)?;
     budget.try_reserve_managed(owner, allocation, ByteLength::new(bytes as u64)).map_err(|_| SnapshotIndexError::ResourceDenied)
 }
 fn fallbacks(rows: &[Row], canceled: &mut impl FnMut() -> bool)
-    -> Result<(Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>), SnapshotIndexError> {
+    -> Result<(Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>), SnapshotIndexError> {
     let mut captured = reserve(rows.len())?;
     let mut raw = reserve(rows.len())?;
     let mut text = reserve(rows.len())?;
     let mut utf8 = reserve(rows.len())?;
     let mut lowercase = reserve(rows.len())?;
+    let mut lowercase_text = reserve(rows.len())?;
     for (ordinal, row) in rows.iter().enumerate() {
         if canceled() { return Err(SnapshotIndexError::Canceled); }
         if row.coverage != Coverage::Unavailable { captured.push(ordinal as u32); }
@@ -363,6 +368,9 @@ fn fallbacks(rows: &[Row], canceled: &mut impl FnMut() -> bool)
         if matches!(row.coverage, Coverage::Uncovered | Coverage::Bytes) { text.push(ordinal as u32); }
         if row.coverage != Coverage::Unavailable && !row.coverage.utf8() { utf8.push(ordinal as u32); }
         if row.coverage != Coverage::Unavailable && row.coverage != Coverage::Ascii { lowercase.push(ordinal as u32); }
+        if row.coverage != Coverage::Unavailable && !MatchPolicy::AsciiLowercaseText.compatible(row.coverage) {
+            lowercase_text.push(ordinal as u32);
+        }
     }
-    Ok((captured, raw, text, utf8, lowercase))
+    Ok((captured, raw, text, utf8, lowercase, lowercase_text))
 }

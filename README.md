@@ -319,19 +319,23 @@ preserve the existing data. See [returning to atlas folders](native/macos/README
 Independent native execution remains pending.
 
 **Saved indexes accelerate case-insensitive literal search.** Fresh index builds
-qualify ASCII source rows for bounded upper/lowercase trigram pruning. Unicode,
-UTF-16, legacy and uncovered records keep exact verified fallback scans, with
-the same original-byte matches, counts and result-window order. Older indexes
-remain readable; rebuilding enables the new pruning. See
+qualify ASCII source rows for bounded upper/lowercase trigram pruning. Validated
+UTF-16 rows also support pruning for ASCII queries of at least three bytes with
+an adjacent pair excluding `i` and `k` in either case. This preserves Unicode
+lowercase matches such as `KEY` against `Key`, using its safe `ey` pair. Other
+queries and unqualified records keep exact verified fallback scans, with the
+same original-byte matches, counts and result-window order. Existing version 3
+UTF-16 indexes gain this optimization without rebuilding. See
 [the host and CLI contract](crates/fcb-app/README.md#indexed-case-insensitive-search-in-saved-repositories).
+Independent executable verification remains pending.
 
 **Saved indexes accelerate exact UTF-16 text search.** Fresh builds preserve
 validated UTF-16 little- and big-endian coverage in all three saved index
 layouts. Searches use necessary original-byte trigrams in the matching encoding,
 then verify candidates with the existing decoder and exact captured source.
-Old indexes remain readable; malformed, unqualified, short and case-insensitive
-UTF-16 queries keep conservative fallback scans. Rebuilding enables the new
-coverage. Independent executable verification remains pending.
+Old indexes remain readable; malformed, unqualified and short UTF-16 queries
+keep conservative fallback scans. Rebuilding adds coverage to unqualified old
+records. Independent executable verification remains pending.
 
 **Saved indexes can be refreshed incrementally in the Mac app.** In **Saved
 search index**, enter the trusted SHA-256 from the prior index receipt and choose
