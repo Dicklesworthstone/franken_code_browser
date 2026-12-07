@@ -730,3 +730,49 @@ fn go_qualified_members_share_original_evidence_in_files_workspaces_and_offline_
         }
     }
 }
+
+#[test]
+fn python_callback_defaults_and_soft_keywords_keep_exact_public_symbol_evidence() {
+    let fixture = Fixture::new();
+    let callback = "match = lambda handler=lambda case=1: case, timeout=30: handler(timeout)";
+    let source = format!(concat!(
+        "DEFAULT_CALLBACK = lambda value=0: value\n",
+        "class Record:\n",
+        "    {}\n",
+        "    type type[match] = list[match]\n",
+        "    case: int = 0\n",
+        "    CHAIN = ALSO = lambda value=1: value\n",
+    ), callback);
+    let bytes = utf16(&source, false);
+    fixture.file("record.py", &bytes);
+    fixture.save();
+
+    // The live file, repository query and independently reopened archive must
+    // agree on the qualified name and the original UTF-16 declaration bytes.
+    let verify = |mut args: Vec<OsString>| {
+        values(&mut args, &["--name", "Record.match"]);
+        let (exit, page) = invoke(&args, || false);
+        assert_eq!(exit, EXIT_OK);
+        let rows = page.get("candidates").array();
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.get("qualified_name").text(), "Record.match");
+        assert_eq!(row.get("kind").text(), "property");
+        for (field, expected) in [("original_range", callback), ("name_range", "match")] {
+            let range = row.get(field);
+            let start = range.get("start").number() as usize;
+            let end = range.get("end").number() as usize;
+            assert_eq!(&bytes[start..end], &utf16(expected, false)[2..]);
+        }
+    };
+    verify(fixture.file_args("record.py"));
+    verify(fixture.workspace_args());
+    let (exit, page) = invoke(&fixture.file_args("record.py"), || false);
+    assert_eq!(exit, EXIT_OK);
+    let labels: Vec<_> = page.get("candidates").array().iter()
+        .map(|row| (row.get("name").text(), row.get("kind").text())).collect();
+    assert_eq!(labels, [("DEFAULT_CALLBACK", "const"), ("Record", "class"),
+        ("match", "property"), ("type", "type"), ("case", "property")]);
+    fs::rename(fixture.root(), fixture.0.join("moved-root")).unwrap();
+    verify(fixture.saved_args());
+}

@@ -372,17 +372,28 @@ impl<'text> Tokens<'text> {
         // declaration range here. Ignore comparison operators split by the lexer.
         let bytes = self.text.as_bytes();
         let mut saw_assignment = assigned;
+        // A bare lambda can have defaults at the same delimiter depth as
+        // the binding, including another lambda as a default. Each lambda's
+        // colon ends its own parameter list. Groups remain opaque as above.
+        let mut lambda_parameters = 0;
         while cursor < end {
             check(canceled)?;
             let token = self.spans[cursor];
-            if self.word(cursor) == ";" { return Ok(None); }
-            if self.word(cursor) == "=" && bytes.get(token.end) != Some(&b'=')
+            let word = self.word(cursor);
+            if word == ";" { return Ok(None); }
+            if self.keyword(cursor, "lambda") {
+                lambda_parameters += 1;
+            } else if word == ":" && lambda_parameters > 0 {
+                lambda_parameters -= 1;
+                if self.next(cursor + 1, end) == end { return Ok(None); }
+            } else if word == "=" && lambda_parameters == 0 && bytes.get(token.end) != Some(&b'=')
                 && !matches!(bytes[..token.start].last(), Some(b'=' | b'<' | b'>' | b'!' | b':')) {
                 if saw_assignment || self.next(cursor + 1, end) == end { return Ok(None); }
                 saw_assignment = true;
             }
             cursor = self.next(self.after_group(cursor), end);
         }
+        if lambda_parameters != 0 { return Ok(None); }
         Ok(Some(Declaration { name, kind, block: false }))
     }
 }
