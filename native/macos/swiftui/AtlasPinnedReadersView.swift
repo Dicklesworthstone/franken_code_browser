@@ -30,14 +30,11 @@ import SwiftUI
                     } label: { Label("Compare", systemImage: "arrow.left.arrow.right") }
                     .disabled(readers.busy || !readers.entries.allSatisfy { $0.reader.canCompare })
                     .help("Compare the first pin as before and the second pin as after, using their retained bytes")
-                    Button("Compare visible pages") {
-                        let before = readers.entries[0], after = readers.entries[1]
-                        if let old = before.reader.page, let new = after.reader.page {
-                            comparison = Pair(before: before, after: after, input: .init(before: old, after: new))
-                        }
+                    let before = readers.entries[0], after = readers.entries[1]
+                    AtlasComparePassagesMenu(before: before.reader, after: after.reader) { input in
+                        comparison = Pair(before: before, after: after, input: input)
                     }
-                    .disabled(readers.busy || !readers.entries.allSatisfy { $0.reader.canCompareRanges })
-                    .help("Compare the displayed byte pages of the two pins, including pages in larger retained sources")
+                    .disabled(readers.busy)
                 }
                 if readers.busy {
                     ProgressView().controlSize(.small).accessibilityLabel("Pinning source")

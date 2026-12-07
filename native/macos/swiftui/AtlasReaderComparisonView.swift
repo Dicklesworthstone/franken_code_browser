@@ -29,9 +29,9 @@ import SwiftUI
                 } else {
                     Button("Compare") { comparison.compare(before: before, after: after) }
                         .disabled(!before.canCompare || !after.canCompare)
-                    Button("Compare visible pages") { comparison.compareVisiblePages(before: before, after: after) }
-                        .disabled(!before.canCompareRanges || !after.canCompareRanges)
-                        .help("Compare only each reader’s currently displayed byte page, up to 1 MiB per side")
+                    AtlasComparePassagesMenu(before: before, after: after) { input in
+                        comparison.comparePassages(input, before: before, after: after)
+                    }
                     if let report = comparison.report, report.quality != "exact",
                        report.limits.editDistance < 512 || report.limits.work < 64 * 1024 * 1024 {
                         Button("Refine") { comparison.compare(before: before, after: after, refine: true) }
@@ -122,5 +122,29 @@ import SwiftUI
             Text(path).font(.caption).lineLimit(1).truncationMode(.middle)
             Spacer()
         }.padding(.horizontal, 10).padding(.vertical, 6).background(.bar)
+    }
+}
+
+@MainActor struct AtlasComparePassagesMenu: View {
+    let before: AtlasPagedReaderModel
+    let after: AtlasPagedReaderModel
+    let compare: (AtlasReaderComparisonInput) -> Void
+
+    var body: some View {
+        Menu("Compare passages") {
+            Button("Compare selections") {
+                if let input = AtlasReaderComparisonInput(selectionsIn: before, and: after) {
+                    compare(input)
+                }
+            }
+            .disabled(AtlasReaderComparisonInput(selectionsIn: before, and: after) == nil)
+            .help("Select text or an original byte range in each reader, up to 1 MiB per side")
+            Button("Compare visible pages") {
+                if let old = before.page, let new = after.page {
+                    compare(.init(before: old, after: new))
+                }
+            }
+        }
+        .disabled(!before.canCompareRanges || !after.canCompareRanges)
     }
 }

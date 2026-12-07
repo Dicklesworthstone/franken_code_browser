@@ -72,6 +72,22 @@ import Observation
     }
 }
 
+extension AtlasReaderComparisonInput {
+    /// Freeze the complete selected byte intervals at invocation, including
+    /// off-page endpoints and explicit empty ranges. Delayed sheet creation
+    /// and subsequent edits to either selection cannot retarget this input.
+    @MainActor init?(selectionsIn before: AtlasPagedReaderModel, and after: AtlasPagedReaderModel) {
+        guard before !== after, before.canCompareRanges, after.canCompareRanges,
+              let domain = before.retainedRegistryDomain, domain == after.retainedRegistryDomain,
+              let old = before.page?.identity, let new = after.page?.identity,
+              let first = before.selectedOriginalRange, let second = after.selectedOriginalRange else { return nil }
+        let ranges = AtlasReaderComparisonRanges(before: .init(start: first.start, end: first.end),
+            after: .init(start: second.start, end: second.end))
+        guard ranges.isValid(before: old, after: new) else { return nil }
+        self.init(before: old, after: new, ranges: ranges)
+    }
+}
+
 /// One explicit comparison request and one accepted bounded report. The two
 /// readers remain independently owned by their pin host; no source or search
 /// state is swapped when a comparison fails, is canceled, or exceeds its budget.

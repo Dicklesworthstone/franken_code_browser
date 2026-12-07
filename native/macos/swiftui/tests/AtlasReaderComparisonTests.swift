@@ -281,7 +281,8 @@ private final class Driver: @unchecked Sendable {
         return json(out)
     }
     func transport(comparisonDomain: UUID? = nil, supportsComparison: Bool = true,
-                   supportsFork: Bool = true, supportsRangeComparison: Bool = true) -> AtlasReaderTransport {
+                   supportsFork: Bool = true, supportsRangeComparison: Bool = true,
+                   textSelection: AtlasReaderTextSelectionTransport? = nil) -> AtlasReaderTransport {
         let comparison: AtlasReaderComparisonTransport?
         if supportsComparison {
             let selected: AtlasReaderComparisonTransport.CompareRanges?
@@ -303,7 +304,7 @@ private final class Driver: @unchecked Sendable {
             }, window: { [self] in window($0, offset: $1, bytes: $2) },
             lines: { _, _, _, _ in nil }, cancel: { [self] in cancel($0) },
             close: { [self] in close($0) }, retirementFailed: { fatalError("failed retirement") },
-            fork: copy, comparison: comparison)
+            fork: copy, comparison: comparison, textSelection: textSelection)
     }
 }
 
@@ -510,6 +511,8 @@ private final class Driver: @unchecked Sendable {
                   "comparison model kept a closed-source report")
             model.close(); before.close()
         }
+        testCompareSelections()
+        testCompareEncodedSelections()
         testSelectedPassages()
         testSelectedPassageAdmission()
         testSelectedPassageLifetime()
@@ -524,6 +527,98 @@ private final class Driver: @unchecked Sendable {
         testCurrentPageBounds()
         testCurrentPageFailureAndCancellation()
         print("AtlasReaderComparisonTests: \(checks) assertions passed")
+    }
+
+    private static func testCompareSelections() {
+        let size = Int(AtlasReaderComparisonRanges.maximumBytes) + 32
+        let bytes = Array(repeating: UInt8(120), count: size)
+        let driver = Driver(bytes: bytes)
+        let before = opened(driver, path: "before"), after = opened(driver, path: "after")
+        let model = AtlasReaderComparisonModel()
+        defer { model.close(); before.close(); after.close() }
+
+        // Both pages display the same prefix, while the selected inputs are
+        // elsewhere in the retained captures. A missing side is never a page.
+        let start = UInt64(size - 24)
+        check(before.page!.end < start && after.page!.end < start, "expected off-page selections")
+        check(before.selectOriginalBytes(start: start, end: start + 8), "before selection failed")
+        check(AtlasReaderComparisonInput(selectionsIn: before, and: after) == nil,
+              "a missing selection became the other reader's page")
+        check(after.selectOriginalBytes(start: start + 12, end: start + 12), "point selection failed")
+        guard let input = AtlasReaderComparisonInput(selectionsIn: before, and: after) else {
+            fatalError("two retained selections could not be compared")
+        }
+        check(input.ranges.before == .init(start: start, end: start + 8)
+            && input.ranges.after == .init(start: start + 12, end: start + 12),
+              "selection comparison clipped an off-page range or moved a point")
+        check(AtlasReaderComparisonInput(selectionsIn: before, and: before) == nil,
+              "one reader supplied both comparison roles")
+
+        check(before.selectAllOriginalBytes(), "select all failed")
+        check(AtlasReaderComparisonInput(selectionsIn: before, and: after) == nil,
+              "a selection exceeding 1 MiB was silently clipped")
+        after.updateTextSelection(source: after.source!, navigation: after.navigation,
+            range: NSRange(location: 0, length: 2))
+        check(before.selectOriginalBytes(start: 0, end: 2), "before replacement selection failed")
+        check(after.hasTextSelectionIntent && after.textSelection == nil
+            && AtlasReaderComparisonInput(selectionsIn: before, and: after) == nil,
+              "an unverified native text selection became source evidence")
+
+        model.comparePassages(input, before: before, after: after)
+        wait("frozen selected passages did not finish") { !model.busy }
+        guard let report = model.report, let deletion = report.changes.first else {
+            fatalError("selected-range comparison missing: " + model.notice)
+        }
+        check(report.ranges == input.ranges && deletion.before == input.ranges.before
+            && deletion.after == input.ranges.after,
+              "comparison used later selections or moved the absolute deletion anchor")
+        model.open(spanID: deletion.id, before: before, after: after)
+        wait("selected change did not navigate") { !model.busy }
+        check(before.currentComparisonSelection?.range == input.ranges.before
+            && after.currentComparisonSelection?.range == input.ranges.after,
+              "the selected change could not reopen both original intervals")
+    }
+
+    private static func testCompareEncodedSelections() {
+        for littleEndian in [true, false] {
+            let text = "ab😀c"
+            let encoding = littleEndian ? "utf16le" : "utf16be"
+            let bytes = Array(text.data(using: littleEndian ? .utf16LittleEndian : .utf16BigEndian)!)
+            let length = UInt64(bytes.count)
+            let capture = Capture(path: "/project/before", bytes: bytes,
+                digest: String(repeating: "a", count: 64), encoding: encoding)
+            let resolver = AtlasReaderTextSelectionTransport(resolve: { owner, start, end, first, last in
+                guard start == 0, end == length, first == 2, last == 6 else { return nil }
+                var wire = capture.header(owner, "resolve-selection")
+                wire["selection_namespace"] = "native-text"
+                wire["window_original_range"] = ["start": "0", "end": String(length)]
+                wire["window_utf8_range"] = ["start": "2", "end": "6"]
+                wire["original_range"] = ["start": "4", "end": "8"]
+                wire["text"] = "😀"; wire["original_hex"] = hex(bytes[4..<8])
+                wire["contains_replacements"] = false
+                return json(wire)
+            })
+            let driver = Driver()
+            driver.setLive(bytes, encoding: encoding, windows: [0: .init(start: 0, end: length, text: text)])
+            let before = AtlasPagedReaderModel(transport: driver.transport(textSelection: resolver))
+            before.open(root: "/project", path: "before", accessLease: nil)
+            wait("UTF-16 before did not open") { !before.busy }
+            driver.setLive(Array(text.utf8))
+            let after = opened(driver, path: "after")
+            before.updateTextSelection(source: before.source!, navigation: before.navigation,
+                range: NSRange(location: 2, length: 2))
+            wait("UTF-16 native selection did not resolve") { !before.resolvingTextSelection }
+            check(after.selectOriginalBytes(start: 3, end: 5), "split UTF-8 selection failed")
+            guard let input = AtlasReaderComparisonInput(selectionsIn: before, and: after) else {
+                fatalError("resolved native selection and original-byte selection could not be compared")
+            }
+            check(input.ranges.before == .init(start: 4, end: 8) && input.ranges.after == .init(start: 3, end: 5),
+                  "selection comparison rebased UTF-16 or rounded a partial UTF-8 scalar")
+            let report = compared(before, after, ranges: input.ranges)
+            check(report.ranges == input.ranges && report.relation == "different",
+                  "comparison lost the encoded source intervals")
+            before.close(); after.close()
+        }
     }
 
     private static func testSelectedPassages() {

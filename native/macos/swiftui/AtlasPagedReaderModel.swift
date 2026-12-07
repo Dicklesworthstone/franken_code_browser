@@ -230,6 +230,14 @@ enum AtlasReaderCurrentComparisonScope: Equatable, Sendable {
     /// First-time Keep and Desk location updates share one exact range. Pending
     /// native intent never falls back to a page or an older search highlight.
     var rangeForReadingDesk: (start: UInt64, end: UInt64)? {
+        if let selected = selectedOriginalRange { return selected }
+        guard !hasTextSelectionIntent, let page else { return nil }
+        return (page.start, page.end)
+    }
+
+    /// Only an accepted selection names a passage. A visible page by itself
+    /// cannot provide either input to a selection comparison.
+    var selectedOriginalRange: (start: UInt64, end: UInt64)? {
         guard let page else { return nil }
         if let selected = currentByteSelection { return (selected.start, selected.end) }
         if hasTextSelectionIntent {
@@ -252,7 +260,7 @@ enum AtlasReaderCurrentComparisonScope: Equatable, Sendable {
             let selected = occurrence.target.occurrence.range
             return (selected.start, selected.end)
         }
-        return (page.start, page.end)
+        return nil
     }
     var canSelectOriginalBytes: Bool {
         page != nil && !busy && !pinning && !documentPreview.busy
