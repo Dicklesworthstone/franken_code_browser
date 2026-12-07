@@ -88,6 +88,7 @@ import AppKit
     private let openLocalLink: AtlasDocumentPreviewModel.LocalNavigation?
     private let project: AtlasProjectBrowserModel?
     private let searchProject: ((AtlasReaderSelectionQuery) -> Void)?
+    private let findDeclarations: ((AtlasPagedReaderModel, AtlasReaderSelectionQuery) -> Void)?
     private let searchScopeName: String
     private let preferredPreviewRequest: UUID?
     private let returnedToSource: (() -> Void)?
@@ -129,6 +130,7 @@ import AppKit
          openLocalLink: AtlasDocumentPreviewModel.LocalNavigation? = nil,
          project: AtlasProjectBrowserModel? = nil,
          searchProject: ((AtlasReaderSelectionQuery) -> Void)? = nil,
+         findDeclarations: ((AtlasPagedReaderModel, AtlasReaderSelectionQuery) -> Void)? = nil,
          searchScopeName: String = "project",
          preferredPreviewRequest: UUID? = nil, returnedToSource: (() -> Void)? = nil) {
         self.root = root
@@ -144,6 +146,7 @@ import AppKit
         self.openLocalLink = openLocalLink
         self.project = project
         self.searchProject = searchProject
+        self.findDeclarations = findDeclarations
         self.searchScopeName = searchScopeName
         self.preferredPreviewRequest = preferredPreviewRequest
         self.returnedToSource = returnedToSource
@@ -159,6 +162,7 @@ import AppKit
          openLocalLink: AtlasDocumentPreviewModel.LocalNavigation? = nil,
          project: AtlasProjectBrowserModel? = nil,
          searchProject: ((AtlasReaderSelectionQuery) -> Void)? = nil,
+         findDeclarations: ((AtlasPagedReaderModel, AtlasReaderSelectionQuery) -> Void)? = nil,
          searchScopeName: String = "project",
          preferredPreviewRequest: UUID? = nil, returnedToSource: (() -> Void)? = nil) {
         root = ""; path = ""; accessLease = nil; initialLine = nil; initialLineConsumed = nil
@@ -167,6 +171,7 @@ import AppKit
         self.openLocalLink = openLocalLink
         self.project = project
         self.searchProject = searchProject
+        self.findDeclarations = findDeclarations
         self.searchScopeName = searchScopeName
         self.preferredPreviewRequest = preferredPreviewRequest
         self.returnedToSource = returnedToSource
@@ -509,6 +514,14 @@ import AppKit
                             Button("Find identifier occurrences in this file") {
                                 if model.findSelectedOccurrences(selectionID: selected.id) { showsReferences = true }
                             }.disabled(!model.canFindSelectedOccurrences)
+                            if let findDeclarations {
+                                Button("Browse declaration candidates in \(searchScopeName)…") {
+                                    if let query = model.selectionQuery(.symbols, selectionID: selected.id) {
+                                        findDeclarations(model, query)
+                                    }
+                                }
+                                .disabled(model.selectionQuery(.symbols, selectionID: selected.id) == nil)
+                            }
                             if let searchProject {
                                 Divider()
                                 Button("Find text in \(searchScopeName) scope") {
@@ -522,7 +535,7 @@ import AppKit
                                 }.disabled(model.selectionQuery(.occurrences, selectionID: selected.id) == nil)
                             }
                         }
-                        .help("Use the exact selected spelling. Declaration candidates use exact names; occurrence search requires one identifier and includes comments and literals. Scoped actions keep the current search location and applicable file-type filters. Text with decoding replacements cannot seed a text query.")
+                        .help("Use the exact selected spelling. Declaration candidates use exact names; occurrence search requires one identifier and includes comments and literals. The scoped Find actions keep the current search location and file-type filters. Browse declaration candidates opens the declaration browser. Text with decoding replacements cannot seed a text query.")
                         .accessibilityLabel("Search selected source text")
                         Menu("Copy selection") {
                             Button("Copy selected text") { copySelected(.text) }
@@ -826,17 +839,24 @@ import AppKit
                             showsReferences = true
                         })
                     }
-                if let searchProject {
+                if findDeclarations != nil || searchProject != nil {
                     Menu("Search at cursor") {
-                        Button("Find declaration candidates in \(searchScopeName) scope") {
-                            model.queryIdentifierAtCaret(.symbols, deliver: searchProject)
+                        if let findDeclarations {
+                            Button("Browse declaration candidates in \(searchScopeName)…") {
+                                model.queryIdentifierAtCaret(.symbols) { findDeclarations(model, $0) }
+                            }
                         }
-                        Button("Find identifier occurrences in \(searchScopeName) scope") {
-                            model.queryIdentifierAtCaret(.occurrences, deliver: searchProject)
+                        if let searchProject {
+                            Button("Find declaration candidates in \(searchScopeName) scope") {
+                                model.queryIdentifierAtCaret(.symbols, deliver: searchProject)
+                            }
+                            Button("Find identifier occurrences in \(searchScopeName) scope") {
+                                model.queryIdentifierAtCaret(.occurrences, deliver: searchProject)
+                            }
                         }
                     }
                     .disabled(!model.canQueryIdentifierAtCaret)
-                    .help("Place the cursor within or immediately after an identifier. Uses its complete captured spelling, including across page edges, and keeps the current search location and applicable file-type filters. Occurrences include comments and literals; declaration results are candidates.")
+                    .help("Place the cursor within or immediately after an identifier. Uses its complete captured spelling, including across page edges, and searches for its exact spelling. The scoped Find actions keep the current location and file-type filters. Occurrences include comments and literals; declaration results are candidates.")
                 }
                 Button("Occurrences") { showsReferences = true }
                     .disabled(model.page == nil)

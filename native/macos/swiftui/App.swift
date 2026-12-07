@@ -551,6 +551,24 @@ private struct AtlasPreparedProjectRefresh: Sendable {
         }
     }
 
+    /// A declaration can live outside the sidebar's file, folder or atlas filter.
+    /// Open a separate project-wide search and keep the sidebar and source in place.
+    private var workspaceDeclarationSearch: ((AtlasPagedReaderModel, AtlasReaderSelectionQuery) -> Void)? {
+        guard let authority = snapshotExportSource else { return nil }
+        let policy = projectBrowser.discoveryPolicy
+        return { reader, query in
+            guard projectViewActive, snapshotExportSource?.identity == authority.identity,
+                  projectBrowser.discoveryPolicy == policy, query.mode == .symbols,
+                  reader.page?.identity.matches(query.identity) == true,
+                  workspaceReader?.reader === reader || pinnedReaders.selected?.reader === reader,
+                  workspaceStructureSearch == nil, workspaceStreamSearch == nil else { return }
+            let source = AtlasWorkspaceStreamSource(root: authority.root, project: authority.identity.project,
+                browserOwner: authority.identity.browserOwner, access: authority.access)
+            workspaceStructureSearch = AtlasWorkspaceStructurePresentation(source: source, query: query.text,
+                mode: .symbols, nameMode: .exact, caseSensitive: true, discoveryPolicy: policy, transport: .native)
+        }
+    }
+
     private func closeWorkspaceStreamSearch() {
         workspaceStreamSearch?.close()
         workspaceStreamSearch = nil
@@ -2148,7 +2166,8 @@ private struct AtlasPreparedProjectRefresh: Sendable {
                         if !pinnedReaders.entries.isEmpty || pinnedReaders.busy {
                             AtlasPinnedReadersView(readers: pinnedReaders,
                                 canKeep: readingDesk.canOperate, keep: keepSource,
-                                project: projectBrowser, searchProject: selectedSourceProjectSearch).frame(minWidth: 320)
+                                project: projectBrowser, searchProject: selectedSourceProjectSearch,
+                                findDeclarations: workspaceDeclarationSearch).frame(minWidth: 320)
                         }
                     }
                     .frame(height: (!pinnedReaders.entries.isEmpty || pinnedReaders.busy) ? 380 : (usesPagedReader ? 320 : 240))
@@ -2575,6 +2594,7 @@ private struct AtlasPreparedProjectRefresh: Sendable {
                 guard workspaceReader === capture, capture.reader === reader else { return }
                 keepSource(reader)
             }, project: projectBrowser, searchProject: workspaceSourceProjectSearch(for: capture),
+            findDeclarations: workspaceDeclarationSearch,
             preferredPreviewRequest: markdownPreview.request(for: capture.id, path: capture.relativePath,
                 active: workspaceReader === capture && canPresentWorkspacePreview),
             returnedToSource: {

@@ -270,6 +270,24 @@ private final class AtlasWorkspaceStructureSession: @unchecked Sendable {
         if canSearch { search() }
     }
 
+    /// Follow another spelling from an independent reader in this search.
+    /// Retain its source history and the sheet's original project scope.
+    func findDeclarations(_ query: AtlasReaderSelectionQuery, from reader: AtlasPagedReaderModel) {
+        guard !closed, authority != nil, generation < UInt64.max, query.mode == .symbols,
+              reader.page?.identity.matches(query.identity) == true,
+              !query.text.isEmpty, query.text.utf8.count <= 1024, !query.text.utf8.contains(0) else { return }
+        guard !readerHistory.busy else {
+            notice = "Wait for the current source to finish opening before following another declaration."
+            return
+        }
+        if busy { cancelWork(retireSession: true) }
+        mode = .symbols
+        nameMode = .exact
+        caseSensitive = true
+        queryText = query.text
+        search()
+    }
+
     func search() {
         guard canSearch else { return }
         start(startAfter: 0, windows: [])
@@ -507,6 +525,9 @@ private final class AtlasWorkspaceStructureSession: @unchecked Sendable {
                     next.close()
                     if operation == ticket { pendingReader = nil; finish(ticket) }
                     throw AtlasWorkspaceStructureError.canceled
+                }
+                guard next.selectOriginalBytes(start: admitted.hit.range.start, end: admitted.hit.range.end) else {
+                    throw AtlasWorkspaceStructureError.invalidResponse
                 }
                 pendingReader = nil; finish(ticket)
                 notice = "Opened the retained capture at original byte \(target.hit.range.start). Candidate range: "

@@ -437,9 +437,54 @@ import Foundation
         precondition(late.page == nil && late.currentReader == nil && !late.busy,
             "A root/sheet close must reject late receipts")
 
+        try await followDeclarationAcrossFiles()
         await researchWorkflow()
         await progressiveResultActivation()
         print("AtlasWorkspaceStructureTests: schema, canonical roots, retained activation and lifecycle contracts passed")
+    }
+
+    @MainActor private static func followDeclarationAcrossFiles() async throws {
+        let fixture = WorkspaceStructureFixture(), model = Self.model(fixture)
+        model.mode = .headings
+        model.caseSensitive = false
+        model.open(source(access: NSObject()))
+        defer { model.close() }
+        await waitFor { !model.busy }
+        let headingPage = model.page!, headingTarget = headingPage.target(headingPage.rows[0])!
+        model.open(headingTarget)
+        await waitFor { !model.busy }
+        guard let origin = model.currentReader, let identity = origin.reader.page?.identity else {
+            preconditionFailure(model.notice)
+        }
+        let identifier = AtlasReaderIdentifier(identity: identity, start: origin.hit.range.start,
+            end: origin.hit.range.end, text: origin.hit.name)
+        let query = try AtlasReaderSelectionQuery(identifier: identifier, mode: .symbols)
+        model.findDeclarations(query, from: origin.reader)
+        await waitFor { !model.busy }
+        guard let declarations = model.page, let row = declarations.rows.first,
+              let target = declarations.target(row) else { preconditionFailure(model.notice) }
+        precondition(model.currentReader === origin && declarations.summary.request.needle == origin.hit.name
+            && declarations.summary.request.mode == .symbols && declarations.summary.request.nameMode == .exact
+            && declarations.summary.request.caseSensitive && declarations.summary.request.pathScope == headingPage.summary.request.pathScope
+            && declarations.summary.request.fileScope == headingPage.summary.request.fileScope
+            && declarations.summary.request.discoveryPolicy == headingPage.summary.request.discoveryPolicy)
+        model.open(headingTarget)
+        precondition(!model.busy && model.currentReader === origin, "Old query rows acquired new search authority")
+        model.open(target)
+        await waitFor { !model.busy }
+        guard let follow = model.currentReader, let selected = follow.reader.currentByteSelection else {
+            preconditionFailure("Opening a declaration did not select its captured source bytes")
+        }
+        precondition(follow.hit.path != origin.hit.path && selected.start == row.range.start
+            && selected.end == row.range.end && selected.identity.matches(follow.reader.page!.identity))
+        precondition(follow.reader.rangeForReadingDesk?.start == row.range.start
+            && follow.reader.rangeForReadingDesk?.end == row.range.end)
+        let calls = fixture.log
+        model.findDeclarations(query, from: follow.reader)
+        precondition(!model.busy && fixture.log == calls, "An earlier capture's cursor retargeted another reader")
+        model.previousReader()
+        precondition(model.currentReader === origin && origin.reader.currentByteSelection?.end == origin.hit.range.end
+            && model.canNextReader, "Returning lost the original heading range or forward destination")
     }
 
     @MainActor private static func researchWorkflow() async {
@@ -476,6 +521,7 @@ import Foundation
         guard let pinned = pins.selected?.reader else { preconditionFailure(pins.notice) }
         precondition(pinned !== second.reader && pinned.page?.identity.owner != second.reader.page?.identity.owner)
         precondition(pinned.page?.originalHex == second.reader.page?.originalHex
+            && pinned.currentByteSelection?.start == second.hit.range.start && pinned.currentByteSelection?.end == second.hit.range.end
             && pinned.retainedRegistryDomain == fixture.domain && pinned.canKeep && second.reader.canKeep,
             "Both independent readers must retain exact bytes and the existing Desk transfer capability")
 

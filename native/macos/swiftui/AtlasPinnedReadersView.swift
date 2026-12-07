@@ -8,6 +8,8 @@ import SwiftUI
     var keep: ((AtlasPagedReaderModel) -> Void)? = nil
     var project: AtlasProjectBrowserModel? = nil
     var searchProject: ((AtlasReaderSelectionQuery) -> Void)? = nil
+    var findDeclarations: ((AtlasPagedReaderModel, AtlasReaderSelectionQuery) -> Void)? = nil
+    var searchScopeName = "project"
     @State private var comparison: Pair?
     private struct Pair: Identifiable {
         let id = UUID()
@@ -70,7 +72,7 @@ import SwiftUI
             Divider()
             if let entry = readers.selected {
                 AtlasPagedSourceView(model: entry.reader, canKeep: canKeep, keep: keep, project: project,
-                    searchProject: searchProject)
+                    searchProject: searchProject, findDeclarations: findDeclarations, searchScopeName: searchScopeName)
                     .id(entry.id)
             } else {
                 Text(readers.busy ? "Preparing an independent retained reader…" : "Pin a retained source to read files side by side.")

@@ -214,10 +214,11 @@ import SwiftUI
                 HSplitView {
                     AtlasPagedSourceView(model: capture.reader, canPin: !model.closed && pins.canAdd,
                         pin: { source in pins.pin(source, root: pinGroup, label: capture.hit.displayPath) },
-                        canKeep: desk.canOperate, keep: keep)
+                        canKeep: desk.canOperate, keep: keep, findDeclarations: findDeclarations, searchScopeName: "this search")
                         .id(capture.id).frame(minWidth: 330, maxWidth: .infinity, maxHeight: .infinity)
                     if !pins.entries.isEmpty || pins.busy {
-                        AtlasPinnedReadersView(readers: pins, canKeep: desk.canOperate, keep: keep)
+                        AtlasPinnedReadersView(readers: pins, canKeep: desk.canOperate, keep: keep,
+                            findDeclarations: findDeclarations, searchScopeName: "this search")
                             .frame(minWidth: 330, idealWidth: 430)
                     }
                 }
@@ -225,7 +226,8 @@ import SwiftUI
                     .font(.caption).foregroundStyle(.secondary)
             }
         } else if !pins.entries.isEmpty || pins.busy {
-            AtlasPinnedReadersView(readers: pins, canKeep: desk.canOperate, keep: keep)
+            AtlasPinnedReadersView(readers: pins, canKeep: desk.canOperate, keep: keep,
+                findDeclarations: findDeclarations, searchScopeName: "this search")
         } else {
             ContentUnavailableView {
                 Label("Read the captured source", systemImage: "doc.text")
@@ -234,6 +236,11 @@ import SwiftUI
             }.frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
+    private func findDeclarations(_ reader: AtlasPagedReaderModel, _ query: AtlasReaderSelectionQuery) {
+        guard model.currentReader?.reader === reader || pins.selected?.reader === reader else { return }
+        model.findDeclarations(query, from: reader)
+    }
+
     private func keep(_ source: AtlasPagedReaderModel) {
         guard !model.closed, desk.canOperate, source.canKeep, let domain = desk.readerDomain,
               source.retainedRegistryDomain == domain else { return }
