@@ -104,6 +104,35 @@ enum AtlasWorkspaceStreamTransport { static let nativeDomain = UUID() }
         }
         precondition(calls() == 1 && frees() == 1, "Rejected retained selections never cross the ABI")
 
+        let search = AtlasReadingDeskTransport.native.search!
+        let query = "a\0😀\r\ne\u{301}"
+        reset()
+        precondition(search.begin(h, r, o, .literal, false, query) == "{}")
+        for (index, value) in [h, r, o, 0, 3, 0, 64, 32 * 1024 * 1024, UInt64(query.utf8.count)].enumerated() {
+            precondition(argument(UInt64(index)) == value)
+        }
+        precondition(bodyLength() == UInt64(query.utf8.count) && calls() == 1 && frees() == 1)
+        for (index, value) in query.utf8.enumerated() { precondition(bodyByte(UInt64(index)) == UInt64(value)) }
+        let whitespace = " \t\n"
+        precondition(search.begin(h, r, o + 1, .literal, true, whitespace) == "{}")
+        precondition(argument(4) == 2 && bodyLength() == UInt64(whitespace.utf8.count))
+        for (index, value) in whitespace.utf8.enumerated() { precondition(bodyByte(UInt64(index)) == UInt64(value)) }
+        precondition(search.begin(h, r, o + 2, .expression, true, #""a1" -missing"#) == "{}" && argument(3) == 1)
+        precondition(search.begin(h, r, o + 3, .identifier, false, "a1") == "{}" && argument(3) == 2 && argument(4) == 3)
+        precondition(search.begin(h, r, o + 4, .literal, true, String(repeating: "é", count: 512)) == "{}" && bodyLength() == 1024)
+        precondition(search.next(h, r, o, o + 1) == "{}")
+        precondition(argument(0) == h && argument(1) == r && argument(2) == o && argument(3) == o + 1)
+        precondition(search.activate(h, r, a, o + 1, 63) == "{}")
+        precondition(argument(2) == a && argument(3) == o + 1 && argument(4) == 63)
+        precondition(search.clear(h, r, o + 1) == "{}" && argument(2) == o + 1)
+        let searched = calls()
+        precondition(search.begin(h, r, o, .literal, true, "") == nil)
+        precondition(search.begin(h, r, o, .literal, true, String(repeating: "a", count: 1025)) == nil)
+        precondition(search.begin(h, r, 0, .literal, true, query) == nil)
+        precondition(search.next(h, r, 0, o) == nil && search.next(h, r, o, o) == nil)
+        precondition(search.activate(h, r, r, o, 0) == nil && search.activate(h, r, a, o, 64) == nil)
+        precondition(search.clear(h, r, 0) == nil && calls() == searched && frees() == searched)
+
         let keepRetainedBytes = retained.keepBytes!
         reset()
         precondition(keepRetainedBytes(h, r, a, reader, retainedStart, retainedEnd) == "{}")

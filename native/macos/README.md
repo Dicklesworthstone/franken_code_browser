@@ -3098,6 +3098,50 @@ text-mode replies cannot silently replace an accepted byte query. Production
 code and focused regression sources are included; executable Rust/Swift tests
 and physical-Mac qualification remain pending.
 
+## Searching the Reading Desk's open sources
+
+The Reading Desk can search its open complete-source panes together. Keep the
+files you want to investigate in the Desk, enter a query in **Find in open
+sources**, and choose literal text, an expression or an identifier. The search
+uses the exact captures already retained by the Desk, including captures from
+different projects and restored checkpoints. It performs no source-path reads.
+
+Duplicate panes share one searched source. Different captured revisions remain
+separate even if they have the same label. The scope is frozen when a query is
+accepted; changing panes later does not add sources to its remaining pages.
+Start a new query to search the newly opened set. Captures retained only through
+history or bookmarks, and the separate observed-passage collection, are outside
+this open-source scope.
+
+Literal and identifier matching offer case-sensitive or Unicode lowercase
+comparison. Lowercase comparison does not normalize Unicode. Identifier
+results are whole-token textual candidates, including comments and strings.
+Expressions can combine a primary phrase with required and excluded terms;
+those predicates apply within each source independently. Path and language
+filters require repository metadata and are unavailable in this scope.
+
+The native query retains up to 64 hits at a time and counts matches across the
+frozen captures within a 32 MiB aggregate scan allowance. Its results distinguish
+the number of matches from displayed rows and show whether coverage is complete.
+Unsupported text in one source leaves other open sources searchable and makes
+the coverage partial. **Next matches** replays the same captured bytes and query
+options; it does not open a newer working-tree revision.
+
+Selecting a result focuses an existing pane for that exact source revision and
+selects the original byte range in its reader. If the original pane has closed,
+another pane for the same capture can receive the selection. If every matching
+pane has closed or changed source, the result cannot open a live path under its
+old label. The Desk's normal history, copying, notes and full-reader actions
+remain available after successful navigation.
+
+Queries run on the Desk's serialized worker and support cancellation. A failed
+replacement preserves earlier results when the engine confirms they are still
+accepted. If a reply is lost after acceptance, state reconciliation checks which
+query owns activation before enabling old rows again. Checkpoint replacement
+clears the old query. Focused host, CLI, C bridge and native regression sources
+cover these workflows; executable verification remains pending under the
+repository's code-first worker rules.
+
 ## Keeping large-file passages in the Reading Desk
 
 Select text in the **Observed Range Reader** and choose **Keep selected passage**.

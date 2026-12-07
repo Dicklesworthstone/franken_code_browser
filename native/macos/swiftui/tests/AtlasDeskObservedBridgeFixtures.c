@@ -4,7 +4,7 @@
 #include <assert.h>
 #include "../../../../crates/fcb-bridge/include/fcb_desk.h"
 
-static uint64_t arguments[8], call_count, free_count, body_length;
+static uint64_t arguments[10], call_count, free_count, body_length;
 static uint8_t body_copy[16384];
 static char label_copy[257];
 static unsigned mode;
@@ -17,7 +17,7 @@ void desk_observed_fixture_reset(void) {
     mode = 0;
 }
 void desk_observed_fixture_mode(uint64_t value) { mode = (unsigned)value; }
-uint64_t desk_observed_fixture_argument(uint64_t index) { return index < 8 ? arguments[index] : 0; }
+uint64_t desk_observed_fixture_argument(uint64_t index) { return index < 10 ? arguments[index] : 0; }
 uint64_t desk_observed_fixture_calls(void) { return call_count; }
 uint64_t desk_observed_fixture_frees(void) { return free_count; }
 uint64_t desk_observed_fixture_body_length(void) { return body_length; }
@@ -25,7 +25,7 @@ uint64_t desk_observed_fixture_body_byte(uint64_t index) { return index < body_l
 uint64_t desk_observed_fixture_label_byte(uint64_t index) { return index < sizeof(label_copy) ? (uint8_t)label_copy[index] : 0; }
 
 static void record(const uint64_t *values, size_t count) {
-    assert(count <= 8);
+    assert(count <= 10);
     memset(arguments, 0, sizeof(arguments));
     memcpy(arguments, values, count * sizeof(*values));
     call_count++;
@@ -88,6 +88,32 @@ char *fcb_desk_forget_observed_passage(uint64_t h, uint64_t revision, uint64_t a
     uint64_t passage, uint64_t sequence) {
     const uint64_t values[] = {h, revision, attempt, passage, sequence};
     record(values, 5); return reply();
+}
+
+char *fcb_desk_find_captures(uint64_t h, uint64_t revision, uint64_t generation,
+    uint64_t mode_value, uint64_t flags, uint64_t start_after, uint64_t max_matches,
+    uint64_t max_scan_bytes, const uint8_t *query, uint64_t query_bytes) {
+    const uint64_t values[] = {h, revision, generation, mode_value, flags, start_after,
+        max_matches, max_scan_bytes, query_bytes};
+    record(values, 9);
+    assert(query && query_bytes > 0 && query_bytes <= 1024);
+    body_length = query_bytes;
+    memcpy(body_copy, query, (size_t)query_bytes);
+    return reply();
+}
+char *fcb_desk_find_captures_next(uint64_t h, uint64_t revision,
+    uint64_t accepted_generation, uint64_t generation) {
+    const uint64_t values[] = {h, revision, accepted_generation, generation};
+    record(values, 4); return reply();
+}
+char *fcb_desk_activate_capture_hit(uint64_t h, uint64_t revision, uint64_t attempt,
+    uint64_t generation, uint64_t index) {
+    const uint64_t values[] = {h, revision, attempt, generation, index};
+    record(values, 5); return reply();
+}
+char *fcb_desk_clear_capture_query(uint64_t h, uint64_t revision, uint64_t generation) {
+    const uint64_t values[] = {h, revision, generation};
+    record(values, 3); return reply();
 }
 
 /* The production bridge remains one unit. Unrelated functions are explicit

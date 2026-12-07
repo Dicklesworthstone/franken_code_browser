@@ -27,6 +27,7 @@ private final class AtlasDeskFileAccess {
     @State private var comparisonReview: AtlasDeskComparisonReview?
     @State private var readerCapture: AtlasDeskReaderCapture?
     @State private var readerTask: Task<Void, Never>?
+    @State private var showSearchResults = false
     @State private var pins = AtlasPinnedReaders<AtlasPagedReaderModel>(
         canFork: { $0.canPin }, fork: { try await $0.fork() }, retire: { $0.close() },
         failureMessage: { ($0 as? AtlasReaderError)?.message ?? "The retained source could not be pinned." })
@@ -48,6 +49,7 @@ private final class AtlasDeskFileAccess {
                 }.disabled(!model.canOperate || (model.state?.annotationCount ?? 0) == 0)
                 Button("Done") { readerTask?.cancel(); pins.closeAll(); dismiss() }.keyboardShortcut(.cancelAction)
             }
+            searchControls
             HSplitView {
                 sidebar.frame(minWidth: 240, idealWidth: 270, maxWidth: 360)
                 reader.frame(minWidth: 460, maxWidth: .infinity, maxHeight: .infinity)
@@ -97,6 +99,130 @@ private final class AtlasDeskFileAccess {
     }
 
     private var sidebar: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if model.supportsSearch {
+                Picker("Desk sidebar", selection: $showSearchResults) {
+                    Text("Sources and notes").tag(false)
+                    Text("Find results").tag(true)
+                }.pickerStyle(.segmented)
+            }
+            if showSearchResults && model.supportsSearch { searchResults }
+            else { sourceSidebar }
+        }
+    }
+
+    private var searchControls: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            if model.supportsSearch {
+                HStack {
+                    Text("Find in open sources").font(.callout.weight(.semibold))
+                    Picker("Find mode", selection: $model.searchMode) {
+                        ForEach(AtlasDeskSearchMode.allCases) { mode in Text(mode.label).tag(mode) }
+                    }.labelsHidden().frame(width: 125)
+                    TextField("Search retained captures…", text: $model.searchQuery)
+                        .textFieldStyle(.roundedBorder)
+                        .onSubmit { showSearchResults = true; panelNotice = ""; model.findOpenSources() }
+                        .accessibilityLabel("Find in open Desk sources, up to 1024 UTF-8 bytes")
+                    Toggle("Match case", isOn: $model.searchCaseSensitive).toggleStyle(.checkbox)
+                        .help("When off, matching uses Unicode lowercase. It does not normalize text or perform full case folding.")
+                    Button("Find") { showSearchResults = true; panelNotice = ""; model.findOpenSources() }
+                        .disabled(!model.canFindOpenSources)
+                    Button("Clear") { model.clearSearch() }
+                        .disabled(!model.canOperate || model.searchPage == nil)
+                }.disabled(model.closed)
+                Text(model.searchMode.explanation + " Counts cover the captured open-source scope; history-only sources and observed passages are outside it.")
+                    .font(.caption2).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private var searchResults: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if model.searchInProgress {
+                HStack { ProgressView().controlSize(.small); Text("Searching retained sources…").font(.caption) }
+            }
+            if let result = model.searchPage {
+                Text("\(result.mode.label) · \(result.caseSensitive ? "Match case" : "Unicode lowercase")")
+                    .font(.caption.weight(.semibold))
+                Text(verbatim: result.query).font(.caption.monospaced()).lineLimit(3).textSelection(.enabled)
+                Text(result.summary).font(.caption).foregroundStyle(.secondary)
+                if !model.searchAuthorityVerified {
+                    Label("Result navigation needs a new Find.", systemImage: "exclamationmark.triangle")
+                        .font(.caption).foregroundStyle(.orange)
+                } else if !result.matchesOpenSources(in: model.state) {
+                    Text("These results retain the earlier open-source scope. New or closed panes do not change its counts. Run Find to use the current open sources.")
+                        .font(.caption).foregroundStyle(.orange)
+                }
+                if result.unavailableSources > 0 || result.unexaminedSources > 0 {
+                    Text("\(result.unavailableSources) sources incomplete or unavailable · \(result.unexaminedSources) unexamined")
+                        .font(.caption).foregroundStyle(.orange)
+                }
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 10) {
+                        ForEach(result.sources) { source in
+                            let hits = result.hits.filter { $0.source_index.value == source.id }
+                            if !hits.isEmpty || !source.search_complete {
+                                VStack(alignment: .leading, spacing: 5) {
+                                    Text(verbatim: source.label).font(.caption.weight(.semibold))
+                                        .lineLimit(2).truncationMode(.middle).textSelection(.enabled)
+                                    if !source.search_complete {
+                                        Text(searchSourceStatus(source.state)).font(.caption2).foregroundStyle(.orange)
+                                    }
+                                    ForEach(hits) { hit in
+                                        Button {
+                                            panelNotice = ""
+                                            model.activateSearchHit(generation: result.generation, index: hit.id)
+                                        } label: {
+                                            HStack(alignment: .top, spacing: 6) {
+                                                Image(systemName: model.selectedSearchHit == hit.id ? "checkmark.circle.fill" : "text.magnifyingglass")
+                                                VStack(alignment: .leading, spacing: 3) {
+                                                    Text("Match \(hit.scope_occurrence_id.value) · source occurrence \(hit.source_occurrence_id.value)")
+                                                        .font(.caption)
+                                                    Text("Bytes \(hit.original_range.start)..<\(hit.original_range.end)")
+                                                        .font(.caption2.monospaced())
+                                                    Text(verbatim: String(hit.matched_text.prefix(100)))
+                                                        .font(.caption.monospaced()).lineLimit(2)
+                                                }
+                                                Spacer(minLength: 0)
+                                            }.frame(maxWidth: .infinity, alignment: .leading)
+                                        }
+                                        .disabled(!model.canActivateSearchHit(generation: result.generation, index: hit.id))
+                                        .help(result.livePane(for: hit, in: model.state) == nil
+                                            ? "No open pane retains this exact source. The captured search result remains visible."
+                                            : "Focus an open pane of this exact retained capture and select the matched original bytes.")
+                                    }
+                                }.padding(.vertical, 4)
+                            }
+                        }
+                        if result.hits.isEmpty {
+                            Text(result.complete ? "No matches in these open captures." : "No retained rows in this window. Coverage is incomplete.")
+                                .font(.callout).foregroundStyle(.secondary)
+                        }
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                }.frame(maxHeight: .infinity)
+                Button("Next matches", action: model.findNextWindow).disabled(!model.canFindNextWindow)
+                    .help("Search the next occurrence window in the same frozen captures, without reopening any files.")
+            } else {
+                Text("Find across the sources already open in this Desk, including captures restored from a checkpoint.")
+                    .font(.callout).foregroundStyle(.secondary)
+                Spacer()
+            }
+            Text(model.searchNotice).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+        }.padding(.trailing, 12)
+    }
+
+    private func searchSourceStatus(_ state: String) -> String {
+        switch state {
+        case "unsupported-text": return "Text decoding is unsupported or malformed; later sources were still considered."
+        case "byte-limit": return "The captured-source scan byte allowance was reached."
+        case "read-call-limit": return "The bounded read-call allowance was reached."
+        case "short-read": return "The captured source was not fully read."
+        case "unexamined": return "This source was outside the remaining scan allowance."
+        default: return "This source's search coverage is incomplete."
+        }
+    }
+
+    private var sourceSidebar: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Button { model.apply(kind: 9) } label: { Label("Back", systemImage: "chevron.left") }

@@ -708,6 +708,8 @@ struct AtlasDeskState: Sendable {
     let canForward: Bool
     var observations: [AtlasDeskObservation] = []
     var observedPassages: [AtlasDeskObservedPassage] = []
+    var acceptedCaptureQueryGeneration: UInt64? = nil
+    var lastCaptureQueryAttempt: UInt64? = nil
     var annotationCount: Int { bookmarks.count + observedPassages.count }
     var active: AtlasDeskPane? { panes.first { $0.id == activePane } }
 
@@ -734,6 +736,14 @@ struct AtlasDeskState: Sendable {
                   w.additional_source_bytes_read.value == 0, !w.native_presented else {
                 throw AtlasReadingDeskError.invalidResponse
             }
+            if let lastQuery = w.last_capture_query_attempt?.value {
+                guard w.capture_query_retains_sources == (w.accepted_capture_query_generation != nil),
+                      (w.accepted_capture_query_generation?.value).map({ $0 > 0 && $0 <= lastQuery }) ?? true else {
+                    throw AtlasReadingDeskError.invalidResponse
+                }
+            } else if w.capture_query_retains_sources != nil || w.accepted_capture_query_generation != nil {
+                throw AtlasReadingDeskError.invalidResponse
+            }
             if let acceptedAttempt {
                 guard acceptedAttempt > 0, w.model_revision.value == acceptedAttempt,
                       w.last_attempt.value == acceptedAttempt else { throw AtlasReadingDeskError.invalidResponse }
@@ -742,7 +752,9 @@ struct AtlasDeskState: Sendable {
                 panes: w.panes, bookmarks: w.bookmarks, activePane: w.active_pane?.value,
                 retainedSources: w.retained_sources.value, retainedBytes: w.retained_source_bytes.value,
                 canBack: w.can_go_back, canForward: w.can_go_forward,
-                observations: w.observations, observedPassages: w.observed_passages)
+                observations: w.observations, observedPassages: w.observed_passages,
+                acceptedCaptureQueryGeneration: w.accepted_capture_query_generation?.value,
+                lastCaptureQueryAttempt: w.last_capture_query_attempt?.value)
         } catch let error as AtlasReadingDeskError { throw error }
         catch { throw AtlasReadingDeskError.invalidResponse }
     }
@@ -758,14 +770,25 @@ struct AtlasDeskState: Sendable {
         let additional_source_bytes_read: AtlasDeskNumber
         let observations: [AtlasDeskObservation]
         let observed_passages: [AtlasDeskObservedPassage]
+        let accepted_capture_query_generation, last_capture_query_attempt: AtlasDeskNumber?
+        let capture_query_retains_sources: Bool?
         enum CodingKeys: CodingKey {
             case model_revision, last_attempt, panes, bookmarks, active_pane,
                  retained_sources, retained_source_bytes, can_go_back, can_go_forward,
                  persistence, autosave, native_presented, additional_source_bytes_read,
-                 observations, observed_passages
+                 observations, observed_passages, accepted_capture_query_generation,
+                 last_capture_query_attempt, capture_query_retains_sources
         }
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
+            if c.contains(.last_capture_query_attempt) {
+                guard c.contains(.accepted_capture_query_generation), c.contains(.capture_query_retains_sources) else {
+                    throw AtlasReadingDeskError.invalidResponse
+                }
+            }
+            accepted_capture_query_generation = try c.decodeIfPresent(AtlasDeskNumber.self, forKey: .accepted_capture_query_generation)
+            last_capture_query_attempt = try c.decodeIfPresent(AtlasDeskNumber.self, forKey: .last_capture_query_attempt)
+            capture_query_retains_sources = try c.decodeIfPresent(Bool.self, forKey: .capture_query_retains_sources)
             model_revision = try c.decode(AtlasDeskNumber.self, forKey: .model_revision)
             last_attempt = try c.decode(AtlasDeskNumber.self, forKey: .last_attempt)
             panes = try c.decode([AtlasDeskPane].self, forKey: .panes)
@@ -1084,7 +1107,9 @@ enum AtlasDeskWire {
         catch { throw AtlasReadingDeskError.invalidResponse }
         guard handle > 0, header.schema == "fcb.reading-desk/1", header.owner.value == handle,
               ["ok", "error"].contains(header.status) else { throw AtlasReadingDeskError.invalidResponse }
-        guard (command == "state" && header.command == "state") || data.count <= maximumNonStateResponseBytes else {
+        let commandLimit = ["find-captures", "find-captures-next"].contains(command)
+            ? 8 * 1024 * 1024 : maximumNonStateResponseBytes
+        guard (command == "state" && header.command == "state") || data.count <= commandLimit else {
             throw AtlasReadingDeskError.invalidResponse
         }
         guard header.status != "ok" || header.error == nil else { throw AtlasReadingDeskError.invalidResponse }
@@ -1128,6 +1153,9 @@ struct AtlasReadingDeskTransport: Sendable {
     let observed: AtlasDeskObservedTransport?
     let stream: AtlasDeskStreamTransport?
     let retainedPassage: AtlasDeskRetainedPassageTransport?
+    /// Optional retained, all-open-source Find. Older embedded transports keep
+    /// their existing Desk behavior without acquiring a pathname search route.
+    let search: AtlasDeskSearchTransport?
 
     init(create: @escaping @Sendable () -> UInt64,
         run: @escaping @Sendable (UInt64, AtlasDeskRequest) -> String?,
@@ -1135,10 +1163,300 @@ struct AtlasReadingDeskTransport: Sendable {
         close: @escaping @Sendable (UInt64) -> Bool,
         retirementFailed: @escaping @Sendable () -> Void,
         readerDomain: UUID? = nil, observed: AtlasDeskObservedTransport? = nil,
-        stream: AtlasDeskStreamTransport? = nil, retainedPassage: AtlasDeskRetainedPassageTransport? = nil) {
+        stream: AtlasDeskStreamTransport? = nil, retainedPassage: AtlasDeskRetainedPassageTransport? = nil,
+        search: AtlasDeskSearchTransport? = nil) {
         self.create = create; self.run = run; self.cancel = cancel; self.close = close
         self.retirementFailed = retirementFailed; self.readerDomain = readerDomain
         self.observed = observed; self.stream = stream; self.retainedPassage = retainedPassage
+        self.search = search
+    }
+}
+
+enum AtlasDeskSearchMode: UInt64, CaseIterable, Identifiable, Sendable {
+    case literal = 0, expression = 1, identifier = 2
+    var id: UInt64 { rawValue }
+    var label: String {
+        switch self { case .literal: return "Literal"; case .expression: return "Expression"; case .identifier: return "Identifier" }
+    }
+    var explanation: String {
+        switch self {
+        case .literal: return "Find decoded text in each open captured source, including overlapping matches."
+        case .expression: return "Use quoted phrases, required terms and exclusions within each complete capture. Path and language filters are unavailable in this scope."
+        case .identifier: return "Find whole identifier tokens, including comments and strings. Results do not establish compiler references."
+        }
+    }
+    func wireMode(caseSensitive: Bool) -> String {
+        switch self {
+        case .literal: return caseSensitive ? "exact-decoded-literal" : "unicode-lowercase-literal"
+        case .expression: return "decoded-text-expression"
+        case .identifier: return "whole-token-text-candidate"
+        }
+    }
+}
+
+/// Bounded operations on the Desk's already retained sources. A query owns a
+/// frozen deduplicated source scope; its later windows never acquire live paths.
+struct AtlasDeskSearchTransport: Sendable {
+    let begin: @Sendable (UInt64, UInt64, UInt64, AtlasDeskSearchMode, Bool, String) -> String?
+    let next: @Sendable (UInt64, UInt64, UInt64, UInt64) -> String?
+    let activate: @Sendable (UInt64, UInt64, UInt64, UInt64, UInt64) -> String?
+    let clear: @Sendable (UInt64, UInt64, UInt64) -> String?
+    static let retainedLimit: UInt64 = 64
+    static let maximumScanBytes: UInt64 = 32 * 1024 * 1024
+    static let maximumQueryBytes = 1024
+    static func validQuery(_ query: String) -> Bool {
+        !query.isEmpty && query.utf8.count <= maximumQueryBytes
+    }
+}
+
+/// Search result authority is independent of the Desk's current location and
+/// notes. Every row names an exact retained source in the accepted frozen scope.
+/// Swift checks the receipt and never matches or decodes source content itself.
+struct AtlasDeskSearchPage: Sendable {
+    struct Source: Decodable, Sendable, Identifiable {
+        let source_index, preferred_pane, file_id, source_revision, source_bytes: AtlasDeskNumber
+        let panes: [AtlasDeskNumber]
+        let label, state: String
+        let search_complete, match_count_complete: Bool
+        let matches_seen, scanned_bytes, scan_bytes_read, skipped_matches, retained_hits: AtlasDeskNumber
+        let unsupported_at: AtlasDeskPresentOptional<AtlasDeskNumber>
+        let expression_qualified: AtlasDeskPresentOptional<Bool>
+        var id: UInt64 { source_index.value }
+        var paneIDs: [UInt64] { panes.map(\.value) }
+        func contains(_ pane: AtlasDeskPane) -> Bool {
+            pane.location.file == file_id.value && pane.location.revision == source_revision.value
+        }
+        func sameCapture(as other: Self) -> Bool {
+            id == other.id && preferred_pane.value == other.preferred_pane.value
+                && paneIDs == other.paneIDs && file_id.value == other.file_id.value
+                && source_revision.value == other.source_revision.value
+                && source_bytes.value == other.source_bytes.value && label.utf8.elementsEqual(other.label.utf8)
+        }
+    }
+    struct Hit: Decodable, Sendable, Identifiable {
+        let hit, source_index, scope_occurrence_id, source_occurrence_id: AtlasDeskNumber
+        let file_id, source_revision, preferred_pane: AtlasDeskNumber
+        let original_range: AtlasDeskRange
+        let matched_text, original_hex: String
+        var id: UInt64 { hit.value }
+    }
+    let owner, generation, scopeGeneration, scopeRevision: UInt64
+    let query: String
+    let mode: AtlasDeskSearchMode
+    let caseSensitive: Bool
+    let startAfter, skipped: UInt64
+    let nextStartAfter: UInt64?
+    let matchesSeen: UInt64
+    let complete: Bool
+    let rowsTruncated: Bool
+    let scannedBytes: UInt64
+    let completeSources, unavailableSources, unexaminedSources: UInt64
+    let sources: [Source]
+    let hits: [Hit]
+
+    var totalMatches: UInt64 { matchesSeen }
+    var pageStart: UInt64 { startAfter }
+    var sourceBytes: UInt64 { sources.reduce(0) { $0 + $1.source_bytes.value } }
+    var summary: String {
+        let count = complete ? "\(totalMatches) matches" : "At least \(totalMatches) matches"
+        let rows = hits.first.flatMap { first in hits.last.map { " · showing \(first.scope_occurrence_id.value)–\($0.scope_occurrence_id.value)" } } ?? ""
+        let coverage = "\(completeSources) of \(sources.count) captured sources fully searched"
+        return "\(count)\(rows). \(coverage)."
+    }
+    func source(for hit: Hit) -> Source? {
+        sources.first { $0.id == hit.source_index.value && $0.file_id.value == hit.file_id.value
+            && $0.source_revision.value == hit.source_revision.value }
+    }
+    func livePane(for hit: Hit, in state: AtlasDeskState?) -> AtlasDeskPane? {
+        guard let state, state.owner == owner, let source = source(for: hit) else { return nil }
+        return state.panes.first { $0.id == source.preferred_pane.value && source.contains($0) }
+            ?? state.panes.first { source.contains($0) }
+    }
+    func matchesOpenSources(in state: AtlasDeskState?) -> Bool {
+        guard let state, state.owner == owner,
+              state.panes.count == sources.reduce(0, { $0 + $1.panes.count }) else { return false }
+        return sources.allSatisfy { source in
+            source.paneIDs.allSatisfy { id in state.panes.contains { $0.id == id && source.contains($0) } }
+        }
+    }
+
+    static func decode(_ json: String?, state: AtlasDeskState, generation: UInt64,
+        query: String, mode: AtlasDeskSearchMode, caseSensitive: Bool,
+        previous: Self? = nil) throws -> Self {
+        let command = previous == nil ? "find-captures" : "find-captures-next"
+        let data = try AtlasDeskWire.admit(json, handle: state.owner, command: command)
+        do {
+            let w = try JSONDecoder().decode(Wire.self, from: data)
+            let start = previous?.nextStartAfter ?? 0
+            if mode == .expression {
+                guard w.query_syntax == "fcb-bounded-expression/1", w.predicate_scope == "one-retained-capture",
+                      let primary = w.primary_needle, AtlasDeskSearchTransport.validQuery(primary) else {
+                    throw AtlasReadingDeskError.invalidResponse
+                }
+            } else if w.query_syntax != nil || w.predicate_scope != nil || w.primary_needle != nil {
+                throw AtlasReadingDeskError.invalidResponse
+            }
+            guard generation > 0, w.query_generation.value == generation,
+                  w.model_revision.value == state.revision, w.last_attempt.value == state.lastAttempt,
+                  w.scope == "open-desk-captures", w.occurrence_basis == "observed-matches-in-frozen-source-order",
+                  w.scope_generation.value == (previous?.scopeGeneration ?? generation),
+                  w.scope_model_revision.value == (previous?.scopeRevision ?? state.revision),
+                  w.needle.utf8.elementsEqual(query.utf8), AtlasDeskSearchTransport.validQuery(query),
+                  w.mode == mode.wireMode(caseSensitive: caseSensitive),
+                  w.case_sensitive == caseSensitive, w.count_all_matches,
+                  w.retained_limit.value == AtlasDeskSearchTransport.retainedLimit,
+                  w.max_scan_bytes.value == AtlasDeskSearchTransport.maximumScanBytes,
+                  w.page_start_after.value == start, w.skipped_matches.value <= start,
+                  w.pane_count.value <= 8, w.source_count.value <= w.pane_count.value,
+                  w.source_count.value == UInt64(w.sources.count),
+                  w.duplicate_panes.value == w.pane_count.value - w.source_count.value,
+                  w.pane_count.value == UInt64(w.sources.reduce(0) { $0 + $1.panes.count }),
+                  w.complete_sources.value <= w.source_count.value,
+                  w.unavailable_sources.value <= w.source_count.value,
+                  w.unexamined_sources.value <= w.source_count.value,
+                  w.complete_sources.value + w.unavailable_sources.value + w.unexamined_sources.value == w.source_count.value,
+                  w.search_complete == w.match_count_complete,
+                  w.search_complete == (w.complete_sources.value == w.source_count.value),
+                  w.hits.count <= Int(AtlasDeskSearchTransport.retainedLimit),
+                  w.retained_hits.value == UInt64(w.hits.count),
+                  w.scan_bytes_read.value <= w.max_scan_bytes.value,
+                  w.scanned_bytes.value <= w.scan_bytes_read.value,
+                  w.additional_source_bytes_read.value == 0, !w.native_presented else {
+                throw AtlasReadingDeskError.invalidResponse
+            }
+            let sources = w.sources
+            let paneIDs = sources.flatMap(\.paneIDs)
+            guard Set(paneIDs).count == paneIDs.count,
+                  Set(sources.map { "\($0.file_id.value):\($0.source_revision.value)" }).count == sources.count else {
+                throw AtlasReadingDeskError.invalidResponse
+            }
+            var totalBytes: UInt64 = 0, totalSeen: UInt64 = 0, totalRead: UInt64 = 0, totalScanned: UInt64 = 0
+            var totalRetained: UInt64 = 0, totalSkipped: UInt64 = 0, completeCount: UInt64 = 0
+            var unavailableCount: UInt64 = 0, unexaminedCount: UInt64 = 0
+            for (index, source) in sources.enumerated() {
+                guard source.id == UInt64(index), source.file_id.value > 0, source.source_revision.value > 0,
+                      !source.panes.isEmpty, source.panes.count <= 8, source.paneIDs.allSatisfy({ $0 > 0 }),
+                      source.paneIDs.contains(source.preferred_pane.value),
+                      !source.label.isEmpty, source.label.utf8.count <= 16_384,
+                      source.source_bytes.value <= 4 * 1024 * 1024,
+                      source.scan_bytes_read.value <= source.source_bytes.value,
+                      source.scanned_bytes.value <= source.scan_bytes_read.value,
+                      source.matches_seen.value <= source.source_bytes.value,
+                      source.retained_hits.value <= source.matches_seen.value,
+                      source.skipped_matches.value <= source.matches_seen.value,
+                      source.search_complete == source.match_count_complete,
+                      source.search_complete == (source.state == "complete-observed-input"),
+                      ["complete-observed-input", "unsupported-text", "byte-limit", "read-call-limit", "short-read", "unexamined"].contains(source.state),
+                      source.unsupported_at.value.map({ $0.value <= source.source_bytes.value }) ?? true else {
+                    throw AtlasReadingDeskError.invalidResponse
+                }
+                if mode != .expression, source.expression_qualified.value != nil { throw AtlasReadingDeskError.invalidResponse }
+                if source.state == "unexamined" {
+                    guard source.scanned_bytes.value == 0, source.scan_bytes_read.value == 0,
+                          source.matches_seen.value == 0, source.retained_hits.value == 0,
+                          source.skipped_matches.value == 0, source.unsupported_at.value == nil,
+                          source.expression_qualified.value == nil else { throw AtlasReadingDeskError.invalidResponse }
+                }
+                if let previous {
+                    guard previous.sources.indices.contains(index), source.sameCapture(as: previous.sources[index]) else {
+                        throw AtlasReadingDeskError.invalidResponse
+                    }
+                } else {
+                    guard source.paneIDs.allSatisfy({ id in state.panes.contains { $0.id == id && source.contains($0) } }),
+                          let preferred = state.panes.first(where: { $0.id == source.preferred_pane.value }),
+                          source.label.utf8.elementsEqual(preferred.label.utf8) else { throw AtlasReadingDeskError.invalidResponse }
+                }
+                totalBytes += source.source_bytes.value; totalSeen += source.matches_seen.value
+                totalRead += source.scan_bytes_read.value; totalScanned += source.scanned_bytes.value
+                totalRetained += source.retained_hits.value; totalSkipped += source.skipped_matches.value
+                if source.search_complete { completeCount += 1 }
+                else if source.state == "unexamined" { unexaminedCount += 1 }
+                else { unavailableCount += 1 }
+            }
+            guard totalBytes <= 32 * 1024 * 1024, totalSeen == w.matches_seen.value,
+                  totalRead == w.scan_bytes_read.value, totalScanned == w.scanned_bytes.value,
+                  totalRetained == w.retained_hits.value, totalSkipped == w.skipped_matches.value,
+                  completeCount == w.complete_sources.value,
+                  unavailableCount == w.unavailable_sources.value, unexaminedCount == w.unexamined_sources.value,
+                  previous != nil || paneIDs.count == state.panes.count,
+                  previous == nil || sources.count == previous!.sources.count,
+                  w.skipped_matches.value == min(start, totalSeen) else { throw AtlasReadingDeskError.invalidResponse }
+            var lastOccurrence = start
+            for (index, hit) in w.hits.enumerated() {
+                guard hit.id == UInt64(index), hit.source_index.value < UInt64(sources.count) else {
+                    throw AtlasReadingDeskError.invalidResponse
+                }
+                let source = sources[Int(hit.source_index.value)]
+                let bytes = hit.original_range.end - hit.original_range.start
+                guard hit.file_id.value == source.file_id.value, hit.source_revision.value == source.source_revision.value,
+                      hit.preferred_pane.value == source.preferred_pane.value,
+                      hit.scope_occurrence_id.value == lastOccurrence + 1,
+                      hit.scope_occurrence_id.value <= totalSeen,
+                      hit.source_occurrence_id.value > 0, hit.source_occurrence_id.value <= source.matches_seen.value,
+                      hit.original_range.start < hit.original_range.end,
+                      hit.original_range.end <= source.source_bytes.value,
+                      bytes <= 12 * 1024, !hit.matched_text.isEmpty, hit.matched_text.utf8.count <= 12 * 1024,
+                      hit.original_hex.utf8.count == Int(bytes * 2),
+                      hit.original_hex.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
+                    throw AtlasReadingDeskError.invalidResponse
+                }
+                if caseSensitive && mode != .expression && !hit.matched_text.utf8.elementsEqual(query.utf8) {
+                    throw AtlasReadingDeskError.invalidResponse
+                }
+                lastOccurrence = hit.scope_occurrence_id.value
+            }
+            for source in sources {
+                guard UInt64(w.hits.filter { $0.source_index.value == source.id }.count) == source.retained_hits.value else {
+                    throw AtlasReadingDeskError.invalidResponse
+                }
+            }
+            let remaining = totalSeen > start + UInt64(w.hits.count)
+            guard w.has_more_matches == remaining,
+                  w.next_start_after.value?.value == (remaining && !w.hits.isEmpty ? start + UInt64(w.hits.count) : nil),
+                  !w.rows_truncated || totalSeen > UInt64(w.hits.count) else { throw AtlasReadingDeskError.invalidResponse }
+            return Self(owner: state.owner, generation: generation, scopeGeneration: w.scope_generation.value,
+                scopeRevision: w.scope_model_revision.value, query: query, mode: mode, caseSensitive: caseSensitive,
+                startAfter: start, skipped: w.skipped_matches.value, nextStartAfter: w.next_start_after.value?.value,
+                matchesSeen: totalSeen, complete: w.search_complete, rowsTruncated: w.rows_truncated,
+                scannedBytes: totalScanned, completeSources: w.complete_sources.value,
+                unavailableSources: w.unavailable_sources.value, unexaminedSources: w.unexamined_sources.value,
+                sources: sources, hits: w.hits)
+        } catch let error as AtlasReadingDeskError { throw error }
+        catch { throw AtlasReadingDeskError.invalidResponse }
+    }
+    private struct Wire: Decodable {
+        let model_revision, last_attempt, query_generation, scope_generation, scope_model_revision: AtlasDeskNumber
+        let scope, occurrence_basis, mode, needle: String
+        let query_syntax, predicate_scope, primary_needle: String?
+        let case_sensitive, count_all_matches, has_more_matches, search_complete, match_count_complete, rows_truncated: Bool
+        let retained_limit, max_scan_bytes, page_start_after, skipped_matches: AtlasDeskNumber
+        let next_start_after: AtlasDeskPresentOptional<AtlasDeskNumber>
+        let scan_bytes_read, scanned_bytes, matches_seen, retained_hits: AtlasDeskNumber
+        let pane_count, source_count, duplicate_panes, complete_sources, unavailable_sources, unexamined_sources: AtlasDeskNumber
+        let sources: [Source]
+        let hits: [Hit]
+        let additional_source_bytes_read: AtlasDeskNumber
+        let native_presented: Bool
+    }
+}
+
+enum AtlasDeskSearchClear {
+    static func decode(_ json: String?, state: AtlasDeskState, generation: UInt64) throws {
+        let data = try AtlasDeskWire.admit(json, handle: state.owner, command: "clear-capture-query")
+        do {
+            let wire = try JSONDecoder().decode(Wire.self, from: data)
+            guard wire.model_revision.value == state.revision, wire.last_attempt.value == state.lastAttempt,
+                  wire.query_generation.value == generation, wire.accepted_capture_query_generation.value == nil,
+                  wire.additional_source_bytes_read.value == 0, !wire.native_presented else {
+                throw AtlasReadingDeskError.invalidResponse
+            }
+        } catch let error as AtlasReadingDeskError { throw error }
+        catch { throw AtlasReadingDeskError.invalidResponse }
+    }
+    private struct Wire: Decodable {
+        let model_revision, last_attempt, query_generation, additional_source_bytes_read: AtlasDeskNumber
+        let accepted_capture_query_generation: AtlasDeskPresentOptional<AtlasDeskNumber>
+        let native_presented: Bool
     }
 }
 
@@ -1176,7 +1494,7 @@ struct AtlasDeskComparisonTarget: Sendable {
     }
 }
 
-private struct AtlasDeskPresentOptional<Value: Decodable & Sendable>: Decodable, Sendable {
+struct AtlasDeskPresentOptional<Value: Decodable & Sendable>: Decodable, Sendable {
     let value: Value?
     init(from decoder: Decoder) throws {
         let c = try decoder.singleValueContainer()

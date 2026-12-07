@@ -115,6 +115,14 @@ private final class AtlasDeskCancellation: @unchecked Sendable {
     private(set) var lastSave: AtlasDeskSaveReceipt?
     private(set) var lastExport: AtlasDeskSourcePackReceipt?
     private(set) var lastKeptObservedPassage: UInt64?
+    private(set) var searchPage: AtlasDeskSearchPage?
+    private(set) var searchInProgress = false
+    private(set) var searchNotice = "Search the exact captures in open Desk panes. Duplicate panes are searched once."
+    private(set) var selectedSearchHit: UInt64?
+    private(set) var searchAuthorityVerified = false
+    var searchQuery = ""
+    var searchMode = AtlasDeskSearchMode.literal
+    var searchCaseSensitive = true
     private(set) var hasUnverifiedChanges = false
     private(set) var recoveryEnabled = false
     private(set) var recoverySaving = false
@@ -141,6 +149,7 @@ private final class AtlasDeskCancellation: @unchecked Sendable {
     @ObservationIgnored private var task: Task<Void, Never>?
     @ObservationIgnored private var operationCancellation: AtlasDeskCancellation?
     @ObservationIgnored private var lastIssuedAttempt: UInt64 = 0
+    @ObservationIgnored private var lastSearchAttempt: UInt64 = 0
     @ObservationIgnored private var noteDrafts: [UUID: @MainActor () -> UUID?] = [:]
 
     init(transport: AtlasReadingDeskTransport, recovery: AtlasDeskRecoveryService? = nil) {
@@ -155,6 +164,19 @@ private final class AtlasDeskCancellation: @unchecked Sendable {
     var streamDomain: UUID? { transport.stream?.domain }
     var supportsStreamExcerpts: Bool { transport.stream != nil && transport.observed != nil }
     var supportsRecovery: Bool { recovery != nil }
+    var supportsSearch: Bool { transport.search != nil }
+    var canFindOpenSources: Bool {
+        canOperate && supportsSearch && state?.panes.isEmpty == false
+            && AtlasDeskSearchTransport.validQuery(searchQuery)
+    }
+    var canFindNextWindow: Bool {
+        canOperate && searchAuthorityVerified && searchPage?.nextStartAfter != nil
+    }
+    func canActivateSearchHit(generation: UInt64, index: UInt64) -> Bool {
+        guard canOperate, searchAuthorityVerified, let result = searchPage,
+              result.generation == generation, let hit = result.hits.first(where: { $0.id == index }) else { return false }
+        return result.livePane(for: hit, in: state) != nil
+    }
     /// A failed attempt can advance lastAttempt without changing any personal
     /// work. Only the accepted model revision participates in dirty tracking.
     var hasUnsavedContents: Bool {
@@ -402,6 +424,185 @@ private final class AtlasDeskCancellation: @unchecked Sendable {
     func bookmark() {
         guard let pane = state?.active else { return }
         apply(kind: 3, subject: pane.id, label: bookmarkLabel)
+    }
+
+    /// A new query is private until a verified response is accepted. Editing
+    /// the controls does not relabel or discard the preceding result window.
+    func findOpenSources() {
+        guard canFindOpenSources, let search = transport.search else {
+            if !AtlasDeskSearchTransport.validQuery(searchQuery) {
+                searchNotice = "Enter a query of 1–1,024 UTF-8 bytes. Its whitespace and Unicode spelling are preserved."
+            }
+            return
+        }
+        let query = searchQuery, mode = searchMode, caseSensitive = searchCaseSensitive
+        runSearch { state, generation in
+            let json = search.begin(state.owner, state.revision, generation, mode, caseSensitive, query)
+            return try AtlasDeskSearchPage.decode(json, state: state, generation: generation,
+                query: query, mode: mode, caseSensitive: caseSensitive)
+        }
+    }
+    func findNextWindow() {
+        guard canFindNextWindow, let previous = searchPage, let search = transport.search else { return }
+        runSearch { state, generation in
+            let json = search.next(state.owner, state.revision, previous.generation, generation)
+            return try AtlasDeskSearchPage.decode(json, state: state, generation: generation,
+                query: previous.query, mode: previous.mode, caseSensitive: previous.caseSensitive, previous: previous)
+        }
+    }
+    private func runSearch(_ request: @escaping @Sendable (AtlasDeskState, UInt64) throws -> AtlasDeskSearchPage) {
+        guard canOperate else { return }
+        searchInProgress = true
+        searchNotice = "Searching open retained sources… Existing results stay available until this query is accepted."
+        perform { model, _, cancellation in
+            defer { model.searchInProgress = false }
+            var enteredLease: AtlasDeskSessionLease?
+            do {
+                let lease = try await model.ensureStarted(cancellation)
+                enteredLease = lease
+                guard let state = model.state, state.lastCaptureQueryAttempt != nil else {
+                    throw AtlasReadingDeskError.unavailable
+                }
+                let generation = try model.nextSearchGeneration()
+                let result = try await model.io.perform(keepingAlive: [lease], cancellation: cancellation) {
+                    try request(state, generation)
+                }
+                // A valid success may arrive after cancellation was requested.
+                // It is the accepted host query and must not be hidden behind
+                // older, now retired result authority.
+                guard !model.closed, model.state?.owner == state.owner,
+                      model.state?.revision == state.revision else { return }
+                model.searchPage = result; model.selectedSearchHit = nil
+                model.searchAuthorityVerified = true
+                model.searchNotice = result.summary
+                model.notice = "Find uses the Desk's retained bytes. No working-tree files were reopened."
+            } catch {
+                if let lease = enteredLease { await model.reconcileSearch(lease) }
+                guard !model.closed else { return }
+                model.searchNotice = Self.searchMessage(error)
+                if model.searchPage != nil {
+                    model.searchNotice += model.searchAuthorityVerified
+                        ? " The previous accepted result window remains available."
+                        : " The previous rows remain visible, but their navigation authority could not be confirmed. Run Find again."
+                }
+            }
+        }
+    }
+    /// Selecting a row is a normal, reconciled Desk navigation mutation. The
+    /// host resolves an open alias of the exact source, never a saved pathname.
+    func activateSearchHit(generation: UInt64, index: UInt64) {
+        guard canActivateSearchHit(generation: generation, index: index), let search = transport.search,
+              let result = searchPage, let hit = result.hits.first(where: { $0.id == index }),
+              let source = result.source(for: hit) else { return }
+        perform { model, _, cancellation in
+            let lease = try await model.ensureStarted(cancellation)
+            guard let original = model.state, model.searchAuthorityVerified,
+                  model.searchPage?.generation == generation, result.livePane(for: hit, in: original) != nil else {
+                throw AtlasReadingDeskError.unavailable
+            }
+            let attempt = try model.nextAttempt()
+            model.hasUnverifiedChanges = true
+            do {
+                let accepted = try await model.io.perform(keepingAlive: [lease], cancellation: cancellation) {
+                    let json = search.activate(lease.handle, original.revision, attempt, generation, index)
+                    return try AtlasDeskState.decode(json, handle: lease.handle, acceptedAttempt: attempt)
+                }
+                model.installState(accepted); model.page = nil
+                guard let active = accepted.active, source.contains(active),
+                      active.location.offset == hit.original_range.start,
+                      active.location.selection == hit.original_range else { throw AtlasReadingDeskError.invalidResponse }
+                model.selectedSearchHit = index
+                try await model.loadPage(lease)
+                model.searchNotice = "Selected match \(hit.scope_occurrence_id.value) in \(source.label). Its exact original range is shown in the reader."
+            } catch {
+                await model.reconcileSearch(lease, loadSourcePage: true)
+                guard !model.closed else { return }
+                if let accepted = model.state, accepted.revision == attempt,
+                   let active = accepted.active, source.contains(active),
+                   active.location.offset == hit.original_range.start,
+                   active.location.selection == hit.original_range {
+                    model.selectedSearchHit = index
+                    model.searchNotice = model.page == nil
+                        ? "The exact match was selected, but its source page is unavailable. Reload state to retry reading it."
+                        : "The exact captured match was selected."
+                } else { model.searchNotice = Self.searchMessage(error) }
+            }
+        }
+    }
+    func clearSearch() {
+        guard canOperate, let search = transport.search else { return }
+        perform { model, _, cancellation in
+            let lease = try await model.ensureStarted(cancellation)
+            guard await model.reconcileSearch(lease), let state = model.state, state.lastCaptureQueryAttempt != nil else {
+                model.searchNotice = "The accepted query could not be verified. Existing result rows are preserved."
+                return
+            }
+            guard let generation = state.acceptedCaptureQueryGeneration else {
+                model.resetSearchResults(); return
+            }
+            do {
+                try await model.io.perform(keepingAlive: [lease], cancellation: cancellation) {
+                    let json = search.clear(lease.handle, state.revision, generation)
+                    try AtlasDeskSearchClear.decode(json, state: state, generation: generation)
+                }
+                if !model.closed { model.resetSearchResults() }
+            } catch {
+                let verified = await model.reconcileSearch(lease)
+                if verified && model.state?.lastCaptureQueryAttempt != nil && model.state?.acceptedCaptureQueryGeneration == nil {
+                    model.resetSearchResults()
+                } else { model.searchNotice = Self.searchMessage(error) }
+            }
+        }
+    }
+    private func nextSearchGeneration() throws -> UInt64 {
+        let last = max(lastSearchAttempt, state?.lastCaptureQueryAttempt ?? 0)
+        guard last < UInt64.max else { throw AtlasReadingDeskError.unavailable }
+        lastSearchAttempt = last + 1
+        return lastSearchAttempt
+    }
+    @discardableResult private func reconcileSearch(_ lease: AtlasDeskSessionLease, loadSourcePage: Bool = false) async -> Bool {
+        guard !closed else { return false }
+        let transport = transport
+        let accepted: AtlasDeskState
+        do {
+            accepted = try await io.perform(keepingAlive: [lease]) {
+                try AtlasDeskState.decode(transport.run(lease.handle, .state), handle: lease.handle)
+            }
+        } catch {
+            searchAuthorityVerified = false
+            if loadSourcePage { invalidateState() }
+            return false
+        }
+        guard !closed else { return false }
+        installState(accepted)
+        searchAuthorityVerified = searchPage != nil
+            && accepted.acceptedCaptureQueryGeneration == searchPage?.generation
+        if loadSourcePage {
+            page = nil
+            // The verified mutation remains accepted even if only its page
+            // cannot be delivered. Reload may retry that read without mutation.
+            try? await loadPage(lease)
+        }
+        return true
+    }
+    private func resetSearchResults() {
+        searchPage = nil; selectedSearchHit = nil; searchAuthorityVerified = false
+        searchNotice = "Search results cleared. The query draft and retained sources remain available."
+    }
+    private static func searchMessage(_ error: Error) -> String {
+        if let error = error as? AtlasReadingDeskError {
+            if case .engine(let code) = error {
+                switch code {
+                case "DESK_CANCELED", "STREAM_READ_CANCELED": return "Find was canceled."
+                case "DESK_NO_QUERY", "DESK_STALE_QUERY": return "These result rows no longer own the accepted Desk query. Run Find again."
+                case "DESK_NO_MORE_MATCHES": return "There are no later matches in this captured scope."
+                case "DESK_EXPRESSION_SCOPE_UNSUPPORTED": return "Desk expressions support text predicates within each capture. Use project search for path or language filters."
+                default: return "Find could not finish (\(code))."
+                }
+            }
+            return error.message
+        }
+        return "The retained-source Find response could not be verified."
     }
 
 
@@ -1084,6 +1285,7 @@ private final class AtlasDeskCancellation: @unchecked Sendable {
                 recoveryReadVerified = true
                 let accepted = try AtlasDeskState.decode(json, handle: lease.handle, acceptedAttempt: attempt)
                 model.installState(accepted, fromCheckpoint: restoringCheckpoint && recoveryEntry == nil)
+                if restoringCheckpoint { model.resetSearchResults() }
                 if let recoveryEntry {
                     model.acceptRecoveredCopy(recoveryEntry, state: accepted)
                 }
@@ -1100,6 +1302,7 @@ private final class AtlasDeskCancellation: @unchecked Sendable {
                 // proves its outcome even when the initial reply was lost.
                 if restoringCheckpoint, let accepted = model.state,
                    accepted.revision == attempt, accepted.lastAttempt == attempt {
+                    model.resetSearchResults()
                     if let recoveryEntry {
                         model.acceptRecoveredCopy(recoveryEntry, state: accepted, storageVerified: recoveryReadVerified)
                         model.notice = success ?? "Opened the selected recovery copy."
@@ -1191,6 +1394,15 @@ private final class AtlasDeskCancellation: @unchecked Sendable {
         let contents = Self.containsContents(accepted)
         if fromCheckpoint || (acceptedRevision == nil && !contents) { checkpointRevision = version }
         state = accepted; acceptedRevision = version; acceptedContents = contents; hasUnverifiedChanges = false
+        if let last = accepted.lastCaptureQueryAttempt { lastSearchAttempt = max(lastSearchAttempt, last) }
+        searchAuthorityVerified = accepted.lastCaptureQueryAttempt != nil && searchPage != nil
+            && accepted.acceptedCaptureQueryGeneration == searchPage?.generation
+        if let index = selectedSearchHit, let result = searchPage,
+           let hit = result.hits.first(where: { $0.id == index }) {
+            if let active = accepted.active, let source = result.source(for: hit), source.contains(active),
+               active.location.selection == hit.original_range { }
+            else { selectedSearchHit = nil }
+        }
         if let kept = lastKeptObservedPassage, !accepted.observedPassages.contains(where: { $0.id == kept }) {
             lastKeptObservedPassage = nil
         }
@@ -1200,13 +1412,16 @@ private final class AtlasDeskCancellation: @unchecked Sendable {
         scheduleRecoveryIfNeeded()
     }
     private func invalidateState() {
-        state = nil; page = nil; hasUnverifiedChanges = true
+        state = nil; page = nil; hasUnverifiedChanges = true; searchAuthorityVerified = false
     }
     private static func containsContents(_ state: AtlasDeskState) -> Bool {
         state.retainedSources > 0 || !state.panes.isEmpty || !state.bookmarks.isEmpty
             || !state.observedPassages.isEmpty || state.canBack || state.canForward
     }
-    private func releaseSession() { page = nil; state = nil; session = nil; noteDrafts.removeAll() }
+    private func releaseSession() {
+        page = nil; state = nil; session = nil; noteDrafts.removeAll()
+        searchPage = nil; searchAuthorityVerified = false; selectedSearchHit = nil
+    }
     private static func validPath(_ path: String) -> Bool {
         path.hasPrefix("/") && path.utf8.count <= 16_384 && !path.utf8.contains(0)
     }

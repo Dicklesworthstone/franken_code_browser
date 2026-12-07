@@ -64,6 +64,16 @@ extension AtlasDeskRecoveryService {
     _ revision: UInt64, _ attempt: UInt64, _ passage: UInt64, _ sequence: UInt64) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("fcb_desk_open_reader") private func fcb_desk_open_reader(_ h: UInt64, _ revision: UInt64,
     _ pane: UInt64, _ destination: UInt64) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("fcb_desk_find_captures") private func fcb_desk_find_captures(_ h: UInt64, _ revision: UInt64,
+    _ generation: UInt64, _ mode: UInt64, _ flags: UInt64, _ startAfter: UInt64,
+    _ maxMatches: UInt64, _ maxScanBytes: UInt64, _ query: UnsafePointer<UInt8>?,
+    _ queryBytes: UInt64) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("fcb_desk_find_captures_next") private func fcb_desk_find_captures_next(_ h: UInt64,
+    _ revision: UInt64, _ acceptedGeneration: UInt64, _ generation: UInt64) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("fcb_desk_activate_capture_hit") private func fcb_desk_activate_capture_hit(_ h: UInt64,
+    _ revision: UInt64, _ attempt: UInt64, _ generation: UInt64, _ index: UInt64) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("fcb_desk_clear_capture_query") private func fcb_desk_clear_capture_query(_ h: UInt64,
+    _ revision: UInt64, _ generation: UInt64) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("fcb_desk_restore") private func fcb_desk_restore(_ h: UInt64, _ revision: UInt64, _ attempt: UInt64, _ path: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("fcb_desk_save") private func fcb_desk_save(_ h: UInt64, _ revision: UInt64, _ path: UnsafePointer<CChar>?, _ bytes: UInt64) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("fcb_desk_export") private func fcb_desk_export(_ h: UInt64, _ revision: UInt64, _ path: UnsafePointer<CChar>?,
@@ -173,7 +183,23 @@ extension AtlasReadingDeskTransport {
                           end - start <= AtlasDeskObservation.maximumSelectionBytes else { return nil }
                     return take(fcb_desk_import_reader_byte_passage(handle, revision, attempt, reader, start, end))
                 })
-        })
+        }, search: AtlasDeskSearchTransport(begin: { handle, revision, generation, mode, caseSensitive, query in
+            guard generation > 0, AtlasDeskSearchTransport.validQuery(query) else { return nil }
+            return Array(query.utf8).withUnsafeBufferPointer { bytes in
+                take(fcb_desk_find_captures(handle, revision, generation, mode.rawValue,
+                    caseSensitive ? 2 : 3, 0, AtlasDeskSearchTransport.retainedLimit,
+                    AtlasDeskSearchTransport.maximumScanBytes, bytes.baseAddress, UInt64(bytes.count)))
+            }
+        }, next: { handle, revision, accepted, generation in
+            guard accepted > 0, generation > accepted else { return nil }
+            return take(fcb_desk_find_captures_next(handle, revision, accepted, generation))
+        }, activate: { handle, revision, attempt, generation, index in
+            guard attempt > revision, generation > 0, index < AtlasDeskSearchTransport.retainedLimit else { return nil }
+            return take(fcb_desk_activate_capture_hit(handle, revision, attempt, generation, index))
+        }, clear: { handle, revision, generation in
+            guard generation > 0 else { return nil }
+            return take(fcb_desk_clear_capture_query(handle, revision, generation))
+        }))
 
     private static func take(_ pointer: UnsafeMutablePointer<CChar>?) -> String? {
         guard let pointer else { return nil }
