@@ -2,7 +2,7 @@
 
 //! Byte-exact correspondence between two explicitly retained captures (FCB-056.A).
 //! Bounded Myers search, with verified common prefix/suffix and an explicit
-//! unresolved interior when work/edit-distance admission is exhausted. No path
+//! unresolved gaps around byte-verified interior matches after an edit limit. No path
 //! lookup, source recapture, Git invocation, normalization, or line decoding.
 //! Original-byte ranges may cut a Unicode scalar; they are NOT text positions.
 //!
@@ -10,6 +10,8 @@
 //! a rename, or annotation identity. Callers must separately authorize any
 //! reattachment. This synchronous operation belongs on a worker; every byte
 //! comparison and frontier cell spends a finite work allowance.
+
+mod anchors;
 
 use std::mem::size_of;
 use fcb_core::{ByteLength, ByteOffset, ByteRange, QueryGeneration,
@@ -216,7 +218,10 @@ impl<'a> CaptureComparison<'a> {
                     }
                 }
             }
-            if result != ComparisonQuality::Exact {
+            if result == ComparisonQuality::EditLimit && n.min(m) >= anchors::WINDOW {
+                anchors::refine(a, b, prefix, old_end, new_end, (span_capacity - 3) / 2,
+                    &mut trace, &mut spans, &mut work, &mut canceled)?;
+            } else if result != ComparisonQuality::Exact {
                 append(&mut spans, CorrespondenceKind::Unresolved, prefix, old_end, prefix, new_end);
             }
             result
@@ -446,6 +451,51 @@ mod tests {
     fn selected(start: u64, end: u64) -> ByteRange {
         ByteRange::new(ByteOffset::new(start), ByteOffset::new(end)).unwrap()
     }
+
+    #[test]
+    fn edit_limited_diff_recovers_shifted_interior_without_claiming_a_shortest_script() {
+        // One frontier cell and one permitted interior anchor. The verified
+        // block includes line breaks, NUL and bytes that are invalid UTF-8.
+        let shared = b"fn unchanged() {\n    return retained_source();\n}\n\0\xff".repeat(12);
+        let mut a = vec![b'A'; 160]; a.extend_from_slice(&shared); a.extend_from_slice(&[b'C'; 160]);
+        let mut b = vec![b'B'; 380]; b.extend_from_slice(&shared); b.extend_from_slice(&[b'D'; 260]);
+        let old = capture(1, &a); let new = capture(2, &b);
+        let diff = CaptureComparison::build(&old, &new, generation(), ComparisonLimits {
+            max_edit_distance: 0, ..Default::default() }, &budget(), allocation(), || false).unwrap();
+        verify(&diff);
+        assert_eq!(diff.quality(), ComparisonQuality::EditLimit);
+        assert_eq!(diff.stats().edit_distance, None);
+        let shared_range = selected(160, (160 + shared.len()) as u64);
+        // Repeated input permits more than one alignment. A separately
+        // verified slice must still equal the exact bytes it maps to.
+        let equal = diff.spans().iter().find(|span| span.kind() == CorrespondenceKind::Equal).unwrap();
+        assert!(equal.before().len().get() >= 200);
+        assert!(equal.before().start() >= shared_range.start() && equal.before().end() <= shared_range.end());
+        assert_eq!(diff.corresponding_after(equal.before()), Some(equal.after()));
+        assert!(diff.corresponding_after(selected(0, shared_range.end().get())).is_none());
+        assert_eq!(diff.spans().len(), 3);
+    }
+
+    #[test]
+    fn edit_limited_anchor_probe_is_bounded_and_obeys_cancellation() {
+        let old = capture(1, &b"old source 0123456789\n".repeat(300));
+        let new = capture(2, &b"new content ABCDEFGH\n".repeat(300));
+        for limit in [0, 3, 33, 100, 2048, 8192] {
+            let diff = CaptureComparison::build(&old, &new, generation(), ComparisonLimits {
+                max_edit_distance: 0, max_work: limit, ..Default::default() },
+                &budget(), allocation(), || false).unwrap();
+            verify(&diff);
+            assert!(diff.stats().work_units <= limit);
+            assert!(diff.spans().iter().all(|s| s.kind() == CorrespondenceKind::Unresolved));
+        }
+        let mut polls = 0;
+        let b = budget();
+        let stopped = CaptureComparison::build(&old, &new, generation(), ComparisonLimits {
+            max_edit_distance: 0, ..Default::default() }, &b, allocation(), || { polls += 1; polls > 70 });
+        assert!(matches!(stopped, Err(ComparisonError::Canceled)));
+        assert_eq!(b.accounting().reserved().get(), 0);
+    }
+
     fn range_limits() -> ComparisonLimits {
         ComparisonLimits { max_source_bytes: MAX_DIFF_RANGE_BYTES, ..Default::default() }
     }
