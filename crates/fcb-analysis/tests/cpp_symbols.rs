@@ -106,13 +106,67 @@ int after();
 "#;
     let budget = budget();
     let outline = build(source, 128, &budget);
-    assert_eq!(names(&outline), ["outer::inner", "Later", "Mode", "Name", "Count", "Buffer",
-        "Record", "run", "alias", "after"]);
+    assert_eq!(names(&outline), ["outer::inner", "Later", "Mode", "first", "second", "Name",
+        "Count", "Buffer", "Record", "run", "alias", "after"]);
     assert_eq!(outline.source_bytes(2).unwrap(), b"struct Later;");
-    assert_eq!(outline.source_bytes(9).unwrap(), b"namespace alias = outer::inner;");
-    assert_eq!(outline.candidates()[3].kind(), &OutlineItemKind::TypeAlias);
-    assert_eq!(outline.candidates()[7].parent_id(), Some(7));
-    assert_eq!(outline.candidates()[9].parent_id(), None);
+    assert_eq!(outline.source_bytes(11).unwrap(), b"namespace alias = outer::inner;");
+    assert_eq!(outline.candidates()[5].kind(), &OutlineItemKind::TypeAlias);
+    assert_eq!(outline.candidates()[9].parent_id(), Some(9));
+    assert_eq!(outline.candidates()[11].parent_id(), None);
+}
+
+#[test]
+fn enumerators_keep_attributes_initializers_source_order_and_lexical_parents() {
+    let source = br#"namespace wire {
+enum class Flag : unsigned {
+    Off,
+#define SHIFT(n) (1u << (n))
+    Ready [[deprecated("old, value")]] = 1u << 3,
+    Both = use_values(Off, Ready) | SHIFT(1),
+    Grouped = (Off < Ready ? (Off, Ready) : Ready),
+};
+typedef enum { No, Yes } Choice;
+enum { Anonymous };
+}
+"#;
+    let budget = budget();
+    let outline = build(source, 11, &budget);
+    assert_eq!(names(&outline), ["wire", "Flag", "Off", "SHIFT", "Ready", "Both", "Grouped",
+        "Choice", "No", "Yes", "Anonymous"]);
+    assert!(!outline.output_limited());
+    assert_eq!(outline.candidate(4).unwrap().parent_id(), None);
+    for id in [3, 5, 6, 7] {
+        let candidate = outline.candidate(id).unwrap();
+        assert_eq!(candidate.kind(), &OutlineItemKind::Variant);
+        assert_eq!(candidate.parent_id(), Some(2));
+        assert_eq!(candidate.depth(), 2);
+        assert_eq!(outline.name_bytes(id).unwrap().unwrap(), candidate.name().as_bytes());
+    }
+    assert_eq!(outline.source_bytes(5).unwrap(), br#"Ready [[deprecated("old, value")]] = 1u << 3"#);
+    assert_eq!(outline.source_bytes(6).unwrap(), b"Both = use_values(Off, Ready) | SHIFT(1)");
+    assert_eq!(outline.source_bytes(7).unwrap(), b"Grouped = (Off < Ready ? (Off, Ready) : Ready)");
+    assert_eq!(outline.name_bytes(8).unwrap().unwrap(), b"Choice");
+    assert_eq!(outline.candidate(9).unwrap().parent_id(), Some(8));
+    assert_eq!(outline.candidate(11).unwrap().parent_id(), Some(1));
+    drop(outline);
+    let limited = build(source, 5, &budget);
+    assert!(limited.output_limited());
+    assert_eq!(names(&limited), ["wire", "Flag", "Off", "SHIFT", "Ready"]);
+}
+
+#[test]
+fn ambiguous_initializer_commas_and_unsupported_declarators_do_not_create_symbols() {
+    for body in ["First, Complex = Trait<A, Decoy>::value, Later",
+        "First, Complex = test ? left, Decoy : right, Later",
+        "First, EXPAND(Decoy, Another), Later", "First, Broken = , Later"] {
+        let source = format!("enum State {{ {body} }}; int next();");
+        let budget = budget();
+        let outline = build(source.as_bytes(), 32, &budget);
+        assert_eq!(names(&outline), ["State", "First", "next"]);
+    }
+    let budget = budget();
+    let outline = build(b"typedef enum { Hidden } *Pointer; typedef enum { Ghost } One, Two; int next();", 16, &budget);
+    assert_eq!(names(&outline), ["next"]);
 }
 
 #[test]
@@ -313,7 +367,7 @@ fn malformed_callable_headers_cannot_borrow_a_later_declarations_body() {
 
 #[test]
 fn every_observed_cancellation_checkpoint_releases_reserved_inventory() {
-    let source = b"namespace N { struct Item { Item(int x):x{x}{} int open(int n){return n;} }; }\nint top();";
+    let source = b"namespace N { struct Item { Item(int x):x{x}{} int open(int n){return n;} enum State { Ready = mask(1, 2), Idle }; }; }\nint top();";
     let budget = budget();
     let mut checks = 0;
     let probe = CapturedSymbols::build(source, request(), generation(), SymbolLanguage::Cpp,

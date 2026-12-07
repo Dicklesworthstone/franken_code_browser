@@ -6,10 +6,10 @@
 //! recognizes declaration shapes without preprocessing or compiler name binding.
 //! Namespaces, named aggregates, aliases and ordinary callable declarations keep
 //! exact source/name spans. Macro definitions retain their directive and name
-//! with opaque replacement text. Bodies, initializers and enum contents remain
-//! opaque; function-pointer declarators and operator/requires forms are
-//! outside this conservative subset. Conditional branches are lexical candidates,
-//! never claims about the active compiler configuration.
+//! with opaque replacement text. Enumerators keep exact names under their captured
+//! enum. Callable bodies and expressions remain opaque. Function-pointer
+//! declarators and operator/requires forms fall outside the recognized subset.
+//! Conditional branches retain lexical candidates without evaluating the build configuration.
 //!
 //! Translation-phase constructs unsupported by the pinned lexer are refused,
 //! following the same admission policy as the C/C++ import adapter. Delimiters
@@ -65,16 +65,25 @@ fn check_source(text: &str, canceled: &mut impl FnMut() -> bool) -> Result<(), S
 struct Name { start: usize, end: usize }
 
 #[derive(Clone, Copy)]
+enum Container { Namespace, Type(Name), Enumerators }
+
+impl Container {
+    fn type_name(self) -> Option<Name> {
+        match self { Self::Type(name) => Some(name), _ => None }
+    }
+}
+
+#[derive(Clone, Copy)]
 struct Scope {
     cursor: usize,
     end: usize,
     parent: Option<u64>,
     depth: usize,
-    type_name: Option<Name>,
+    container: Container,
 }
 
 #[derive(Clone, Copy)]
-struct Body { open: usize, close: usize, type_name: Option<Name> }
+struct Body { open: usize, close: usize, container: Container }
 
 struct Declaration {
     name: Name,
@@ -380,7 +389,7 @@ impl<'text> Tokens<'text> {
         if self.word(next) != "{" { return Ok(None); }
         let close = self.closes[next];
         Ok(Some(Declaration { name, kind: OutlineItemKind::Module, end: self.spans[close].end,
-            next: close + 1, body: Some(Body { open: next, close, type_name: None }) }))
+            next: close + 1, body: Some(Body { open: next, close, container: Container::Namespace }) }))
     }
 
     fn aggregate(&self, mut i: usize, scope: Scope, canceled: &mut impl FnMut() -> bool)
@@ -397,6 +406,16 @@ impl<'text> Tokens<'text> {
         i += 1;
         if is_enum && matches!(self.word(i), "class" | "struct") { i += 1; }
         i = self.attributes(i, scope.end, canceled)?;
+        // In a single-declarator C typedef, the written alias after the body
+        // names an anonymous enumeration. Pointers, arrays and multiple aliases
+        // cannot establish this simple name.
+        if is_typedef && is_enum && self.word(i) == "{" {
+            let close = self.closes[i];
+            let Some(name) = self.name(close + 1) else { return Ok(None); };
+            if self.word(close + 2) != ";" { return Ok(None); }
+            return Ok(Some(Declaration { name, kind, end: self.spans[close + 2].end, next: close + 3,
+                body: Some(Body { open: i, close, container: Container::Enumerators }) }));
+        }
         let Some(name) = self.name(i) else { return Ok(None); };
         let Some(mut next) = self.generic_end(i + 1, scope.end, canceled)? else { return Ok(None); };
         next = self.attributes(next, scope.end, canceled)?;
@@ -423,8 +442,32 @@ impl<'text> Tokens<'text> {
         // Simple typedef aliases without a body are handled separately below.
         if is_typedef && self.name(after).is_some() && self.word(after + 1) == ";" { after += 1; }
         if self.word(after) == ";" { after += 1; }
+        let container = if is_enum { Container::Enumerators } else { Container::Type(name) };
         Ok(Some(Declaration { name, kind, end: self.spans[after - 1].end, next: after,
-            body: (!is_enum).then_some(Body { open: next, close, type_name: Some(name) }) }))
+            body: Some(Body { open: next, close, container }) }))
+    }
+
+    /// Only top-level commas separate enumerators. Paired expressions and
+    /// attributes come from the owner token stream. An ungrouped '<' can start
+    /// either a template argument list or a comparison, and the middle operand
+    /// of '?:' admits ungrouped commas. Leave an ambiguous tail opaque.
+    fn enumerator(&self, scope: Scope, canceled: &mut impl FnMut() -> bool)
+        -> Result<Option<Declaration>, SymbolError> {
+        let Some(name) = self.name(scope.cursor) else { return Ok(None); };
+        let mut next = self.attributes(scope.cursor + 1, scope.end, canceled)?;
+        if self.word(next) == "=" {
+            next += 1;
+            let start = next;
+            while next < scope.end && self.word(next) != "," {
+                check(canceled)?;
+                if matches!(self.word(next), "<" | "?" | ";") { return Ok(None); }
+                next = self.after_group(next);
+            }
+            if next == start { return Ok(None); }
+        }
+        if next != scope.end && self.word(next) != "," { return Ok(None); }
+        Ok(Some(Declaration { name, kind: OutlineItemKind::Variant,
+            end: self.spans[next - 1].end, next: next + usize::from(next < scope.end), body: None }))
     }
 
     fn alias(&self, i: usize, scope: Scope, canceled: &mut impl FnMut() -> bool)
@@ -543,7 +586,7 @@ impl<'text> Tokens<'text> {
         let mut selected = None;
         if let Some(name) = self.qualified_name(i, scope.end, canceled)? {
             let spelling = &self.text[name.name.start..name.name.end];
-            let expected = name.previous.or(scope.type_name)
+            let expected = name.previous.or(scope.container.type_name())
                 .map(|name| &self.text[name.start..name.end]);
             if self.word(name.next) == "(" && expected.is_some_and(|expected|
                 spelling.strip_prefix('~').unwrap_or(spelling) == expected) {
@@ -566,7 +609,7 @@ impl<'text> Tokens<'text> {
             else { return Ok(None); };
         let kind = if constructor { OutlineItemKind::Initializer }
             else if destructor { OutlineItemKind::Deinitializer }
-            else if scope.type_name.is_some() { OutlineItemKind::Method }
+            else if scope.container.type_name().is_some() { OutlineItemKind::Method }
             else { OutlineItemKind::Function };
         Ok(Some(Declaration { name: name.name, kind, end, next, body: None }))
     }
@@ -668,36 +711,56 @@ pub(super) fn extract(map: &SourceMap<'_>, line_starts: &[usize], limit: usize,
     let mut macro_cursor = 0;
     let mut candidates = reserved(limit)?;
     let mut scopes = reserved(MAX_RECURSIVE_SCOPES + 1)?;
-    scopes.push(Scope { cursor: 0, end: tokens.spans.len(), parent: None, depth: 0, type_name: None });
+    scopes.push(Scope { cursor: 0, end: tokens.spans.len(), parent: None, depth: 0, container: Container::Namespace });
     while let Some(scope) = scopes.last().copied() {
         check(canceled)?;
         let start = scope.cursor;
         if start >= scope.end { scopes.pop(); continue; }
         if append_macros(&tokens, map, line_starts, &mut macro_cursor, tokens.spans[start].start,
             limit, &mut candidates, canceled)? { return Ok((candidates, true)); }
-        if matches!(tokens.word(start), "public" | "private" | "protected") && tokens.word(start + 1) == ":" {
-            scopes.last_mut().ok_or(SymbolError::InvalidEvidence)?.cursor = start + 2;
-            continue;
-        }
-        let Some(prefix) = tokens.prefix(start, scope.end, canceled)? else {
-            scopes.last_mut().ok_or(SymbolError::InvalidEvidence)?.cursor = tokens.skip_statement(start, scope.end, canceled)?;
-            continue;
+        let declaration = if matches!(scope.container, Container::Enumerators) {
+            let Some(member) = tokens.enumerator(scope, canceled)? else {
+                // Its next comma is ambiguous. Resume after the enum rather
+                // than interpreting initializer tokens as a declaration.
+                scopes.pop();
+                continue;
+            };
+            Some(member)
+        } else {
+            if matches!(tokens.word(start), "public" | "private" | "protected") && tokens.word(start + 1) == ":" {
+                scopes.last_mut().ok_or(SymbolError::InvalidEvidence)?.cursor = start + 2;
+                continue;
+            }
+            let Some(prefix) = tokens.prefix(start, scope.end, canceled)? else {
+                scopes.last_mut().ok_or(SymbolError::InvalidEvidence)?.cursor = tokens.skip_statement(start, scope.end, canceled)?;
+                continue;
+            };
+            let i = prefix.cursor;
+            // A standalone anonymous enum contributes its written enumerators
+            // directly to the enclosing scope. There is no parent name to invent.
+            if tokens.word(i) == "enum" && tokens.word(i + 1) == "{" {
+                let close = tokens.closes[i + 1];
+                if tokens.word(close + 1) == ";" {
+                    scopes.last_mut().ok_or(SymbolError::InvalidEvidence)?.cursor = close + 2;
+                    scopes.push(Scope { cursor: i + 2, end: close, container: Container::Enumerators, ..scope });
+                    continue;
+                }
+            }
+            // Anonymous namespaces and explicit language linkage are transparent
+            // lexical scopes. They cannot invent a named parent or alter depth.
+            let transparent = if tokens.word(i) == "namespace" && tokens.word(i + 1) == "{" { Some(i + 1) }
+                else if prefix.linkage && tokens.word(i) == "{" { Some(i) } else { None };
+            if let Some(open) = transparent {
+                let close = tokens.closes[open];
+                scopes.last_mut().ok_or(SymbolError::InvalidEvidence)?.cursor = close + 1;
+                scopes.push(Scope { cursor: open + 1, end: close, ..scope });
+                continue;
+            }
+            if let Some(declaration) = tokens.namespace(i, scope, canceled)? { Some(declaration) }
+                else if let Some(declaration) = tokens.aggregate(i, scope, canceled)? { Some(declaration) }
+                else if let Some(declaration) = tokens.alias(i, scope, canceled)? { Some(declaration) }
+                else { tokens.callable(i, scope, canceled)? }
         };
-        let i = prefix.cursor;
-        // Anonymous namespaces and explicit language linkage are transparent
-        // lexical scopes. They cannot invent a named parent or alter depth.
-        let transparent = if tokens.word(i) == "namespace" && tokens.word(i + 1) == "{" { Some(i + 1) }
-            else if prefix.linkage && tokens.word(i) == "{" { Some(i) } else { None };
-        if let Some(open) = transparent {
-            let close = tokens.closes[open];
-            scopes.last_mut().ok_or(SymbolError::InvalidEvidence)?.cursor = close + 1;
-            scopes.push(Scope { cursor: open + 1, end: close, ..scope });
-            continue;
-        }
-        let declaration = if let Some(declaration) = tokens.namespace(i, scope, canceled)? { Some(declaration) }
-            else if let Some(declaration) = tokens.aggregate(i, scope, canceled)? { Some(declaration) }
-            else if let Some(declaration) = tokens.alias(i, scope, canceled)? { Some(declaration) }
-            else { tokens.callable(i, scope, canceled)? };
         let next = if let Some(declaration) = declaration {
             if candidates.len() == limit { return Ok((candidates, true)); }
             let name = declaration.name;
@@ -715,7 +778,7 @@ pub(super) fn extract(map: &SourceMap<'_>, line_starts: &[usize], limit: usize,
             if let Some(body) = declaration.body {
                 scopes.last_mut().ok_or(SymbolError::InvalidEvidence)?.cursor = declaration.next;
                 scopes.push(Scope { cursor: body.open + 1, end: body.close, parent: Some(id),
-                    depth: scope.depth + 1, type_name: body.type_name });
+                    depth: scope.depth + 1, container: body.container });
                 continue;
             }
             declaration.next

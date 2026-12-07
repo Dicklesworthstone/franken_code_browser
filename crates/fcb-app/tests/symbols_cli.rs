@@ -632,6 +632,34 @@ fn rust_named_data_members_are_navigable_in_files_live_roots_and_saved_captures(
 }
 
 #[test]
+fn qualified_cpp_enumerators_select_exact_utf16_names_in_file_workspace_and_offline_capture() {
+    let fixture = Fixture::new();
+    let text = "// 😀\nnamespace api { enum class State { Idle, Ready = 1 << 2 }; }
+namespace other { enum class State { Ready }; }";
+    let source = utf16(text, false);
+    fixture.file("protocol.hpp", &source);
+    fixture.save();
+    let verify = |mut args: Vec<OsString>| {
+        values(&mut args, &["--name", "api::State::Ready"]);
+        let (exit, page) = invoke(&args, || false);
+        assert_eq!(exit, EXIT_OK);
+        let rows = page.get("candidates").array();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get("qualified_name").text(), "api::State::Ready");
+        assert_eq!(rows[0].get("kind").text(), "variant");
+        let range = rows[0].get("name_range");
+        let start = range.get("start").number() as usize;
+        assert_eq!(start, 2 + 2 * text[..text.find("Ready").unwrap()].encode_utf16().count());
+        assert_eq!(&source[start..range.get("end").number() as usize],
+            &utf16("Ready", false)[2..]);
+    };
+    verify(fixture.file_args("protocol.hpp"));
+    verify(fixture.workspace_args());
+    fs::rename(fixture.root(), fixture.0.join("moved-root")).unwrap();
+    verify(fixture.saved_args());
+}
+
+#[test]
 fn macro_definitions_are_searchable_through_file_live_and_saved_symbol_routes() {
     for (path, text, query) in [
         ("macros.rs", "mod tools { macro_rules! emit { () => { fn hidden() {} }; } }", "tools::emit"),

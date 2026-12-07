@@ -983,6 +983,15 @@ embedded field names and explicit interface methods have their named type as a
 parent, so `Server.Port` and `Service.Read` find those members. Promoted members,
 package ownership and out-of-line receiver types are not inferred.
 
+For C and C++ enums, `State::Ready` finds the enumerator and selects its
+original name bytes. `api::State::Ready` distinguishes two enums with the same
+name. A single plain typedef alias can supply the name of an anonymous enum.
+A standalone anonymous enum exposes its members in the enclosing outline.
+Enumerator attributes and supported initializer text belong to the declaration
+range. Groups such as `mask(1, 2)` stay opaque. An unparenthesized template
+or comparison using `<`, a conditional `?:`, or a macro-shaped enumerator can
+leave that member and subsequent members of the same enum undiscovered.
+
 Rust supports `Service::run` and `api::Service::run` for an explicit unqualified
 inherent target, including `impl<T> Service<T> where T: Clone`. The extractor
 records the actual target token separately from the synthesized impl label;
