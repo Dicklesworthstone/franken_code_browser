@@ -285,3 +285,129 @@ fn literal_verification_budget_cannot_be_reported_as_complete_absence() {
     assert_eq!(exit, EXIT_OK, "{complete:?}"); assert!(complete.get("workspace_complete").flag());
     assert!(!complete.get("work_limited").flag()); assert_eq!(complete.get("matches_seen").number(), 1);
 }
+
+fn assert_workspace_target(report: &Json, scope: &str, path: &[u8]) {
+    assert_eq!(report.get("scope").text(), scope);
+    assert_eq!(report.get("path_basis").text(), "project-root");
+    let target = report.get("scope_path");
+    assert_eq!(target.get("encoding").text(), "unix-bytes");
+    assert_eq!(unhex(target.get("hex").text()).as_slice(), path);
+    assert!(report.get("scope_complete").flag());
+    assert!(!report.get("workspace_complete").flag());
+}
+
+#[test]
+fn targeted_metadata_and_search_reach_a_branch_beyond_the_root_file_quota() {
+    let tree = Tree::new();
+    for index in 0..12 {
+        tree.file(format!("a-{index:02}.rs"), b"needle required");
+    }
+    tree.file("later/target.rs", b"needle required");
+    tree.file("later-sibling/target.rs", b"needle required");
+
+    let (exit, listing) = run(&tree, "inspect", &["--directory", "later", "--max-files", "2"]);
+    assert_eq!(exit, EXIT_OK, "{listing:?}");
+    assert_workspace_target(&listing, "workspace-directory", b"later");
+    assert_eq!(listing.get("known_files").number(), 1);
+    assert_eq!(listing.get("payload_bytes_read").number(), 0);
+    assert_eq!(unhex(listing.get("files").array()[0].get("path").get("hex").text()).as_slice(), b"later/target.rs");
+
+    for (option, value) in [("--path", "target.rs"), ("--text", "needle"),
+        ("--query", "needle required path:later/"), ("--regex", "needl[e]")] {
+        let (exit, report) = run(&tree, "search", &["--directory", "later", "--max-files", "2", option, value]);
+        assert_eq!(exit, EXIT_OK, "{option}: {report:?}");
+        assert_workspace_target(&report, "workspace-directory", b"later");
+        assert_eq!(report.get("known_files").number(), 1);
+        assert_eq!(report.get("matches_seen").number(), 1);
+        let rows = report.get("hits").array();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(unhex(rows[0].get("path").get("hex").text()).as_slice(), b"later/target.rs");
+        if option == "--path" { assert_eq!(report.get("payload_bytes_read").number(), 0); }
+    }
+}
+
+#[test]
+fn raw_directory_and_file_selectors_preserve_membership_and_original_offsets() {
+    use std::os::unix::ffi::OsStrExt;
+    let tree = Tree::new();
+    let raw_path = b"src-\xff/a.txt";
+    tree.file(OsStr::from_bytes(raw_path), &utf16("needle", true));
+    tree.file(OsStr::from_bytes(b"src-\xfe/a.txt"), b"needle needle");
+    tree.file("src-�/a.txt", b"needle needle needle");
+    tree.file(OsStr::from_bytes(b"src-\xff/b.txt"), b"unrelated");
+
+    let (exit, listing) = run(&tree, "inspect", &["--directory-hex", "7372632dff"]);
+    assert_eq!(exit, EXIT_OK, "{listing:?}");
+    assert_workspace_target(&listing, "workspace-directory", b"src-\xff");
+    assert_eq!(listing.get("known_files").number(), 2);
+    for entry in listing.get("files").array() {
+        assert!(unhex(entry.get("path").get("hex").text()).starts_with(b"src-\xff/"));
+    }
+
+    let (exit, report) = run(&tree, "search", &["--file-hex", "7372632dff2f612e747874", "--text", "needle"]);
+    assert_eq!(exit, EXIT_OK, "{report:?}");
+    assert_workspace_target(&report, "workspace-file", raw_path);
+    assert_eq!(report.get("known_files").number(), 1);
+    assert_eq!(report.get("matches_seen").number(), 1);
+    let hit = &report.get("hits").array()[0];
+    assert_eq!(unhex(hit.get("path").get("hex").text()).as_slice(), raw_path);
+    assert_eq!(hit.get("original_range").get("start").number(), 2);
+    assert_eq!(hit.get("original_range").get("end").number(), 14);
+}
+
+#[test]
+fn narrowed_search_inherits_root_policy_and_rejects_ambiguous_or_escaping_targets() {
+    let tree = Tree::new();
+    tree.file(".gitignore", b"selected/hidden.rs\n");
+    tree.file("selected/visible.rs", b"needle");
+    tree.file("selected/hidden.rs", b"needle");
+    tree.file("selected/target/generated.rs", b"needle");
+
+    for (policy, expected) in [("--respect-ignores", 1), ("--include-excluded", 3)] {
+        let (exit, report) = run(&tree, "search", &["--directory", "selected", "--text", "needle", policy]);
+        assert_eq!(exit, EXIT_OK, "{policy}: {report:?}");
+        assert_eq!(report.get("matches_seen").number(), expected);
+        if expected == 1 {
+            assert_eq!(unhex(report.get("hits").array()[0].get("path").get("hex").text()).as_slice(), b"selected/visible.rs");
+        }
+    }
+
+    for (target, code) in [
+        (&["--file", "../outside"][..], "CLI_INVALID_WORKSPACE_SCOPE_PATH"),
+        (&["--directory", "/outside"], "CLI_INVALID_WORKSPACE_SCOPE_PATH"),
+        (&["--file-hex", "610062"], "CLI_INVALID_WORKSPACE_SCOPE_PATH"),
+        (&["--file-hex", "zz"], "CLI_INVALID_SCOPE_HEX"),
+        (&["--directory", "selected", "--file", "selected/visible.rs"], "CLI_DUPLICATE_OPTION"),
+    ] {
+        let (exit, rejection) = run(&tree, "inspect", target);
+        assert_eq!(exit, EXIT_ERROR, "{target:?}: {rejection:?}");
+        assert_eq!(rejection.get("error").get("code").text(), code);
+    }
+}
+
+#[test]
+fn selected_branch_reports_its_own_catalog_limit_and_cannot_follow_a_symlink_outside() {
+    let tree = Tree::new();
+    tree.file("focus/a", b"needle");
+    tree.file("focus/b", b"needle");
+    tree.file("focus/c", b"needle");
+    let (exit, listing) = run(&tree, "inspect", &["--directory", "focus", "--max-files", "2"]);
+    assert_eq!(exit, EXIT_PARTIAL, "{listing:?}");
+    assert!(!listing.get("scope_complete").flag());
+    assert!(!listing.get("workspace_complete").flag());
+    assert!(listing.get("known_files").number() <= 2);
+
+    let outside = Tree::new();
+    outside.file("secret", b"needle");
+    std::os::unix::fs::symlink(&outside.0, tree.0.join("link")).unwrap();
+    for (option, target) in [("--directory", "link"), ("--file", "link/secret")] {
+        let (exit, report) = run(&tree, "search", &[option, target, "--text", "needle", "--include-excluded"]);
+        if exit == EXIT_ERROR {
+            assert_eq!(report.get("status").text(), "error");
+        } else {
+            assert!(matches!(exit, EXIT_PARTIAL | EXIT_NO_MATCH), "{target}: {report:?}");
+            assert_eq!(report.get("payload_bytes_read").number(), 0);
+            assert_eq!(report.get("matches_seen").number(), 0);
+        }
+    }
+}

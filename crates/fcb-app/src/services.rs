@@ -30,6 +30,10 @@ Explicit workspace scope:\n\
   fcb search ROOT --workspace --query EXPRESSION [--ignore-case] [--json]\n\
   fcb search ROOT --workspace --path QUERY [--json]\n\
   fcb search ROOT --workspace --regex PATTERN [--count-all] [--json]\n\
+  For workspace inspection or search, choose at most one project-relative target:\n\
+    --directory DIR | --file FILE | --directory-hex HEX | --file-hex HEX\n\
+  Discovery starts at the target and applies the policy inherited from ROOT.\n\
+  The same target options apply to --whole-file JSON and --stream results.\n\
   --max-files N --max-file-bytes N --max-total-bytes N\n\
   --respect-ignores OR --include-excluded (explicit, incompatible scopes)\n\
 Indexed-capture defaults: 4096 files, 1 MiB/file, 32 MiB captured source.\n\

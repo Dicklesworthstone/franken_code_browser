@@ -814,6 +814,31 @@ and native qualification remain pending.
 
 ## Workspace inspection and indexed-capture search
 
+For a large repository, pass the original project root and select the directory
+or file to inspect or search. The catalog starts at that target before applying
+file or source budgets, so siblings outside the target cannot consume them.
+The selected discovery policy still applies, including ancestor rules when
+`--respect-ignores` is enabled. The same selectors work for filename, literal,
+expression, and regex search over the catalog, and for supported whole-file
+queries in JSON or streamed output.
+
+```sh
+fcb inspect repo --workspace --directory crates/parser --max-files 50 --json
+fcb search repo --workspace --directory crates/parser --path lexer.rs --json
+fcb search repo --workspace --file crates/parser/src/lexer.rs --regex 'Token[0-9]+' --json
+fcb search repo --workspace --directory crates/parser --whole-file --text TODO --count-all --stream
+```
+
+Choose one of `--directory DIR`, `--file FILE`, `--directory-hex HEX`, or
+`--file-hex HEX`. The hex forms accept native path bytes, including non-UTF-8
+names on Unix. Paths are project-relative and each result retains its full
+project-relative identity. JSON identifies the target as `workspace-directory`
+or `workspace-file` in `scope`, with a reversible `scope_path` and
+`path_basis: "project-root"`. Use `scope_complete` to judge coverage of the
+selected target. A narrowed result sets `workspace_complete` to false.
+A whole-file stream declares its target in the start record and counts only
+the selected members in its terminal record.
+
 `inspect ROOT --workspace` publishes a sorted catalog of regular files and
 metadata counts. `search ROOT --workspace --path QUERY` uses the existing
 native-path component/fuzzy index, with Unicode-lowercase matching and distinct
@@ -858,8 +883,8 @@ JSON reports `count_all_matches`, `matches_seen`, `stored_hits` and
 `match_count_complete` independently of `truncated`. Count completeness requires
 closed discovery and successful verification of every selected captured source;
 unavailable/unsupported sources and verification-budget exhaustion keep it false.
-`workspace_complete` continues to describe a complete response including its
-retained rows, so omitted rows still return exit 3 even with an exact total.
+For a root search, `workspace_complete` describes a complete response including
+its retained rows. Omitted rows still return exit 3 even with an exact total.
 Without `--count-all`, the existing bounded lookahead behavior is unchanged.
 These routes remain pending independent executable qualification.
 

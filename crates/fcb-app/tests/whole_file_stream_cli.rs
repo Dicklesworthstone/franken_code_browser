@@ -479,3 +479,45 @@ fn native_filename_bytes_and_newlines_remain_one_reversible_record() {
     assert_eq!(files(&records)[0].get("path").get("encoding").text(), "unix-bytes");
     assert_eq!(files(&records)[0].get("path").get("hex").text(), expected);
 }
+
+#[test]
+fn directory_and_file_scopes_stream_only_their_own_counts_and_project_relative_paths() {
+    let temp = Temp::new();
+    fs::create_dir(temp.0.join("focus")).unwrap();
+    temp.file("a-large.txt", &[b'x'; 1024]);
+    temp.file("focus/a.txt", b"needle needle");
+    temp.file("focus/b.txt", b"needle");
+    temp.file("focus-other.txt", b"needle");
+
+    for (selector, target, scope, hex, examined, matches) in [
+        ("--directory", "focus", "workspace-directory", "666f637573", 2, 3),
+        ("--file", "focus/a.txt", "workspace-file", "666f6375732f612e747874", 1, 2),
+    ] {
+        let flags = ["--workspace", selector, target, "--text", "needle", "--count-all", "--max-scan-bytes", "32"];
+        let (exit, report) = ordinary(&temp.0, &flags);
+        assert_eq!(exit, EXIT_OK, "{target}: {report:?}");
+        assert!(report.get("scope_complete").flag());
+        assert!(!report.get("workspace_complete").flag());
+        let (exit, records) = invoke(&temp.0, &flags);
+        assert_eq!(exit, EXIT_OK, "{target}: {records:?}");
+        for header in [&report, &records[0]] {
+            assert_eq!(header.get("scope").text(), scope);
+            assert_eq!(header.get("scope_path").get("hex").text(), hex);
+            assert_eq!(header.get("path_basis").text(), "project-root");
+        }
+
+        let selected = files(&records);
+        assert_eq!(selected.len() as u64, examined);
+        for (file, expected) in selected.iter().zip(report.get("files").array()) {
+            assert_eq!(*file, expected);
+            assert!(file.get("path").get("hex").text().starts_with("666f6375732f"));
+        }
+        let terminal = records.last().unwrap();
+        assert_eq!(terminal.get("files_examined").number(), examined);
+        assert_eq!(terminal.get("matches_seen").number(), matches);
+        assert!(terminal.get("match_count_complete").flag());
+        for name in ["files_examined", "matches_seen", "payload_bytes_read", "stored_hits", "match_count_complete"] {
+            assert_eq!(terminal.get(name), report.get(name), "{target}: {name}");
+        }
+    }
+}

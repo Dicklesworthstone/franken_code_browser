@@ -132,8 +132,8 @@ fn workspace_search(args: &Arguments, plan: &RegexQueryPlan, expression: &str,
     if args.json {
         workspace::common(out, "search", &catalog, &root)?;
         matching_fields(out, expression, args.count_all, "whole-captured-member")?;
-        out.literal(",\"strategy\":\"exact-captured-regex-scan\",\"index_skipped_files\":\"0\",\"workspace_complete\":")?;
-        out.boolean(complete)?;
+        out.literal(",\"strategy\":\"exact-captured-regex-scan\",\"index_skipped_files\":\"0\"")?;
+        workspace::coverage(out, &catalog, complete)?;
         out.literal(",\"match_count_complete\":")?; out.boolean(complete)?;
         out.literal(",\"truncated\":")?; out.boolean(truncated)?;
         out.literal(",\"matches_seen\":")?; out.integer(stats.matches_seen)?;
@@ -191,8 +191,9 @@ fn workspace_search(args: &Arguments, plan: &RegexQueryPlan, expression: &str,
         }
         out.literal("]}\n")?;
     } else {
-        workspace::rule_output::human(out, &catalog)?;
-        out.literal(if complete { "Complete captured-workspace regex search\n" } else { "PARTIAL captured-workspace regex search\n" })?;
+        workspace::human_scope(out, &catalog)?;
+        workspace::human_completion(out, &catalog, complete,
+            "Complete captured-workspace regex search\n", "PARTIAL captured-workspace regex search\n")?;
         out.literal("Case-sensitive, leftmost-longest nonoverlapping matches; ^ and $ anchor each complete captured member.\n")?;
         human_count(out, stats.matches_seen, stats.stored_hits, complete)?;
         for hit in report.hits() {

@@ -82,7 +82,7 @@ pub(super) fn execute(args: &Arguments, query: &ParsedQuery, catalog: &Workspace
         out.literal(",\"predicate_scope\":\"same-complete-capture\",\"path_filter_domain\":\"utf8-or-escaped-search-key\",\"scope_files\":")?;
         out.integer(scope_files as u64)?;
         out.literal(",\"metadata_excluded_files\":")?; out.integer((count - scope_files) as u64)?;
-        out.literal(",\"workspace_complete\":")?; out.boolean(complete)?;
+        coverage(out, catalog, complete)?;
         out.literal(",\"truncated\":")?; out.boolean(truncated)?;
         out.literal(",\"count_all_matches\":")?; out.boolean(args.count_all)?;
         out.literal(",\"match_count_complete\":")?; out.boolean(count_complete)?;

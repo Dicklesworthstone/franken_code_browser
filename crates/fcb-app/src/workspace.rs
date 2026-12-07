@@ -17,21 +17,36 @@ use fcb::search::{CaptureRequest, CompleteCapture, ExtentConsistency, ExtentRead
     ExtentStepBudget, FileRangeReader, IndexLimits, ParsedQuery, PathEntry, PathIndex,
     PathIndexLimits, PathSearch, PathSearchOptions, RawPath, ResourceBudget, RootId,
     SearchCoverage, SearchManifestId};
-use fcb::search::workspace::{RootGrant, RuleLimits, WorkspaceCatalog, WorkspaceCaptures,
+use fcb::search::workspace::{DiscoveryScope, RootGrant, RuleLimits, WorkspaceCatalog, WorkspaceCaptures,
     WorkspaceLimits, WorkspaceStage};
 use crate::{AppError, EXIT_OK, EXIT_NO_MATCH, EXIT_PARTIAL, SCHEMA, allocation,
     file_id, generation, owner, revision};
-use crate::args::{Arguments, Command, Needle};
+use crate::args::{ArgumentError, Arguments, Command, Needle};
 use crate::input;
 use crate::output::Output;
 
 const MAX_READ_CALLS: u64 = 131_072;
+
+/// Use the same validated project-root-relative native components as the atlas.
+pub(crate) fn requested_scope(args: &Arguments) -> Result<DiscoveryScope, AppError> {
+    use crate::host::atlas_search::AtlasSearchPathKind;
+    use crate::host::atlas_session::{directory_path, file_path};
+    match args.progressive_target_bytes() {
+        None => Ok(DiscoveryScope::Workspace),
+        Some((AtlasSearchPathKind::Directory, raw)) => directory_path(raw)
+            .map(DiscoveryScope::Directory).map_err(|_| ArgumentError::InvalidScopePath.into()),
+        Some((AtlasSearchPathKind::File, raw)) => file_path(raw)
+            .map(DiscoveryScope::File).map_err(|_| ArgumentError::InvalidScopePath.into()),
+        Some(_) => Err(ArgumentError::InvalidScopePath.into()),
+    }
+}
 
 /// Admit a catalog without consuming discovery pages, so explicit streaming
 /// callers can publish bounded discovery progress through the same policy.
 pub(crate) fn open_catalog(args: &Arguments, budget: &ResourceBudget)
     -> Result<(PathBuf, WorkspaceCatalog), AppError> {
     if !input::NATIVE_FILE_SUPPORTED { return Err(AppError::UnsupportedPlatform); }
+    let scope = requested_scope(args)?;
     let requested = input::absolute(args.file.as_deref().ok_or(AppError::InvalidRange)?)?;
     let meta = fs::symlink_metadata(&requested).map_err(|_| AppError::Io)?;
     if meta.file_type().is_symlink() { return Err(AppError::Symlink); }
@@ -42,12 +57,22 @@ pub(crate) fn open_catalog(args: &Arguments, budget: &ResourceBudget)
     let limits = WorkspaceLimits { max_files: args.max_files, max_file_bytes: args.max_file_bytes,
         max_source_bytes: args.max_total_bytes, ..WorkspaceLimits::default() };
     let id = SearchManifestId::new(owner(), 1)?;
-    let catalog = if args.respect_ignores {
-        WorkspaceCatalog::open_rule_aware(grant, id, file_id(), limits, RuleLimits::default(),
-            budget, [allocation(30), allocation(39)])?
-    } else {
-        WorkspaceCatalog::open(grant, id, file_id(), limits, args.include_excluded, budget, allocation(30))?
-    };
+    let allocations = [allocation(30), allocation(39)];
+    let rules = RuleLimits::default();
+    let catalog = match (scope, args.respect_ignores) {
+        (DiscoveryScope::Workspace, false) => WorkspaceCatalog::open(
+            grant, id, file_id(), limits, args.include_excluded, budget, allocations[0]),
+        (DiscoveryScope::Workspace, true) => WorkspaceCatalog::open_rule_aware(
+            grant, id, file_id(), limits, rules, budget, allocations),
+        (DiscoveryScope::Directory(path), false) => WorkspaceCatalog::open_in_directory(
+            grant, path, id, file_id(), limits, args.include_excluded, budget, allocations[0]),
+        (DiscoveryScope::Directory(path), true) => WorkspaceCatalog::open_rule_aware_in_directory(
+            grant, path, id, file_id(), limits, rules, budget, allocations),
+        (DiscoveryScope::File(path), false) => WorkspaceCatalog::open_for_file(
+            grant, path, id, file_id(), limits, args.include_excluded, budget, allocations[0]),
+        (DiscoveryScope::File(path), true) => WorkspaceCatalog::open_rule_aware_for_file(
+            grant, path, id, file_id(), limits, rules, budget, allocations),
+    }?;
     Ok((root, catalog))
 }
 
@@ -60,7 +85,7 @@ pub(crate) fn execute(args: &Arguments, out: &mut Output, budget: &ResourceBudge
         catalog.step(&cancel)?;
     }
     if canceled() { return Err(AppError::Canceled); }
-    if !args.json { rule_output::human(out, &catalog)?; }
+    if !args.json { human_scope(out, &catalog)?; }
     if args.command == Command::Inspect { return inspect(args, &catalog, &root, out, canceled); }
     if args.whole_file { return crate::whole_file::workspace(args, &catalog, &root, out, budget, canceled); }
     match args.needle.as_ref() {
@@ -71,10 +96,50 @@ pub(crate) fn execute(args: &Arguments, out: &mut Output, budget: &ResourceBudge
     }
 }
 
+pub(crate) fn scope_fields(out: &mut Output, scope: &DiscoveryScope) -> Result<(), AppError> {
+    out.literal(",\"scope\":")?;
+    let path = match scope {
+        DiscoveryScope::Workspace => { out.quoted("workspace")?; return Ok(()); }
+        DiscoveryScope::Directory(path) => { out.quoted("workspace-directory")?; path }
+        DiscoveryScope::File(path) => { out.quoted("workspace-file")?; path }
+    };
+    out.literal(",\"path_basis\":\"project-root\",\"scope_path\":")?;
+    out.path(&path.raw().to_path_buf())?;
+    Ok(())
+}
+
+pub(crate) fn coverage(out: &mut Output, catalog: &WorkspaceCatalog, complete: bool) -> Result<(), AppError> {
+    out.literal(",\"scope_complete\":")?; out.boolean(complete)?;
+    out.literal(",\"workspace_complete\":")?; out.boolean(catalog.is_workspace() && complete)?;
+    Ok(())
+}
+
+pub(crate) fn human_completion(out: &mut Output, catalog: &WorkspaceCatalog, complete: bool,
+    root_complete: &str, root_partial: &str) -> Result<(), AppError> {
+    let label = match (catalog.is_workspace(), complete) {
+        (true, true) => root_complete,
+        (true, false) => root_partial,
+        (false, true) => "Complete search of the selected project scope\n",
+        (false, false) => "PARTIAL search of the selected project scope\n",
+    };
+    out.literal(label)?;
+    Ok(())
+}
+
+pub(crate) fn human_scope(out: &mut Output, catalog: &WorkspaceCatalog) -> Result<(), AppError> {
+    if let Some(path) = catalog.directory().or_else(|| catalog.file()) {
+        out.literal(if catalog.directory().is_some() { "Project directory: " } else { "Project member: " })?;
+        out.path(&path.raw().to_path_buf())?; out.literal("\n")?;
+    }
+    rule_output::human(out, catalog)?;
+    Ok(())
+}
+
 pub(crate) fn common(out: &mut Output, command: &str, catalog: &WorkspaceCatalog, root: &Path) -> Result<(), AppError> {
     out.literal("{\"schema\":")?; out.quoted(SCHEMA)?;
     out.literal(",\"status\":\"ok\",\"command\":")?; out.quoted(command)?;
-    out.literal(",\"scope\":\"workspace\",\"identity_scope\":\"response-local\",\"owner\":\"1\",\"root_id\":\"1\",\"manifest\":\"1\",\"query_generation\":\"1\",\"root\":")?;
+    scope_fields(out, catalog.discovery_scope())?;
+    out.literal(",\"identity_scope\":\"response-local\",\"owner\":\"1\",\"root_id\":\"1\",\"manifest\":\"1\",\"query_generation\":\"1\",\"root\":")?;
     out.path(root)?;
     out.literal(",\"policy\":")?; out.quoted(catalog.policy_name())?;
     out.literal(",\"snapshot_guarantee\":\"per-file-observations-not-an-atomic-repository\",\"confinement\":\"path-checked-not-race-safe\",\"discovery_complete\":")?;
@@ -111,6 +176,7 @@ fn inspect(args: &Arguments, catalog: &WorkspaceCatalog, root: &Path, out: &mut 
     let truncated = catalog.entries().len() > args.limit;
     if args.json {
         common(out, "inspect", catalog, root)?;
+        coverage(out, catalog, catalog.discovery_complete() && !truncated)?;
         out.literal(",\"payload_bytes_read\":\"0\",\"listing_truncated\":")?; out.boolean(truncated)?;
         out.literal(",\"files\":[")?;
         for (ordinal, entry) in catalog.entries().iter().take(args.limit).enumerate() {
@@ -153,7 +219,8 @@ fn paths(args: &Arguments, catalog: &WorkspaceCatalog, root: &Path, needle: &str
     let complete = query.is_complete();
     if args.json {
         common(out, "search", catalog, root)?;
-        out.literal(",\"mode\":\"native-path-fuzzy\",\"payload_bytes_read\":\"0\",\"workspace_complete\":")?; out.boolean(complete)?;
+        out.literal(",\"mode\":\"native-path-fuzzy\",\"payload_bytes_read\":\"0\"")?;
+        coverage(out, catalog, complete)?;
         out.literal(",\"truncated\":")?; out.boolean(query.truncated())?;
         out.literal(",\"matches_seen\":")?; out.integer(query.matches_seen() as u64)?;
         out.literal(",\"hits\":[")?;
@@ -222,7 +289,7 @@ fn text(args: &Arguments, catalog: &WorkspaceCatalog, root: &Path, needle: &str,
         digests.resize(count, None);
         common(out, "search", catalog, root)?;
         out.literal(",\"mode\":\"decoded-text-literal\",\"case_sensitive\":")?; out.boolean(!args.ignore_case)?;
-        out.literal(",\"workspace_complete\":")?; out.boolean(complete)?;
+        coverage(out, catalog, complete)?;
         out.literal(",\"truncated\":")?; out.boolean(truncated)?;
         out.literal(",\"count_all_matches\":")?; out.boolean(args.count_all)?;
         out.literal(",\"match_count_complete\":")?; out.boolean(count_complete)?;
@@ -283,7 +350,7 @@ fn text(args: &Arguments, catalog: &WorkspaceCatalog, root: &Path, needle: &str,
         }
         out.literal("]}\n")?;
     } else {
-        out.literal(if complete { "Complete captured-workspace search\n" } else { "PARTIAL workspace search\n" })?;
+        human_completion(out, catalog, complete, "Complete captured-workspace search\n", "PARTIAL workspace search\n")?;
         if args.ignore_case { out.literal("Text case: Unicode lowercase comparison\n")?; }
         count_summary(out, matches_seen, result.matches.len().min(args.limit), count_complete)?;
         for hit in result.matches.iter().take(args.limit) {

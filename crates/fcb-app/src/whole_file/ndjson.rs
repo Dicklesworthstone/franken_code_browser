@@ -240,8 +240,10 @@ fn search<W: Write, C: FnMut() -> bool>(args: &Arguments, budget: &ResourceBudge
     let _paths = budget.try_reserve_managed(owner(), allocation(42), ByteLength::new(128 * 1024))
         .map_err(|_| AppError::Admission)?;
     sink.emit("start", canceled, |out, _| {
-        out.literal(",\"command\":\"search\",\"identity_scope\":\"invocation-local\",\"scope\":")?;
-        out.quoted(if args.workspace { "workspace" } else { "named-file" })?;
+        out.literal(",\"command\":\"search\",\"identity_scope\":\"invocation-local\"")?;
+        if args.workspace {
+            workspace::scope_fields(out, &workspace::requested_scope(args)?)?;
+        } else { out.literal(",\"scope\":\"named-file\"")?; }
         out.literal(",\"requested_path\":")?;
         out.path(args.file.as_deref().ok_or(AppError::InvalidRange)?)?;
         out.literal(",\"strategy\":\"streaming-whole-file\",\"capture_limits_applied\":false")?;

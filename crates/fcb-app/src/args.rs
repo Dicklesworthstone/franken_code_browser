@@ -52,7 +52,7 @@ impl Arguments {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ArgumentError { Limit, UnknownCommand, UnknownOption, DuplicateOption, MissingValue,
     MissingSource, MultipleSources, InvalidNumber, InvalidEncoding, InvalidNeedle, IncompatibleOptions,
-    Query(QueryError), InvalidScopeHex, ProgressivePolicy, ProgressiveOptions, ProgressiveLimits }
+    Query(QueryError), InvalidScopeHex, InvalidScopePath, ProgressivePolicy, ProgressiveOptions, ProgressiveLimits }
 impl ArgumentError {
     pub const fn code(self) -> &'static str {
         match self {
@@ -63,6 +63,7 @@ impl ArgumentError {
             Self::InvalidEncoding => "CLI_INVALID_ENCODING", Self::InvalidNeedle => "CLI_INVALID_NEEDLE",
             Self::IncompatibleOptions => "CLI_INCOMPATIBLE_OPTIONS", Self::Query(error) => error.code(),
             Self::InvalidScopeHex => "CLI_INVALID_SCOPE_HEX",
+            Self::InvalidScopePath => "CLI_INVALID_WORKSPACE_SCOPE_PATH",
             Self::ProgressivePolicy => "CLI_PROGRESSIVE_REQUIRES_DISCOVERY_POLICY",
             Self::ProgressiveOptions => "CLI_PROGRESSIVE_UNSUPPORTED_OPTIONS",
             Self::ProgressiveLimits => "CLI_PROGRESSIVE_LIMITS",
@@ -270,7 +271,9 @@ pub fn parse(args: &[OsString]) -> Result<Arguments, ArgumentError> {
     if parsed.ignore_case && (parsed.command != Command::Search || !allows_ignore_case) {
         return Err(ArgumentError::IncompatibleOptions);
     }
-    if parsed.progressive_target_bytes().is_some() && !parsed.progressive { return Err(ArgumentError::ProgressiveOptions); }
+    if parsed.progressive_target_bytes().is_some() && !parsed.workspace {
+        return Err(ArgumentError::ProgressiveOptions);
+    }
     if parsed.progressive {
         if parsed.command != Command::Search || !parsed.workspace || !parsed.whole_file
             || seen & (32 | 1024) != 0 {

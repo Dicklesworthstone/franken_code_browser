@@ -251,7 +251,8 @@ pub(crate) fn workspace(args: &Arguments, catalog: &WorkspaceCatalog, root: &Pat
     complete &= examined == scope_files;
     catalog.validate_active()?;
     if args.json {
-        out.literal("],\"workspace_complete\":")?; out.boolean(complete)?;
+        out.literal("]")?;
+        workspace::coverage(out, catalog, complete)?;
         out.literal(",\"match_count_complete\":")?; out.boolean(complete)?;
         out.literal(",\"truncated\":")?; out.boolean(truncated)?;
         out.literal(",\"files_examined\":")?; out.integer(examined as u64)?;
@@ -267,7 +268,8 @@ pub(crate) fn workspace(args: &Arguments, catalog: &WorkspaceCatalog, root: &Pat
         if let Some(reason) = stopped { out.quoted(reason)?; } else { out.literal("null")?; }
         out.literal("}\n")?;
     } else {
-        out.literal(if complete { "Complete observed-workspace scan\n" } else { "PARTIAL observed-workspace scan\n" })?;
+        workspace::human_completion(out, catalog, complete,
+            "Complete observed-workspace scan\n", "PARTIAL observed-workspace scan\n")?;
         out.literal("Files examined: ")?; out.literal(&examined.to_string())?;
         out.literal("; source bytes read: ")?; out.literal(&bytes.to_string())?;
         out.literal(if complete { "; total matches: " } else { "; matches seen: " })?;
