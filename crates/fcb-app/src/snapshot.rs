@@ -12,6 +12,7 @@ mod catalog;
 mod expression;
 mod structure;
 mod matching;
+mod regex;
 mod save;
 
 use std::{ffi::OsString, fs::{File, OpenOptions}, io::{self, Write}, path::{Path, PathBuf}};
@@ -31,7 +32,7 @@ const MAX_CALLS: u64 = 131_072;
 const HELP: &str = "fcb snapshot save ROOT --output NEW_FILE [--json] [--respect-ignores | --include-excluded]\n\
 fcb snapshot catalog FILE --output NEW_CATALOG [--json]\n\
 fcb snapshot inspect FILE [--json] [--limit N]\n\
-fcb snapshot search FILE (--text LITERAL | --raw-hex HEX | --query EXPRESSION) [--json] [--limit N]\n\
+fcb snapshot search FILE (--text LITERAL | --raw-hex HEX | --query EXPRESSION | --regex PATTERN) [--json] [--limit N]\n\
 Matching options: --ignore-case (text, expressions or structural names), --count-all (search or structure).\n\
 Complete --count-all exits 0 for a positive total or 1 for zero, even when rows are capped.\n\
 Incomplete saved coverage exits 3; ordinary capped searches also exit 3.\n\
@@ -55,6 +56,8 @@ Declarations are heuristic candidates; headings have qualified original-byte ran
 Structure limits: 4096 hits; 64 MiB aggregate source; symbols 1 MiB, headings 256 KiB, occurrences 32 MiB per file.\n\
 Zero source allowance stops before a nonempty eligible member; zero hits probes existence.\n\
 Expressions: quoted phrases, whitespace conjunctions, -excluded terms, path: and lang:/type: filters.\n\
+Regex scans each complete UTF-8 or BOM-marked UTF-16 member separately (1 MiB input and decoded caps).\n\
+Regex pagination uses --skip-matches, --limit and --count-all; --max-scan-bytes bounds total verified input.\n\
 Expression work: --max-scan-bytes N, default 256 MiB across ALL predicate and primary scans.\n\
 --text always remains literal; expressions do not enable regex, OR, or compiler semantics.\n\
 Read options: --line N OR --offset N; --bytes N --lines N; --raw for original bytes\n\
@@ -80,7 +83,7 @@ struct Settings {
     json: bool, limit: usize, limits: WorkspaceLimits, save_limits: SnapshotLimits,
     include_excluded: bool, respect_ignores: bool,
     catalog: Option<PathBuf>, catalog_pin: Option<Sha256Digest>,
-    expression: Option<String>, max_scan_bytes: u64,
+    expression: Option<String>, regex: Option<String>, max_scan_bytes: u64,
     structure_mode: Option<StructureMode>, structure_name: Option<String>,
     name_mode: SymbolNameMode, max_structure_source_bytes: u64,
     directory: Option<Vec<u8>>,
@@ -127,7 +130,7 @@ impl From<SavedSourceError> for Failure {
 fn takes_value(text: &str) -> bool {
     matches!(text, "--output" | "--text" | "--raw-hex" | "--limit" | "--max-files" | "--max-file-bytes" | "--max-total-bytes"
         | "--member" | "--member-hex" | "--directory" | "--directory-hex" | "--offset" | "--line" | "--bytes" | "--lines" | "--catalog" | "--catalog-digest"
-        | "--query" | "--max-scan-bytes" | "--mode" | "--name" | "--name-mode" | "--max-source-bytes" | "--skip-matches")
+        | "--query" | "--regex" | "--max-scan-bytes" | "--mode" | "--name" | "--name-mode" | "--max-source-bytes" | "--skip-matches")
 }
 fn wants_json(args: &[OsString]) -> bool {
     let mut cursor = 0;
@@ -158,7 +161,7 @@ fn parse(args: &[OsString]) -> Result<Settings, Failure> {
         limit: 100, limits: WorkspaceLimits { max_file_bytes: 0, max_source_bytes: 0, ..WorkspaceLimits::default() },
         save_limits: SnapshotLimits { max_file_bytes: 1024 * 1024, max_source_bytes: 32 * 1024 * 1024,
             ..SnapshotLimits::paged() }, include_excluded: false, respect_ignores: false,
-        catalog: None, catalog_pin: None, expression: None, max_scan_bytes: 256 * 1024 * 1024,
+        catalog: None, catalog_pin: None, expression: None, regex: None, max_scan_bytes: 256 * 1024 * 1024,
         structure_mode: None, structure_name: None, name_mode: SymbolNameMode::Exact,
         max_structure_source_bytes: MAX_STRUCTURE_SOURCE_BYTES, ignore_case: false, count_all_matches: false,
         skip_matches: 0, directory: None };
@@ -177,7 +180,7 @@ fn parse(args: &[OsString]) -> Result<Settings, Failure> {
                 "--bytes" => 4096, "--lines" => 8192, "--raw" => 16384, "--raw-hex" => 32768,
                 "--catalog" => 65536, "--catalog-digest" => 131072, "--respect-ignores" => 262144,
                 "--query" => 524288, "--max-scan-bytes" => 1048576,
-                "--directory" | "--directory-hex" => 268435456,
+                "--directory" | "--directory-hex" => 268435456, "--regex" => 536870912,
                 "--mode" => 2097152, "--name" => 4194304, "--name-mode" => 8388608, "--max-source-bytes" => 16777216,
                 "--ignore-case" => 33554432, "--count-all" => 67108864, "--skip-matches" => 134217728,
                 _ => return Err(Failure::new("CLI_UNKNOWN_OPTION")), };
@@ -223,6 +226,13 @@ fn parse(args: &[OsString]) -> Result<Settings, Failure> {
                 }
                 settings.structure_name = Some(text.to_owned()); continue;
             }
+            if option == "--regex" {
+                if text.len() > fcb::search::regex::MAX_REGEX_PATTERN_BYTES {
+                    return Err(Failure::new("REGEX_PATTERN_TOO_LONG"));
+                }
+                settings.regex = Some(text.to_owned());
+                continue;
+            }
             if option == "--text" || option == "--query" {
                 if text.is_empty() || text.len() > 1024 { return Err(Failure::new("CLI_INVALID_NEEDLE")); }
                 if option == "--query" { settings.expression = Some(text.to_owned()); }
@@ -264,10 +274,10 @@ fn parse(args: &[OsString]) -> Result<Settings, Failure> {
         Mode::Catalog => settings.source.is_some() && settings.output.is_some() && seen & !(1 | 2) == 0,
         Mode::Inspect => settings.source.is_some() && seen & !(1 | 8 | catalog_options) == 0,
         Mode::Search => settings.source.is_some()
-            && usize::from(settings.text.is_some()) + usize::from(settings.raw_needle.is_some()) + usize::from(settings.expression.is_some()) == 1
+            && usize::from(settings.text.is_some()) + usize::from(settings.raw_needle.is_some()) + usize::from(settings.expression.is_some()) + usize::from(settings.regex.is_some()) == 1
             && !(settings.member.is_some() && settings.directory.is_some())
-            && seen & !(1 | 4 | 8 | 256 | 512 | 268435456 | 32768 | catalog_options | 524288 | 1048576 | 33554432 | 67108864 | 134217728) == 0
-            && (seen & 1048576 == 0 || settings.expression.is_some())
+            && seen & !(1 | 4 | 8 | 256 | 512 | 268435456 | 32768 | catalog_options | 524288 | 1048576 | 33554432 | 67108864 | 134217728 | 536870912) == 0
+            && (seen & 1048576 == 0 || settings.expression.is_some() || settings.regex.is_some())
             && (!settings.ignore_case || settings.text.is_some() || settings.expression.is_some()),
         Mode::Structure => settings.source.is_some() && settings.structure_mode.is_some() && settings.structure_name.is_some()
             && !(settings.member.is_some() && settings.directory.is_some())
@@ -356,6 +366,7 @@ fn execute(settings: &Settings, out: &mut Output, budget: &ResourceBudget, effec
     }
     if settings.mode == Mode::Save { return save::execute(settings, out, budget, effect, canceled); }
     if settings.mode == Mode::Catalog { return catalog::build(settings, out, budget, effect, canceled); }
+    if let Some(pattern) = &settings.regex { return regex::execute(settings, pattern, out, budget, canceled); }
     if settings.mode == Mode::Search && settings.expression.is_some() { return expression::execute(settings, out, budget, canceled); }
     if settings.mode == Mode::Structure { return structure::execute(settings, out, budget, canceled); }
     paged::execute(settings, out, budget, canceled)

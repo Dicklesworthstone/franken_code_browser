@@ -1784,6 +1784,25 @@ source bytes, places and notes; the archive handle and import projection are not
 persisted or reopened. This consumer is code-first; independent executable
 verification remains pending.
 
+## Search a saved repository with a regular expression
+
+```sh
+fcb snapshot search repository.fcbs --regex 'TODO[^\n]*' --directory src --count-all --limit 25 --json
+fcb snapshot search repository.fcbs --regex 'TODO[^\n]*' --directory src --count-all --skip-matches 25 --limit 25 --json
+```
+
+The archive supplies all source bytes. The command verifies each admitted member
+before matching and returns its saved path, source digest, original byte range,
+and decoded UTF-8 range. It uses the same bounded expression syntax as live
+regex search. Anchors apply to one whole member at a time. UTF-8 and BOM-marked
+UTF-16 are supported. Both original and decoded input are capped at 1 MiB per
+member. The byte and matcher-work budgets apply across the selected scope.
+
+Keep the archive digest, scope, pattern, and budgets fixed when following
+`next_match_offset`. The count includes every occurrence in fully searched
+members. Unavailable members, decoding failures, and exhausted budgets keep
+the result partial. Use `--count-all --limit 0` for a count-only response.
+
 ## Limit saved text and expression searches to a folder or file
 
 Saved literal, original-byte and expression searches accept the same raw path

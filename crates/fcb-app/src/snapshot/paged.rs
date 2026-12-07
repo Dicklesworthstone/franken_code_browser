@@ -42,7 +42,7 @@ pub(super) fn execute(settings: &Settings, out: &mut Output, budget: &ResourceBu
         _ => Err(Failure::new("SNAPSHOT_UNKNOWN_COMMAND")),
     }
 }
-fn summary(out: &mut Output, directory: &SnapshotDirectory) -> Result<(), OutputError> {
+pub(super) fn summary(out: &mut Output, directory: &SnapshotDirectory) -> Result<(), OutputError> {
     out.literal(",\"source_scope\":\"saved-observations-only\",\"live_roots_accessed\":false,\"snapshot_digest\":")?;
     out.quoted(&directory.digest().to_hex())?;
     out.literal(",\"policy\":")?; out.quoted(directory.policy())?;
