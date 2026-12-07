@@ -196,7 +196,7 @@ private final class AtlasDeskFileAccess {
             Text("\(model.state?.annotationCount ?? 0) / 32 bookmarks and passages in this desk")
                 .font(.caption2).foregroundStyle(.secondary)
             if model.state?.observedPassages.isEmpty != false {
-                Text("Select text in an Observed Range Reader, then Keep selected passage. Checkpoints retain its original bytes and personal note.")
+                Text("Keep a text or hex selection from an Observed Range Reader. Checkpoints preserve its original byte offsets and personal note.")
                     .font(.caption).foregroundStyle(.secondary)
             } else {
                 ScrollView {
@@ -210,7 +210,7 @@ private final class AtlasDeskFileAccess {
                                 VStack(alignment: .leading, spacing: 3) {
                                     Label(passage.label, systemImage: passage.id == model.lastKeptObservedPassage
                                         ? "text.badge.checkmark" : "text.quote").lineLimit(2)
-                                    Text("Original bytes \(passage.selection.start)..<\(passage.selection.end)")
+                                    Text("\(passage.kind == .bytes ? "Hex passage" : "Text passage") · original bytes \(passage.selection.start)..<\(passage.selection.end)")
                                         .font(.caption2).foregroundStyle(.secondary)
                                     if !passage.body.isEmpty {
                                         Text(String(passage.body.prefix(160))).font(.caption).lineLimit(3)

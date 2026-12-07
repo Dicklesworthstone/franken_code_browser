@@ -138,6 +138,12 @@ extension AtlasObservedReaderModel {
                             model.findSelectedBytes(selectionID: selected.id)
                         }.disabled(!model.canFindSelectedBytes)
                         .help("Search the opened file from byte zero for these exact original bytes, up to the selected Find scan limit. Select 1–1024 bytes.")
+                        if let desk {
+                            Button("Keep selected bytes in Desk") {
+                                if desk.keepObservedBytes(reader: model, selectionID: selected.id) { keptPassageRequested = true }
+                            }.disabled(!desk.canKeepObservedBytes(reader: model, selectionID: selected.id))
+                            .help("Keep the original bytes and file offsets for notes, checkpoints and source-pack export.")
+                        }
                         Button("Clear byte selection", action: model.clearOriginalByteSelection)
                             .disabled(model.busy)
                     }.controlSize(.small)

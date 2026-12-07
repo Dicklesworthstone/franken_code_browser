@@ -48,6 +48,8 @@ extension AtlasDeskRecoveryService {
     _ revision: UInt64, _ attempt: UInt64, _ reader: UInt64, _ start: UInt64, _ end: UInt64) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("fcb_desk_import_observation") private func fcb_desk_import_observation(_ h: UInt64, _ revision: UInt64,
     _ attempt: UInt64, _ reader: UInt64, _ observation: UInt64, _ start: UInt64, _ end: UInt64) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("fcb_desk_import_observation_bytes") private func fcb_desk_import_observation_bytes(_ h: UInt64, _ revision: UInt64,
+    _ attempt: UInt64, _ reader: UInt64, _ observation: UInt64, _ start: UInt64, _ end: UInt64) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("fcb_desk_import_stream_excerpt") private func fcb_desk_import_stream_excerpt(_ h: UInt64,
     _ revision: UInt64, _ attempt: UInt64, _ stream: UInt64, _ family: UInt64, _ generation: UInt64,
     _ queryRevision: UInt64, _ index: UInt64) -> UnsafeMutablePointer<CChar>?
@@ -147,6 +149,9 @@ extension AtlasReadingDeskTransport {
             }
         }, forget: { handle, revision, attempt, passage, sequence in
             take(fcb_desk_forget_observed_passage(handle, revision, attempt, passage, sequence))
+        }, keepBytes: { handle, revision, attempt, reader, observation, start, end in
+            guard reader > 0, observation > 0, start < end, end - start <= AtlasDeskObservation.maximumSelectionBytes else { return nil }
+            return take(fcb_desk_import_observation_bytes(handle, revision, attempt, reader, observation, start, end))
         }), stream: AtlasDeskStreamTransport(domain: AtlasWorkspaceStreamTransport.nativeDomain,
         keep: { handle, revision, attempt, owner, family, generation, queryRevision, index in
             guard owner > 0, generation > 0, index < 256,

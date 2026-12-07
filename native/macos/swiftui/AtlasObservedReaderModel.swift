@@ -381,11 +381,16 @@ private final class AtlasObservedReaderSession: @unchecked Sendable {
     /// The descriptor and file grant survive close/cancel until the foreign
     /// call drains. A receiver with effects must reconcile a lost delivery.
     func withRetainedObservation<Value: Sendable>(selectionID: UUID,
-        observation: AtlasObservedReaderObservation,
+        observation: AtlasObservedReaderObservation, originalBytes: Bool = false,
         _ work: @escaping @Sendable (UInt64) throws -> Value) async throws -> Value {
         try Task.checkCancellation()
-        guard let selected = searchableSelection, selected.id == selectionID,
-              selected.observation == observation, let original = session else {
+        let accepted: Bool
+        if originalBytes {
+            accepted = canCopy && currentByteSelection?.id == selectionID && currentByteSelection?.observation == observation
+        } else {
+            accepted = searchableSelection?.id == selectionID && searchableSelection?.observation == observation
+        }
+        guard accepted, let original = session else {
             throw AtlasObservedReaderError.unavailable
         }
         let (ticket, cancellation) = begin("Keeping the selected observed passage…")

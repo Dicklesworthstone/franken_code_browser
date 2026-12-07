@@ -51,6 +51,14 @@ enum AtlasWorkspaceStreamTransport { static let nativeDomain = UUID() }
         precondition(observed.edit(h, r, a, o, 1, "label", String(repeating: "x", count: 16_385)) == nil)
         precondition(calls() == before, "Rejected inputs never cross the ABI")
 
+        reset()
+        let keepBytes = observed.keepBytes!
+        precondition(keepBytes(h, r, a, reader, o, start, end) == "{}")
+        for (index, value) in [h, r, a, reader, o, start, end, 1].enumerated() {
+            precondition(argument(UInt64(index)) == value)
+        }
+        precondition(keepBytes(h, r, a, reader, o, start, start) == nil && calls() == 1 && frees() == 1)
+
         let stream = AtlasReadingDeskTransport.native.stream!
         precondition(stream.domain == AtlasWorkspaceStreamTransport.nativeDomain)
         reset()

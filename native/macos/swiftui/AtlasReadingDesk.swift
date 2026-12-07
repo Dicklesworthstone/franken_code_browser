@@ -355,14 +355,18 @@ struct AtlasDeskObservation: Decodable, Sendable, Identifiable, Equatable {
     }
 }
 
+enum AtlasDeskPassageKind: String, Decodable, Sendable { case text = "decoded-text", bytes = "original-bytes" }
+
 struct AtlasDeskObservedPassage: Decodable, Sendable, Identifiable {
     let id, observation, updateSequence: UInt64
+    let kind: AtlasDeskPassageKind
     let label, body: String
     let selection: AtlasDeskObservedRange
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(AtlasDeskNumber.self, forKey: .passage).value
         observation = try c.decode(AtlasDeskNumber.self, forKey: .observation).value
+        kind = c.contains(.passage_kind) ? try c.decode(AtlasDeskPassageKind.self, forKey: .passage_kind) : .text
         updateSequence = try c.decode(AtlasDeskNumber.self, forKey: .update_sequence).value
         label = try c.decode(String.self, forKey: .label)
         body = try c.decode(String.self, forKey: .body)
@@ -373,9 +377,9 @@ struct AtlasDeskObservedPassage: Decodable, Sendable, Identifiable {
             throw AtlasReadingDeskError.invalidResponse
         }
     }
-    enum CodingKeys: CodingKey { case passage, observation, update_sequence, label, body, selection }
+    enum CodingKeys: CodingKey { case passage, observation, update_sequence, label, body, selection, passage_kind }
     func matches(_ other: Self) -> Bool {
-        id == other.id && observation == other.observation && updateSequence == other.updateSequence
+        id == other.id && kind == other.kind && observation == other.observation && updateSequence == other.updateSequence
             && selection == other.selection && label.utf8.elementsEqual(other.label.utf8)
             && body.utf8.elementsEqual(other.body.utf8)
     }
@@ -389,6 +393,7 @@ struct AtlasDeskObservedImport: Sendable {
     let capturedRange, selection: AtlasDeskObservedRange
     let observedLength: UInt64
     let finalObservedLength: UInt64?
+    var kind: AtlasDeskPassageKind = .text
 
     var isValid: Bool {
         originOwner > 0 && originFile > 0 && originObservation > 0
@@ -402,7 +407,7 @@ struct AtlasDeskObservedImport: Sendable {
             && selection.start >= capturedRange.start && selection.end <= capturedRange.end
     }
     func matches(_ observation: AtlasDeskObservation, passage: AtlasDeskObservedPassage) -> Bool {
-        passage.observation == observation.id && passage.selection == selection
+        passage.kind == kind && passage.observation == observation.id && passage.selection == selection
             && observation.originOwner == originOwner && observation.originFile == originFile
             && observation.originObservation == originObservation && observation.pathHex == pathHex
             && observation.encoding == encoding && observation.consistency == consistency
@@ -436,7 +441,7 @@ struct AtlasDeskRetainedPassageImport: Sendable {
     }
     func matches(_ observation: AtlasDeskObservation, passage: AtlasDeskObservedPassage) -> Bool {
         guard let capturedRange else { return false }
-        return passage.observation == observation.id && passage.selection == selection
+        return passage.kind == .text && passage.observation == observation.id && passage.selection == selection
             && observation.originOwner == originOwner && observation.originFile == originFile
             && observation.originObservation == originRevision && observation.pathHex == pathHex
             && observation.encoding == encoding && observation.consistency == "host-supplied-sequence"
@@ -465,8 +470,9 @@ struct AtlasDeskObservedTarget: Sendable, Identifiable {
 
 struct AtlasDeskObservedPage: Sendable {
     let target: AtlasDeskObservedTarget
-    let text, originalHex: String
-    let containsReplacements: Bool
+    let text: String?
+    let originalHex: String
+    let containsReplacements: Bool?
     let withLocationText: String
 
     static func decode(_ json: String?, state: AtlasDeskState, target: AtlasDeskObservedTarget) throws -> Self {
@@ -478,22 +484,36 @@ struct AtlasDeskObservedPage: Sendable {
                   wire.observation == target.observation, wire.passage.matches(target.passage),
                   wire.capture_kind == "observed-extent", !wire.whole_file_immutable,
                   !wire.source_reopened, !wire.native_presented, wire.additional_source_bytes_read.value == 0,
-                  wire.text.utf8.count <= Int(AtlasDeskObservation.maximumSelectionBytes * 3),
-                  AtlasDeskObservation.validHex(wire.original_hex, bytes: target.passage.selection.count),
-                  !wire.contains_replacements || wire.text.unicodeScalars.contains(where: { $0.value == 0xfffd }) else {
+                  wire.passage_kind == target.passage.kind || (wire.passage_kind == nil && target.passage.kind == .text),
+                  AtlasDeskObservation.validHex(wire.original_hex, bytes: target.passage.selection.count) else {
                 throw AtlasReadingDeskError.invalidResponse
             }
-            let encoded: Data?
-            switch target.observation.encoding {
-            case "utf8": encoded = Data(wire.text.utf8)
-            case "utf16le": encoded = wire.text.data(using: .utf16LittleEndian)
-            case "utf16be": encoded = wire.text.data(using: .utf16BigEndian)
-            default: encoded = nil
+            switch target.passage.kind {
+            case .bytes:
+                guard wire.text == nil, wire.contains_replacements == nil, wire.text_unavailable_reason == "original-bytes",
+                      let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      object["text"] is NSNull, object["contains_replacements"] is NSNull else {
+                    throw AtlasReadingDeskError.invalidResponse
+                }
+            case .text:
+                guard let text = wire.text, let replacements = wire.contains_replacements,
+                      wire.text_unavailable_reason == nil,
+                      text.utf8.count <= Int(AtlasDeskObservation.maximumSelectionBytes * 3),
+                      !replacements || text.unicodeScalars.contains(where: { $0.value == 0xfffd }) else {
+                    throw AtlasReadingDeskError.invalidResponse
+                }
+                let encoded: Data?
+                switch target.observation.encoding {
+                case "utf8": encoded = Data(text.utf8)
+                case "utf16le": encoded = text.data(using: .utf16LittleEndian)
+                case "utf16be": encoded = text.data(using: .utf16BigEndian)
+                default: encoded = nil
+                }
+                guard let encoded else { throw AtlasReadingDeskError.invalidResponse }
+                let roundTrips = encoded.count == Int(target.passage.selection.count)
+                    && encoded.map({ String(format: "%02x", $0) }).joined() == wire.original_hex
+                guard roundTrips == !replacements else { throw AtlasReadingDeskError.invalidResponse }
             }
-            guard let encoded else { throw AtlasReadingDeskError.invalidResponse }
-            let roundTrips = encoded.count == Int(target.passage.selection.count)
-                && encoded.map({ String(format: "%02x", $0) }).joined() == wire.original_hex
-            guard roundTrips == !wire.contains_replacements else { throw AtlasReadingDeskError.invalidResponse }
             let observation = target.observation, range = target.passage.selection
             var provenance: [String: Any] = [
                 "source": "saved-observed-passage", "capture_kind": "observed-extent", "whole_file_immutable": false,
@@ -506,13 +526,16 @@ struct AtlasDeskObservedPage: Sendable {
                 "captured_range": ["start": String(observation.capturedRange.start), "end": String(observation.capturedRange.end)],
                 "original_range": ["start": String(range.start), "end": String(range.end)],
                 "extent_sha256": observation.extentSHA256,
-                "contains_replacements": wire.contains_replacements, "line_endings": "preserved"
+                "passage_kind": target.passage.kind.rawValue
             ]
+            if let replacements = wire.contains_replacements {
+                provenance["contains_replacements"] = replacements; provenance["line_endings"] = "preserved"
+            } else { provenance["representation"] = "original-hex" }
             provenance["final_observed_length"] = observation.finalObservedLength.map { String($0) } as Any? ?? NSNull()
             let location = String(decoding: try JSONSerialization.data(withJSONObject: provenance, options: [.sortedKeys]), as: UTF8.self)
             return Self(target: target, text: wire.text, originalHex: wire.original_hex,
                 containsReplacements: wire.contains_replacements,
-                withLocationText: "FCB saved observed passage (original byte offsets)\n" + location + "\n\n" + wire.text)
+                withLocationText: "FCB saved observed passage (original byte offsets)\n" + location + "\n\n" + (wire.text ?? wire.original_hex))
         } catch let error as AtlasReadingDeskError { throw error }
         catch { throw AtlasReadingDeskError.invalidResponse }
     }
@@ -520,8 +543,11 @@ struct AtlasDeskObservedPage: Sendable {
         let model_revision, last_attempt, additional_source_bytes_read: AtlasDeskNumber
         let observation: AtlasDeskObservation
         let passage: AtlasDeskObservedPassage
-        let text, original_hex, capture_kind: String
-        let contains_replacements, whole_file_immutable, source_reopened, native_presented: Bool
+        let original_hex, capture_kind: String
+        let text, text_unavailable_reason: String?
+        let passage_kind: AtlasDeskPassageKind?
+        let contains_replacements: Bool?
+        let whole_file_immutable, source_reopened, native_presented: Bool
     }
 }
 
@@ -544,7 +570,7 @@ struct AtlasDeskObservedNoteSubmission: Sendable {
         guard state.revision == attempt, state.lastAttempt >= attempt,
               state.observations.contains(where: { $0 == target.observation }),
               let passage = state.observedPassages.first(where: { $0.id == target.passage.id }),
-              passage.observation == target.passage.observation, passage.selection == target.passage.selection,
+              passage.kind == target.passage.kind, passage.observation == target.passage.observation, passage.selection == target.passage.selection,
               passage.updateSequence == target.passage.updateSequence + 1,
               passage.label.utf8.elementsEqual(label.utf8), passage.body.utf8.elementsEqual(body.utf8),
               let current = AtlasDeskObservedTarget(state: state, passage: passage) else { return .unconfirmed(self) }
@@ -558,11 +584,13 @@ enum AtlasDeskObservedNoteOutcome: Sendable {
 /// A separate optional native registry capability. An observed handle from an
 /// unrelated embedded transport cannot be used just because its number agrees.
 struct AtlasDeskObservedTransport: Sendable {
+    typealias Keep = @Sendable (UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64) -> String?
     let domain: UUID
-    let keep: @Sendable (UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64) -> String?
+    let keep: Keep
     let read: @Sendable (UInt64, UInt64, UInt64) -> String?
     let edit: @Sendable (UInt64, UInt64, UInt64, UInt64, UInt64, String, String) -> String?
     let forget: @Sendable (UInt64, UInt64, UInt64, UInt64, UInt64) -> String?
+    var keepBytes: Keep? = nil
 }
 
 

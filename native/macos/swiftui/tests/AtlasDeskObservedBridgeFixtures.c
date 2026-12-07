@@ -50,6 +50,11 @@ char *fcb_desk_import_observation(uint64_t h, uint64_t revision, uint64_t attemp
     const uint64_t values[] = {h, revision, attempt, reader, observation, start, end};
     record(values, 7); return reply();
 }
+char *fcb_desk_import_observation_bytes(uint64_t h, uint64_t revision, uint64_t attempt,
+    uint64_t reader, uint64_t observation, uint64_t start, uint64_t end) {
+    const uint64_t values[] = {h, revision, attempt, reader, observation, start, end, 1};
+    record(values, 8); return reply();
+}
 char *fcb_desk_import_reader_passage(uint64_t h, uint64_t revision, uint64_t attempt,
     uint64_t reader, uint64_t start, uint64_t end) {
     const uint64_t values[] = {h, revision, attempt, reader, start, end};

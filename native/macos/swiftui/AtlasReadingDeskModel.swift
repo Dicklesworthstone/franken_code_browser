@@ -149,6 +149,7 @@ private final class AtlasDeskCancellation: @unchecked Sendable {
     var canOperate: Bool { !busy && !closed }
     var readerDomain: UUID? { transport.readerDomain }
     var observedDomain: UUID? { transport.observed?.domain }
+    var supportsObservedBytePassages: Bool { transport.observed?.keepBytes != nil }
     var supportsObservedPassages: Bool { transport.observed != nil }
     var streamDomain: UUID? { transport.stream?.domain }
     var supportsStreamExcerpts: Bool { transport.stream != nil && transport.observed != nil }
@@ -702,8 +703,13 @@ private final class AtlasDeskCancellation: @unchecked Sendable {
     func keepObserved(_ target: AtlasDeskObservedImport, sourceDomain: UUID,
         using source: @escaping @MainActor (@escaping @Sendable (UInt64) throws -> String?) async throws -> String?) {
         guard let observed = transport.observed, observed.domain == sourceDomain else { return }
+        let keep: AtlasDeskObservedTransport.Keep
+        if target.kind == .bytes {
+            guard let keepBytes = observed.keepBytes else { return }
+            keep = keepBytes
+        } else { keep = observed.keep }
         keepObservation(target, using: source) { desk, revision, attempt, reader in
-            observed.keep(desk, revision, attempt, reader, target.originObservation,
+            keep(desk, revision, attempt, reader, target.originObservation,
                 target.selection.start, target.selection.end)
         }
     }

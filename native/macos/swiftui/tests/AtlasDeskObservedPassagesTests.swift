@@ -154,6 +154,10 @@ private final class ObservedDeskFixture: @unchecked Sendable {
                 out["observation"] = observation!; out["passage"] = passage
                 out["text"] = input.text; out["original_hex"] = input.originalHex
                 out["contains_replacements"] = input.containsReplacements
+                if passage["passage_kind"] as? String == "original-bytes" {
+                    out["passage_kind"] = "original-bytes"; out["text"] = NSNull()
+                    out["contains_replacements"] = NSNull(); out["text_unavailable_reason"] = "original-bytes"
+                }
                 out["capture_kind"] = "observed-extent"; out["whole_file_immutable"] = false; out["source_reopened"] = false
                 return encode(out)
             }
@@ -174,6 +178,16 @@ private final class ObservedDeskFixture: @unchecked Sendable {
                 passages.remove(at: index); revision = next
                 return mutationReply()
             }
+        }, keepBytes: { [self] h, expected, next, reader, id, start, end in
+            locked {
+                guard admits(h, expected, next), let input, reader == input.observation.identity.owner,
+                      id == input.observation.id, start == input.originalRange.start, end == input.originalRange.end else { return nil }
+                passages.append(["passage": String(nextPassage), "observation": "1", "update_sequence": "1",
+                    "passage_kind": "original-bytes", "label": "Kept bytes", "body": "",
+                    "selection": ObservedReaderFixture.range(start, end)])
+                nextPassage += 1; revision = next
+                return mutationReply()
+            }
         }))
     }
 }
@@ -190,7 +204,53 @@ private final class ObservedDeskFixture: @unchecked Sendable {
         do { try work(); preconditionFailure("Accepted invalid observed passage") }
         catch { }
     }
+    @MainActor private static func rawPassage() async throws {
+        let probe = ObservedReaderProbe(), fixture = ObservedDeskFixture(), base = probe.transport
+        let transport = AtlasObservedReaderTransport(create: base.create, open: base.open, info: base.info,
+            window: { owner, request, flag in
+                let json = try base.window(owner, request, flag)!
+                var object = try JSONSerialization.jsonObject(with: Data(json.utf8)) as! [String: Any]
+                object["byte_window"] = ["original_range": object["visible_range"]!, "original_hex": object["original_hex"]!,
+                    "next_offset": object["next_offset"]!]
+                return try ObservedReaderFixture.encode(object)
+            }, retained: base.retained, copy: base.copy, cancel: base.cancel, close: base.close,
+            retirementFailed: base.retirementFailed, resolveSelection: base.resolveSelection, domain: fixture.domain)
+        let reader = AtlasObservedReaderModel(transport: transport), desk = AtlasReadingDeskModel(transport: fixture.transport)
+        reader.pageBytes = 4
+        let input = try AtlasObservedReaderInput(root: "/repo", relativePath: Array("large.rs".utf8))
+        reader.open(.init(input: input, project: UUID(), access: nil))
+        await wait("byte selection source") { reader.page != nil && !reader.busy }
+        reader.updateTextSelection(source: reader.source!, navigation: reader.navigation, range: NSRange(location: 0, length: 3))
+        await wait("fixture origin") { reader.selectionForRetention != nil }
+        let sample = reader.selectionForRetention!
+        fixture.configure(sample)
+        precondition(reader.selectOriginalBytes(start: sample.originalRange.start, end: sample.originalRange.end,
+            navigation: reader.navigation, observation: sample.observation))
+        let selected = reader.currentByteSelection!, reads = probe.windowOffsets.count
+        precondition(!desk.keepObservedBytes(reader: reader, selectionID: UUID()) && reader.selectionForRetention == nil)
+        fixture.loseReply()
+        precondition(desk.keepObservedBytes(reader: reader, selectionID: selected.id))
+        await wait("byte-only import reconciled") { !desk.busy && desk.state?.observedPassages.count == 1 }
+        reader.close()
+        let state = desk.state!, passage = state.observedPassages[0]
+        precondition(passage.kind == .bytes && fixture.mutationCount == 1 && probe.windowOffsets.count == reads && probe.copyCount == 0)
+        let target = AtlasDeskObservedTarget(state: state, passage: passage)!
+        let page = try await desk.readObservedPassage(target)
+        precondition(page.originalHex == sample.originalHex && page.text == nil && page.containsReplacements == nil)
+        precondition(page.withLocationText.contains("original-hex"))
+        let reply = fixture.transport.observed!.read(fixture.owner, state.revision, passage.id)!
+        let document = try JSONSerialization.jsonObject(with: Data(reply.utf8)) as! [String: Any]
+        let substitutions: [(String, Any)] = [("text", sample.text), ("contains_replacements", false),
+            ("passage_kind", "decoded-text"), ("text_unavailable_reason", "changed"), ("original_hex", "ff")]
+        for (key, forged) in substitutions {
+            var changed = document; changed[key] = forged
+            rejects { _ = try AtlasDeskObservedPage.decode(ObservedReaderFixture.encode(changed), state: state, target: target) }
+        }
+        desk.close()
+    }
+
     @MainActor static func main() async throws {
+        try await rawPassage()
         let probe = ObservedReaderProbe(), fixture = ObservedDeskFixture()
         var sourceTransport = probe.transport; sourceTransport.domain = fixture.domain
         let source = AtlasObservedReaderModel(transport: sourceTransport); source.pageBytes = 4
