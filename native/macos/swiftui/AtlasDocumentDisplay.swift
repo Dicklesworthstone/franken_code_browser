@@ -122,13 +122,29 @@ struct AtlasDocumentDisplayPage: Sendable {
     let first: UInt64
     let items: [AtlasDocumentDisplayItem]
     let next: UInt64?
+    let previous: UInt64?
     private(set) var images: [AtlasDocumentDisplayImage] = []
     private(set) var imageRevision = UUID()
     private(set) var imageNotice: String?
     init(id: UUID, inventory: AtlasDocumentDisplayInventory, first: UInt64,
-         items: [AtlasDocumentDisplayItem], next: UInt64?) {
+         items: [AtlasDocumentDisplayItem], next: UInt64?, previous: UInt64? = nil) {
         self.id = id; self.inventory = inventory; self.first = first
-        self.items = items; self.next = next
+        self.items = items; self.next = next; self.previous = previous
+    }
+
+    /// A normal forward window from a predecessor may extend past the original
+    /// jump position. Keep only the contiguous part before that position so a
+    /// forward turn returns to exactly the page we left.
+    func ending(before boundary: UInt64) throws -> Self {
+        guard first < boundary, boundary - first <= UInt64(items.count) else {
+            throw AtlasReaderError.invalidResponse
+        }
+        if boundary - first == UInt64(items.count) { return self }
+        var clipped = Self(id: id, inventory: inventory, first: first,
+            items: Array(items.prefix(Int(boundary - first))), next: boundary, previous: previous)
+        clipped.images = images.filter { $0.target.itemIndex < boundary }
+        clipped.imageRevision = imageRevision; clipped.imageNotice = imageNotice
+        return clipped
     }
     /// Page geometry is a slice of the upstream coordinate system. Pages may
     /// overlap vertically when many items occupy the same table/paragraph.
@@ -762,6 +778,14 @@ enum AtlasDocumentDisplayWire {
             }
             let end = first + UInt64(items.count), next = try w.optionalNumber("next_display_item")
             guard next == (end < inventory.totalItems ? end : nil) else { throw AtlasReaderError.invalidResponse }
+            let predecessor = try w.optionalNumber("previous_display_item")
+            if let predecessor {
+                guard predecessor < first, first - predecessor <= AtlasDocumentDisplayLimits.pageItems else {
+                    throw AtlasReaderError.invalidResponse
+                }
+            } else if w.values.contains(Key("previous_display_item")) && first > 0 {
+                throw AtlasReaderError.invalidResponse
+            }
             if let sourceAnchor {
                 if sourceAnchor == document.identity.capturedBytes {
                     guard first == inventory.totalItems, items.isEmpty else {
@@ -776,7 +800,7 @@ enum AtlasDocumentDisplayWire {
                     }
                 }
             }
-            return .init(id: UUID(), inventory: inventory, first: first, items: items, next: next)
+            return .init(id: UUID(), inventory: inventory, first: first, items: items, next: next, previous: predecessor)
         } catch let error as AtlasReaderError { throw error }
         catch { throw AtlasReaderError.invalidResponse }
     }

@@ -406,17 +406,27 @@ import CryptoKit
             last["command"] = "document-display-page"; last["first_display_item"] = String(start)
             last["display_items"] = (0..<128).map { item(index: start + UInt64($0)) }
             last["next_display_item"] = NSNull()
+            last["previous_display_item"] = String(start - 128)
             let tail = try AtlasDocumentDisplayWire.page(json(last), document: document,
                 command: "document-display-page", first: start, width: 200, previous: accepted.inventory)
             precondition(tail.first == start && tail.items.count == 128
-                && tail.items.last?.id == total - 1 && tail.next == nil,
+                && tail.items.last?.id == total - 1 && tail.next == nil && tail.previous == start - 128,
                 "Late display pages are reachable beyond the former 8192-item ceiling")
 
             var eof = last
             eof["first_display_item"] = String(total); eof["display_items"] = [[String: Any]]()
+            eof["previous_display_item"] = String(start)
             let end = try AtlasDocumentDisplayWire.page(json(eof), document: document,
                 command: "document-display-page", first: total, width: 200, previous: accepted.inventory)
-            precondition(end.first == total && end.items.isEmpty && end.next == nil)
+            precondition(end.first == total && end.items.isEmpty && end.next == nil && end.previous == start)
+            for invalid in [String(start), String(start + 1), String(start - 129)] {
+                var broken = last; broken["previous_display_item"] = invalid
+                do {
+                    _ = try AtlasDocumentDisplayWire.page(json(broken), document: document,
+                        command: "document-display-page", first: start, width: 200, previous: accepted.inventory)
+                    preconditionFailure("Accepted an out-of-range predecessor")
+                } catch AtlasReaderError.invalidResponse { }
+            }
 
             var changed = last
             changed["total_display_items"] = String(total - 1)

@@ -33,8 +33,10 @@ fn retained_display_and_font_packets_keep_logical_layout_and_capture_identity() 
     let items = number(prepared.as_str(), "total_display_items");
     let page = reader.document_display_page(1, 0, 1, || false).unwrap();
     assert_eq!(page.as_str().matches("\"item_index\":").count(), 1);
+    assert!(page.as_str().contains("\"previous_display_item\":null"));
     let eof = reader.document_display_page(1, items, 1, || false).unwrap();
     assert!(eof.as_str().contains("\"display_items\":[],\"next_display_item\":null"));
+    assert_eq!(number(eof.as_str(), "previous_display_item"), items - 1);
     let font = reader.document_display_font(1, 0, 0, 16, || false).unwrap();
     assert!(font.as_str().contains("\"font_bytes\":\"16\""));
     assert!(font.as_str().contains("\"next_font_offset\":\"16\""));

@@ -25,6 +25,7 @@ import Foundation
     var inventory: AtlasReaderDocumentInventory?
     var displayInventory: AtlasDocumentDisplayInventory?
     var totalDisplayItems: UInt64 = 385
+    var providesPreviousDisplayCursor = false
     var qualifiedDisplaySources = true
     var unmappedDisplayItems: Set<UInt64> = []
     var totalLines: UInt64 = 1024
@@ -129,8 +130,10 @@ import Foundation
             return .init(id: index, bounds: .init(x: 0, y: Double(index) * 20, width: 120, height: 18),
                 original: original, content: content)
         }
+        let previous = providesPreviousDisplayCursor && first > 0
+            ? first - min(first, AtlasDocumentDisplayLimits.pageItems) : nil
         return .init(id: UUID(), inventory: inventory, first: first, items: items,
-            next: end < totalDisplayItems ? end : nil)
+            next: end < totalDisplayItems ? end : nil, previous: previous)
     }
     func matches(needle: String, first: UInt64) -> AtlasReaderDocumentMatches {
         let inventory = inventory!, total = findOffsets.map { UInt64($0.count) } ?? findTotal
@@ -469,6 +472,7 @@ import Foundation
         await anchoredPreparation()
         await documentLinks()
         await externalWebLinks()
+        await styledPredecessor()
         await styledLifecycle()
         await styledDeliveries()
         await sourceFollowing()
@@ -633,6 +637,27 @@ import Foundation
                       "Unavailable preview remains explicit and does not loop on view updates")
             }
         }
+    }
+
+    @MainActor private static func styledPredecessor() async {
+        let f = Fixture(), m = f.model(richSupported: true)
+        f.exactSourceRows = true; f.providesPreviousDisplayCursor = true
+        // Begin in the middle of the natural 0..<128 page, with no turn history.
+        m.bind(identity: f.identity, sourceOffset: 1027)
+        m.prepare(); await wait { !m.busy }
+        check(m.displayPage?.first == 64 && m.canDisplayBack, "A deep source jump can read backward immediately")
+        m.previousDisplay(); await wait { !m.busy }
+        check(m.displayPage?.first == 0 && m.displayPage?.items.count == 64 && m.displayPage?.next == 64
+              && !m.canDisplayBack, "The predecessor stops immediately before the jumped-to element")
+        m.nextDisplay(); await wait { !m.busy }
+        check(m.displayPage?.first == 64 && m.canDisplayBack, "A forward turn returns to that same element")
+        let current = m.displayPage!
+        f.holdDisplay = true; m.previousDisplay(); await wait { f.pending.count == 1 }
+        let empty = AtlasDocumentDisplayPage(id: UUID(), inventory: current.inventory, first: 0,
+            items: [], next: 0)
+        f.release(replacement: .display(empty, fonts: nil)); await wait { !m.busy }
+        check(m.displayPage?.id == current.id && m.canDisplayBack,
+              "A truncated predecessor cannot replace the accepted page or consume its history")
     }
 
     @MainActor private static func styledLifecycle() async {

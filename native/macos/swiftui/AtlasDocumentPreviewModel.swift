@@ -198,7 +198,8 @@ struct AtlasMarkdownPreviewPreference {
     var canHeadingsNext: Bool { canNavigate && headings?.next != nil }
     var canLinksBack: Bool { canNavigate && !linkHistory.isEmpty }
     var canLinksNext: Bool { canNavigate && links?.next != nil }
-    var canDisplayBack: Bool { canNavigate && !displayHistory.isEmpty }
+    private var previousDisplayStart: UInt64? { displayHistory.last ?? displayPage?.previous }
+    var canDisplayBack: Bool { canNavigate && previousDisplayStart != nil }
     var canGoBackInStyled: Bool { showsStyled && canLocateSource && styledLocations.canBack }
     var canGoForwardInStyled: Bool { showsStyled && canLocateSource && styledLocations.canForward }
     var canDisplayNext: Bool { canNavigate && displayPage?.next != nil }
@@ -521,16 +522,18 @@ struct AtlasMarkdownPreviewPreference {
         loadDisplay(first: next, goingBack: false)
     }
     func previousDisplay() {
-        guard let first = displayHistory.last else { return }
+        guard let first = previousDisplayStart else { return }
         loadDisplay(first: first, goingBack: true)
     }
     private func loadDisplay(first: UInt64, goingBack: Bool) {
         guard canNavigate, let previous = displayPage, let page else { return }
         perform(.displayPage(first: first), notice: "Reading document typography…") { model, result in
-            guard case .display(let display, nil) = result,
-                  display.inventory.matches(previous.inventory), display.first == first else {
+            guard case .display(let received, nil) = result,
+                  received.inventory.matches(previous.inventory), received.first == first,
+                  model.displayPage?.id == previous.id else {
                 throw AtlasReaderError.invalidResponse
             }
+            let display = goingBack ? try received.ending(before: previous.first) : received
             try display.validateFonts(model.displayFonts)
             if goingBack { _ = model.displayHistory.popLast() }
             else {

@@ -180,6 +180,11 @@ fn encode_page(out: &mut Output, display: &NativeDocumentDisplay, first: usize, 
     out.literal("],\"next_display_item\":")?;
     if end < display.display().items().len() { out.integer(end as u64)?; }
     else { out.literal("null")?; }
+    out.literal(",\"previous_display_item\":")?;
+    match display.previous_page_start(first, count)? {
+        Some(start) => out.integer(start as u64)?,
+        None => out.literal("null")?,
+    }
     Ok(())
 }
 

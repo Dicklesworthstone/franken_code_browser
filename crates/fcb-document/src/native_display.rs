@@ -247,16 +247,33 @@ impl NativeDocumentDisplay {
         let items = self.display.items();
         if first > items.len() { return Err(NativeDisplayError::InvalidRange); }
         let limit = first.saturating_add(count).min(items.len());
+        Ok(first + Self::page_item_count(items[first..limit].iter())?)
+    }
+
+    /// Return a bounded start for a page ending immediately before `end`.
+    /// A source jump may land between ordinary forward page boundaries.
+    pub fn previous_page_start(&self, end: usize, count: usize) -> Result<Option<usize>, NativeDisplayError> {
+        if !(1..=MAX_DISPLAY_PAGE_ITEMS).contains(&count) { return Err(NativeDisplayError::InvalidLimits); }
+        let items = self.display.items();
+        if end > items.len() { return Err(NativeDisplayError::InvalidRange); }
+        if end == 0 { return Ok(None); }
+        let admitted = Self::page_item_count(items[end.saturating_sub(count)..end].iter().rev())?;
+        Ok(Some(end - admitted))
+    }
+
+    fn page_item_count<'a>(items: impl Iterator<Item = &'a DisplayItem>) -> Result<usize, NativeDisplayError> {
         let mut glyphs = 0;
-        let mut end = first;
-        for item in &items[first..limit] {
+        let mut admitted = 0;
+        for item in items {
             let count = match item { DisplayItem::Text(text) => text.font_run.as_ref()
                 .ok_or(NativeDisplayError::InvalidOutput)?.glyphs.len(), _ => 0 };
-            if count > MAX_DISPLAY_PAGE_GLYPHS - glyphs { break; }
-            glyphs += count; end += 1;
+            if count > MAX_DISPLAY_PAGE_GLYPHS - glyphs {
+                if admitted == 0 { return Err(NativeDisplayError::EngineLimit); }
+                break;
+            }
+            glyphs += count; admitted += 1;
         }
-        if end == first && first < items.len() { return Err(NativeDisplayError::EngineLimit); }
-        Ok(end)
+        Ok(admitted)
     }
 
     pub fn original_range(&self, index: usize) -> Result<Option<ByteRange>, NativeDisplayError> {

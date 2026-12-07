@@ -144,6 +144,20 @@ fn page_glyph_limits_preserve_whole_runs_and_progress_to_exact_eof() {
         glyphs += page_glyphs; first = end;
     }
     assert_eq!(glyphs, display.glyph_count());
+    // Every arbitrary source jump and EOF has a contiguous, glyph-bounded
+    // predecessor, even if the forward page was cut in the middle of a paragraph.
+    for end in 1..=total {
+        let start = display.previous_page_start(end, MAX_DISPLAY_PAGE_ITEMS).unwrap().unwrap();
+        assert!(start < end && end - start <= MAX_DISPLAY_PAGE_ITEMS);
+        assert_eq!(display.page_end(start, end - start).unwrap(), end);
+        if start > 0 && end - start < MAX_DISPLAY_PAGE_ITEMS {
+            assert!(display.page_end(start - 1, end - start + 1).unwrap() < end);
+        }
+    }
+    assert_eq!(display.previous_page_start(0, 1).unwrap(), None);
+    assert_eq!(display.previous_page_start(total, 1).unwrap(), Some(total - 1));
+    assert_eq!(display.previous_page_start(total + 1, 1).err(), Some(NativeDisplayError::InvalidRange));
+    assert_eq!(display.previous_page_start(0, 0).err(), Some(NativeDisplayError::InvalidLimits));
     assert_eq!(display.page_end(total, 1).unwrap(), total);
     assert_eq!(display.page_end(total + 1, 1).err(), Some(NativeDisplayError::InvalidRange));
     assert_eq!(display.page_end(0, 0).err(), Some(NativeDisplayError::InvalidLimits));
