@@ -45,7 +45,7 @@ fn window_search(args: &Arguments, loaded: &Loaded, pattern: &RegexPattern,
     let _scratch = budget.try_reserve_managed(owner(), allocation(82), ByteLength::new(charge as u64))
         .map_err(|_| AppError::Admission)?;
     let result = scan_regex_text(text.text(), pattern, RegexOptions {
-        max_matches: args.limit, ..RegexOptions::default()
+        max_matches: args.limit, skip_matches: args.skip_matches, ..RegexOptions::default()
     }, &mut *canceled)?;
     if canceled() || result.coverage == RegexCoverage::Canceled { return Err(AppError::Canceled); }
     let scope_complete = result.is_complete();
@@ -64,6 +64,7 @@ fn window_search(args: &Arguments, loaded: &Loaded, pattern: &RegexPattern,
         out.literal(",\"scope_match_count_complete\":")?; out.boolean(scope_complete)?;
         out.literal(",\"match_count_complete\":")?; out.boolean(whole)?;
         result_fields(out, &result)?;
+        window(out, true, args.skip_matches, result.matches_seen, result.matches.len())?;
         out.literal(",\"hits\":[")?;
         for (index, hit) in result.matches.iter().enumerate() {
             if canceled() { return Err(AppError::Canceled); }
@@ -87,7 +88,8 @@ fn window_search(args: &Arguments, loaded: &Loaded, pattern: &RegexPattern,
         }
         human_count(out, result.matches_seen, result.matches.len(), scope_complete)?;
         out.literal("Coverage: ")?; out.literal(coverage_name(result.coverage))?; out.literal("\n")?;
-        if truncated { out.literal("Result rows omitted by --limit; counts are separate from retained rows.\n")?; }
+        window(out, false, args.skip_matches, result.matches_seen, result.matches.len())?;
+        if truncated { out.literal("The retained window omits occurrences included in the count.\n")?; }
     }
     Ok(exit(whole, truncated, result.matches_seen))
 }
@@ -95,6 +97,7 @@ fn window_search(args: &Arguments, loaded: &Loaded, pattern: &RegexPattern,
 struct WorkspaceResult {
     file: FileId,
     result: RegexResult,
+    preceding_matches: u64,
     digest: Option<Sha256Digest>,
 }
 
@@ -145,7 +148,7 @@ fn workspace_search(args: &Arguments, pattern: &RegexPattern, expression: &str,
         let _scratch = budget.try_reserve_managed(owner(), allocation(82), ByteLength::new(charge as u64))
             .map_err(|_| AppError::Admission)?;
         let mut result = scan_regex_capture(capture.bytes(), pattern, RegexOptions {
-            max_matches: row_limit,
+            max_matches: row_limit, skip_matches: args.skip_matches.saturating_sub(matches_seen),
             max_bytes_scanned: args.max_scan_bytes.saturating_sub(scanned_bytes).min(MAX_REGEX_SOURCE_BYTES as u64),
             max_transitions: DEFAULT_REGEX_TRANSITIONS.saturating_sub(transitions),
             ..RegexOptions::default()
@@ -153,6 +156,7 @@ fn workspace_search(args: &Arguments, pattern: &RegexPattern, expression: &str,
         if canceled() || result.coverage == RegexCoverage::Canceled { return Err(AppError::Canceled); }
         scanned_bytes = scanned_bytes.checked_add(result.scanned_bytes).ok_or(AppError::InvalidRange)?;
         transitions = transitions.checked_add(result.transitions).ok_or(AppError::InvalidRange)?;
+        let preceding_matches = matches_seen;
         matches_seen = matches_seen.checked_add(result.matches_seen).ok_or(AppError::InvalidRange)?;
         stored = stored.checked_add(result.matches.len()).ok_or(AppError::InvalidRange)?;
         if stored > args.limit { return Err(AppError::InvalidRange); }
@@ -166,7 +170,7 @@ fn workspace_search(args: &Arguments, pattern: &RegexPattern, expression: &str,
         rows.extend_from_slice(&result.matches);
         result.matches = rows;
         let digest = if result.matches.is_empty() { None } else { Some(digest(capture.bytes(), canceled)?) };
-        results.push(WorkspaceResult { file, result, digest });
+        results.push(WorkspaceResult { file, result, preceding_matches, digest });
     }
     catalog.validate_active()?;
     let complete = catalog.discovery_complete() && unavailable == 0 && incomplete == 0;
@@ -180,6 +184,7 @@ fn workspace_search(args: &Arguments, pattern: &RegexPattern, expression: &str,
         out.literal(",\"truncated\":")?; out.boolean(truncated)?;
         out.literal(",\"matches_seen\":")?; out.integer(matches_seen)?;
         out.literal(",\"stored_hits\":")?; out.integer(stored as u64)?;
+        window(out, true, args.skip_matches, matches_seen, stored)?;
         out.literal(",\"scanned_input_bytes\":")?; out.integer(scanned_bytes)?;
         out.literal(",\"max_scan_bytes\":")?; out.integer(args.max_scan_bytes)?;
         out.literal(",\"transitions\":")?; out.integer(transitions)?;
@@ -198,6 +203,8 @@ fn workspace_search(args: &Arguments, pattern: &RegexPattern, expression: &str,
                 file_record(out, &catalog, file.file)?;
                 out.literal(",\"revision\":")?; out.integer(capture.request().revision().get())?;
                 out.literal(",\"occurrence_id\":")?; out.integer(hit.occurrence_id)?;
+                out.literal(",\"scope_occurrence_id\":")?;
+                out.integer(file.preceding_matches.checked_add(hit.occurrence_id).ok_or(AppError::InvalidRange)?)?;
                 out.literal(",\"capture_sha256\":")?;
                 out.quoted(&file.digest.ok_or(AppError::InvalidRange)?.to_hex())?;
                 out.literal(",\"capture_byte_length\":")?; out.integer(capture.bytes().len() as u64)?;
@@ -242,7 +249,8 @@ fn workspace_search(args: &Arguments, pattern: &RegexPattern, expression: &str,
         }
         out.literal("Unavailable captures: ")?; out.literal(&unavailable.to_string())?;
         out.literal("; incomplete regex scans: ")?; out.literal(&incomplete.to_string())?; out.literal("\n")?;
-        if truncated { out.literal("Result rows omitted by --limit; counts are separate from retained rows.\n")?; }
+        window(out, false, args.skip_matches, matches_seen, stored)?;
+        if truncated { out.literal("The retained window omits occurrences included in the count.\n")?; }
     }
     catalog.validate_active()?;
     Ok(exit(complete, truncated, matches_seen))
@@ -298,6 +306,24 @@ fn decoded_range(out: &mut Output, hit: &RegexMatch) -> Result<(), AppError> {
 fn human_range(out: &mut Output, range: ByteRange) -> Result<(), AppError> {
     out.literal("bytes ")?; out.literal(&range.start().get().to_string())?;
     out.literal("..")?; out.literal(&range.end().get().to_string())?; out.literal("\n")?;
+    Ok(())
+}
+
+/// Ordinals span completely verified members in catalog order. Each live
+/// invocation captures its inputs again; saved archives provide a fixed source.
+fn window(out: &mut Output, json: bool, offset: u64, seen: u64, stored: usize) -> Result<(), AppError> {
+    let more = seen.saturating_sub(offset) > stored as u64;
+    let next = if more && stored > 0 { offset.checked_add(stored as u64) } else { None };
+    if json {
+        out.literal(",\"result_offset\":")?; out.integer(offset)?;
+        out.literal(",\"skipped_matches\":")?; out.integer(offset.min(seen))?;
+        out.literal(",\"has_more_matches\":")?; out.boolean(more)?;
+        out.literal(",\"next_match_offset\":")?;
+        if let Some(next) = next { out.integer(next)?; } else { out.literal("null")?; }
+    } else if let Some(next) = next {
+        out.literal("Continue with --skip-matches ")?; out.literal(&next.to_string())?;
+        out.literal(" on the same input and query.\n")?;
+    }
     Ok(())
 }
 

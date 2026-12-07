@@ -246,7 +246,8 @@ pub fn parse(args: &[OsString]) -> Result<Arguments, ArgumentError> {
     if parsed.stream && (parsed.json || parsed.command != Command::Search || !parsed.whole_file) {
         return Err(ArgumentError::IncompatibleOptions);
     }
-    if seen & 4194304 != 0 && (parsed.command != Command::Search || !parsed.whole_file) {
+    if seen & 4194304 != 0 && (parsed.command != Command::Search
+        || !parsed.whole_file && !matches!(parsed.needle.as_ref(), Some(Needle::Regex(_)))) {
         return Err(ArgumentError::IncompatibleOptions);
     }
     // A window boundary is not a token boundary. Whole identifiers use the
@@ -383,11 +384,12 @@ mod tests {
     fn regex_is_an_explicit_retained_query_mode_with_unambiguous_values() {
         for source in [vec!["search", "file", "--regex", "a(b|c)+", "--json"],
             vec!["search", "--stdin", "--regex", "a+", "--count-all", "--limit", "0"],
-            vec!["search", "root", "--workspace", "--regex", "a+", "--max-scan-bytes", "16"]] {
+            vec!["search", "root", "--workspace", "--regex", "a+", "--max-scan-bytes", "16"],
+            vec!["search", "--stdin", "--regex", "a+", "--skip-matches", "18446744073709551615"]] {
             assert!(matches!(parse(&args(&source)).unwrap().needle, Some(Needle::Regex(_))));
         }
         for suffix in [vec!["--ignore-case"], vec!["--whole-file"], vec!["--progressive"],
-            vec!["--stream"], vec!["--skip-matches", "0"], vec!["--text", "x"],
+            vec!["--stream"], vec!["--text", "x"],
             vec!["--query", "x"], vec!["--identifier", "x"], vec!["--raw-hex", "78"]] {
             let mut input = args(&["search", "file", "--regex", "a+"]);
             input.extend(args(&suffix));

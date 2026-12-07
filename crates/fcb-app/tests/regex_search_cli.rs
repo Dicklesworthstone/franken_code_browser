@@ -225,6 +225,24 @@ mod named {
     }
 
     #[test]
+    fn regex_continuations_cross_member_boundaries_without_renumbering_occurrences() {
+        let root = fixture();
+        fs::write(root.join("a.rs"), b"r0 r1 r2").unwrap();
+        fs::write(root.join("b.rs"), encoded("😀r3 r4", 3)).unwrap();
+        let (exit, middle) = search(&root, &["--workspace", "--regex", "r[0-9]", "--skip-matches", "2", "--limit", "2", "--json"]);
+        assert_eq!(exit, EXIT_PARTIAL);
+        assert_eq!(middle.get("matches_seen").number(), 5);
+        assert_eq!(middle.get("next_match_offset").number(), 4);
+        let hits = middle.get("hits").array();
+        assert_eq!(hits.iter().map(|h| h.get("scope_occurrence_id").number()).collect::<Vec<_>>(), [3, 4]);
+        assert_eq!(hits[1].get("occurrence_id").number(), 1);
+        assert_eq!(range(hits[1].get("original_range")), (6, 10));
+        let (_, last) = search(&root, &["--workspace", "--regex", "r[0-9]", "--skip-matches", "4", "--limit", "2", "--json"]);
+        assert_eq!(last.get("hits").array()[0].get("scope_occurrence_id").number(), 5);
+        assert_eq!(last.get("next_match_offset"), &Json::Null);
+    }
+
+    #[test]
     fn workspace_refused_captures_and_work_cutoffs_remain_explicitly_partial() {
         let root = fixture();
         fs::write(root.join("small.rs"), b"a1").unwrap();
@@ -249,5 +267,25 @@ mod named {
         assert_eq!(result.get("incomplete_files").array().len(), 1);
         assert_eq!(result.get("incomplete_files").array()[0].get("coverage").text(), "unsupported-text");
         assert!(!result.get("match_count_complete").flag());
+    }
+}
+
+#[test]
+fn stdin_regex_windows_skip_verified_ordinals_and_never_loop_on_empty_pages() {
+    for kind in [0, 2, 3] {
+        let bytes = encoded("😀x1 x22 x333", kind);
+        let (exit, middle) = invoke(&["search", "--stdin", "--regex", "x[0-9]+", "--skip-matches", "1", "--limit", "1", "--json"], &bytes);
+        assert_eq!(exit, EXIT_PARTIAL);
+        assert_eq!(middle.get("hits").array()[0].get("occurrence_id").number(), 2);
+        assert_eq!(middle.get("next_match_offset").number(), 2);
+        assert_eq!(middle.get("skipped_matches").number(), 1);
+        assert_eq!(middle.get("matches_seen").number(), 3);
+        for (skip, limit, expected_skip) in [("18446744073709551615", "1", 3), ("0", "0", 0)] {
+            let (_, empty) = invoke(&["search", "--stdin", "--regex", "x[0-9]+", "--skip-matches", skip,
+                "--limit", limit, "--json"], &bytes);
+            assert!(empty.get("hits").array().is_empty());
+            assert_eq!(empty.get("skipped_matches").number(), expected_skip);
+            assert_eq!(empty.get("next_match_offset"), &Json::Null);
+        }
     }
 }

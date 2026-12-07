@@ -1138,8 +1138,15 @@ original bytes admitted for regex verification; `--max-file-bytes` and
 global row limit, including across files that produce no matches. The engine
 does not backtrack and bounds work independently of source bytes.
 
-`--ignore-case`, `--whole-file`, `--progressive`, `--stream`, and
-`--skip-matches` are incompatible with this CLI route. Window/stdin
+Use `--skip-matches N` with `--limit N` to retain a later page from the
+same search. In a workspace the offset spans completely scanned captures in
+catalog order. Each hit keeps its member-local `occurrence_id` and its
+`scope_occurrence_id`. JSON returns `next_match_offset` when another nonempty
+page is available. Inputs are captured anew on each live invocation. Use a
+saved snapshot for pagination across a fixed set of source bytes.
+
+`--ignore-case`, `--whole-file`, `--progressive`, and `--stream` are
+incompatible with this CLI route. Window/stdin
 `--max-scan-bytes` is rejected; use `--bytes` for the retained domain.
 The capability is **implemented-unqualified**. Regression coverage lives in
 `tests/regex_search_cli.rs`; this does not close native qualification gates.
