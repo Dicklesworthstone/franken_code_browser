@@ -5028,9 +5028,11 @@ struct AtlasInputOverlay: NSViewRepresentable {
         }
 
         private static func step(for event: NSEvent) -> AtlasGestureRoute.Step {
-            let momentum = event.momentumPhase
-            if !momentum.isEmpty {
-                return momentum.contains(.ended) || momentum.contains(.cancelled) ? .momentumEnd : .momentum
+            if event.type == .scrollWheel {
+                let momentum = event.momentumPhase
+                if !momentum.isEmpty {
+                    return momentum.contains(.ended) || momentum.contains(.cancelled) ? .momentumEnd : .momentum
+                }
             }
             let phase = event.phase
             if phase.contains(.cancelled) { return .cancel }
