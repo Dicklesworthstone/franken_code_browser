@@ -361,7 +361,7 @@ impl ObservedReaderSession {
             context_bytes.min(window_bytes - witness_bytes - 8)
         } as u64;
         let offset = hit.original_range().start().get().saturating_sub(prefix);
-        let mut candidate = self.capture_window(revision, offset, window_bytes, query.encoding, &mut canceled)?;
+        let mut candidate = self.capture_window(revision, super::WindowAnchor::Offset(offset), window_bytes, query.encoding, &mut canceled)?;
         let [decode_id, clipped_decode_id] = self.allocations()?;
         let text = decode(&candidate, &self.budget, [decode_id, clipped_decode_id], &mut canceled)?;
         let original = hit.original_range();

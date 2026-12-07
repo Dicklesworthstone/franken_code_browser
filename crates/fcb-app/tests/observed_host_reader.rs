@@ -82,6 +82,55 @@ fn sparse_file_above_four_gib_is_metadata_only_until_a_bounded_observation() {
 }
 
 #[test]
+fn tail_tracks_growth_and_truncation_on_the_open_descriptor_without_a_prefix_scan() {
+    let fixture = Fixture::new();
+    let path = fixture.0.join("source");
+    let file = OpenOptions::new().write(true).create_new(true).open(&path).unwrap();
+    let mut reader = fixture.reader(); // Initially empty.
+    let offset = (1u64 << 32) + 37;
+    file.write_at(b"FINAL", offset).unwrap();
+    let page = json(&reader.read_tail(8, ObservedReaderEncoding::Utf8, || false).unwrap());
+    assert_eq!(page.get("command").text(), "tail");
+    assert_eq!(bounds(page.get("visible_range")), (offset, offset + 5));
+    assert_eq!(page.get("original_hex").text(), hex(b"FINAL"));
+    assert_eq!(page.get("next_offset"), &Json::Null);
+    assert_eq!(page.get("observation_source_bytes_read").number(), 13);
+    assert!(!page.get("whole_file_observed").flag());
+    fs::rename(&path, fixture.0.join("opened")).unwrap();
+    fixture.write(b"different current pathname");
+    file.set_len(0).unwrap();
+    let empty = json(&reader.read_tail(8, ObservedReaderEncoding::Utf8, || false).unwrap());
+    assert_eq!(bounds(empty.get("visible_range")), (0, 0));
+    assert_eq!(empty.get("observation_source_bytes_read").number(), 0);
+    assert!(matches!(reader.read_tail(8, ObservedReaderEncoding::Utf8, || true),
+        Err(error) if error.is_canceled()));
+    assert!(matches!(reader.read_tail(3, ObservedReaderEncoding::Utf8, || false),
+        Err(ObservedReaderError::InvalidLimits)));
+    let old = json(&reader.retained_window(page.get("observation").number(), || false).unwrap());
+    assert_eq!(old.get("text").text(), "FINAL");
+    assert_eq!(old.get("additional_source_bytes_read").number(), 0);
+    assert_eq!(ids(&json(&reader.info(|| false).unwrap())), [1, 2]);
+}
+
+#[test]
+fn minimum_tail_window_keeps_the_last_scalar_or_crlf_and_observed_eof() {
+    for (encoding, prefix, suffix, expected) in [
+        (ObservedReaderEncoding::Utf8, b"abc".as_slice(), "😀".as_bytes(), "😀"),
+        (ObservedReaderEncoding::Utf8, b"abc", b"\r\n", "\r\n"),
+        (ObservedReaderEncoding::Utf16Le, b"z\0", &[0x3d, 0xd8, 0x00, 0xde], "😀"),
+        (ObservedReaderEncoding::Utf16Be, b"\0z", &[0x00, 0x0d, 0x00, 0x0a], "\r\n"),
+    ] {
+        let fixture = Fixture::new();
+        fixture.write(&[prefix, suffix].concat());
+        let page = json(&fixture.reader().read_tail(4, encoding, || false).unwrap());
+        assert_eq!(page.get("original_hex").text(), hex(suffix));
+        assert_eq!(page.get("text").text(), expected);
+        assert_eq!(page.get("next_offset"), &Json::Null);
+        assert_eq!(bounds(page.get("visible_range")), (prefix.len() as u64, (prefix.len() + suffix.len()) as u64));
+    }
+}
+
+#[test]
 fn standalone_sparse_file_needs_no_parent_project_and_preserves_raw_absolute_identity() {
     let fixture = Fixture::new();
     let directory = fixture.0.join("physical"); fs::create_dir(&directory).unwrap();

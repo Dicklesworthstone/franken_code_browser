@@ -69,6 +69,27 @@ fn c_sparse_file_past_four_gib_reads_only_requested_ranges_and_keeps_old_bytes()
 }
 
 #[test]
+fn c_tail_uses_the_descriptor_length_and_rejects_invalid_or_canceled_requests() {
+    let _guard = FFI_TEST_LOCK.lock().unwrap();
+    let (root, croot) = root();
+    fs::write(root.join("large.log"), b"before").unwrap();
+    let handle = open(&croot, b"large.log");
+    fs::write(root.join("large.log"), b"after appending").unwrap();
+    let tail = |bytes, encoding, poll| take(unsafe {
+        fcb_observed_reader_tail(handle, bytes, encoding, poll, std::ptr::null_mut())
+    });
+    let result = tail(8, 1, None);
+    assert!(result.contains("\"command\":\"tail\""), "{result}");
+    assert!(result.contains("\"text\":\"nding\""), "{result}");
+    assert!(tail(3, 1, None).contains("OBSERVED_READER_INVALID_LIMITS"));
+    assert!(tail(8, 0, None).contains("OBSERVED_READER_HANDLE_INVALID_ARGUMENT"));
+    assert!(tail(8, 1, Some(cancel_now)).contains("\"exit_code\":\"130\""));
+    let retained = take(fcb_observed_reader_retained(handle, 1));
+    assert!(retained.contains("\"text\":\"nding\""));
+    assert_eq!(fcb_observed_reader_close(handle), 1);
+}
+
+#[test]
 fn c_standalone_raw_path_opens_a_sparse_file_without_reading_the_source() {
     let _: unsafe extern "C" fn(u64, *const c_char, Option<SearchCancellationCallback>, *mut c_void)
         -> *mut c_char = fcb_observed_reader_open_file;

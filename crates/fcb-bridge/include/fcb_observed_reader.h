@@ -68,6 +68,15 @@ char *fcb_observed_reader_info(uint64_t handle);
 char *fcb_observed_reader_window(uint64_t handle, uint64_t offset,
     uint64_t bytes, uint64_t encoding, fcb_observed_reader_poll poll, void *context);
 
+/* Observe the end of the same opened file at its current descriptor length.
+ * Window byte limits and encoding values apply. Returns command "tail" with
+ * a new observation ending at the observed EOF. On files larger than the
+ * requested window, up to three bytes of its budget accommodate boundary
+ * alignment. No prefix scan or pathname reopen is performed. A length change
+ * during admission or changed read metadata prevents publication. */
+char *fcb_observed_reader_tail(uint64_t handle, uint64_t bytes, uint64_t encoding,
+    fcb_observed_reader_poll poll, void *context);
+
 /* Locate physical lines by scanning from byte zero of the SAME opened file
  * object. Retain the selected bytes during that scan; never reread the located
  * range or reuse line checkpoints from an earlier observation. CR, LF and CRLF

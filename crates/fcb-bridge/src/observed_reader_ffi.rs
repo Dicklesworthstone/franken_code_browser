@@ -128,6 +128,20 @@ pub unsafe extern "C" fn fcb_observed_reader_window(handle: u64, offset: u64, by
     }))
 }
 
+/// Observe a bounded suffix of the existing descriptor at its current length.
+/// # Safety
+/// If supplied, poll/context obey the same worker lifetime contract as open.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fcb_observed_reader_tail(handle: u64, bytes: u64, encoding: u64,
+    poll: Option<SearchCancellationCallback>, context: *mut c_void) -> *mut c_char {
+    reply(|| answer(handle, |readers| {
+        let encoding = decode_encoding(encoding)?;
+        let bytes = usize::try_from(bytes).map_err(|_| AccessError::InvalidArgument)?;
+        readers.execute(handle, Command::Tail { bytes, encoding },
+            || poll.is_some_and(|poll| unsafe { poll(context) != 0 }))
+    }))
+}
+
 /// Locate and retain a line window during one bounded forward observation of
 /// the already opened file. It never scans an old prefix and rereads the target
 /// from different live bytes. Missing and budget-limited lines remain distinct.

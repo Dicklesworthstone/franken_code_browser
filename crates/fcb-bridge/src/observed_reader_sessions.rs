@@ -64,6 +64,7 @@ impl AccessError {
 pub(super) enum Command<'a> {
     Info,
     Window { offset: u64, bytes: usize, encoding: ObservedReaderEncoding },
+    Tail { bytes: usize, encoding: ObservedReaderEncoding },
     Lines { first_line: u64, line_count: u64, max_bytes: usize, max_scan_bytes: u64,
         encoding: ObservedReaderEncoding },
     Position { line: u64, column: u64, kind: ReaderColumnKind, max_bytes: usize,
@@ -187,6 +188,7 @@ impl ObservedReaderSessions {
         let result = match command {
             Command::Info => reader.info(&mut stop),
             Command::Window { offset, bytes, encoding } => reader.read_window(offset, bytes, encoding, &mut stop),
+            Command::Tail { bytes, encoding } => reader.read_tail(bytes, encoding, &mut stop),
             Command::Lines { first_line, line_count, max_bytes, max_scan_bytes, encoding } =>
                 reader.read_lines(first_line, line_count, max_bytes, max_scan_bytes, encoding, &mut stop),
             Command::Position { line, column, kind, max_bytes, max_scan_bytes, encoding } =>

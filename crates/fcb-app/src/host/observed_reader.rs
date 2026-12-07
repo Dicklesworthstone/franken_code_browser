@@ -122,6 +122,9 @@ impl From<OutputError> for ObservedReaderError { fn from(error: OutputError) -> 
 
 // Keep raw payloads, not decoder maps: eight worst-case non-ASCII maps would
 // multiply memory unnecessarily. Replay decodes this same bounded owned data.
+#[derive(Clone, Copy)]
+enum WindowAnchor { Offset(u64), Tail }
+
 #[derive(Clone)]
 struct Observation {
     extent: ObservedExtent,
@@ -260,14 +263,38 @@ impl ObservedReaderSession {
     /// Scalars/CRLF may adjust the visible bounds; no prefix scan is performed.
     pub fn read_window(&mut self, offset: u64, bytes: usize, encoding: ObservedReaderEncoding,
         mut canceled: impl FnMut() -> bool) -> Result<HostResponse, ObservedReaderError> {
+        self.read_anchored_window(WindowAnchor::Offset(offset), bytes, encoding, &mut canceled)
+    }
+
+    /// Read a bounded suffix using the length of this opened descriptor at
+    /// request time, including after append or truncation. The final visible
+    /// boundary is EOF even when the start lands inside a scalar or CRLF.
+    pub fn read_tail(&mut self, bytes: usize, encoding: ObservedReaderEncoding,
+        mut canceled: impl FnMut() -> bool) -> Result<HostResponse, ObservedReaderError> {
+        self.read_anchored_window(WindowAnchor::Tail, bytes, encoding, &mut canceled)
+    }
+
+    fn read_anchored_window(&mut self, anchor: WindowAnchor, bytes: usize,
+        encoding: ObservedReaderEncoding, canceled: &mut impl FnMut() -> bool)
+        -> Result<HostResponse, ObservedReaderError> {
         let revision = self.next_revision()?;
-        let candidate = self.capture_window(revision, offset, bytes, encoding, &mut canceled)?;
-        let response = self.page_response("window", &candidate, true, &mut canceled)?;
+        let candidate = self.capture_window(revision, anchor, bytes, encoding, canceled)?;
+        let command = match anchor {
+            WindowAnchor::Offset(_) => "window",
+            WindowAnchor::Tail => {
+                if !candidate.extent.request_filled()
+                    || candidate.extent.consistency() != ExtentConsistency::UnchangedMetadata {
+                    return Err(ObservedReaderError::ObservationChanged);
+                }
+                "tail"
+            }
+        };
+        let response = self.page_response(command, &candidate, true, canceled)?;
         self.accept_observation(candidate);
         Ok(response)
     }
 
-    fn capture_window(&mut self, revision: SourceRevision, offset: u64, bytes: usize,
+    fn capture_window(&mut self, revision: SourceRevision, anchor: WindowAnchor, bytes: usize,
         encoding: ObservedReaderEncoding, canceled: &mut impl FnMut() -> bool)
         -> Result<Observation, ObservedReaderError> {
         check(canceled)?;
@@ -278,6 +305,14 @@ impl ObservedReaderSession {
             .ok_or(ObservedReaderError::IdentityExhausted)?;
         self.read_calls.checked_add(MAX_OBSERVED_READER_READ_CALLS).ok_or(ObservedReaderError::IdentityExhausted)?;
         let length = self.reader.observed_length()?;
+        // The decoder can floor an interior UTF-8 scalar, UTF-16 surrogate
+        // pair or CRLF start by up to three original bytes. Leave this room
+        // in a suffix request so clipping at the byte budget cannot lose EOF.
+        let offset = match anchor {
+            WindowAnchor::Offset(offset) => offset,
+            WindowAnchor::Tail if length.get() <= bytes as u64 => 0,
+            WindowAnchor::Tail => length.get() - (bytes as u64 - 3),
+        };
         let plan = ExtentWindowRequest::new(ByteOffset::new(offset), bytes, length)?;
         let mut request = CaptureRequest::new(self.reader.file_id(), revision)?;
         if !plan.capture.is_empty() { request = request.with_range(plan.capture)?; }
