@@ -2665,7 +2665,7 @@ private struct AtlasPreparedProjectRefresh: Sendable {
             selectedPath = captured == nil ? path : captured?.livePath
         }
         if captured == nil { selectedHit = nil }
-        let readerTransport: AtlasReaderTransport = startup != nil && path.utf8.contains(47)
+        let readerTransport: AtlasReaderTransport = startup != nil
             ? .scopedProjectFile(root: root, relativePath: path) : .native
         readerHistory.open(root: root, path: path, accessLease: accessLease, initialLine: initialLine,
             captured: captured) {

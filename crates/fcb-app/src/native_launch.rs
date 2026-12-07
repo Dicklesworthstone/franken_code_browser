@@ -184,6 +184,15 @@ fn marker_mode(project: bool, picker: bool, file: bool, line: bool, document: bo
     }
 }
 
+/// Explicit `--root` promises both project membership and a scoped file open.
+fn admit_project_root(mode: BundleMode) -> Result<(), Failure> {
+    match mode {
+        BundleMode::ProjectRelativeFileArgument => Ok(()),
+        BundleMode::NativePicker | BundleMode::NativeDocuments => Err(Failure::RootGrant),
+        _ => Err(Failure::ScopedBundle),
+    }
+}
+
 /// Give Launch Services one document URL. A sandboxed receiver obtains only
 /// the selected item through application(_:open:), never a plaintext root
 /// override. Reusing the active window is safe because this is an open event.
@@ -395,9 +404,7 @@ mod native {
         let executable = std::env::current_exe().ok();
         let home = std::env::var_os("HOME").map(PathBuf::from);
         let (bundle, mode) = choose_bundle(explicit.as_deref(), executable.as_deref(), home.as_deref(), inspect_bundle)?;
-        if request.root.is_some() && matches!(mode, BundleMode::NativePicker | BundleMode::NativeDocuments) {
-            return Err(Failure::RootGrant);
-        }
+        if request.root.is_some() { admit_project_root(mode)?; }
         match target {
             Some((root, Some((name, bytes)))) => open_file_arguments(&bundle, mode, &root, &name, bytes, request.line),
             Some((root, None)) => open_arguments(&bundle, mode, Some(&root)),
@@ -554,6 +561,18 @@ mod tests {
         assert_eq!(scoped_file_target(&project.join("link/elsewhere.rs"), &project), Err(Failure::OutsideRoot));
         assert_eq!(scoped_file_target(&nested.join("é.rs"), &project.join("link")), Err(Failure::Symlink));
         assert_eq!(scoped_file_target(&nested.join("é.rs"), &nested.join("é.rs")), Err(Failure::Options));
+    }
+
+    #[test]
+    fn explicit_root_requires_scoped_open_even_for_a_direct_child() {
+        for mode in [BundleMode::ProjectArgument, BundleMode::ProjectAndFileArgument,
+            BundleMode::ProjectFileAndLineArgument] {
+            assert_eq!(admit_project_root(mode), Err(Failure::ScopedBundle));
+        }
+        for mode in [BundleMode::NativePicker, BundleMode::NativeDocuments] {
+            assert_eq!(admit_project_root(mode), Err(Failure::RootGrant));
+        }
+        assert_eq!(admit_project_root(BundleMode::ProjectRelativeFileArgument), Ok(()));
     }
 
     #[test]

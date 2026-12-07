@@ -20,6 +20,9 @@ fn scoped_member_uses_native_names_and_refuses_replaced_directories() {
     fs::write(elsewhere.join(name), b"# Other").unwrap();
     let owner = ArenaOwnerId::new(7201).unwrap();
     let open = |path: &[u8]| ReaderSession::open_project_file(owner, &project, path, 4096, || false);
+    fs::write(project.join("README.md"), b"top level").unwrap();
+    let direct_child = open(b"README.md").unwrap();
+    assert_eq!(direct_child.capture().bytes(), b"top level");
     let accepted = open(member.as_bytes()).unwrap();
     assert_eq!(accepted.capture().bytes(), b"# Original\r\n");
     assert!(open(b"guides/../guides/name").is_err());
@@ -40,6 +43,8 @@ fn scoped_member_uses_native_names_and_refuses_replaced_directories() {
     assert_eq!(accepted.capture().bytes(), b"# Original\r\n");
 
     symlink(&project, fixture.join("root-alias")).unwrap();
+    assert!(ReaderSession::open_project_file(owner, &fixture.join("root-alias"), b"README.md",
+        4096, || false).is_err());
     assert!(ReaderSession::open_project_file(owner, &fixture.join("root-alias"),
         format!("original-guides/{name}").as_bytes(), 4096, || false).is_err());
     assert!(ReaderSession::open_project_file(owner, &project,
