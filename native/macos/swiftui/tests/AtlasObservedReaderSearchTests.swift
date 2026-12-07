@@ -376,7 +376,7 @@ private final class ObservedSearchProbe: @unchecked Sendable {
             "search_observation": String(witness.target.observation), "hit_index": String(witness.target.hit.index),
             "page_start_after": report["page_start_after"] as! String,
             "occurrence_id": String(witness.target.hit.occurrence), "original_range": ObservedReaderFixture.range(hit.start, hit.end),
-            "decoded_utf8_range": ObservedReaderFixture.range(decodedStart, decodedStart + UInt64(witness.text.utf8.count)),
+            "decoded_utf8_range": ObservedReaderFixture.range(decodedStart, decodedStart + UInt64(witness.text!.utf8.count)),
             "witness_verified": true, "verification": "equal-original-bytes-in-new-observation"]
         if witness.mode == .occurrences {
             var navigation = page["find_hit"] as! [String: Any]
@@ -903,7 +903,7 @@ private final class ObservedSearchProbe: @unchecked Sendable {
         probe.setContent("old\nterm\nend\n"); probe.useMalformedNeighbor(); model.goToVerifiedMatch()
         try await wait("verified match beside malformed bytes") { !model.busy }
         precondition(model.page?.hasReplacements == true && model.page?.text.hasPrefix("\u{fffd}") == true
-            && model.page?.findHit?.decodedRange.start == 6
+            && model.page?.findHit?.decodedRange?.start == 6
             && model.searchSelection == NSRange(location: 4, length: 4),
             "An exact engine receipt selects the unaffected match despite malformed neighboring bytes")
         let earlierPage = model.page!
@@ -979,6 +979,7 @@ private final class ObservedSearchProbe: @unchecked Sendable {
         try await cancellationLifetimeTests()
         try await verifiedNavigationTests()
         try await canceledReplacementAuthorityTests()
+        try await AtlasObservedReaderRawSearchTests.run()
         print("Observed-reader exact Find wire, retained literal, fresh context, stale delivery, queue and grant lifetime fixtures passed.")
     }
 }
@@ -1673,7 +1674,7 @@ private extension AtlasObservedReaderSearchTests {
                     let witness = try AtlasObservedReaderSearchWitness.decode(
                         ObservedReaderFixture.encode(ObservedSearchFixture.witness(wire, index: index)),
                         handle: owner, input: input, report: report, target: target)
-                    precondition(witness.text.utf8.elementsEqual(spelling.utf8)
+                    precondition(witness.text!.utf8.elementsEqual(spelling.utf8)
                         && witness.sha256 == hit.witnessSHA256 && witness.originalHex.utf8.count / 2 == Int(hit.range.count))
                 }
                 var invalid = wire; invalid["literal_original_hex"] = request.originalHex

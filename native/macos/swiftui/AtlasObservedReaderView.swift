@@ -257,6 +257,9 @@ extension AtlasObservedReaderModel {
         .onChange(of: model.page?.byteWindow != nil) { _, available in
             if !available { setShowsHex(false) }
         }
+        .onChange(of: model.page?.isByteOnly, initial: true) { _, byteOnly in
+            if byteOnly == true { setShowsHex(true) }
+        }
         .onChange(of: model.searchText) { _, _ in copyNotice = "" }
         .onChange(of: model.searchMode) { _, _ in copyNotice = "" }
         .onChange(of: model.textSelection?.id) { _, _ in copyNotice = "" }
@@ -287,12 +290,14 @@ extension AtlasObservedReaderModel {
                     .help("Repeat this page’s byte, file-end, line or column request on the same open file")
                 Spacer()
                 Picker("Source view", selection: Binding(get: { showsHex }, set: setShowsHex)) {
-                    Text("Text").tag(false)
+                    Text("Text").tag(false).disabled(model.page?.isByteOnly == true)
                     Text("Hex").tag(true).disabled(model.page?.byteWindow == nil)
                 }
                 .pickerStyle(.segmented).frame(width: 110)
                 .disabled(model.page == nil)
-                .help("Hex shows exact original bytes from this accepted observation. Switching views never reads the file.")
+                .help(model.page?.isByteOnly == true
+                    ? "This search result retains original bytes. Read an ordinary range to decode text with the selected encoding."
+                    : "Hex shows exact original bytes from this accepted observation. Switching views never reads the file.")
                 Menu("Display") {
                     Toggle("Line numbers", isOn: $showsLineNumbers)
                     Toggle("Visible whitespace", isOn: $showsWhitespace)
@@ -390,11 +395,16 @@ extension AtlasObservedReaderModel {
             }
             HStack(spacing: 7) {
                 Picker("Find mode", selection: $model.searchMode) {
-                    ForEach(AtlasObservedReaderSearchMode.allCases) { Text($0.label).tag($0) }
+                    ForEach(AtlasObservedReaderSearchMode.allCases) { mode in
+                        Text(mode.label).tag(mode)
+                            .disabled(mode == .hexBytes && !model.supportsRawByteSearch)
+                    }
                 }.frame(width: 185)
-                Toggle("Match case", isOn: Binding(get: { model.searchCaseSensitive },
+                Toggle("Match case", isOn: Binding(get: { model.effectiveSearchCaseSensitive },
                     set: { model.searchCaseSensitive = $0 })).toggleStyle(.checkbox)
-                    .help("When off, use Unicode lowercase matching and retain the original spelling and byte ranges")
+                    .disabled(model.searchMode == .hexBytes)
+                    .help(model.searchMode == .hexBytes ? "Original-byte matching is always exact."
+                        : "When off, use Unicode lowercase matching and retain the original spelling and byte ranges")
                 Toggle("Count all matches", isOn: Binding(get: { model.effectiveSearchCountAllMatches },
                     set: { model.countAllSearchMatches = $0 })).toggleStyle(.checkbox)
                     .disabled(model.searchMode == .expression)
@@ -406,7 +416,9 @@ extension AtlasObservedReaderModel {
                     : "Find stops at the first match beyond the requested result page.")
                     .font(.caption2).foregroundStyle(.secondary)
             }
-            Text(model.searchMode == .occurrences
+            Text(model.searchMode == .hexBytes
+                ? "Enter hexadecimal byte pairs, optionally separated by spaces, up to 1024 bytes. Find scans original bytes from offset 0, including BOMs, NUL and malformed text. The selected decoding does not change byte matching."
+                : model.searchMode == .occurrences
                 ? "Occurrences use shared whole-token rules and the selected case policy, including comments and literals. Compiler resolution is not claimed. Scanning starts at byte 0; at most 256 matches are retained."
                 : model.searchMode == .expression
                 ? "Use required terms, quoted phrases and -excluded terms, within 1024 UTF-8 bytes and 64 tokens. All predicates use the same observed stream. A scan cutoff leaves the expression undecided; primary matches alone are not published. Path/language/type filters and regex are unavailable here."
@@ -462,13 +474,17 @@ extension AtlasObservedReaderModel {
                     }.frame(minWidth: 230, alignment: .leading)
                     if let witness = model.selectedSearchWitness {
                         VStack(alignment: .leading, spacing: 4) {
-                            Text((witness.mode == .occurrences ? "Retained identifier"
-                                : witness.mode == .expression ? "Retained primary literal" : "Verified retained literal")
-                                + " · \(witness.encoding.label)").font(.caption.bold())
-                            ScrollView {
-                                Text(verbatim: witness.text).font(.system(.caption, design: .monospaced))
-                                    .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
-                            }.frame(maxHeight: 50)
+                            Text(witness.mode == .hexBytes
+                                ? "Retained byte match · \(witness.target.hit.range.count) bytes"
+                                : (witness.mode == .occurrences ? "Retained identifier"
+                                    : witness.mode == .expression ? "Retained primary literal" : "Verified retained literal")
+                                    + " · \(witness.encoding.label)").font(.caption.bold())
+                            if let text = witness.text {
+                                ScrollView {
+                                    Text(verbatim: text).font(.system(.caption, design: .monospaced))
+                                        .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                                }.frame(maxHeight: 50)
+                            }
                             Text(verbatim: "Original hex: " + witness.originalHex)
                                 .font(.system(.caption2, design: .monospaced)).lineLimit(2).textSelection(.enabled)
                             if let context = witness.context {
@@ -479,9 +495,11 @@ extension AtlasObservedReaderModel {
                                     .font(.caption2).foregroundStyle(.secondary)
                             }
                             HStack {
-                                Button("Copy match") { copyWitness(hex: false) }
-                                    .disabled(!model.canCopySearchWitness)
-                                Button("Copy match hex") { copyWitness(hex: true) }
+                                if witness.text != nil {
+                                    Button("Copy match") { copyWitness(witness, hex: false) }
+                                        .disabled(!model.canCopySearchWitness)
+                                }
+                                Button("Copy match hex") { copyWitness(witness, hex: true) }
                                     .disabled(!model.canCopySearchWitness)
                                 Button("Read current context", action: model.readSearchContext)
                                     .disabled(!model.canReadSearchContext)
@@ -556,7 +574,9 @@ extension AtlasObservedReaderModel {
                         .textSelection(.enabled)
                 }
             }.frame(maxHeight: 130)
-            Text(context.displayText == nil
+            Text(context.unavailableReason == "raw-bytes"
+                ? "This search retained exact original bytes. Open the captured excerpt in Hex without rereading the file."
+                : context.displayText == nil
                 ? "Lossless text is unavailable at these captured boundaries. Original bytes remain available as hex."
                 : "Captured during the original scan. Live edits do not change this excerpt.")
                 .font(.caption2).foregroundStyle(.secondary)
@@ -584,17 +604,27 @@ extension AtlasObservedReaderModel {
             : "Clipboard write failed."
     }
 
-    private func copyWitness(hex: Bool) {
-        guard model.canCopySearchWitness, let witness = model.selectedSearchWitness else { return }
-        NSPasteboard.general.clearContents()
-        copyNotice = NSPasteboard.general.setString(hex ? witness.originalHex : witness.text, forType: .string)
-            ? "Copied the verified retained literal\(hex ? " as original hexadecimal bytes" : ""); no file reread."
-            : "Clipboard write failed."
+    private func copyWitness(_ witness: AtlasObservedReaderSearchWitness, hex: Bool) {
+        guard model.canCopySearchWitness, model.selectedSearchWitness?.target == witness.target else { return }
+        if hex {
+            publishHex(witness.originalHex, count: witness.target.hit.range.count)
+            return
+        }
+        guard let text = witness.text else { return }
+        let pasteboard = NSPasteboard.general
+        switch AtlasReaderSelectionClipboard.publish(text, to: pasteboard,
+            expectedChangeCount: pasteboard.changeCount) {
+        case .copied: copyNotice = "Copied the verified retained literal; no file reread."
+        case .tooLarge: copyNotice = "This match exceeds the clipboard budget."
+        case .changed: copyNotice = "The clipboard changed before publication. Copy again to replace it."
+        case .failed: copyNotice = "Clipboard publication failed."
+        }
     }
 
     /// A display switch retires callbacks even when the accepted page is unchanged.
     private func setShowsHex(_ hex: Bool) {
-        guard showsHex != hex, !hex || model.page?.byteWindow != nil else { return }
+        guard showsHex != hex, !hex || model.page?.byteWindow != nil,
+              hex || model.page?.isByteOnly != true else { return }
         readerPresentation = UUID()
         showsHex = hex
         copyNotice = ""

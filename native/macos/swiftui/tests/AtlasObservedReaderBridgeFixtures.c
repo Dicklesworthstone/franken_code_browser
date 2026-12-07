@@ -9,7 +9,8 @@
 enum { CREATE, OPEN, INFO, WINDOW, RETAINED, COPY, CANCEL, CLOSE, POLLS, FIND, HIT, OBSERVE_HIT, LINES, COUNTED_FIND,
     MATCHING_FIND, MATCHING_COUNTED, OCCURRENCES_FIND, OCCURRENCES_COUNTED, RESOLVE_SELECTION, OPEN_FILE,
     PAGED_FIND, PAGED_COUNTED, PAGED_LOWERCASE, PAGED_OCCURRENCES,
-    EXPRESSION_FIND, EXPRESSION_COUNTED, EXPRESSION_LOWERCASE, PAGED_EXPRESSION, SEARCH_EXCERPT, POSITION, OCCURRENCES_LOWERCASE, TAIL, COUNTERS };
+    EXPRESSION_FIND, EXPRESSION_COUNTED, EXPRESSION_LOWERCASE, PAGED_EXPRESSION, SEARCH_EXCERPT, POSITION, OCCURRENCES_LOWERCASE, TAIL,
+    RAW_FIND, RAW_COUNTED, RAW_PAGED, COUNTERS };
 static uint32_t counts[COUNTERS], allocations, frees, encoding_bits, position_kind_bits;
 static int32_t mode;
 static char *owned;
@@ -172,6 +173,25 @@ char *fcb_observed_reader_find_page(uint64_t handle, uint64_t generation, const 
     encoding_bits |= 1u << (unsigned)encoding;
     poll_context(poll, context);
     assert(strcmp(needle, expected) == 0);
+    return response();
+}
+char *fcb_observed_reader_find_bytes_page(uint64_t handle, uint64_t generation,
+    const uint8_t *needle, uint64_t needle_len, uint64_t encoding,
+    uint64_t count_all_matches, uint64_t start_after, uint64_t max_matches,
+    uint64_t max_scan_bytes, fcb_observed_reader_poll poll, void *context) {
+    static const uint8_t expected[] = { 0xef, 0xbb, 0xbf, 0x00, 0xff, 0xc3, 0x28 };
+    assert(handle == handle_value && generation == observation_value);
+    assert(needle != NULL && needle_len == sizeof(expected));
+    assert(memcmp(needle, expected, sizeof(expected)) == 0);
+    assert(encoding >= 1 && encoding <= 3 && count_all_matches <= 1);
+    assert(start_after == 0 || start_after == offset_value);
+    assert(max_matches == 256 && max_scan_bytes == UINT64_C(4294967296));
+    ++counts[RAW_FIND]; counts[RAW_COUNTED] += (uint32_t)count_all_matches;
+    counts[RAW_PAGED] += start_after != 0;
+    encoding_bits |= 1u << (unsigned)encoding;
+    poll_context(poll, context);
+    /* Binary borrowing must survive callback execution, including bytes after NUL. */
+    assert(needle_len == sizeof(expected) && memcmp(needle, expected, sizeof(expected)) == 0);
     return response();
 }
 char *fcb_observed_reader_find_counted(uint64_t handle, uint64_t generation, const char *needle,

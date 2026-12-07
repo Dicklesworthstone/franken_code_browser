@@ -169,28 +169,9 @@ struct AtlasReaderFindReport: Sendable {
     /// Input admission only: matching and source decoding remain in Rust.
     /// Whitespace may separate whole pairs, never split a byte.
     static func rawNeedle(_ draft: String) throws -> [UInt8] {
-        guard draft.utf8.count <= maximumNeedleBytes * 4 else { throw AtlasReaderError.invalidInput }
-        var bytes: [UInt8] = []
-        var high: UInt8?
-        for scalar in draft.utf8 {
-            if [9, 10, 13, 32].contains(scalar) {
-                guard high == nil else { throw AtlasReaderError.invalidInput }
-                continue
-            }
-            let nibble: UInt8
-            switch scalar {
-            case 48...57: nibble = scalar - 48
-            case 65...70: nibble = scalar - 55
-            case 97...102: nibble = scalar - 87
-            default: throw AtlasReaderError.invalidInput
-            }
-            if let first = high {
-                guard bytes.count < maximumNeedleBytes else { throw AtlasReaderError.invalidInput }
-                bytes.append(first * 16 + nibble)
-                high = nil
-            } else { high = nibble }
+        guard let bytes = AtlasHexBytePattern.bytes(draft, maximumBytes: maximumNeedleBytes) else {
+            throw AtlasReaderError.invalidInput
         }
-        guard high == nil, !bytes.isEmpty else { throw AtlasReaderError.invalidInput }
         return bytes
     }
     static func canonicalNeedle(_ draft: String, mode: AtlasReaderFindMode) throws -> String {

@@ -94,7 +94,7 @@ private enum ObservedExpressionWire {
         // New context deliberately contains the excluded term. Only equality
         // of the selected primary bytes is established by this fresh receipt.
         let prefix = String(repeating: " ", count: Int(witness.target.hit.range.start - request.offset))
-        let text = prefix + witness.text + " forbidden\n"
+        let text = prefix + witness.text! + " forbidden\n"
         let original = AtlasObservedReaderSearchRequest.originalBytes(text, encoding: request.encoding)
         var out = ObservedReaderFixture.page(owner, input, observation, request,
             length: request.offset + UInt64(original.count), text: text,
@@ -109,7 +109,7 @@ private enum ObservedExpressionWire {
             "page_start_after": String(witness.target.hit.occurrence - witness.target.hit.index - 1),
             "original_range": ObservedReaderFixture.range(witness.target.hit.range.start, witness.target.hit.range.end),
             "decoded_utf8_range": ObservedReaderFixture.range(UInt64(prefix.utf8.count),
-                UInt64(prefix.utf8.count + witness.text.utf8.count)),
+                UInt64(prefix.utf8.count + witness.text!.utf8.count)),
             "witness_verified": true, "verification": "equal-original-bytes-in-new-observation",
             "mode": "decoded-text-expression", "case_sensitive": witness.caseSensitive,
             "token_boundaries_verified": false

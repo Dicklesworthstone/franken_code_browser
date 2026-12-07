@@ -391,11 +391,13 @@ struct AtlasObservedReaderPage: Sendable {
     /// Only bytes retained by this observation, before decoder boundary trims.
     /// An absent field on an older transport does not imply raw-byte coverage.
     var byteWindow: AtlasByteWindow? = nil
+    /// Raw Find pages grant byte selection only and create no decoded source.
+    var isByteOnly = false
 
     var verifiedSearchSelection: NSRange? {
-        guard let findHit else { return nil }
+        guard !isByteOnly, let decoded = findHit?.decodedRange else { return nil }
         return AtlasSource(path: observation.identity.displayPath, text: text)
-            .utf16Range(byteStart: findHit.decodedRange.start, byteEnd: findHit.decodedRange.end)
+            .utf16Range(byteStart: decoded.start, byteEnd: decoded.end)
     }
 
     func matches(_ other: Self) -> Bool {
@@ -403,7 +405,7 @@ struct AtlasObservedReaderPage: Sendable {
             && boundariesAdjusted == other.boundariesAdjusted && firstPhysicalLine == other.firstPhysicalLine
             && text.utf8.elementsEqual(other.text.utf8) && originalHex == other.originalHex
             && hasReplacements == other.hasReplacements && nextOffset == other.nextOffset
-            && byteWindow == other.byteWindow
+            && byteWindow == other.byteWindow && isByteOnly == other.isByteOnly
             && findHit == other.findHit && lineNavigation == other.lineNavigation
             && isTail == other.isTail && positionNavigation == other.positionNavigation && positionSelection == other.positionSelection
     }
@@ -437,8 +439,10 @@ struct AtlasObservedReaderPage: Sendable {
                   [w.line_navigation != nil, w.position_navigation != nil, w.find_hit != nil].filter({ $0 }).count <= 1 else {
                 throw AtlasObservedReaderError.invalidResponse
             }
+            let isByteOnly = w.text_kind == "original-bytes"
             let basis = try JSONDecoder().decode(AtlasObservedReaderWire.Observation.self, from: data)
-            let observation = try basis.value(identity: identity, reads: retained == nil && capturedHit == nil, lineNavigation: w.line_navigation, positionNavigation: w.position_navigation)
+            let observation = try basis.value(identity: identity, reads: retained == nil && capturedHit == nil,
+                lineNavigation: w.line_navigation, positionNavigation: w.position_navigation, isByteOnly: isByteOnly)
             guard retained != nil || (observation.retainedSearchContext != nil) == (capturedHit != nil),
                   w.find_hit?.isCapturedExcerpt == true || observation.retainedSearchContext == nil else {
                 throw AtlasObservedReaderError.invalidResponse
@@ -486,13 +490,31 @@ struct AtlasObservedReaderPage: Sendable {
             } else {
                 validFirstLine = prefixProvesFirstLine
             }
+            let text: String, hasReplacements: Bool
+            if isByteOnly {
+                guard w.text == nil, w.has_replacements == nil,
+                      w.text_unavailable_reason == "raw-bytes", w.find_hit?.mode == "raw-bytes",
+                      w.find_hit?.decodedRange == nil, w.line_navigation == nil, w.position_navigation == nil,
+                      first == nil, !w.boundaries_adjusted, w.visible_range.count > 0 else {
+                    throw AtlasObservedReaderError.invalidResponse
+                }
+                // Compatibility storage only; the model creates no AtlasSource
+                // for this explicit byte-only page.
+                text = ""; hasReplacements = false
+            } else {
+                guard w.text_kind == "logical-observed-text-not-shaped",
+                      let decoded = w.text, let replacements = w.has_replacements,
+                      w.text_unavailable_reason == nil, w.find_hit?.mode != "raw-bytes" else {
+                    throw AtlasObservedReaderError.invalidResponse
+                }
+                text = decoded; hasReplacements = replacements
+            }
             guard request == nil || observation.request == request,
-                  w.text_kind == "logical-observed-text-not-shaped",
                   observation.capturedRange.contains(w.visible_range),
                   w.visible_range.end <= observation.requestedVisible.end,
                   w.visible_range.count <= observation.request.bytes,
-                  w.boundaries_adjusted == (w.visible_range != observation.requestedVisible),
-                  w.text.utf8.count <= Int(AtlasObservedReaderLimits.maximumPageBytes) * 4,
+                  isByteOnly || w.boundaries_adjusted == (w.visible_range != observation.requestedVisible),
+                  text.utf8.count <= Int(AtlasObservedReaderLimits.maximumPageBytes) * 4,
                   AtlasObservedReaderWire.validHex(w.original_hex, bytes: w.visible_range.count),
                   validFirstLine,
                   next == (w.visible_range.end < observation.observedLength ? w.visible_range.end : nil),
@@ -506,13 +528,18 @@ struct AtlasObservedReaderPage: Sendable {
                     sourceLength: observation.observedLength,
                     textStart: w.visible_range.start, textEnd: w.visible_range.end, textHex: w.original_hex)
             }
+            if isByteOnly {
+                guard let byteWindow, byteWindow.start == w.visible_range.start,
+                      byteWindow.end == w.visible_range.end, byteWindow.originalHex == w.original_hex,
+                      byteWindow.nextOffset == next else { throw AtlasObservedReaderError.invalidResponse }
+            }
             let page = Self(observation: observation, visibleRange: w.visible_range,
                 boundariesAdjusted: w.boundaries_adjusted, firstPhysicalLine: first,
-                text: w.text, originalHex: w.original_hex, hasReplacements: w.has_replacements, nextOffset: next,
+                text: text, originalHex: w.original_hex, hasReplacements: hasReplacements, nextOffset: next,
                 findHit: w.find_hit, lineNavigation: w.line_navigation, positionNavigation: w.position_navigation,
-                positionSelection: try w.position_navigation?.nativeSelection(text: w.text, originalHex: w.original_hex,
-                    visible: w.visible_range, encoding: observation.request.encoding, hasReplacements: w.has_replacements),
-                isTail: tail != nil || retained?.isTail == true, byteWindow: byteWindow)
+                positionSelection: try w.position_navigation?.nativeSelection(text: text, originalHex: w.original_hex,
+                    visible: w.visible_range, encoding: observation.request.encoding, hasReplacements: hasReplacements),
+                isTail: tail != nil || retained?.isTail == true, byteWindow: byteWindow, isByteOnly: isByteOnly)
             if let hit = hit ?? capturedHit { try hit.validateVerifiedContext(page) }
             else if retained == nil, w.find_hit != nil { throw AtlasObservedReaderError.invalidResponse }
             guard retained == nil || page.matches(retained!) else { throw AtlasObservedReaderError.invalidResponse }
@@ -520,14 +547,37 @@ struct AtlasObservedReaderPage: Sendable {
         } catch { throw AtlasObservedReaderError.invalidResponse }
     }
     private struct Wire: Decodable {
-        let text_kind, text, original_hex: String
+        let text_kind, original_hex: String
+        let text, text_unavailable_reason: String?
         let byte_window: AtlasByteWindow.Wire?
         let visible_range: AtlasObservedByteRange
-        let boundaries_adjusted, has_replacements: Bool
+        let boundaries_adjusted: Bool
+        let has_replacements: Bool?
         let first_physical_line, next_offset: AtlasObservedReaderWire.Number?
         let find_hit: AtlasObservedReaderHitNavigation?
         let line_navigation: AtlasObservedReaderLineNavigation?
         let position_navigation: AtlasObservedReaderPositionNavigation?
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            text_kind = try c.decode(String.self, forKey: .text_kind)
+            text = try c.decode(String?.self, forKey: .text)
+            text_unavailable_reason = try c.decodeIfPresent(String.self, forKey: .text_unavailable_reason)
+            original_hex = try c.decode(String.self, forKey: .original_hex)
+            byte_window = try c.decodeIfPresent(AtlasByteWindow.Wire.self, forKey: .byte_window)
+            visible_range = try c.decode(AtlasObservedByteRange.self, forKey: .visible_range)
+            boundaries_adjusted = try c.decode(Bool.self, forKey: .boundaries_adjusted)
+            has_replacements = try c.decode(Bool?.self, forKey: .has_replacements)
+            first_physical_line = try c.decodeIfPresent(AtlasObservedReaderWire.Number.self, forKey: .first_physical_line)
+            next_offset = try c.decodeIfPresent(AtlasObservedReaderWire.Number.self, forKey: .next_offset)
+            find_hit = try c.decodeIfPresent(AtlasObservedReaderHitNavigation.self, forKey: .find_hit)
+            line_navigation = try c.decodeIfPresent(AtlasObservedReaderLineNavigation.self, forKey: .line_navigation)
+            position_navigation = try c.decodeIfPresent(AtlasObservedReaderPositionNavigation.self, forKey: .position_navigation)
+        }
+        private enum CodingKeys: CodingKey {
+            case text_kind, text, text_unavailable_reason, original_hex, byte_window, visible_range,
+                 boundaries_adjusted, has_replacements, first_physical_line, next_offset,
+                 find_hit, line_navigation, position_navigation
+        }
     }
 }
 
@@ -541,7 +591,7 @@ struct AtlasObservedReaderCopy: Sendable {
             let identity = try header.identity(handle: handle, input: input, command: "copy-range")
             let basis = try JSONDecoder().decode(AtlasObservedReaderWire.Observation.self, from: data)
             let w = try JSONDecoder().decode(Wire.self, from: data)
-            let observation = try basis.value(identity: identity, reads: false, lineNavigation: w.line_navigation, positionNavigation: w.position_navigation)
+            let observation = try basis.value(identity: identity, reads: false, lineNavigation: w.line_navigation, positionNavigation: w.position_navigation, isByteOnly: page.isByteOnly)
             guard observation == page.observation, w.line_navigation == page.lineNavigation,
                   w.position_navigation == page.positionNavigation, w.copy_domain == "original-bytes",
                   w.original_range == page.visibleRange, w.original_hex == page.originalHex,
@@ -783,7 +833,8 @@ enum AtlasObservedReaderWire {
         let retained_search_context: AtlasObservedReaderRetainedContext?
         func value(identity: AtlasObservedReaderIdentity, reads: Bool,
                    lineNavigation: AtlasObservedReaderLineNavigation? = nil,
-                   positionNavigation: AtlasObservedReaderPositionNavigation? = nil) throws -> AtlasObservedReaderObservation {
+                   positionNavigation: AtlasObservedReaderPositionNavigation? = nil,
+                    isByteOnly: Bool = false) throws -> AtlasObservedReaderObservation {
             guard let kind = AtlasObservedReaderEncoding(rawValue: encoding) else { throw AtlasObservedReaderError.invalidResponse }
             let request = try AtlasObservedReaderRequest(offset: requested_offset.value, bytes: requested_bytes.value, encoding: kind)
             let length = observed_length.value
@@ -809,8 +860,10 @@ enum AtlasObservedReaderWire {
             }
             if let origin = retained_search_context {
                 try origin.validate(page: observation.value, length: length)
-                let visibleStart = captured_range.start == 0 ? 0 : captured_range.start + 4
-                let visibleEnd = captured_range.end == length ? length : captured_range.end - min(captured_range.end, 4)
+                let visibleStart = isByteOnly ? captured_range.start
+                    : (captured_range.start == 0 ? 0 : captured_range.start + 4)
+                let visibleEnd = isByteOnly ? captured_range.end
+                    : (captured_range.end == length ? length : captured_range.end - min(captured_range.end, 4))
                 guard lineNavigation == nil, positionNavigation == nil,
                       consistency == "host-supplied-sequence", final_observed_length?.value == length,
                       origin.originalRange == captured_range, requested_capture_filled, !whole_file_observed,

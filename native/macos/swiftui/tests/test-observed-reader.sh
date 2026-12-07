@@ -15,7 +15,7 @@ swiftc "$@" -swift-version 6 -warnings-as-errors \
 swiftc "$@" -swift-version 6 -warnings-as-errors \
     "$src/AtlasSearch.swift" "$src/AtlasSearchExpression.swift" "$src/AtlasSearchCoordinator.swift" "$src/AtlasProjectIO.swift" \
     "$src/AtlasSource.swift" "$src/AtlasByteWindow.swift" "$src/AtlasObservedReader.swift" "$src/AtlasObservedReaderSearch.swift" "$src/AtlasObservedReaderModel.swift" \
-    "$src/tests/AtlasObservedReaderFixture.swift" "$src/tests/AtlasObservedReaderSearchTests.swift" -o "$out/search"
+    "$src/tests/AtlasObservedReaderFixture.swift" "$src/tests/AtlasObservedReaderSearchTests.swift" "$src/tests/AtlasObservedReaderRawSearchTests.swift" -o "$out/search"
 "$out/search"
 swiftc "$@" -swift-version 6 -warnings-as-errors \
     "$src/AtlasSearch.swift" "$src/AtlasSearchExpression.swift" "$src/AtlasSearchCoordinator.swift" "$src/AtlasProjectIO.swift" \

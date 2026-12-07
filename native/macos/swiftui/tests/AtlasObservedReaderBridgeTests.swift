@@ -66,7 +66,8 @@ import Foundation
         let verifiedHit = try observeHit(handle, witness, request, AtlasSearchCancellation())
         precondition(verifiedHit == expected && count(11) == 1 && allocations() == 12 && frees() == 12)
         let legacy = AtlasObservedReaderSearchTransport(find: search.find, hit: search.hit)
-        precondition(legacy.observeHit == nil && legacy.findPage == nil && legacy.openExcerpt == nil,
+        precondition(legacy.observeHit == nil && legacy.findPage == nil && legacy.openExcerpt == nil
+            && legacy.findBytesPage == nil,
             "Existing search-only transports retain their optional capability boundary")
         guard let readLines = transport.lines else { preconditionFailure("Native physical-line transport is missing") }
         let lineRequest = try AtlasObservedReaderLineRequest(firstLine: offset, lines: 4096,
@@ -113,12 +114,12 @@ import Foundation
 
         guard let openExcerpt = search.openExcerpt else { preconditionFailure("Native captured-excerpt transport is missing") }
         let capturedRange = try AtlasObservedByteRange(start: target.hit.range.start - 160, end: target.hit.range.end + 160)
-        let capturedText = String(repeating: "x", count: 156) + witness.text + String(repeating: "x", count: 156)
+        let capturedText = String(repeating: "x", count: 156) + witness.text! + String(repeating: "x", count: 156)
         var capturedWitness = witness
         capturedWitness.context = .init(requestedRange: capturedRange, originalRange: capturedRange,
             complete: true, originalHex: String(repeating: "78", count: 160) + witness.originalHex + String(repeating: "78", count: 160),
             text: capturedText, textRange: try .init(start: capturedRange.start + 4, end: capturedRange.end - 4),
-            matchedTextRange: try .init(start: 156, end: 156 + UInt64(witness.text.utf8.count)),
+            matchedTextRange: try .init(start: 156, end: 156 + UInt64(witness.text!.utf8.count)),
             hasReplacements: false, unavailableReason: nil)
         let beforeExcerpt = allocations()
         let openedExcerpt = try openExcerpt(handle, capturedWitness, AtlasSearchCancellation())
@@ -418,6 +419,64 @@ import Foundation
             precondition(result == expected && allocations() == frees())
         }
         precondition(count(31) == 3)
+        guard let findBytes = search.findBytesPage else { preconditionFailure("Native raw-byte Find transport is missing") }
+        let rawDraft = "EF BB BF 00 FF C3 28"
+        let rawBytes: [UInt8] = [0xef, 0xbb, 0xbf, 0x00, 0xff, 0xc3, 0x28]
+        let beforeRaw = count(32), beforeRawCounted = count(33), beforeRawPages = count(34)
+        let textEntries = [count(9), count(13), count(14), count(16), count(20), count(24)]
+        for encoding in AtlasObservedReaderEncoding.allCases {
+            for countAll in [false, true] {
+                for start in [UInt64(0), offset] {
+                    let selected = try AtlasObservedReaderSearchRequest(generation: observation,
+                        needle: rawDraft, encoding: encoding, maximumScanBytes: 1 << 32,
+                        countAllMatches: countAll, caseSensitive: false, mode: .hexBytes, pageStartAfter: start)
+                    precondition(selected.needle == rawDraft && selected.rawNeedle == rawBytes
+                        && selected.originalHex == "efbbbf00ffc328" && selected.caseSensitive)
+                    let result = try findBytes(handle, selected, AtlasSearchCancellation())
+                    precondition(result == expected && allocations() == frees())
+                }
+            }
+        }
+        precondition(count(32) == beforeRaw + 12 && count(33) == beforeRawCounted + 6
+            && count(34) == beforeRawPages + 6,
+            "Binary Find preserves bytes after NUL, decoding choice, count flag and full-width ordinal through the pointer-and-length ABI")
+        precondition(textEntries == [count(9), count(13), count(14), count(16), count(20), count(24)],
+            "Original bytes cannot be routed through an existing C-string text ABI")
+        for start in [UInt64(0), offset] {
+            let raw = try AtlasObservedReaderSearchRequest(generation: observation,
+                needle: rawDraft, encoding: .utf16be, maximumScanBytes: 1 << 32,
+                countAllMatches: true, mode: .hexBytes, pageStartAfter: start)
+            let entered = count(32), priorFrees = frees()
+            do { _ = try findBytes(handle, raw, canceled); preconditionFailure("Canceled raw Find crossed the ABI") }
+            catch AtlasObservedReaderError.canceled { }
+            precondition(count(32) == entered && frees() == priorFrees)
+            mode(1)
+            let priorAllocations = allocations()
+            let absent = try findBytes(handle, raw, AtlasSearchCancellation())
+            precondition(absent == nil && allocations() == priorAllocations && allocations() == frees())
+            for invalid in [Int32(2), Int32(3)] {
+                mode(invalid); let released = frees()
+                do { _ = try findBytes(handle, raw, AtlasSearchCancellation()); preconditionFailure("Malformed raw Find response accepted") }
+                catch AtlasObservedReaderError.invalidResponse { }
+                precondition(frees() == released + 1 && allocations() == frees())
+            }
+            for late in [Int32(4), Int32(5)] {
+                mode(late)
+                weak var released: AtlasSearchCancellation?
+                let priorAllocations = allocations(), priorFrees = frees(), priorPolls = count(8)
+                do {
+                    let flag = AtlasSearchCancellation(); released = flag
+                    do { _ = try findBytes(handle, raw, flag); preconditionFailure("Late raw Find cancellation accepted") }
+                    catch AtlasObservedReaderError.canceled { }
+                    precondition(flag.isCanceled && count(8) == priorPolls + 2)
+                }
+                let increment: UInt32 = late == 4 ? 1 : 0
+                precondition(released == nil && allocations() == priorAllocations + increment
+                    && frees() == priorFrees + increment && allocations() == frees(),
+                    "Raw Find releases its borrowed callback and every obsolete response exactly once")
+            }
+            mode(0)
+        }
         precondition(transport.cancel(handle) && transport.close(handle))
         mode(6)
         precondition(transport.create() == 0 && !transport.cancel(handle) && !transport.close(handle))

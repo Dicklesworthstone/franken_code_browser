@@ -51,6 +51,11 @@ private typealias ObservedReaderPoll = @convention(c) (UnsafeMutableRawPointer?)
     _ handle: UInt64, _ generation: UInt64, _ needle: UnsafePointer<CChar>?, _ encoding: UInt64,
     _ caseSensitive: UInt64, _ countAllMatches: UInt64, _ maximumMatches: UInt64, _ maximumScanBytes: UInt64,
     _ poll: ObservedReaderPoll?, _ context: UnsafeMutableRawPointer?) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("fcb_observed_reader_find_bytes_page") private func observedReaderFindBytesPage(
+    _ handle: UInt64, _ generation: UInt64, _ needle: UnsafePointer<UInt8>?, _ needleBytes: UInt64,
+    _ encoding: UInt64, _ countAllMatches: UInt64, _ startAfter: UInt64,
+    _ maximumMatches: UInt64, _ maximumScanBytes: UInt64,
+    _ poll: ObservedReaderPoll?, _ context: UnsafeMutableRawPointer?) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("fcb_observed_reader_search_hit") private func observedReaderSearchHit(
     _ handle: UInt64, _ generation: UInt64, _ index: UInt64) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("fcb_observed_reader_search_excerpt") private func observedReaderSearchExcerpt(
@@ -93,7 +98,7 @@ extension AtlasObservedReaderTransport {
         cancel: { observedReaderCancel($0) != 0 }, close: { observedReaderClose($0) != 0 },
         retirementFailed: { NSLog("Observed range reader retirement could not be confirmed") },
         search: .init(find: { handle, request, cancellation in
-            guard request.pageStartAfter == 0 else { throw AtlasObservedReaderError.invalidInput }
+            guard request.pageStartAfter == 0, request.mode != .hexBytes else { throw AtlasObservedReaderError.invalidInput }
             return try observedReaderPolling(cancellation) { poll, context in
                 request.needle.withCString { needle in
                     if request.mode != .text {
@@ -116,16 +121,21 @@ extension AtlasObservedReaderTransport {
         }, hit: { try observedReaderTake(observedReaderSearchHit($0, $1, $2)) },
         observeHit: { handle, witness, request, cancellation in
             let target = witness.target, range = witness.target.hit.range
+            let byteOnly = witness.mode == .hexBytes
+            let boundarySlack: UInt64 = byteOnly ? 0 : 8
             guard target.identity.owner == handle, target.generation > 0,
                   target.hit.index < AtlasObservedReaderSearchLimits.matches,
                   request.encoding == witness.encoding, request.offset <= range.start,
-                  range.count > 0, request.bytes >= 8, range.count <= request.bytes - 8 else {
+                  range.count > 0, request.bytes >= 4, request.bytes >= boundarySlack,
+                  range.count <= request.bytes - boundarySlack else {
                 throw AtlasObservedReaderError.invalidInput
             }
             let prefix = range.start - request.offset
-            // The host reserves eight bytes for scalar/CRLF boundary floors.
-            // Refuse a request whose desired prefix would be shortened there.
-            if witness.mode == .occurrences {
+            // Raw pages retain exact bytes with no scalar boundary padding.
+            // Text requests keep their decoder/token boundary requirements.
+            if byteOnly {
+                guard prefix <= request.bytes - range.count else { throw AtlasObservedReaderError.invalidInput }
+            } else if witness.mode == .occurrences {
                 guard request.bytes >= 24, range.count <= request.bytes - 24,
                       prefix >= min(range.start, 8), prefix <= request.bytes - range.count - 16 else {
                     throw AtlasObservedReaderError.invalidInput
@@ -137,7 +147,8 @@ extension AtlasObservedReaderTransport {
                 observedReaderObserveHit(handle, target.generation, target.hit.index, prefix, request.bytes, poll, context)
             }
         }, findPage: { handle, request, cancellation in
-            try observedReaderPolling(cancellation) { poll, context in
+            guard request.mode != .hexBytes else { throw AtlasObservedReaderError.invalidInput }
+            return try observedReaderPolling(cancellation) { poll, context in
                 request.needle.withCString { needle in
                     observedReaderFindPage(handle, request.generation, needle, request.encoding.abi,
                         request.mode.abi, request.caseSensitive ? 1 : 0,
@@ -149,12 +160,24 @@ extension AtlasObservedReaderTransport {
             let target = witness.target
             guard target.identity.owner == handle, target.generation > 0,
                   target.hit.index < AtlasObservedReaderSearchLimits.matches,
-                  let context = witness.context, context.textRange != nil,
+                  let context = witness.context, witness.mode == .hexBytes || context.textRange != nil,
                   context.containsWitness(witness.originalHex, at: target.hit.range) else {
                 throw AtlasObservedReaderError.invalidInput
             }
             return try observedReaderPolling(cancellation) { poll, context in
                 observedReaderSearchExcerpt(handle, target.generation, target.hit.index, poll, context)
+            }
+        }, findBytesPage: { handle, request, cancellation in
+            guard request.mode == .hexBytes, request.caseSensitive,
+                  let bytes = request.rawNeedle, !bytes.isEmpty, bytes.count <= 1024 else {
+                throw AtlasObservedReaderError.invalidInput
+            }
+            return try observedReaderPolling(cancellation) { poll, context in
+                bytes.withUnsafeBufferPointer { buffer in
+                    observedReaderFindBytesPage(handle, request.generation, buffer.baseAddress,
+                        UInt64(buffer.count), request.encoding.abi, request.countAllMatches ? 1 : 0,
+                        request.pageStartAfter, request.maximumMatches, request.maximumScanBytes, poll, context)
+                }
             }
         }), lines: { handle, request, cancellation in
             try observedReaderPolling(cancellation) { poll, context in

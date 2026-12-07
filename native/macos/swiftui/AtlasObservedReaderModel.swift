@@ -445,10 +445,12 @@ private final class AtlasObservedReaderSession: @unchecked Sendable {
         return true
     }
 
-    private var effectiveSearchCaseSensitive: Bool { searchCaseSensitive }
+    var effectiveSearchCaseSensitive: Bool { searchMode == .hexBytes || searchCaseSensitive }
+    var supportsRawByteSearch: Bool { transport.search?.findBytesPage != nil }
     var effectiveSearchCountAllMatches: Bool { searchMode == .expression || countAllSearchMatches }
     var canSearch: Bool {
         !closed && session != nil && transport.search != nil && lastSearchGeneration < UInt64.max
+            && (searchMode != .hexBytes || supportsRawByteSearch)
             && (try? AtlasObservedReaderSearchRequest(generation: 1, needle: searchText,
                 encoding: encoding, maximumScanBytes: searchScanBytes,
                 countAllMatches: effectiveSearchCountAllMatches, caseSensitive: effectiveSearchCaseSensitive, mode: searchMode)) != nil
@@ -473,7 +475,9 @@ private final class AtlasObservedReaderSession: @unchecked Sendable {
            report.containsCompleteMatchInventory || (selectedSearchIndex.map { $0 > 0 } ?? true) { return true }
         return report.matchesSeen > 0 && canPreviousSearchPage
     }
-    var supportsSearchPages: Bool { transport.search?.findPage != nil }
+    var supportsSearchPages: Bool {
+        searchMode == .hexBytes ? supportsRawByteSearch : transport.search?.findPage != nil
+    }
     var canPreviousSearchPage: Bool {
         canSearch && searchAuthorized && !busy && supportsSearchPages && (searchReport?.request.pageStartAfter ?? 0) > 0
     }
@@ -485,7 +489,9 @@ private final class AtlasObservedReaderSession: @unchecked Sendable {
     var canReadSearchContext: Bool { canSelectSearchHit && selectedSearchWitness != nil }
     var canGoToVerifiedMatch: Bool { canReadSearchContext && transport.search?.observeHit != nil }
     var canOpenSearchExcerpt: Bool {
-        canCopySearchWitness && selectedSearchWitness?.context?.textRange != nil && transport.search?.openExcerpt != nil
+        guard canCopySearchWitness, let witness = selectedSearchWitness, let context = witness.context,
+              transport.search?.openExcerpt != nil else { return false }
+        return witness.mode == .hexBytes || context.textRange != nil
     }
     var canCopySearchWitness: Bool { canSelectSearchHit && selectedSearchIndex != nil }
     func retainedSearchContextCopy(hex: Bool) -> String? {
@@ -525,7 +531,9 @@ private final class AtlasObservedReaderSession: @unchecked Sendable {
             if page.hasReplacements { message += " Decoded text contains replacements; original hex preserves the observed bytes." }
             if page.boundariesAdjusted { message += " Visible boundaries were adjusted for source scalars or CRLF." }
         }
-        if page?.lineNavigation != nil {
+        if page?.isByteOnly == true {
+            message += " This byte-only page grants exact original-byte selection without Unicode or physical-line coordinates."
+        } else if page?.lineNavigation != nil {
             message += " Physical line labels and retained bytes came from the same bounded prefix scan. Matching before/after metadata does not make the scan atomic."
         } else { message += " Layout and line labels are local to this range." }
         return message + " Back/Forward and original-byte copy use retained observations without rereading. Reopen current file explicitly follows pathname replacement."
@@ -906,6 +914,7 @@ private final class AtlasObservedReaderSession: @unchecked Sendable {
 
     func copyOriginalHex() async -> String? {
         guard canCopy, let session, let input = authority?.input, let page else { return nil }
+        if page.isByteOnly { return page.byteWindow?.originalHex }
         let (ticket, flag) = begin("Copying original bytes from this retained observation…")
         do {
             let copied = try await io.perform(cancellation: flag, keepingAlive: [session]) {
@@ -974,7 +983,10 @@ private final class AtlasObservedReaderSession: @unchecked Sendable {
         guard canSearch, let session, let input = authority?.input,
               let search = session.transport.search else { return }
         let execute: @Sendable (UInt64, AtlasObservedReaderSearchRequest, AtlasSearchCancellation) throws -> String?
-        if rescan {
+        if searchMode == .hexBytes {
+            guard let findBytesPage = search.findBytesPage else { return }
+            execute = findBytesPage
+        } else if rescan {
             guard let findPage = search.findPage else { return }
             execute = findPage
         } else { execute = search.find }
@@ -985,7 +997,9 @@ private final class AtlasObservedReaderSession: @unchecked Sendable {
                 countAllMatches: effectiveSearchCountAllMatches, caseSensitive: effectiveSearchCaseSensitive, mode: searchMode,
                 pageStartAfter: pageStartAfter)
         } catch {
-            notice = searchMode == .occurrences
+            notice = searchMode == .hexBytes
+                ? "Enter 1–1024 hexadecimal byte pairs, with optional whitespace between whole pairs, and choose a bounded scan limit."
+                : searchMode == .occurrences
                 ? "Enter one identifier of at most 1024 UTF-8 bytes, and choose a bounded scan limit."
                 : searchMode == .expression
                 ? "Enter an expression of at most 1024 UTF-8 bytes and choose a bounded scan limit. Path and language filters are unavailable in a single opened file."
@@ -1115,6 +1129,10 @@ private final class AtlasObservedReaderSession: @unchecked Sendable {
                 }
                 install(accepted.0, append: true)
                 searchContext = accepted.1; searchSelection = accepted.1.selection
+                if witness.mode == .hexBytes, accepted.1 == .verifiedBytes {
+                    byteSelection = .init(navigation: navigation, observation: accepted.0.observation,
+                        start: witness.target.hit.range.start, end: witness.target.hit.range.end)
+                }
                 finish(ticket); notice = accepted.1.message
             } catch { fail(error, ticket: ticket) }
         }
@@ -1301,7 +1319,7 @@ private final class AtlasObservedReaderSession: @unchecked Sendable {
         }
         self.page = page
         latestObservation = max(latestObservation, page.observation.id)
-        source = AtlasSource(path: page.observation.identity.displayPath, text: page.text)
+        source = page.isByteOnly ? nil : AtlasSource(path: page.observation.identity.displayPath, text: page.text)
         searchSelection = page.positionSelection ?? page.verifiedSearchSelection
         if let hit = page.findHit, let witness = selectedSearchWitness,
            page.observation.identity == witness.target.identity,
@@ -1309,9 +1327,13 @@ private final class AtlasObservedReaderSession: @unchecked Sendable {
            hit.generation == witness.target.generation, hit.searchObservation == witness.target.observation,
            hit.index == witness.target.hit.index, hit.occurrence == witness.target.hit.occurrence,
            hit.originalRange == witness.target.hit.range {
-            searchContext = hit.isCapturedExcerpt ? .captured(selection: searchSelection)
-                : hit.expression == nil ? .verified(selection: searchSelection)
-                : .expressionPrimaryVerified(selection: searchSelection)
+            if page.isByteOnly {
+                searchContext = hit.isCapturedExcerpt ? .capturedBytes : .verifiedBytes
+            } else {
+                searchContext = hit.isCapturedExcerpt ? .captured(selection: searchSelection)
+                    : hit.expression == nil ? .verified(selection: searchSelection)
+                    : .expressionPrimaryVerified(selection: searchSelection)
+            }
         }
         offsetInput = String(page.observation.request.offset)
         if let position = page.positionNavigation {
@@ -1323,5 +1345,10 @@ private final class AtlasObservedReaderSession: @unchecked Sendable {
             lineScanBytes = lines.maximumScanBytes
         }
         navigation = UUID()
+        if page.isByteOnly, let hit = page.findHit, let window = page.byteWindow,
+           window.start <= hit.originalRange.start, hit.originalRange.end <= window.end {
+            byteSelection = .init(navigation: navigation, observation: page.observation,
+                start: hit.originalRange.start, end: hit.originalRange.end)
+        }
     }
 }

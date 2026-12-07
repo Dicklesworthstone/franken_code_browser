@@ -154,3 +154,33 @@ struct AtlasByteWindow: Equatable, Sendable {
         }
     }
 }
+
+/// Shared bounded input admission for original-byte Find. Whitespace separates
+/// complete byte pairs; this does not decode source text or perform matching.
+enum AtlasHexBytePattern {
+    static func bytes(_ draft: String, maximumBytes: Int) -> [UInt8]? {
+        guard (1...4096).contains(maximumBytes), draft.utf8.count <= maximumBytes * 4 else { return nil }
+        var bytes: [UInt8] = []
+        var high: UInt8?
+        for scalar in draft.utf8 {
+            if [9, 10, 13, 32].contains(scalar) {
+                guard high == nil else { return nil }
+                continue
+            }
+            let nibble: UInt8
+            switch scalar {
+            case 48...57: nibble = scalar - 48
+            case 65...70: nibble = scalar - 55
+            case 97...102: nibble = scalar - 87
+            default: return nil
+            }
+            if let first = high {
+                guard bytes.count < maximumBytes else { return nil }
+                bytes.append(first * 16 + nibble)
+                high = nil
+            } else { high = nibble }
+        }
+        guard high == nil, !bytes.isEmpty else { return nil }
+        return bytes
+    }
+}
