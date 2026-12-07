@@ -428,6 +428,21 @@ private final class ObservedRawProbe: @unchecked Sendable {
         precondition(reader.source == nil && reader.currentByteSelection != nil && probe.readCount == 1
             && reader.selectedSearchWitness == nil,
             "History must restore captured raw bytes after query revocation without rereading a path")
+        // Restart Find from the restored byte selection, including NUL and a
+        // malformed UTF-8 byte. No text selection, copy or pathname reopen occurs.
+        let current = reader.currentByteSelection!
+        let callsBeforeSelectionFind = probe.findRequests.count
+        reader.searchMode = .text; reader.searchText = "unrelated"
+        precondition(reader.canFindSelectedBytes)
+        precondition(!reader.findSelectedBytes(selectionID: selected.id))
+        precondition(probe.findRequests.count == callsBeforeSelectionFind && reader.searchMode == .text)
+        precondition(reader.findSelectedBytes(selectionID: current.id))
+        try await wait("selected raw bytes searched") { !reader.busy && reader.searchAuthorized }
+        precondition(reader.searchMode == .hexBytes && reader.searchText == "00ff"
+            && probe.findRequests.count == callsBeforeSelectionFind + 1
+            && probe.findRequests.last?.rawNeedle == [0, 255]
+            && probe.findRequests.last?.pageStartAfter == 0 && probe.findRequests.last?.caseSensitive == true
+            && probe.lifetime.createCount == 1 && probe.lifetime.copyCount == 0 && probe.readCount == 1)
         reader.close()
         try await wait("raw reader retired") { probe.lifetime.closedCount == probe.lifetime.createCount }
 

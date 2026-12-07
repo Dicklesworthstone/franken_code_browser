@@ -134,6 +134,10 @@ extension AtlasObservedReaderModel {
                     HStack {
                         Text(selected.summary).font(.caption).textSelection(.enabled)
                         Spacer()
+                        Button("Find selected bytes in file") {
+                            model.findSelectedBytes(selectionID: selected.id)
+                        }.disabled(!model.canFindSelectedBytes)
+                        .help("Search the opened file from byte zero for these exact original bytes, up to the selected Find scan limit. Select 1–1024 bytes.")
                         Button("Clear byte selection", action: model.clearOriginalByteSelection)
                             .disabled(model.busy)
                     }.controlSize(.small)

@@ -407,6 +407,15 @@ private final class AtlasObservedReaderSession: @unchecked Sendable {
     }
     private func selectedFindRequest(_ mode: AtlasObservedReaderSearchMode,
         selectionID: UUID? = nil) -> AtlasObservedReaderSearchRequest? {
+        if mode == .hexBytes {
+            guard canCopy, supportsRawByteSearch, lastSearchGeneration < UInt64.max,
+                  let selected = currentByteSelection, selectionID == nil || selected.id == selectionID,
+                  selected.end - selected.start <= UInt64(AtlasObservedReaderSearchLimits.rawNeedleBytes),
+                  let hex = selectedOriginalHex(selectionID: selected.id) else { return nil }
+            return try? .init(generation: lastSearchGeneration + 1, needle: hex,
+                encoding: selected.observation.request.encoding, maximumScanBytes: searchScanBytes,
+                countAllMatches: countAllSearchMatches, caseSensitive: true, mode: .hexBytes)
+        }
         guard mode == .text || mode == .occurrences, transport.search != nil,
               lastSearchGeneration < UInt64.max, let selection = searchableSelection,
               selectionID == nil || selection.id == selectionID,
@@ -417,6 +426,10 @@ private final class AtlasObservedReaderSession: @unchecked Sendable {
         return try? .init(generation: lastSearchGeneration + 1, needle: text,
             encoding: selection.observation.request.encoding, maximumScanBytes: searchScanBytes,
             countAllMatches: countAllSearchMatches, caseSensitive: true, mode: mode)
+    }
+    var canFindSelectedBytes: Bool { selectedFindRequest(.hexBytes) != nil }
+    @discardableResult func findSelectedBytes(selectionID: UUID) -> Bool {
+        findSelection(.hexBytes, selectionID: selectionID)
     }
     var canFindSelectedText: Bool { selectedFindRequest(.text) != nil }
     var canFindSelectedOccurrences: Bool { selectedFindRequest(.occurrences) != nil }
