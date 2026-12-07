@@ -183,6 +183,7 @@ pub extern "C" fn fcb_reader_document_source(handle: u64, generation: u64,
 }
 fn copy_mode(mode: u8) -> Result<DocumentCopyMode, AccessError> {
     match mode { 0 => Ok(DocumentCopyMode::RenderedText), 1 => Ok(DocumentCopyMode::EnclosingMarkdown),
+        2 => Ok(DocumentCopyMode::EnclosingMarkdownText),
         _ => Err(AccessError::InvalidArgument) }
 }
 #[unsafe(no_mangle)]

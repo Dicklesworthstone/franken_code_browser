@@ -228,6 +228,7 @@ char *fcb_reader_document_source(uint64_t handle, uint64_t generation,
 /* Explicit copy DATA, never a native clipboard write or export file operation.
  * Mode 0 returns selected rendered UTF-8 text. Mode 1 returns the enclosing
  * original Markdown bytes as hex, including syntax and possibly other text.
+ * Mode 2 returns the decoded enclosing Markdown as text with its exact original hex.
  * Other modes are refused. Nonempty range <=262144 bytes; same offset domain as
  * document_source. Never silently truncates. Old layout generations are rejected.
  */

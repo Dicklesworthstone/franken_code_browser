@@ -7,12 +7,12 @@
 //! opens paths, fetches assets or starts a runtime.
 
 pub use fcb::document::reader::DocumentReadOptions as ReaderDocumentOptions;
-use fcb::document::{TextSelectionRange, reader::{DocumentReader, DocumentReadError}};
+use fcb::document::{TextSelectionRange, reader::{DocumentReader, DocumentReadError, DocumentReadingSelection}};
 use fcb::source::RawPath;
 use fcb_core::{DocumentGeneration, DocumentId};
 use crate::host::document_fragment::{self, FragmentResolution, QualifiedDocumentFragments,
     QualifiedSourceLines, SourceLineFragment, MAX_SOURCE_LINE_FRAGMENT_BYTES};
-use super::{check, range, ByteOffset, HostResponse, Output, ReaderSession,
+use super::{check, range, ByteOffset, HostResponse, Output, OutputError, ReaderSession,
     ReaderSessionError, SelectionIdentity, EXIT_OK, MAX_READER_CONTEXT_BYTES, MAX_READER_WINDOW_BYTES};
 
 pub const MAX_READER_DOCUMENT_PAGE: usize = 128;
@@ -23,6 +23,29 @@ pub enum DocumentCopyMode {
     RenderedText,
     /// Exact bytes of the enclosing Markdown region, NOT per-glyph provenance.
     EnclosingMarkdown,
+    /// Decoded source text of that same enclosing region, including its markup.
+    EnclosingMarkdownText,
+}
+impl DocumentCopyMode {
+    pub(in crate::host) fn write(self, out: &mut Output, selection: &DocumentReadingSelection<'_>)
+        -> Result<(), OutputError> {
+        match self {
+            Self::RenderedText => {
+                out.literal(",\"copy_domain\":\"rendered-text-utf8\",\"text\":")?;
+                out.quoted(selection.rendered_text)
+            }
+            Self::EnclosingMarkdown => {
+                out.literal(",\"copy_domain\":\"enclosing-original-markdown\",\"original_hex\":")?;
+                out.hex(selection.enclosing_original_bytes)
+            }
+            Self::EnclosingMarkdownText => {
+                out.literal(",\"copy_domain\":\"enclosing-markdown-text\",\"text\":")?;
+                out.quoted(selection.enclosing_markdown_text)?;
+                out.literal(",\"original_hex\":")?;
+                out.hex(selection.enclosing_original_bytes)
+            }
+        }
+    }
 }
 impl From<DocumentReadError> for ReaderSessionError {
     fn from(error: DocumentReadError) -> Self { Self::Document(error) }
@@ -184,12 +207,11 @@ impl ReaderSession {
     }
 
     /// Explicit export data only; no clipboard, file write or external action.
-    /// The two copy domains intentionally have different payloads and semantics.
     /// Never shorten a selection silently to fit an output or byte budget.
     pub fn copy_document_selection(&mut self, generation: u64, start: usize, end: usize,
         mode: DocumentCopyMode, mut canceled: impl FnMut() -> bool) -> Result<HostResponse, ReaderSessionError> {
         check(&mut canceled)?; rendered_limit(start, end)?;
-        // Both wire modes advertise enclosing_original_range. Neither may
+        // All copy modes advertise enclosing_original_range. None may
         // publish that authority before qualification, even when only rendered
         // text is copied. Ordinary rendered windows remain independently usable.
         self.qualify_document_source_actions(generation, &mut canceled)?;
@@ -202,16 +224,7 @@ impl ReaderSession {
         out.literal(",")?;
         SelectionIdentity::Document { generation, rendered_start: start as u64, rendered_end: end as u64 }.encode(&mut out)?;
         out.literal(",\"enclosing_original_range\":")?; out.range(selection.enclosing_original_range)?;
-        match mode {
-            DocumentCopyMode::RenderedText => {
-                out.literal(",\"copy_domain\":\"rendered-text-utf8\",\"text\":")?;
-                out.quoted(selection.rendered_text)?;
-            }
-            DocumentCopyMode::EnclosingMarkdown => {
-                out.literal(",\"copy_domain\":\"enclosing-original-markdown\",\"original_hex\":")?;
-                out.hex(selection.enclosing_original_bytes)?;
-            }
-        }
+        mode.write(&mut out, &selection)?;
         out.literal("}\n")?;
         self.finish_output(out, EXIT_OK, &mut canceled)
     }

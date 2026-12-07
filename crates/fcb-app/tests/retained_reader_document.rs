@@ -76,13 +76,18 @@ fn preview_rows_advertise_the_same_enclosing_markdown_as_their_source_and_copy_a
             let selected = &bytes[a..b];
             if selected.starts_with("# Café **Guide**".as_bytes()) { heading_rows += 1; }
             else { assert!(selected.starts_with(b"A **bold** paragraph")); paragraph_rows += 1; }
-            for mode in [DocumentCopyMode::RenderedText, DocumentCopyMode::EnclosingMarkdown] {
+            for mode in [DocumentCopyMode::RenderedText, DocumentCopyMode::EnclosingMarkdown, DocumentCopyMode::EnclosingMarkdownText] {
                 let copy = reader.copy_document_selection(1, start, end, mode, || false).unwrap();
                 let copy = parse(copy.as_str().as_bytes()).unwrap();
                 assert_eq!(copy.get("enclosing_original_range"), original);
                 match mode {
                     DocumentCopyMode::RenderedText => assert_eq!(copy.get("text").text(), text),
                     DocumentCopyMode::EnclosingMarkdown => assert_eq!(copy.get("original_hex").text(), hex(selected)),
+                    DocumentCopyMode::EnclosingMarkdownText => {
+                        assert_eq!(copy.get("copy_domain").text(), "enclosing-markdown-text");
+                        assert_eq!(copy.get("text").text().as_bytes(), selected);
+                        assert_eq!(copy.get("original_hex").text(), hex(selected));
+                    }
                 }
             }
         }
@@ -104,8 +109,8 @@ fn unqualified_source_coordinates_refuse_actions_without_disabling_rendered_read
     assert_eq!(reader.document_at_heading(1, "target", 4, || false).err(), refused);
     assert_eq!(reader.document_at_source(1, original, 4, || false).err(), refused);
     assert_eq!(reader.document_selection_source(1, start, end, 64, || false).err(), refused);
-    // The current copy wire includes an original range in both domains.
-    for mode in [DocumentCopyMode::RenderedText, DocumentCopyMode::EnclosingMarkdown] {
+    // All copy domains include the original range.
+    for mode in [DocumentCopyMode::RenderedText, DocumentCopyMode::EnclosingMarkdown, DocumentCopyMode::EnclosingMarkdownText] {
         assert_eq!(reader.copy_document_selection(1, start, end, mode, || false).err(), refused);
     }
     let page = reader.document_window(1, 0, 64, || false).unwrap();
@@ -356,6 +361,15 @@ fn utf16_preview_rows_find_headings_and_copy_use_one_original_capture() {
         assert_eq!(copied.get("original_hex").text(), hex(&expected));
         assert_eq!(copied.get("enclosing_original_range").get("start").number(),
             (2 + 2 * text[..text.find("A **bold").unwrap()].encode_utf16().count()) as u64);
+        let markup = reader.copy_document_selection(1, start, end, DocumentCopyMode::EnclosingMarkdownText, || false).unwrap();
+        let markup = parse(markup.as_str().as_bytes()).unwrap();
+        assert_eq!(markup.get("enclosing_original_range"), copied.get("enclosing_original_range"));
+        assert_eq!(markup.get("original_hex"), copied.get("original_hex"));
+        let decoded = markup.get("text").text();
+        assert!(decoded.contains("**bold** phrase with 😀."));
+        let roundtrip: Vec<u8> = decoded.encode_utf16()
+            .flat_map(|unit| if little { unit.to_le_bytes() } else { unit.to_be_bytes() }).collect();
+        assert_eq!(roundtrip, expected);
         let shown = reader.copy_document_selection(1, start, end, DocumentCopyMode::RenderedText, || false).unwrap();
         assert_eq!(parse(shown.as_str().as_bytes()).unwrap().get("text").text(), "bold");
         let source = reader.document_selection_source(1, start, end, 1024, || false).unwrap();

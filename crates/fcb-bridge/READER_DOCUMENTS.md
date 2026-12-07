@@ -38,9 +38,10 @@ range and window-local UTF-8 selection. Native layout still owns any subsequent
 UTF-16, bidi, glyph, accessibility or display-frame mapping.
 
 `fcb_reader_document_copy` mode 0 returns selected rendered UTF-8 text. Mode 1
-returns exact original bytes of the enclosing Markdown region as hex. These are
-intentionally different: selecting the displayed word `bold` can copy `bold` in
-mode 0 but a paragraph containing `**bold**` and other text in mode 1. Enclosing
+returns exact original bytes of the enclosing Markdown region as hex. Mode 2
+returns the same region as decoded `text` and its lossless `original_hex` witness
+under `copy_domain: "enclosing-markdown-text"`. Selecting the displayed word
+`bold` can copy a paragraph containing `**bold**` with its original line endings. Enclosing
 source is never labeled per-glyph provenance. Copy returns data; it does not write
 a clipboard, create an export file, follow a link or acquire new authority.
 

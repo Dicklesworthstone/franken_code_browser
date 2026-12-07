@@ -46,7 +46,8 @@ fn all_document_entrypoint_types_and_public_header_names_agree() {
 fn copy_modes_are_explicit_not_truthy_boolean_aliases() {
     assert_eq!(copy_mode(0).unwrap(), DocumentCopyMode::RenderedText);
     assert_eq!(copy_mode(1).unwrap(), DocumentCopyMode::EnclosingMarkdown);
-    for mode in 2..=u8::MAX { assert_eq!(copy_mode(mode).err(), Some(AccessError::InvalidArgument)); }
+    assert_eq!(copy_mode(2).unwrap(), DocumentCopyMode::EnclosingMarkdownText);
+    for mode in 3..=u8::MAX { assert_eq!(copy_mode(mode).err(), Some(AccessError::InvalidArgument)); }
 }
 
 #[test]
@@ -345,6 +346,9 @@ fn utf16_native_document_transport_preserves_heading_source_copy_and_styled_rang
         let copied = take(fcb_reader_document_copy(handle.0, 1, 0, 6, 1));
         let expected: String = bytes[2..2 + 2 * "# Target".len()].iter().map(|byte| format!("{byte:02x}")).collect();
         assert!(copied.contains(&expected), "{copied}");
+        let markup = take(fcb_reader_document_copy(handle.0, 1, 0, 6, 2));
+        assert!(markup.contains("\"copy_domain\":\"enclosing-markdown-text\""), "{markup}");
+        assert!(markup.contains("\"text\":\"# Target") && markup.contains(&expected), "{markup}");
         let needle = CString::new("bold phrase").unwrap();
         let found = take(unsafe { fcb_reader_document_find(handle.0, 1, needle.as_ptr(), 0, 64) });
         assert!(found.contains("\"matches_seen\":\"1\""), "{found}");

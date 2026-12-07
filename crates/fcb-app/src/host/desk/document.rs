@@ -217,7 +217,7 @@ impl DeskDocument {
         start: usize, end: usize, mode: DocumentCopyMode, mut canceled: impl FnMut() -> bool)
         -> Result<HostResponse, DeskDocumentError> {
         rendered_limit(start, end)?; check(&mut canceled)?;
-        // The existing copy response carries an original range in both modes.
+        // The existing copy response carries an original range in every mode.
         // Do not publish it as verified evidence from an unqualified source map.
         self.qualify_source_actions(desk, expected, generation, &mut canceled)?;
         let selection = self.layout(desk, expected, generation)?.selection(TextSelectionRange::new(start, end))?;
@@ -230,10 +230,7 @@ impl DeskDocument {
         out.literal(",\"end\":")?; out.integer(end as u64)?;
         out.literal("},\"enclosing_original_range\":")?; out.range(selection.enclosing_original_range)?;
         out.literal(",\"clipboard_written\":false")?;
-        match mode {
-            DocumentCopyMode::RenderedText => { out.literal(",\"copy_domain\":\"rendered-text-utf8\",\"text\":")?; out.quoted(selection.rendered_text)?; }
-            DocumentCopyMode::EnclosingMarkdown => { out.literal(",\"copy_domain\":\"enclosing-original-markdown\",\"original_hex\":")?; out.hex(selection.enclosing_original_bytes)?; }
-        }
+        mode.write(&mut out, &selection)?;
         out.literal("}\n")?;
         Ok(desk.finish(out, EXIT_OK, &mut canceled)?)
     }

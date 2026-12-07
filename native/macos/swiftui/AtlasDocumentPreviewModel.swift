@@ -879,21 +879,25 @@ struct AtlasMarkdownPreviewPreference {
 
     /// Clipboard access occurs only in the explicit UI action's synchronous
     /// callback, after response and current-page validation. Stale/canceled work
-    /// cannot write later. Original Markdown is exposed as lossless hex, not as
-    /// an invented decoded selection or the complete current disk file.
+    /// cannot write later. The engine supplies both original-byte and decoded
+    /// Markdown representations from the enclosing block in the same capture.
     func copy(_ target: AtlasReaderDocumentTarget, mode: AtlasReaderDocumentCopyMode,
               deliver: @escaping Clipboard) {
         guard allows(target) else { return }
         perform(.copy(target, mode), notice: "Preparing verified copy…") { model, result in
             guard case .copy(let copy) = result, copy.target == target, copy.mode == mode,
+                  copy.enclosingOriginal == target.line.enclosingOriginal,
                   model.page?.target(at: target.line.id) == target else { throw AtlasReaderError.invalidResponse }
             let ticket = model.operation
             let success = deliver(copy.value)
             // A host clipboard adapter may synchronously close/replace a view.
             guard model.operation == ticket else { return }
-            model.notice = success
-                ? (mode == .renderedText ? "Copied rendered row text." : "Copied enclosing original Markdown bytes as hex.")
-                : "Clipboard write failed."
+            guard success else { model.notice = "Clipboard write failed."; return }
+            switch mode {
+            case .renderedText: model.notice = "Copied rendered row text."
+            case .enclosingMarkdown: model.notice = "Copied enclosing original Markdown bytes as hex."
+            case .enclosingMarkdownText: model.notice = "Copied enclosing Markdown source text."
+            }
         }
     }
     func allows(_ target: AtlasReaderDocumentTarget) -> Bool {

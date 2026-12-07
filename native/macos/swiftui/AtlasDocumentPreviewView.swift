@@ -191,6 +191,7 @@ import AppKit
                                         Button("Open in source reader") { model.showSource(target, navigate: openSource) }
                                     }
                                     Button("Copy rendered row") { copy(target, mode: .renderedText) }
+                                    Button("Copy enclosing Markdown") { copy(target, mode: .enclosingMarkdownText) }
                                     Button("Copy enclosing Markdown hex") { copy(target, mode: .enclosingMarkdown) }
                                 } label: { Image(systemName: "doc.on.doc") }
                                 .menuStyle(.borderlessButton)
@@ -368,7 +369,10 @@ import AppKit
                         .disabled(!model.allows(source.target))
                         .help("Navigate within this same capture; do not reopen the live file")
                 }
-                Button("Copy region hex") { copy(source.target, mode: .enclosingMarkdown) }
+                Menu("Copy region") {
+                    Button("Markdown text") { copy(source.target, mode: .enclosingMarkdownText) }
+                    Button("Original bytes as hex") { copy(source.target, mode: .enclosingMarkdown) }
+                }
                     .disabled(!model.allows(source.target))
             }
             .controlSize(.small).padding(8)

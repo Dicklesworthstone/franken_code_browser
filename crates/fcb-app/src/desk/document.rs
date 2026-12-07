@@ -18,7 +18,7 @@ pub(super) const DOCUMENT_HELP: &str = "\nMarkdown on retained desk panes (no so
   doc-heading PANE DOCUMENT_GEN CANONICAL_SLUG\n\
   doc-sync PANE DOCUMENT_GEN COUNT | doc-split PANE DOCUMENT_GEN COUNT\n\
   doc-select PANE DOCUMENT_GEN RENDERED_UTF8_START RENDERED_UTF8_END\n\
-  doc-copy PANE DOCUMENT_GEN START END rendered|markdown\n\
+  doc-copy PANE DOCUMENT_GEN START END rendered|markdown|markdown-text\n\
   doc-clear PANE DOCUMENT_GEN\n\
 Prepare/reflow uses a new increasing document generation, separate from queries.\n\
 The source must be complete UTF-8 or BOM-marked UTF-16, at most 64 KiB on this CLI\n\
@@ -123,6 +123,7 @@ impl DocumentCommands {
             ("doc-copy", [p, generation, start, end, mode]) => {
                 let mode = match *mode { "rendered" => DocumentCopyMode::RenderedText,
                     "markdown" => DocumentCopyMode::EnclosingMarkdown,
+                    "markdown-text" => DocumentCopyMode::EnclosingMarkdownText,
                     _ => return Err(Failure::Protocol("DESK_DOCUMENT_COPY_MODE")) };
                 Ok(self.get(pane(desk, p)?)?.copy(desk, expected, number(generation)?, count(start)?, count(end)?, mode, &mut *canceled)?)
             }

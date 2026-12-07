@@ -162,8 +162,10 @@ private enum Fixture {
         out["enclosing_original_range"] = range(paragraph.start, paragraph.end)
         if mode == .renderedText { out["copy_domain"] = "rendered-text-utf8"; out["text"] = target.line.text }
         else {
-            out["copy_domain"] = "enclosing-original-markdown"
-            out["original_hex"] = hex(raw[Int(paragraph.start)..<Int(paragraph.end)])
+            let bytes = raw[Int(paragraph.start)..<Int(paragraph.end)]
+            out["copy_domain"] = mode == .enclosingMarkdown ? "enclosing-original-markdown" : "enclosing-markdown-text"
+            out["original_hex"] = hex(bytes)
+            if mode == .enclosingMarkdownText { out["text"] = String(decoding: bytes, as: UTF8.self) }
         }
         return out
     }
@@ -240,7 +242,7 @@ private enum Fixture {
         if case .prepared(let empty, _) = try prepare.decode(Fixture.json(emptyRow)) {
             check(empty.target(at: 0) == nil, "synthetic row acquired source/copy authority")
         } else { fatalError("wrong result") }
-        for mode in [AtlasReaderDocumentCopyMode.renderedText, .enclosingMarkdown] {
+        for mode in [AtlasReaderDocumentCopyMode.renderedText, .enclosingMarkdown, .enclosingMarkdownText] {
             let job = try state.admit(.copy(target, mode), info: info)
             let response = try job.decode(Fixture.json(Fixture.copy(target, mode: mode)))
             try state.accept(response, job: job)
@@ -257,6 +259,14 @@ private enum Fixture {
             wrong = Fixture.copy(target, mode: mode)
             wrong[mode == .renderedText ? "text" : "original_hex"] = "wrong"
             rejects("copy evidence mismatch") { _ = try job.decode(Fixture.json(wrong)) }
+            wrong = Fixture.copy(target, mode: mode)
+            wrong["enclosing_original_range"] = Fixture.range(Fixture.paragraph.start + 1, Fixture.paragraph.end + 1)
+            rejects("copy for a different source block") { _ = try job.decode(Fixture.json(wrong)) }
+            if mode == .enclosingMarkdownText {
+                wrong = Fixture.copy(target, mode: mode)
+                wrong["text"] = "A **cold** line.\n"
+                rejects("changed markup of equal length") { _ = try job.decode(Fixture.json(wrong)) }
+            }
         }
         let sourceJob = try state.admit(.source(target), info: info)
         let sourceResult = try sourceJob.decode(Fixture.json(Fixture.sourcePage(target)))
@@ -372,12 +382,18 @@ private enum Fixture {
             rejects("UTF-16 navigation accepted an odd original offset") {
                 _ = try state.admit(.fromSource(offset: target.line.enclosingOriginal!.start + 1), info: info)
             }
-            for mode in [AtlasReaderDocumentCopyMode.renderedText, .enclosingMarkdown] {
+            for mode in [AtlasReaderDocumentCopyMode.renderedText, .enclosingMarkdown, .enclosingMarkdownText] {
                 let job = try state.admit(.copy(target, mode), info: info)
                 guard case .copy(let copy) = try job.decode(encoded(Fixture.copy(target, mode: mode))) else { fatalError() }
                 check(copy.enclosingOriginal == target.line.enclosingOriginal, "Copy lost the original UTF-16 source region")
                 if mode == .renderedText { check(copy.value == target.line.text, "Rendered text copy changed encoding domain") }
-                else {
+                else if mode == .enclosingMarkdownText {
+                    check(copy.value == "A **bold** line.\n", "Decoded original markup lost its syntax")
+                    var swapped = Fixture.encoded(Fixture.copy(target, mode: mode), as: encoding)
+                    let other = Fixture.encoded(Fixture.copy(target, mode: mode), as: encoding == "utf16le" ? "utf16be" : "utf16le")
+                    swapped["original_hex"] = other["original_hex"]
+                    rejects("source text with a wrong-endian witness") { _ = try job.decode(Fixture.json(swapped)) }
+                } else {
                     let codec: String.Encoding = encoding == "utf16le" ? .utf16LittleEndian : .utf16BigEndian
                     check(copy.value == Fixture.hex("A **bold** line.\n".data(using: codec)!),
                           "Original Markdown copy must preserve exact encoded bytes")

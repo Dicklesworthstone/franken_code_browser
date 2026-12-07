@@ -378,7 +378,9 @@ struct AtlasReaderDocumentLinkActivation: Sendable {
     let page: AtlasReaderDocumentPage?
 }
 
-enum AtlasReaderDocumentCopyMode: UInt8, Sendable { case renderedText = 0, enclosingMarkdown = 1 }
+enum AtlasReaderDocumentCopyMode: UInt8, Sendable {
+    case renderedText = 0, enclosingMarkdown = 1, enclosingMarkdownText = 2
+}
 struct AtlasReaderDocumentCopy: Sendable {
     let target: AtlasReaderDocumentTarget
     let enclosingOriginal: AtlasDocumentByteRange
@@ -1085,7 +1087,8 @@ private struct AtlasReaderDocumentWire: Decodable {
     func copy(_ target: AtlasReaderDocumentTarget, mode: AtlasReaderDocumentCopyMode) throws -> AtlasReaderDocumentCopy {
         try selection(target)
         let original = try range("enclosing_original_range")
-        guard target.inventory.admitsOriginal(original), original.length <= AtlasReaderLimits.maximumPageBytes else {
+        guard original == target.line.enclosingOriginal, target.inventory.admitsOriginal(original),
+              original.length <= AtlasReaderLimits.maximumPageBytes else {
             throw AtlasReaderError.invalidResponse
         }
         let value: String
@@ -1098,6 +1101,18 @@ private struct AtlasReaderDocumentWire: Decodable {
             value = try text("original_hex")
             guard try text("copy_domain") == "enclosing-original-markdown", try absent(["text"]),
                   AtlasReaderWire.validHex(value, bytes: original.length) else { throw AtlasReaderError.invalidResponse }
+        case .enclosingMarkdownText:
+            value = try text("text")
+            let hex = try text("original_hex")
+            // The engine returns its exact decoded source slice. Verify it in
+            // the capture's encoding before handing text to a native clipboard.
+            guard try text("copy_domain") == "enclosing-markdown-text",
+                  UInt64(value.utf8.count) <= AtlasReaderDocumentLimits.sourceBytes,
+                  AtlasReaderWire.validHex(hex, bytes: original.length),
+                  try AtlasReaderPosition.verifiesSourceOffset(text: value, utf8Offset: 0,
+                      utf16Offset: 0, originalHex: hex, visibleStart: original.start,
+                      originalOffset: original.start, encoding: target.inventory.identity.encoding,
+                      hasReplacements: false) else { throw AtlasReaderError.invalidResponse }
         }
         return .init(target: target, enclosingOriginal: original, mode: mode, value: value)
     }

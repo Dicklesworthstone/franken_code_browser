@@ -91,8 +91,13 @@ import Foundation
                 originalHex: "232068690a", enclosingOriginal: .init(start: 3, end: 7),
                 selectionUTF8: .init(start: 0, end: 4), selectedHex: "23206869"))
         case .copy(let target, let mode):
-            return .copy(.init(target: target, enclosingOriginal: .init(start: 3, end: 7),
-                mode: mode, value: mode == .renderedText ? target.line.text : "23206869"))
+            let value: String = switch mode {
+            case .renderedText: target.line.text
+            case .enclosingMarkdown: "23206869"
+            case .enclosingMarkdownText: "# hi"
+            }
+            return .copy(.init(target: target, enclosingOriginal: target.line.enclosingOriginal!,
+                mode: mode, value: value))
         case .prepareLinks: return .links(links(first: 0))
         case .links(let first): return .links(links(first: first))
         case .link(let target):
@@ -279,6 +284,10 @@ import Foundation
             m.copy(target, mode: .enclosingMarkdown) { copies.append($0); return true }
             await wait { !m.busy }
             check(copies == ["Row 0", "23206869"] && m.notice.contains("original Markdown bytes as hex"), "Original copy is explicit lossless hex")
+            m.copy(target, mode: .enclosingMarkdownText) { copies.append($0); return true }
+            await wait { !m.busy }
+            check(copies == ["Row 0", "23206869", "# hi"] && m.notice == "Copied enclosing Markdown source text.",
+                  "Source-text copy places actual captured markup on the clipboard")
             m.copy(target, mode: .renderedText) { _ in false }; await wait { !m.busy }
             check(m.notice == "Clipboard write failed.", "Failed clipboard writes are not success")
             m.next(); await wait { !m.busy }
@@ -401,6 +410,17 @@ import Foundation
             f.release(replacement: .copy(wrong)); await wait { !m.busy }
             check(writes == 0 && m.notice == AtlasReaderError.invalidResponse.message,
                   "Wrong copy domain cannot reach the clipboard callback")
+            m.copy(target, mode: .enclosingMarkdownText) { _ in writes += 1; return true }
+            await wait { f.pending.count == 1 }
+            let shifted = AtlasReaderDocumentCopy(target: target, enclosingOriginal: .init(start: 4, end: 8),
+                mode: .enclosingMarkdownText, value: "# hi")
+            f.release(replacement: .copy(shifted)); await wait { !m.busy }
+            check(writes == 0 && m.notice == AtlasReaderError.invalidResponse.message,
+                  "Source text from a different block cannot reach the clipboard")
+            m.copy(target, mode: .enclosingMarkdownText) { _ in writes += 1; return true }
+            await wait { f.pending.count == 1 }
+            m.cancel(); f.release(); await settle()
+            check(writes == 0, "A canceled Markdown source copy cannot write later")
             f.held = false
             m.copy(target, mode: .renderedText) { _ in m.close(); return true }
             await wait { !m.busy }; await settle()

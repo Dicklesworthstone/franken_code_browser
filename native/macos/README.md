@@ -3434,6 +3434,12 @@ keeps the exact encoded bytes. A malformed sequence, odd byte offset or position
 inside a surrogate pair cannot become an approximate source selection. The same
 rules apply to live projects, saved archives, Reading Desk and CLI document views.
 
+In Text preview, the copy menu on a mapped row offers **Copy enclosing Markdown**.
+In Styled preview, select a mapped element and choose **Copy region → Markdown text**.
+Both copy the engine-selected source block, including its markup and captured line
+endings. **Copy rendered row** gives the displayed row. The separate hex action
+preserves every original byte, including UTF-16 byte order.
+
 Styled pages draw FrankenMarkdown's shaped glyph IDs and positions using the
 exact bundled font bytes supplied by the retained reader. Headings, prose,
 lists, quotes, tables, code fences and supported vector decorations retain the

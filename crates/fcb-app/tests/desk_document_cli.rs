@@ -179,7 +179,7 @@ fn utf16_desk_preview_selection_and_original_copy_preserve_the_opened_bytes() {
         let bytes: Vec<u8> = "\u{feff}Hello **world**.\r\n".encode_utf16()
             .flat_map(|unit| if little { unit.to_le_bytes() } else { unit.to_be_bytes() }).collect();
         let (_, source) = fixture(&bytes);
-        let (exit, rows) = invoke(&format!("0\topen\t{}\n1\tdoc-prepare\t1\t1\t80\n1\tdoc-copy\t1\t1\t6\t11\trendered\n1\tdoc-copy\t1\t1\t6\t11\tmarkdown\n1\tdoc-select\t1\t1\t6\t11\n5\tcopy\t1\n5\tquit\n", source.display()));
+        let (exit, rows) = invoke(&format!("0\topen\t{}\n1\tdoc-prepare\t1\t1\t80\n1\tdoc-copy\t1\t1\t6\t11\trendered\n1\tdoc-copy\t1\t1\t6\t11\tmarkdown\n1\tdoc-select\t1\t1\t6\t11\n5\tcopy\t1\n5\tdoc-copy\t1\t1\t6\t11\tmarkdown-text\n5\tquit\n", source.display()));
         assert_eq!(exit, EXIT_OK);
         assert_eq!(result(&rows[2]).get("text").text(), "world");
         let range = result(&rows[3]).get("enclosing_original_range");
@@ -189,7 +189,12 @@ fn utf16_desk_preview_selection_and_original_copy_preserve_the_opened_bytes() {
         let expected: String = bytes[a..b].iter().map(|byte| format!("{byte:02x}")).collect();
         assert_eq!(result(&rows[3]).get("original_hex").text(), expected);
         assert_eq!(result(&rows[5]).get("original_hex"), result(&rows[3]).get("original_hex"));
-        assert_eq!(result(&rows[6]).get("initial_source_bytes_read").number(), bytes.len() as u64);
+        let markup = result(&rows[6]);
+        assert_eq!(markup.get("copy_domain").text(), "enclosing-markdown-text");
+        assert_eq!(markup.get("original_hex").text(), expected);
+        assert!(markup.get("text").text().contains("Hello **world**."));
+        assert!(!markup.get("clipboard_written").flag());
+        assert_eq!(result(&rows[7]).get("initial_source_bytes_read").number(), bytes.len() as u64);
         assert_eq!(fs::read(&source).unwrap(), bytes);
     }
 }
