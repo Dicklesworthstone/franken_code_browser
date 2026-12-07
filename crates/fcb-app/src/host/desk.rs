@@ -32,7 +32,7 @@ pub const MAX_DESK_COPY_BYTES: usize = 256 * 1024;
 pub enum DeskSessionError {
     Desk(DeskError), Host(HostError), App(AppError), Reader(ReaderError),
     Stream(StreamReadError), Query(QueryError), Output(OutputError), Observed(ObservedReaderError),
-    MissingQuery, StaleQuery, MissingHit, ExpressionScopeUnsupported,
+    MissingQuery, StaleQuery, MissingHit, NoMoreMatches, ExpressionScopeUnsupported,
 }
 impl std::fmt::Display for DeskSessionError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -43,6 +43,7 @@ impl std::fmt::Display for DeskSessionError {
             Self::Observed(e) => write!(f, "{e}"), Self::Query(e) => write!(f, "{e}"),
             Self::MissingQuery => f.write_str("DESK_NO_QUERY"), Self::StaleQuery => f.write_str("DESK_STALE_QUERY"),
             Self::MissingHit => f.write_str("DESK_MISSING_HIT"),
+            Self::NoMoreMatches => f.write_str("DESK_NO_MORE_MATCHES"),
             Self::ExpressionScopeUnsupported => f.write_str("DESK_EXPRESSION_SCOPE_UNSUPPORTED"),
         }
     }
@@ -85,6 +86,8 @@ pub struct DeskSession {
     next_allocation: u64,
     query: Option<AcceptedQuery>,
     last_query_attempt: u64,
+    open_query: Option<open_search::AcceptedOpenQuery>,
+    last_open_query_attempt: u64,
     initial_source_bytes_read: u64,
     imports: [Option<imports::ImportLink>; 64],
     budget: ResourceBudget,
@@ -100,7 +103,8 @@ impl DeskSession {
             ByteLength::new((size_of::<Self>() + 256 * 1024) as u64)).map_err(|_| AppError::Admission)?;
         let desk = ReadingDesk::new(owner, limits, &budget, allocation(2)?)?;
         Ok(Self { desk, next_source: 1, next_allocation: 3, query: None,
-            last_query_attempt: 0, initial_source_bytes_read: 0, imports: [None; 64], budget, _lease: lease })
+            last_query_attempt: 0, open_query: None, last_open_query_attempt: 0,
+            initial_source_bytes_read: 0, imports: [None; 64], budget, _lease: lease })
     }
     pub fn model(&self) -> &ReadingDesk { &self.desk }
     pub fn accepted_query(&self) -> Option<u64> { self.query.as_ref().map(|q| q.generation) }
@@ -157,6 +161,9 @@ impl DeskSession {
         out.literal(",\"query_retains_source\":")?; out.boolean(self.query.is_some())?;
         out.literal(",\"accepted_query_generation\":")?; optional(&mut out, self.accepted_query())?;
         out.literal(",\"last_query_attempt\":")?; out.integer(self.last_query_attempt)?;
+        out.literal(",\"capture_query_retains_sources\":")?; out.boolean(self.open_query.is_some())?;
+        out.literal(",\"accepted_capture_query_generation\":")?; optional(&mut out, self.accepted_open_query())?;
+        out.literal(",\"last_capture_query_attempt\":")?; out.integer(self.last_open_query_attempt)?;
         out.literal(",\"active_pane\":")?; optional(&mut out, self.desk.active().map(DeskPaneId::get))?;
         out.literal(",\"can_go_back\":")?; out.boolean(self.desk.can_go_back())?;
         out.literal(",\"can_go_forward\":")?; out.boolean(self.desk.can_go_forward())?;
@@ -370,3 +377,5 @@ pub mod reader;
 
 /// Bounded text modes and occurrence windows over retained source captures.
 pub mod search;
+/// Search a frozen, deduplicated collection of the currently open desk captures.
+pub mod open_search;

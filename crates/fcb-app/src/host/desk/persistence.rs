@@ -137,6 +137,7 @@ impl DeskSession {
         let restored = self.desk.restore_checkpoint(expected, attempt, bytes, allocation, canceled)?;
         self.next_source = self.next_source.max(restored.next_source_identity);
         self.query = None;
+        self.open_query = None;
         Ok(restored.change)
     }
 
