@@ -5,10 +5,10 @@
 
 /* Public-header-checked foreign boundary. These responses test Swift marshaling
  * and ownership; real archive/posting behavior is exercised in saved_sessions_tests. */
-static uint64_t calls[35];
+static uint64_t calls[36];
 static int result_mode;
 void fixture_saved_index_mode(int mode) { result_mode = mode; }
-uint64_t fixture_saved_index_count(uint64_t index) { assert(index < 35); return calls[index]; }
+uint64_t fixture_saved_index_count(uint64_t index) { assert(index < 36); return calls[index]; }
 static char *reply(void) {
     if (result_mode == 1) return NULL;
     if (result_mode == 2) { char *p = malloc(2); assert(p); p[0] = (char)0xff; p[1] = 0; return p; }
@@ -117,6 +117,21 @@ char *fcb_saved_search_raw_scoped_page(uint64_t handle, uint64_t generation, con
     assert(scope == 2 && path && path_bytes == sizeof(expected));
     assert(memcmp(path, expected, sizeof(expected)) == 0);
     calls[34]++; return reply();
+}
+char *fcb_saved_search_regex_scoped_page(uint64_t handle, uint64_t generation, const char *pattern,
+    uint64_t matches, uint64_t scan_bytes, uint64_t skip, uint64_t scope,
+    const uint8_t *path, uint64_t path_bytes) {
+    assert(handle == UINT64_MAX - 10 && generation == UINT64_MAX - 9);
+    assert(pattern && strcmp(pattern, "a.+b") == 0);
+    assert(matches == 128 && scan_bytes == 268435456 && skip == UINT64_MAX - 1);
+    if (scope == 0) {
+        assert(!path && !path_bytes);
+    } else {
+        const uint8_t expected[] = {'s','r','c','/',0xff};
+        assert(scope == 2 && path && path_bytes == sizeof(expected));
+        assert(memcmp(path, expected, sizeof(expected)) == 0);
+    }
+    calls[35]++; return reply();
 }
 STUB4(fcb_saved_results)
 STUB2(fcb_saved_clear_results)

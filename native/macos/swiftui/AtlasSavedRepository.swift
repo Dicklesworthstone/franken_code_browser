@@ -826,4 +826,5 @@ struct AtlasSavedTransport: Sendable {
     // Optional closures keep older embedders/source-only fixture hosts valid.
     var imagesAuthorize: (@Sendable (UInt64, UInt64, UInt64, UInt64) -> String?)? = nil
     var imagePrepare: (@Sendable (UInt64, UInt64, UInt64, UInt64, UInt64, UInt64) -> String?)? = nil
+    var regexSearch: (@Sendable (UInt64, AtlasSavedRegexRequest) -> String?)? = nil
 }

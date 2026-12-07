@@ -2,6 +2,7 @@ import Foundation
 
 enum AtlasSavedReaderOrigin: Sendable {
     case member
+    case regexHit(request: AtlasSavedRegexRequest, hit: AtlasSavedRegexHit)
     case trail(generation: UInt64, digest: String, entry: AtlasSavedTrailEntry)
     case pathHit(generation: UInt64, hit: AtlasSavedPathHit)
     case relationship(generation: UInt64, link: AtlasSavedLink, side: AtlasSavedLinkSide)
@@ -27,7 +28,7 @@ enum AtlasSavedReaderOrigin: Sendable {
         case .hit(_, _, let hit, _, _), .rawHit(_, _, let hit, _, _, _),
             .expressionHit(_, _, _, let hit, _, _, _): return hit
         case .structureHit(_, _, _, _, let item, _): return item.hit
-        case .member, .trail, .relationship, .importLink, .pathHit: return nil
+        case .member, .regexHit, .trail, .relationship, .importLink, .pathHit: return nil
         }
     }
 }
@@ -111,7 +112,7 @@ struct AtlasSavedReaderReceipt: Sendable {
         origin: AtlasSavedReaderOrigin, destination: UInt64) throws -> Self {
         let command: String
         switch origin {
-        case .member, .hit, .rawHit, .pathHit: command = "open-reader"
+        case .member, .regexHit, .hit, .rawHit, .pathHit: command = "open-reader"
         case .trail: command = "trail-open-reader"
         case .relationship: command = "relationships-open-reader"
         case .importLink: command = "imports-open-reader"
@@ -190,7 +191,7 @@ struct AtlasSavedReaderReceipt: Sendable {
                 // the selected payload into a giant hexadecimal witness.
                 request = .window(offset: entry.range.contextStart, bytes: 16 * 1024)
                 match = nil
-            case .member, .pathHit:
+            case .member, .regexHit, .pathHit:
                 if case .pathHit(let generation, let hit) = origin {
                     guard generation > 0, hit.member.matches(member) else { throw AtlasSavedError.invalidResponse }
                 }
@@ -450,6 +451,22 @@ struct AtlasSavedReaderReceipt: Sendable {
         } catch let error as AtlasSavedError { throw error }
         catch { throw AtlasSavedError.invalidResponse }
     }
+    func validateRegexPage(_ page: AtlasReaderPage?, hit: AtlasSavedRegexHit) throws {
+        guard let page, page.identity.matches(window.identity), page.identity.pathBytes == hit.path.bytes,
+              page.identity.capturedBytes == hit.byteLength, page.start <= hit.start, hit.start < page.end else {
+            throw AtlasSavedError.invalidResponse
+        }
+        // A member-open receipt carries its first 16 KiB. A far match may
+        // share no bytes with it; the full member digest binds both readers.
+        let first = max(window.start, page.start), end = min(window.end, page.end)
+        if first < end {
+            let count = Int(end - first) * 2
+            guard page.originalHex.utf8.dropFirst(Int(first - page.start) * 2).prefix(count)
+                    .elementsEqual(window.originalHex.utf8.dropFirst(Int(first - window.start) * 2).prefix(count)) else {
+                throw AtlasSavedError.invalidResponse
+            }
+        }
+    }
     func validateInitialPage(_ page: AtlasReaderPage?) throws {
         guard let page, page.identity.matches(window.identity), page.start == window.start else {
             throw AtlasSavedError.invalidResponse
@@ -622,6 +639,8 @@ final class AtlasSavedReaderReceiptBox: @unchecked Sendable {
     var evidenceLabel: String {
         switch origin {
         case .member: return "Exact saved member · \(member.observedBytes) original bytes"
+        case .regexHit(_, let hit):
+            return "Saved regex match \(hit.scopeOccurrence) · original bytes \(hit.start)..<\(hit.end)"
         case .trail(_, _, let entry):
             return "Reading trail item \(entry.id + 1) · \(entry.range.label) · explicit user selection"
         case .pathHit(_, let hit):

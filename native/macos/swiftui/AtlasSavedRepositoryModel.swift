@@ -164,6 +164,8 @@ private final class AtlasSavedSession: @unchecked Sendable {
     private(set) var trailExportNotice = "Export the attached trail’s notes and exact saved-source selections."
     private(set) var searchPage: AtlasSavedSearchPage?
     private(set) var queryGeneration: UInt64?
+    private(set) var regexPage: AtlasSavedRegexPage?
+    private var lastRegexAttempt: UInt64 = 0
     private(set) var expressionPage: AtlasSavedExpressionPage?
     private(set) var expressionGeneration: UInt64?
     private(set) var structurePage: AtlasSavedStructurePage?
@@ -290,7 +292,14 @@ private final class AtlasSavedSession: @unchecked Sendable {
         return indexBuildOutcomeKnown && request.identity == info?.identity && receipt.identity == request.identity &&
             receipt.operation == request.operation && receipt.attachEligible && receipt.pin != nil
     }
-    var canSearch: Bool { canOperate && (searchMode.structure != nil || indexStateKnown) }
+    var canSearch: Bool {
+        guard canOperate, info != nil else { return false }
+        return searchMode == .regex ? transport.regexSearch != nil : searchMode.structure != nil || indexStateKnown
+    }
+    var regexIsCurrent: Bool {
+        guard searchMode == .regex, let page = regexPage, page.identity == info?.identity else { return false }
+        return page.request.pattern.utf8.elementsEqual(searchInput.utf8) && page.request.scope == structureScope
+    }
     var searchIsCurrent: Bool {
         guard let searchPage, searchMode == searchPage.searchMode, info?.identity == searchPage.identity,
               queryGeneration == searchPage.generation else { return false }
@@ -381,6 +390,7 @@ private final class AtlasSavedSession: @unchecked Sendable {
                 model.clearTrailExport()
                 model.lastRelationshipAttempt = 0; model.memberOffsetInput = "0"
                 model.searchPage = nil; model.queryGeneration = nil; model.lastQueryAttempt = 0; model.searchInput = ""
+                model.regexPage = nil; model.lastRegexAttempt = 0
                 model.expressionPage = nil; model.expressionGeneration = nil; model.lastExpressionAttempt = 0
                 model.requiresExpressionIndexReceipt = false
                 model.structurePage = nil; model.structureGeneration = nil; model.lastStructureAttempt = 0
@@ -1571,6 +1581,10 @@ private final class AtlasSavedSession: @unchecked Sendable {
     /// Explicit submission freezes text UTF-8 or the admitted original bytes. Editing the draft
     /// never changes the label or navigation authority of an accepted query.
     func search() {
+        if searchMode == .regex {
+            if searchInput.isEmpty { clearSearch() } else { searchRegex(offset: 0) }
+            return
+        }
         if searchMode == .expression { searchExpression(); return }
         if searchMode.structure != nil { searchStructure(); return }
         guard canSearch, let info else { return }
@@ -1628,6 +1642,11 @@ private final class AtlasSavedSession: @unchecked Sendable {
         }
     }
     func clearSearch() {
+        if searchMode == .regex {
+            guard canOperate else { return }
+            regexPage = nil; searchInput = ""; notice = "Cleared the saved regex results."
+            return
+        }
         if searchMode == .expression { clearExpression(); return }
         if searchMode.structure != nil { clearStructure(); return }
         guard canOperate, let info else { return }
@@ -1716,6 +1735,11 @@ private final class AtlasSavedSession: @unchecked Sendable {
         }
     }
     func reloadSearchResults() {
+        if searchMode == .regex {
+            // These verified results are already retained in this window.
+            // Only an explicit Search or window action rereads saved members.
+            return
+        }
         if searchMode == .expression { reloadExpressionResults(); return }
         if searchMode.structure != nil { reloadStructureResults(); return }
         perform { model, _ in
@@ -1753,6 +1777,41 @@ private final class AtlasSavedSession: @unchecked Sendable {
     private func acceptExpressionIndexReceipt(_ receipt: AtlasSavedExpressionIndexReceipt) throws {
         guard !requiresExpressionIndexReceipt || receipt.hasReceipt else { throw AtlasSavedError.invalidResponse }
         requiresExpressionIndexReceipt = requiresExpressionIndexReceipt || receipt.hasReceipt
+    }
+
+    func loadRegexWindow(offset: UInt64, from page: AtlasSavedRegexPage) {
+        guard regexIsCurrent, let accepted = regexPage, accepted.request == page.request,
+              page.identity == info?.identity, offset != accepted.request.offset,
+              offset == accepted.nextOffset || offset == 0 ||
+                (accepted.request.offset >= accepted.request.matches && offset == accepted.request.offset - accepted.request.matches) else { return }
+        searchRegex(offset: offset, previous: accepted)
+    }
+
+    private func searchRegex(offset: UInt64, previous: AtlasSavedRegexPage? = nil) {
+        guard canSearch, let info, let lease = session, let scan = transport.regexSearch,
+              validSearchInput, lastRegexAttempt < UInt64.max else { return }
+        lastRegexAttempt += 1
+        let request = AtlasSavedRegexRequest(generation: lastRegexAttempt, pattern: searchInput,
+            caseSensitive: true, matches: AtlasSavedRegexRequest.hitLimit, scanBytes: AtlasSavedRegexRequest.scanLimit,
+            transitions: AtlasSavedRegexRequest.transitionLimit, offset: offset, scope: structureScope)
+        perform { model, flag in
+            model.notice = "Searching the verified archive for regex matches…"
+            let page = try await model.io.perform(cancellation: flag, keepingAlive: [lease]) {
+                let reply = scan(lease.handle, request)
+                guard !flag.isCanceled else { throw AtlasSavedError.canceled }
+                return try AtlasSavedRegexPage.decode(reply, identity: info.identity, request: request)
+            }
+            try Task.checkCancellation()
+            guard !flag.isCanceled, !model.closed, model.session === lease,
+                  model.info?.identity == info.identity, model.searchMode == .regex,
+                  model.structureScope == request.scope, model.searchInput.utf8.elementsEqual(request.pattern.utf8) else {
+                throw AtlasSavedError.canceled
+            }
+            if let previous, !page.sameSearch(as: previous) { throw AtlasSavedError.invalidResponse }
+            model.regexPage = page
+            model.notice = page.complete ? "Finished counting regex matches in the selected saved scope."
+                : "Regex coverage is partial. The reported count covers the searched source."
+        }
     }
 
     private func searchExpression() {
@@ -2065,6 +2124,23 @@ private final class AtlasSavedSession: @unchecked Sendable {
             readerTransport: readerTransport, search: search, outline: outline, document: document)
     }
 
+    func openRegexHit(_ hit: AtlasSavedRegexHit, from page: AtlasSavedRegexPage, readerTransport: AtlasReaderTransport,
+        search: AtlasReaderSearchTransport? = nil, outline: AtlasReaderOutlineTransport? = nil,
+        document: AtlasReaderDocumentTransport? = nil) async throws -> AtlasSavedReaderCapture {
+        guard regexIsCurrent, let accepted = regexPage, accepted.identity == page.identity,
+              accepted.request == page.request, accepted.hits.contains(where: { $0.matches(hit) }) else {
+            throw AtlasSavedError.invalidInput
+        }
+        let capture = try await openReader(saved: accepted.identity, ordinal: hit.member, expected: nil,
+            origin: .regexHit(request: accepted.request, hit: hit),
+            readerTransport: readerTransport, search: search, outline: outline, document: document)
+        guard !Task.isCancelled, regexIsCurrent, regexPage?.request == accepted.request else {
+            capture.reader.close()
+            throw AtlasSavedError.canceled
+        }
+        return capture
+    }
+
     func openHit(_ hit: AtlasSavedHit, from page: AtlasSavedSearchPage, readerTransport: AtlasReaderTransport,
         search: AtlasReaderSearchTransport? = nil, outline: AtlasReaderOutlineTransport? = nil,
         document: AtlasReaderDocumentTransport? = nil) async throws -> AtlasSavedReaderCapture {
@@ -2299,7 +2375,14 @@ private final class AtlasSavedSession: @unchecked Sendable {
                     guard entry.matches(member) else { throw AtlasSavedError.invalidResponse }
                 }
                 let contextStart: UInt64
-                if let hit = origin.searchHit {
+                if case .regexHit(_, let hit) = origin {
+                    guard member.id == hit.member, member.file == hit.file, member.file == hit.revision,
+                          member.path.bytes == hit.path.bytes, member.observedBytes == hit.byteLength,
+                          member.digest == hit.digest, hit.start < hit.end, hit.end <= hit.byteLength else {
+                        throw AtlasSavedError.invalidResponse
+                    }
+                    contextStart = hit.start
+                } else if let hit = origin.searchHit {
                     guard member.id == hit.member, member.file == hit.file, member.file == hit.revision,
                           member.path.bytes == hit.path.bytes, member.digest == hit.digest,
                           hit.start < hit.end, hit.end <= member.observedBytes else { throw AtlasSavedError.invalidResponse }
@@ -2324,7 +2407,7 @@ private final class AtlasSavedSession: @unchecked Sendable {
                         let request: AtlasSavedRequest
                         switch origin {
                         case .trail: throw AtlasSavedError.invalidResponse
-                        case .member: request = .openMember(reader: destination, member: member.id)
+                        case .member, .regexHit: request = .openMember(reader: destination, member: member.id)
                         case .pathHit(let generation, let hit):
                             request = .openPathHit(reader: destination, generation: generation, hit: hit.id)
                         case .relationship(let generation, let link, let side):
@@ -2352,7 +2435,15 @@ private final class AtlasSavedSession: @unchecked Sendable {
                     throw AtlasSavedError.canceled
                 }
                 let accepted = try receipt.accepted()
-                try accepted.validateInitialPage(reader.page)
+                if case .regexHit(_, let hit) = origin {
+                    // The member handoff verifies its header and initial window. The
+                    // independent reader pages directly to the match in that same capture.
+                    try accepted.validateRegexPage(reader.page, hit: hit)
+                    guard reader.retainedCaptureSHA256 == hit.digest,
+                          reader.selectOriginalBytes(start: hit.start, end: hit.end) else {
+                        throw AtlasSavedError.invalidResponse
+                    }
+                } else { try accepted.validateInitialPage(reader.page) }
                 notice = "Opened the exact verified saved member. The independent reader remains usable after this archive is closed."
                 return AtlasSavedReaderCapture(reader: reader, owner: info.identity.owner, member: member, origin: origin,
                     match: accepted.match, archiveIdentity: info.identity)
@@ -2407,6 +2498,7 @@ private final class AtlasSavedSession: @unchecked Sendable {
         clearTrailWrite()
         clearTrailExport()
         searchPage = nil; queryGeneration = nil; lastQueryAttempt = 0; searchInput = ""
+        regexPage = nil; lastRegexAttempt = 0
         expressionPage = nil; expressionGeneration = nil; lastExpressionAttempt = 0; requiresExpressionIndexReceipt = false
         structurePage = nil; structureGeneration = nil; lastStructureAttempt = 0
         indexPath = nil; indexStateKnown = true; lastIndexAttempt = 0; indexPinInput = ""

@@ -257,7 +257,8 @@ private final class AtlasSavedIndexRefreshAccess {
                 Spacer()
             }
             Text(section == .text
-                ? (model.searchMode == .hexBytes
+                ? (model.searchMode == .regex ? "Regex searches verified decoded member text. Each result opens its complete original byte range from this archive."
+                    : model.searchMode == .hexBytes
                     ? "Hex bytes searches exact original capture bytes, including NUL, malformed text and encoding markers. It does not decode, normalize or change case. Matches identify byte ranges; a decoded context page may adjust character boundaries."
                     : model.searchMode == .literal
                     ? "Match case compares literal text exactly. Turn it off to compare Unicode lowercase text; neither mode normalizes Unicode or interprets query syntax. Member names never open working-tree paths."
@@ -604,12 +605,33 @@ private final class AtlasSavedIndexRefreshAccess {
                 ForEach(AtlasSavedSearchMode.allCases) { mode in Text(mode.label).tag(mode) }
             }.pickerStyle(.segmented).disabled(!model.canOperate).padding(.leading, 8)
             savedSearchScopeControl
-            if model.searchMode.structure == nil { indexPane }
+            if model.searchMode.structure == nil && model.searchMode != .regex { indexPane }
             if model.searchMode == .literal || model.searchMode == .hexBytes { literalSearchPane }
+            else if model.searchMode == .regex { regexSearchPane }
             else if model.searchMode == .expression { expressionSearchPane }
             else { structureSearchPane }
         }
     }
+    private var regexSearchPane: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                TextField("Regex pattern", text: $model.searchInput)
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit { if model.validSearchInput { model.search() } }
+                Button("Search") { panelNotice = ""; model.search() }
+                    .disabled(!model.canSearch || !model.validSearchInput)
+                Button("Clear") { panelNotice = ""; model.clearSearch() }
+                    .disabled(!model.canOperate || (model.regexPage == nil && model.searchInput.isEmpty))
+            }
+            AtlasSavedRegexResultsView(archive: model, available: true, navigating: readerTask != nil) { hit, page in
+                launchReader {
+                    try await model.openRegexHit(hit, from: page, readerTransport: .native,
+                        search: .native, outline: .native, document: .native)
+                }
+            }
+        }.padding(.leading, 8)
+    }
+
     private var savedSearchScopeControl: some View {
         Menu {
             Button("Whole archive") { model.structureScope = .archive }
@@ -1060,7 +1082,7 @@ private final class AtlasSavedIndexRefreshAccess {
             return "Markdown titles and duplicate-aware slugs come from FrankenMarkdown. Only qualified original source ranges can open a result."
         case .occurrences:
             return "Whole-token text occurrences include comments and string literals. Turn Match case off for Unicode lowercase comparison; original source spelling and byte ranges are preserved. These are spelling matches; they do not establish a semantic reference or call graph."
-        case .literal, .hexBytes, .expression: return ""
+        case .literal, .hexBytes, .expression, .regex: return ""
         }
     }
     private func resultWindowControls(_ window: AtlasSavedResultWindow, retained: UInt64,
@@ -1804,6 +1826,76 @@ private final class AtlasSavedIndexRefreshAccess {
     }
 }
 
+/// Both the archive browser and its independent reader navigate one accepted
+/// regex window. Other windows replay the frozen search on the opened archive.
+@MainActor private struct AtlasSavedRegexResultsView: View {
+    @Bindable var archive: AtlasSavedRepositoryModel
+    let available: Bool
+    let navigating: Bool
+    let open: (AtlasSavedRegexHit, AtlasSavedRegexPage) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Case-sensitive regex · counts all verified matches · up to 128 rows per window")
+                .font(.caption).foregroundStyle(.secondary)
+            if let page = archive.regexPage {
+                Text(verbatim: "Accepted regex: " + page.request.pattern)
+                    .font(.callout.monospaced()).textSelection(.enabled)
+                Text(page.request.scope.label + " · \(page.scopeReceipt.captured) captured of \(page.scopeReceipt.members) known members")
+                    .font(.caption)
+                if !archive.regexIsCurrent {
+                    Button("Use accepted query") {
+                        archive.searchInput = page.request.pattern; archive.structureScope = page.request.scope
+                    }.disabled(!available || !archive.canOperate || navigating)
+                }
+                Text("\(page.complete ? "" : "At least ")\(page.matchesSeen) matches · \(page.filesSearched) files searched")
+                    .font(.caption.weight(.semibold))
+                Text("Verified member bytes: \(page.verifiedBytes) · scanned input bytes: \(page.scannedBytes) · regex transitions: \(page.transitions)")
+                    .font(.caption2).foregroundStyle(.secondary)
+                if !page.complete {
+                    Text("Partial coverage · unavailable members: \(page.scopeReceipt.members - page.scopeReceipt.captured) · byte limit: \(page.byteLimited) · decoder limit: \(page.decodedLimited) · work limit: \(page.workLimited) · unsupported text: \(page.unsupported)")
+                        .font(.caption).foregroundStyle(.orange)
+                }
+                if page.hits.isEmpty {
+                    Text(page.complete ? "No matches in this window." : "No retained matches in the searched portion.")
+                        .foregroundStyle(.secondary)
+                }
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 5) {
+                        ForEach(page.hits, id: \.scopeOccurrence) { hit in
+                            Button {
+                                open(hit, page)
+                            } label: {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(verbatim: hit.path.display).lineLimit(2)
+                                    Text("Match \(hit.scopeOccurrence) · original bytes \(hit.start)..<\(hit.end)")
+                                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                                }.frame(maxWidth: .infinity, alignment: .leading)
+                            }.buttonStyle(.bordered)
+                            .disabled(!archive.regexIsCurrent || !available || !archive.canOperate || navigating)
+                        }
+                    }
+                }.id(page.request.generation)
+                HStack {
+                    Button("First") { archive.loadRegexWindow(offset: 0, from: page) }
+                        .disabled(page.request.offset == 0)
+                    Button("Earlier") {
+                        archive.loadRegexWindow(offset: page.request.offset - min(page.request.offset, page.request.matches), from: page)
+                    }.disabled(page.request.offset == 0)
+                    Spacer()
+                    Button("Later") {
+                        if let next = page.nextOffset { archive.loadRegexWindow(offset: next, from: page) }
+                    }.disabled(page.nextOffset == nil)
+                }.controlSize(.small)
+                .disabled(!archive.regexIsCurrent || !available || !archive.canOperate || navigating)
+            } else {
+                Text("Enter a pattern to search captured members. Opening a match selects its original bytes, including UTF-16 text and matches longer than a page.")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
 /// A bounded result pane alongside retained saved source. It shares the archive's
 /// accepted-query model; editing a draft never grants authority to stale rows.
 @MainActor private struct AtlasSavedReaderSearchView: View {
@@ -1812,6 +1904,7 @@ private final class AtlasSavedIndexRefreshAccess {
     let available: Bool
     let navigating: Bool
     let openLiteral: (AtlasSavedHit, AtlasSavedSearchPage) -> Void
+    let openRegex: (AtlasSavedRegexHit, AtlasSavedRegexPage) -> Void
     let openStructure: (AtlasSavedStructureHit, AtlasSavedStructurePage) -> Void
     let close: () -> Void
     private var enabled: Bool { available && !navigating }
@@ -1823,12 +1916,13 @@ private final class AtlasSavedIndexRefreshAccess {
                 Spacer()
                 Button("Hide", action: close).controlSize(.small)
             }
-            TextField("Text or identifier", text: $archive.searchInput)
+            TextField(archive.searchMode == .regex ? "Regex pattern" : "Text or identifier", text: $archive.searchInput)
                 .textFieldStyle(.roundedBorder).disabled(!enabled)
                 .onSubmit { if enabled && archive.canSearch && archive.validSearchInput { archive.search() } }
             HStack {
                 Picker("Search mode", selection: $archive.searchMode) {
                     Text("Text").tag(AtlasSavedSearchMode.literal)
+                    Text("Regex").tag(AtlasSavedSearchMode.regex)
                     Text("Declarations").tag(AtlasSavedSearchMode.symbols)
                     Text("Occurrences").tag(AtlasSavedSearchMode.occurrences)
                 }.labelsHidden().disabled(!enabled)
@@ -1839,10 +1933,12 @@ private final class AtlasSavedIndexRefreshAccess {
                     Button("Cancel") { archive.cancel() }
                 }
             }.controlSize(.small)
-            HStack {
-                Toggle("Match case", isOn: $archive.searchCaseSensitive)
-                Toggle("Count all matches", isOn: $archive.countAllMatches)
-            }.toggleStyle(.checkbox).font(.caption).disabled(!enabled)
+            if archive.searchMode != .regex {
+                HStack {
+                    Toggle("Match case", isOn: $archive.searchCaseSensitive)
+                    Toggle("Count all matches", isOn: $archive.countAllMatches)
+                }.toggleStyle(.checkbox).font(.caption).disabled(!enabled)
+            }
             if archive.searchMode == .symbols {
                 Picker("Declaration names", selection: $archive.searchNameMode) {
                     ForEach(AtlasSearchNameMode.allCases) { Text($0.label).tag($0) }
@@ -1858,6 +1954,7 @@ private final class AtlasSavedIndexRefreshAccess {
             }
             Text(archive.searchMode == .symbols
                 ? "Declaration candidates use captured source; compiler binding is not established."
+                : archive.searchMode == .regex ? "Regex matches retain their exact original byte ranges."
                 : archive.searchMode == .occurrences
                     ? "Whole identifier spellings include comments and literals; they are not semantic references."
                     : "Literal text is verified against saved source bytes.")
@@ -1871,6 +1968,8 @@ private final class AtlasSavedIndexRefreshAccess {
                 Text("The originating archive is closed, replaced, or available only for this retained trail item. This reader remains available; new archive searches are disabled.")
                     .font(.callout).foregroundStyle(.secondary)
                 Spacer()
+            } else if archive.searchMode == .regex {
+                AtlasSavedRegexResultsView(archive: archive, available: sourceCurrent, navigating: navigating, open: openRegex)
             } else if archive.searchMode == .literal, let page = archive.searchPage, !page.isRaw {
                 literalResults(page)
             } else if archive.searchMode == .symbols || archive.searchMode == .occurrences,
@@ -2076,6 +2175,18 @@ private final class AtlasSavedIndexRefreshAccess {
                     }.disabled(!capture.reader.canPin)
                 }.controlSize(.small).padding(.horizontal, 12)
             }
+            else if case .regexHit(let request, let hit) = capture.origin {
+                HStack {
+                    Text(verbatim: "Regex: " + request.pattern).font(.caption.monospaced()).textSelection(.enabled)
+                    Spacer()
+                    Button("Return to regex match") {
+                        if let identity = capture.reader.page?.identity {
+                            _ = capture.reader.restoreOriginalLocation(identity: identity, offset: hit.start,
+                                selection: (hit.start, hit.end))
+                        }
+                    }.disabled(!capture.reader.canSelectOriginalBytes)
+                }.controlSize(.small).padding(.horizontal, 12)
+            }
             else if case .structureHit(_, _, _, _, let item, _) = capture.origin {
                 HStack {
                     Text("This result spans more than the bounded selection witness. The reader starts near its original source range.")
@@ -2104,6 +2215,11 @@ private final class AtlasSavedIndexRefreshAccess {
                                 try await archive.openHit(hit, from: page,
                                     readerTransport: .native, search: .native, outline: .native, document: .native)
                             }
+                        }, openRegex: { hit, page in
+                            openSearchResult {
+                                try await archive.openRegexHit(hit, from: page,
+                                    readerTransport: .native, search: .native, outline: .native, document: .native)
+                            }
                         }, openStructure: { item, page in
                             openSearchResult {
                                 try await archive.openStructureHit(item, from: page,
@@ -2123,7 +2239,7 @@ private final class AtlasSavedIndexRefreshAccess {
                 .font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 12)
             Text(capture.match == nil
-                ? "Keep in Desk preserves the current original-byte page. Add bookmarks or notes there and save a checkpoint to retain your reading work."
+                ? "Keep in Desk preserves the selected original bytes or the current page. Add bookmarks or notes there and save a checkpoint to retain your reading work."
                 : "Keep saved match preserves the exact range above. The reader toolbar's Keep in Desk preserves the current page. Add a note or bookmark and save a checkpoint in the Desk.")
                 .font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 12).padding(.bottom, 8)
@@ -2140,7 +2256,7 @@ private final class AtlasSavedIndexRefreshAccess {
     private func toggleSavedSearch() {
         if showsSavedSearch { showsSavedSearch = false; return }
         guard linkTask == nil, archive.canSearchFromReader(capture) else { return }
-        if archive.searchMode != .literal && archive.searchMode != .symbols && archive.searchMode != .occurrences {
+        if archive.searchMode != .literal && archive.searchMode != .regex && archive.searchMode != .symbols && archive.searchMode != .occurrences {
             archive.searchMode = .literal
             archive.searchInput = ""
         }

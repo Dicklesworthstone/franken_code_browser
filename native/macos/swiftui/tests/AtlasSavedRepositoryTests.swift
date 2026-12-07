@@ -420,7 +420,7 @@ final class SavedRepositoryFixture: @unchecked Sendable {
                 || (!caseSensitive && needle.utf8.elementsEqual(uppercase.utf8)) else { return [] }
             return longOccurrence ? [QueryHit(member: 1, start: 0, end: 3072), QueryHit(member: 2, start: 2, end: 2050)]
                 : [QueryHit(member: 1, start: 0, end: 208), QueryHit(member: 2, start: 2, end: 416)]
-        case .literal, .hexBytes, .expression: return []
+        case .literal, .hexBytes, .regex, .expression: return []
         }
     }
     func structureObject(_ mode: AtlasSavedSearchMode, hit: QueryHit) -> [String: Any] {
@@ -434,7 +434,7 @@ final class SavedRepositoryFixture: @unchecked Sendable {
             slug = longHeading ? String(repeating: "a", count: 3000) : "caf-details"
         case .occurrences:
             name = occurrenceNeedle; kind = "identifier-occurrence"; language = "text"; slug = NSNull()
-        case .literal, .hexBytes, .expression: preconditionFailure("non-structural fixture")
+        case .literal, .hexBytes, .regex, .expression: preconditionFailure("non-structural fixture")
         }
         return ["name": name, "kind": kind, "language": language, "candidate_id": "1",
             "heading_slug": slug, "evidence_level": mode.structure!.evidence,
@@ -1252,6 +1252,7 @@ final class SavedRepositoryFixture: @unchecked Sendable {
     @MainActor static func main() async throws {
         try decoderContracts()
         try await actualModelNavigationAndIndependentReaders()
+        try await regexKeepsExactRangesAndVerifiedWindows()
         try await savedImagesUseCapturedProviderAndSurviveArchiveClosure()
         try await savedImagesRevokeOnReplacementAndPreserveFailedReplacement()
 #if canImport(ImageIO) && canImport(CoreGraphics) && canImport(CryptoKit)
@@ -1272,6 +1273,100 @@ final class SavedRepositoryFixture: @unchecked Sendable {
         await invalidMetadataAndReceiptsRetireDestinations()
         await closedArchiveRejectsLateHandoffAndDrainsItsLease()
         print("Saved repository decoder, backlinks, raw names, retained navigation, replacement, stale identity and cancellation regressions passed.")
+    }
+
+    @MainActor private static func regexKeepsExactRangesAndVerifiedWindows() async throws {
+        // BOM-marked UTF-16LE: one match longer than a reader page, followed
+        // by 200 single-scalar matches. The member name contains a raw byte.
+        let rawPath = Array("src/".utf8) + [UInt8(255)] + Array(".txt".utf8)
+        let payload = [UInt8(255), 254] + Array(repeating: [UInt8(120), 0], count: 70_000).flatMap { $0 }
+            + Array(repeating: [UInt8(122), 0], count: 200).flatMap { $0 }
+        let sourceDigest = "3911c47d6c8594a916356a8b856be927a75fff8ff0325b4c2f45a01c3a52d435"
+        let fixture = SavedRepositoryFixture(sourceMemberOverride: .init(path: rawPath, display: "src/raw.txt",
+            bytes: payload, digest: sourceDigest, encoding: "utf16le"))
+        var transport = fixture.savedTransport
+        transport.regexSearch = { owner, request in
+            precondition(!Thread.isMainThread && request.caseSensitive && request.matches == 128)
+            if request.pattern == "[" { return nil }
+            if request.pattern == "blocked" || request.pattern == "stale" {
+                fixture.entered.signal()
+                precondition(fixture.resume.wait(timeout: .now() + .seconds(5)) == .success)
+            }
+            let total: UInt64 = 201, stop = min(total, request.offset + request.matches)
+            let count = stop - request.offset
+            let hits: [[String: Any]] = (request.offset..<stop).map { index in
+                let start: UInt64 = index == 0 ? 2 : 140_002 + 2 * (index - 1)
+                return ["member_ordinal": "1", "path": fixture.path(rawPath, "src/raw.txt"),
+                    "observed_bytes": String(payload.count), "source_digest": request.pattern == "forged" ? String(repeating: "e", count: 64) : sourceDigest,
+                    "occurrence_id": String(index + 1), "scope_occurrence_id": String(index + 1),
+                    "original_range": ["start": String(start), "end": String(index == 0 ? 140_002 : start + 2)]]
+            }
+            var reply = fixture.header(owner, "regex-search")
+            reply.merge(["pattern": request.pattern, "mode": "decoded-text-regex",
+                "query_generation": String(request.generation), "scope": "saved-member",
+                "scope_path_hex": fixture.hex(rawPath), "scope_known_members": "1",
+                "scope_captured_members": "1", "scope_membership_complete": true,
+                "match_count_complete": true, "matches_seen": String(total), "retained_hits": String(count),
+                "result_offset": String(request.offset), "skipped_matches": String(request.offset),
+                "has_more_matches": stop < total, "next_match_offset": stop < total ? String(stop) as Any : NSNull(),
+                "files_searched": "1", "byte_limited_files": "0", "decoded_limited_files": "0",
+                "work_limited_files": "0", "unsupported_text_files_count": "0",
+                "member_payload_bytes_loaded": String(payload.count), "scanned_input_bytes": String(payload.count),
+                "transitions": "250000", "max_transitions": String(request.transitions),
+                "max_scan_bytes": String(request.scanBytes), "max_matches": String(request.matches),
+                "index_used": false, "case_sensitive": true, "strategy": "direct-verified-member-scan",
+                "hits": hits], uniquingKeysWith: { _, new in new })
+            return fixture.encode(reply)
+        }
+        let model = AtlasSavedRepositoryModel(transport: transport)
+        model.open(path: "/saved/regex.fcbs", accessLease: nil)
+        await wait("regex archive opening") { !model.busy }
+        model.searchMode = .regex; model.structureScope = .member(rawPath)
+        model.searchInput = "x+|z"; model.searchCaseSensitive = false; model.countAllMatches = false
+        model.search(); await wait("first regex window") { !model.busy }
+        guard let first = model.regexPage else { preconditionFailure(model.notice) }
+        precondition(first.complete && first.matchesSeen == 201 && first.hits.count == 128 && first.nextOffset == 128)
+        let long = try await model.openRegexHit(first.hits[0], from: first, readerTransport: fixture.readerTransport())
+        guard let selected = long.reader.currentByteSelection else { preconditionFailure("Missing regex byte selection") }
+        precondition(selected.start == 2 && selected.end == 140_002 && long.reader.page!.end < selected.end
+            && long.reader.page?.identity.encoding == "utf16le" && long.reader.retainedCaptureSHA256 == sourceDigest
+            && long.member.path.bytes == rawPath && !long.reader.canRefresh)
+        var history = AtlasSavedReaderHistory(long)
+        model.searchInput = "["; model.search(); await wait("invalid regex must drain") { !model.busy }
+        precondition(model.regexPage?.request == first.request && !model.regexIsCurrent)
+        model.searchInput = "blocked"; model.search()
+        await wait("regex scan did not enter") { fixture.entered.wait(timeout: .now()) == .success }
+        model.cancel(); fixture.resume.signal()
+        await wait("canceled regex did not drain") { !model.busy }
+        precondition(model.regexPage?.request == first.request)
+        model.searchInput = "stale"; model.search()
+        await wait("stale regex scan did not enter") { fixture.entered.wait(timeout: .now()) == .success }
+        model.searchInput = "different draft"; fixture.resume.signal()
+        await wait("stale regex scan did not drain") { !model.busy }
+        precondition(model.regexPage?.request == first.request)
+        model.searchInput = "x+|z"
+        model.loadRegexWindow(offset: 128, from: first); await wait("later regex window") { !model.busy }
+        guard let last = model.regexPage else { preconditionFailure(model.notice) }
+        precondition(last.request.offset == 128 && last.hits.count == 73 && last.nextOffset == nil)
+        await refused("Old regex row opened through a newer accepted window") {
+            _ = try await model.openRegexHit(first.hits[0], from: first, readerTransport: fixture.readerTransport())
+        }
+        let tail = try await model.openRegexHit(last.hits[0], from: last, readerTransport: fixture.readerTransport())
+        precondition(tail.reader.currentByteSelection?.start == 140_256 && tail.reader.currentByteSelection?.end == 140_258
+            && tail.reader.page?.start == 140_256 && history.accept(tail))
+        model.searchInput = "forged"; model.search(); await wait("regex digest mismatch fixture") { !model.busy }
+        guard let forged = model.regexPage else { preconditionFailure(model.notice) }
+        precondition(forged.request.pattern == "forged")
+        await refused("A regex row with the wrong member digest opened") {
+            _ = try await model.openRegexHit(forged.hits[0], from: forged, readerTransport: fixture.readerTransport())
+        }
+        precondition(!fixture.calls.contains("LIVE-OPEN"))
+        model.closeArchive()
+        history.back()
+        precondition(history.current === long && long.reader.currentByteSelection?.end == 140_002)
+        history.forward()
+        precondition(history.current === tail && tail.reader.page?.identity.pathBytes == rawPath)
+        history.close(); model.close()
     }
 
     @MainActor private static func readerQueriesUseSavedSourceAndKeepHistory() async throws {

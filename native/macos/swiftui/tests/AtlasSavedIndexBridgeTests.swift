@@ -417,6 +417,23 @@ extension AtlasReaderTransport {
         precondition(count(33) == 6 && count(34) == 5 && count(6) == releasedRaw + 9,
             "raw queries retain embedded NUL and high bytes and free every non-null reply exactly once")
 
+        mode(0)
+        let regex = transport.regexSearch!
+        func regexRequest(_ scope: AtlasSavedStructureScope, pattern: String = "a.+b",
+                          matches: UInt64 = 128) -> AtlasSavedRegexRequest {
+            .init(generation: generation, pattern: pattern, caseSensitive: true, matches: matches,
+                scanBytes: AtlasSavedRegexRequest.scanLimit, transitions: AtlasSavedRegexRequest.transitionLimit,
+                offset: UInt64.max - 1, scope: scope)
+        }
+        let releasedRegex = count(6)
+        precondition(regex(owner, regexRequest(.archive)) == "{}" && regex(owner, regexRequest(rawScope)) == "{}")
+        precondition(regex(owner, regexRequest(.member([46, 46]))) == nil
+            && regex(owner, regexRequest(.archive, pattern: "a\0b")) == nil
+            && regex(owner, regexRequest(.archive, matches: 129)) == nil)
+        precondition(count(35) == 2 && count(6) == releasedRegex + 2)
+        mode(2)
+        precondition(regex(owner, regexRequest(.archive)) == nil && count(6) == releasedRegex + 3)
+
         print("AtlasSavedIndexBridgeTests: public-header signatures, raw byte/catalog/publication/refresh/import/path/matching/window requests, native bytes, full-width IDs and offsets, and buffer ownership passed")
     }
 }

@@ -36,6 +36,10 @@ import Foundation
     _ needle: UnsafePointer<UInt8>?, _ needleBytes: UInt64, _ countAllMatches: UInt64,
     _ matches: UInt64, _ skipMatches: UInt64, _ scope: UInt64,
     _ path: UnsafePointer<UInt8>?, _ pathBytes: UInt64) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("fcb_saved_search_regex_scoped_page") private func savedRegexSearch(
+    _ h: UInt64, _ generation: UInt64, _ pattern: UnsafePointer<CChar>?, _ matches: UInt64,
+    _ scanBytes: UInt64, _ offset: UInt64, _ scope: UInt64, _ path: UnsafePointer<UInt8>?,
+    _ pathBytes: UInt64) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("fcb_saved_results") private func savedResults(_ h: UInt64, _ generation: UInt64, _ start: UInt64, _ limit: UInt64) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("fcb_saved_clear_results") private func savedClearResults(_ h: UInt64, _ generation: UInt64) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("fcb_saved_open_hit_reader") private func savedHitReader(_ h: UInt64, _ reader: UInt64, _ generation: UInt64, _ hit: UInt64) -> UnsafeMutablePointer<CChar>?
@@ -315,6 +319,18 @@ extension AtlasSavedTransport {
         }, imagePrepare: { handle, reader, member, generation, item, request in
             guard handle > 0, reader > 0, handle != reader, generation > 0 else { return nil }
             return take(savedImagePrepare(handle, reader, member, generation, item, request))
+        }, regexSearch: { handle, request in
+            guard handle > 0, request.isValid else { return nil }
+            return request.pattern.withCString { pattern in
+                if request.scope == .archive {
+                    return take(savedRegexSearch(handle, request.generation, pattern, request.matches, request.scanBytes,
+                        request.offset, 0, nil, 0))
+                }
+                return request.scope.path.withUnsafeBufferPointer { path in
+                    take(savedRegexSearch(handle, request.generation, pattern, request.matches, request.scanBytes,
+                        request.offset, request.scope.code, path.baseAddress, UInt64(path.count)))
+                }
+            }
         })
 
     private static func take(_ pointer: UnsafeMutablePointer<CChar>?) -> String? {

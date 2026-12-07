@@ -41,6 +41,7 @@ import Dispatch
     }
     @MainActor static func main() async throws {
         try await AtlasSavedRawSearchTests.run()
+        try savedRegexPagesBindOriginalRangesAndScopeOrdinals()
         try matchingPoliciesBindPagesAndRejectIncompatiblePostings()
         try await lowercaseSearchKeepsOriginalReadersAndFrozenIndexPolicy()
         try await lowercaseExpansionReadersKeepWholeOriginalScalars()
@@ -86,6 +87,88 @@ import Dispatch
         await damagedIndexKeepsAcceptedResultsAndCanDetach()
         await canceledAndClosedIndexAttachmentsDrainBeforeRelease()
         print("Saved raw-byte, text and structural search, index attachment and coverage, UTF-8/UTF-16 captures, independent generations, grant lifetimes, bounded navigation and recovery regressions passed.")
+    }
+
+    private static func savedRegexPagesBindOriginalRangesAndScopeOrdinals() throws {
+        let f = SavedRepositoryFixture()
+        let path = Array("src/".utf8) + [255]
+        let digest = String(repeating: "b", count: 64)
+        let pattern = "[ab]+"
+        func request(_ offset: UInt64 = 0, generation: UInt64 = 5, matches: UInt64 = 2) -> AtlasSavedRegexRequest {
+            .init(generation: generation, pattern: pattern, caseSensitive: true, matches: matches,
+                scanBytes: 128, transitions: AtlasSavedRegexRequest.transitionLimit, offset: offset, scope: .member(path))
+        }
+        // BOM-marked UTF-16 coordinates for "a bb a" (14 original bytes).
+        // Each range is a different length from the five UTF-8 pattern bytes.
+        let ranges = [(2, 4), (6, 10), (12, 14)]
+        func row(_ i: Int) -> [String: Any] {
+            ["member_ordinal": "2", "path": f.path(path, "src/raw"), "source_digest": digest, "observed_bytes": "14",
+             "scope_occurrence_id": String(i + 1), "occurrence_id": String(i + 1),
+             "original_range": ["start": String(ranges[i].0), "end": String(ranges[i].1)]]
+        }
+        func wire(_ q: AtlasSavedRegexRequest) -> [String: Any] {
+            let skipped = min(q.offset, 3), kept = min(q.matches, 3 - skipped), end = skipped + kept
+            var w = f.header(40, "regex-search")
+            w.merge(["query_generation": String(q.generation), "pattern": pattern, "mode": "decoded-text-regex",
+                "index_used": false, "case_sensitive": true, "strategy": "direct-verified-member-scan",
+                "scope": "saved-member", "scope_path_hex": f.hex(path), "scope_known_members": "1",
+                "scope_captured_members": "1", "scope_membership_complete": true, "match_count_complete": true,
+                "matches_seen": "3", "retained_hits": String(kept), "result_offset": String(q.offset),
+                "skipped_matches": String(skipped), "has_more_matches": end < 3,
+                "next_match_offset": kept > 0 && end < 3 ? String(end) as Any : NSNull(),
+                "files_searched": "1", "byte_limited_files": "0", "decoded_limited_files": "0",
+                "work_limited_files": "0", "unsupported_text_files_count": "0",
+                "member_payload_bytes_loaded": "14", "scanned_input_bytes": "14", "transitions": "50",
+                "max_scan_bytes": "128", "max_matches": String(q.matches),
+                "max_transitions": String(AtlasSavedRegexRequest.transitionLimit),
+                "hits": (Int(skipped)..<Int(end)).map(row)] as [String: Any], uniquingKeysWith: { _, new in new })
+            return w
+        }
+        let q = request(), first = wire(q)
+        let identity = try JSONDecoder().decode(AtlasSavedIdentity.self, from: Data(f.encode(first).utf8))
+        func decode(_ w: [String: Any], _ q: AtlasSavedRegexRequest) throws -> AtlasSavedRegexPage {
+            try AtlasSavedRegexPage.decode(f.encode(w), identity: identity, request: q)
+        }
+        let page = try decode(first, q), nextRequest = request(2, generation: 6)
+        let next = try decode(wire(nextRequest), nextRequest)
+        precondition(page.complete && page.matchesSeen == 3 && page.nextOffset == 2 && next.nextOffset == nil)
+        precondition(page.hits[1].path.bytes == path && page.hits[1].start == 6 && page.hits[1].end == 10
+            && page.hits[1].file == 3 && page.hits[1].revision == 3 && next.hits[0].memberOccurrence == 3)
+        precondition(next.sameSearch(as: page))
+        let count = request(matches: 0), far = request(UInt64.max)
+        let counted = try decode(wire(count), count), empty = try decode(wire(far), far)
+        precondition(counted.hits.isEmpty && counted.matchesSeen == 3 && counted.nextOffset == nil && empty.hits.isEmpty)
+        for (field, wrong) in [("archive_digest", String(repeating: "c", count: 64) as Any),
+            ("query_generation", "6"), ("pattern", "different"), ("scope_path_hex", "61"),
+            ("retained_hits", "1"), ("skipped_matches", "1"), ("next_match_offset", "3"),
+            ("match_count_complete", false), ("files_searched", "2"), ("max_scan_bytes", "127"),
+            ("work_limited_files", UInt64.max.description), ("transitions", UInt64.max.description),
+            ("index_used", true), ("case_sensitive", false)] {
+            var bad = first; bad[field] = wrong
+            rejected("forged regex query, scope, budget or cursor accepted") { _ = try decode(bad, q) }
+        }
+        var missing = first; missing.removeValue(forKey: "next_match_offset")
+        rejected("missing mandatory nullable cursor accepted") { _ = try decode(missing, q) }
+        for (field, wrong) in [("scope_occurrence_id", "1" as Any), ("occurrence_id", "1"),
+            ("observed_bytes", "13"), ("source_digest", String(repeating: "c", count: 64)),
+            ("member_ordinal", "5"), ("path", f.path(Array("elsewhere".utf8), "src/raw")),
+            ("original_range", ["start": "3", "end": "6"]), ("original_range", ["start": "6", "end": "15"])] {
+            var bad = first, rows = [row(0), row(1)]; rows[1][field] = wrong; bad["hits"] = rows
+            rejected("forged regex match witness accepted") { _ = try decode(bad, q) }
+        }
+        var overlap = wire(nextRequest), last = row(2)
+        last["original_range"] = ["start": "8", "end": "12"]; overlap["hits"] = [last]
+        let incompatible = try decode(overlap, nextRequest)
+        precondition(!incompatible.sameSearch(as: page))
+        var partial = first
+        partial.merge(["files_searched": "0", "byte_limited_files": "1", "match_count_complete": false,
+            "member_payload_bytes_loaded": "0", "scanned_input_bytes": "0", "transitions": "0",
+            "retained_hits": "0", "matches_seen": "0", "has_more_matches": false,
+            "next_match_offset": NSNull(), "hits": []] as [String: Any], uniquingKeysWith: { _, new in new })
+        let skippedMember = try decode(partial, q)
+        precondition(!skippedMember.complete && skippedMember.matchesSeen == 0 && skippedMember.byteLimited == 1)
+        partial["match_count_complete"] = true
+        rejected("unsearched member was counted as an exhaustive zero") { _ = try decode(partial, q) }
     }
 
     private static func savedRawScopesBindCoverageAndMembership() throws {

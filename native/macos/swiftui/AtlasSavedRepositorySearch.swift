@@ -1,12 +1,13 @@
 import Foundation
 
 enum AtlasSavedSearchMode: String, CaseIterable, Identifiable, Sendable {
-    case literal, hexBytes, expression, symbols, headings, occurrences
+    case literal, hexBytes, regex, expression, symbols, headings, occurrences
     var id: String { rawValue }
     var label: String {
         switch self {
         case .literal: return "Literal"
         case .hexBytes: return "Hex bytes"
+        case .regex: return "Regex"
         case .expression: return "Expression"
         case .symbols: return "Symbols"
         case .headings: return "Headings"
@@ -18,12 +19,194 @@ enum AtlasSavedSearchMode: String, CaseIterable, Identifiable, Sendable {
         case .symbols: return .symbols
         case .headings: return .headings
         case .occurrences: return .occurrences
-        case .literal, .hexBytes, .expression: return nil
+        case .literal, .hexBytes, .regex, .expression: return nil
         }
     }
     var supportsNameMatching: Bool { structure?.supportsNameMatching == true }
     func effectiveNameMode(_ requested: AtlasSearchNameMode) -> AtlasSearchNameMode {
         self == .occurrences ? .exact : requested
+    }
+}
+
+/// Each saved regex search owns its bounded ordinal window. The pattern is
+/// compiled by the shared Rust matcher over digest-verified archive members.
+struct AtlasSavedRegexRequest: Equatable, Sendable {
+    static let hitLimit: UInt64 = 128
+    static let memberByteLimit: UInt64 = 1024 * 1024
+    static let scanLimit: UInt64 = 256 * 1024 * 1024
+    static let transitionLimit: UInt64 = 64 * 1024 * 1024
+    let generation: UInt64
+    let pattern: String
+    let caseSensitive: Bool
+    let matches, scanBytes, transitions, offset: UInt64
+    let scope: AtlasSavedStructureScope
+
+    var isValid: Bool {
+        guard generation > 0, AtlasSavedSearchWire.validNeedle(pattern), caseSensitive,
+              matches <= Self.hitLimit, scanBytes <= Self.scanLimit, transitions == Self.transitionLimit else { return false }
+        if scope == .archive { return true }
+        let path = scope.path
+        return !path.isEmpty && path.count <= 2048 && !path.contains(0)
+            && !path.split(separator: 47, omittingEmptySubsequences: false).contains {
+                $0.isEmpty || $0.elementsEqual([46]) || $0.elementsEqual([46, 46])
+            }
+    }
+    func samePolicy(as other: Self) -> Bool {
+        pattern.utf8.elementsEqual(other.pattern.utf8) && caseSensitive == other.caseSensitive
+            && matches == other.matches && scanBytes == other.scanBytes && transitions == other.transitions
+            && scope == other.scope
+    }
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.generation == rhs.generation && lhs.offset == rhs.offset && lhs.samePolicy(as: rhs)
+    }
+}
+
+struct AtlasSavedRegexHit: Decodable, Sendable, Identifiable {
+    var id: UInt64 { scopeOccurrence }
+    let member, memberOccurrence, scopeOccurrence, byteLength, start, end: UInt64
+    let digest: String
+    let path: AtlasSavedPath
+    var file: UInt64 { member + 1 }
+    var revision: UInt64 { file }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        member = try c.decode(AtlasSavedNumber.self, forKey: .member_ordinal).value
+        memberOccurrence = try c.decode(AtlasSavedNumber.self, forKey: .occurrence_id).value
+        scopeOccurrence = try c.decode(AtlasSavedNumber.self, forKey: .scope_occurrence_id).value
+        byteLength = try c.decode(AtlasSavedNumber.self, forKey: .observed_bytes).value
+        digest = try c.decode(String.self, forKey: .source_digest)
+        path = try c.decode(AtlasSavedPath.self, forKey: .path)
+        let range = try c.decode(AtlasReaderWire.Range.self, forKey: .original_range).values()
+        start = range.start; end = range.end
+        // Nonempty nonoverlapping matches consume at least one original byte
+        // each. The wire range already uses the captured encoding, including BOM.
+        guard member < 65_536, memberOccurrence > 0, memberOccurrence <= scopeOccurrence,
+              path.isMember, AtlasSavedWire.digest(digest), byteLength <= AtlasSavedRegexRequest.memberByteLimit,
+              start < end, end <= byteLength, memberOccurrence - 1 <= start else {
+            throw AtlasSavedError.invalidResponse
+        }
+    }
+    func matches(_ other: Self) -> Bool {
+        member == other.member && memberOccurrence == other.memberOccurrence && scopeOccurrence == other.scopeOccurrence
+            && byteLength == other.byteLength && path.bytes == other.path.bytes && digest == other.digest
+            && start == other.start && end == other.end
+    }
+    fileprivate func follows(_ previous: Self) -> Bool {
+        if previous.member == member {
+            return memberOccurrence == previous.memberOccurrence + 1 && previous.end <= start
+                && previous.byteLength == byteLength && previous.digest == digest && previous.path.bytes == path.bytes
+        }
+        return previous.member < member && memberOccurrence == 1 && previous.path.bytes != path.bytes
+    }
+    private enum CodingKeys: CodingKey {
+        case member_ordinal, occurrence_id, scope_occurrence_id, observed_bytes, source_digest, path, original_range
+    }
+}
+
+struct AtlasSavedRegexPage: Sendable {
+    let identity: AtlasSavedIdentity
+    let request: AtlasSavedRegexRequest
+    let scopeReceipt: AtlasSavedSearchScopeReceipt
+    let hits: [AtlasSavedRegexHit]
+    let matchesSeen: UInt64
+    let nextOffset: UInt64?
+    let complete: Bool
+    let filesSearched, byteLimited, decodedLimited, workLimited, unsupported: UInt64
+    let verifiedBytes, scannedBytes, transitions: UInt64
+
+    func sameSearch(as other: Self) -> Bool {
+        guard identity == other.identity && request.samePolicy(as: other.request) && scopeReceipt == other.scopeReceipt
+            && matchesSeen == other.matchesSeen && complete == other.complete && filesSearched == other.filesSearched
+            && byteLimited == other.byteLimited && decodedLimited == other.decodedLimited
+            && workLimited == other.workLimited && unsupported == other.unsupported
+            && verifiedBytes == other.verifiedBytes && scannedBytes == other.scannedBytes && transitions == other.transitions else { return false }
+        if request.offset == other.request.offset { return hits.elementsEqual(other.hits, by: { $0.matches($1) }) }
+        let (earlier, later) = request.offset < other.request.offset ? (self, other) : (other, self)
+        guard earlier.nextOffset == later.request.offset, let last = earlier.hits.last, let first = later.hits.first else { return true }
+        return first.follows(last)
+    }
+    static func decode(_ json: String?, identity: AtlasSavedIdentity, request: AtlasSavedRegexRequest) throws -> Self {
+        guard request.isValid else { throw AtlasSavedError.invalidInput }
+        let data = try AtlasSavedWire.admit(json, handle: identity.owner, command: "regex-search", identity: identity)
+        do {
+            let w = try JSONDecoder().decode(Wire.self, from: data)
+            let scope = try AtlasSavedSearchScopeReceipt.decode(data, identity: identity, expected: request.scope,
+                requiresReceipt: true)
+            let seen = w.matches_seen.value, retained = w.retained_hits.value
+            let window = try AtlasSavedResultWindow.decode(data, expected: request.offset, seen: seen, retained: retained,
+                legacyMore: false, requiresReceipt: true)
+            let searched = w.files_searched.value, loaded = w.member_payload_bytes_loaded.value
+            let scanned = w.scanned_input_bytes.value, work = w.transitions.value
+            let rows = w.hits.values
+            guard w.query_generation.value == request.generation, w.pattern.utf8.elementsEqual(request.pattern.utf8),
+                  w.mode == "decoded-text-regex", w.strategy == "direct-verified-member-scan", !w.index_used, w.case_sensitive,
+                  w.max_matches.value == request.matches, w.max_scan_bytes.value == request.scanBytes,
+                  w.max_transitions.value == request.transitions, work <= request.transitions,
+                  loaded <= request.scanBytes, scanned <= loaded, seen <= scanned, seen == 0 || searched > 0,
+                  w.match_count_complete == (scope.complete && searched == scope.members),
+                  retained == UInt64(rows.count), retained == min(request.matches, seen - window.skipped) else {
+                throw AtlasSavedError.invalidResponse
+            }
+            var unaccounted = scope.captured
+            for count in [searched, w.byte_limited_files.value, w.decoded_limited_files.value,
+                          w.work_limited_files.value, w.unsupported_text_files_count.value] {
+                guard count <= unaccounted else { throw AtlasSavedError.invalidResponse }
+                unaccounted -= count
+            }
+            guard unaccounted == 0, loaded <= scope.captured * AtlasSavedRegexRequest.memberByteLimit,
+                  seen <= searched * AtlasSavedRegexRequest.memberByteLimit,
+                  scope.captured > 0 || work == 0,
+                  w.decoded_limited_files.value > 0 || w.unsupported_text_files_count.value > 0 || scanned == loaded else {
+                throw AtlasSavedError.invalidResponse
+            }
+            var previous: AtlasSavedRegexHit?
+            var paths = Set<[UInt8]>()
+            var matchedMemberBytes: UInt64 = 0
+            for (index, hit) in rows.enumerated() {
+                // window.skipped + rows.count <= seen was proved above.
+                guard hit.scopeOccurrence == window.skipped + UInt64(index) + 1,
+                      hit.member < identity.members, request.scope.includes(hit.path.bytes),
+                      searched != 1 || hit.memberOccurrence == hit.scopeOccurrence else {
+                    throw AtlasSavedError.invalidResponse
+                }
+                if let previous, !hit.follows(previous) { throw AtlasSavedError.invalidResponse }
+                if previous?.member != hit.member {
+                    guard paths.insert(hit.path.bytes).inserted, hit.byteLength <= scanned - matchedMemberBytes else {
+                        throw AtlasSavedError.invalidResponse
+                    }
+                    matchedMemberBytes += hit.byteLength
+                }
+                previous = hit
+            }
+            guard UInt64(paths.count) <= searched else { throw AtlasSavedError.invalidResponse }
+            return Self(identity: identity, request: request, scopeReceipt: scope, hits: rows, matchesSeen: seen,
+                nextOffset: window.next, complete: w.match_count_complete, filesSearched: searched,
+                byteLimited: w.byte_limited_files.value, decodedLimited: w.decoded_limited_files.value,
+                workLimited: w.work_limited_files.value, unsupported: w.unsupported_text_files_count.value,
+                verifiedBytes: loaded, scannedBytes: scanned, transitions: work)
+        } catch let error as AtlasSavedError { throw error }
+        catch { throw AtlasSavedError.invalidResponse }
+    }
+    private struct Wire: Decodable {
+        let query_generation, matches_seen, retained_hits, files_searched: AtlasSavedNumber
+        let byte_limited_files, decoded_limited_files, work_limited_files, unsupported_text_files_count: AtlasSavedNumber
+        let member_payload_bytes_loaded, scanned_input_bytes, transitions, max_transitions, max_scan_bytes, max_matches: AtlasSavedNumber
+        let pattern, mode, strategy: String
+        let index_used, case_sensitive, match_count_complete: Bool
+        let hits: Rows
+    }
+    private struct Rows: Decodable {
+        let values: [AtlasSavedRegexHit]
+        init(from decoder: Decoder) throws {
+            var c = try decoder.unkeyedContainer()
+            var rows: [AtlasSavedRegexHit] = []
+            while !c.isAtEnd {
+                guard rows.count < Int(AtlasSavedRegexRequest.hitLimit) else { throw AtlasSavedError.invalidResponse }
+                rows.append(try c.decode(AtlasSavedRegexHit.self))
+            }
+            values = rows
+        }
     }
 }
 
@@ -423,7 +606,7 @@ struct AtlasSavedStructureHit: Decodable, Sendable, Identifiable {
                     || hit.end - hit.start == UInt64(structure.name.utf16.count * 2) else {
                 throw AtlasSavedError.invalidResponse
             }
-        case .literal, .hexBytes, .expression: throw AtlasSavedError.invalidResponse
+        case .literal, .hexBytes, .regex, .expression: throw AtlasSavedError.invalidResponse
         }
     }
     func matches(_ other: Self) -> Bool { hit.matches(other.hit) && structure == other.structure }
