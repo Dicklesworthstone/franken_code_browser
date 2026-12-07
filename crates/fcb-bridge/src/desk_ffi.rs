@@ -3,6 +3,7 @@
 //! Pointer marshaling only; shared desk APIs own source and personal state.
 use std::{ffi::c_char, path::Path, sync::OnceLock};
 use fcb_app::host::HostResponse;
+use fcb_app::host::desk::{DeskFindMode, DeskFindOptions, MAX_DESK_NEEDLE_BYTES};
 use super::{cstr, reply, string_out, desk_sessions::{AccessError, Command, DeskSessions}};
 
 static DESKS: OnceLock<DeskSessions> = OnceLock::new();
@@ -90,6 +91,69 @@ unsafe fn note_body<'a>(body: *const u8, body_bytes: u64) -> Result<&'a str, Acc
 pub extern "C" fn fcb_desk_window(handle: u64, expected: u64, pane: u64, offset: u64, bytes: u64) -> *mut c_char {
     reply(|| answer(handle, |desks| desks.execute(handle,
         Command::Window { expected, pane, offset, bytes: number(bytes)? }, || false)))
+}
+/// Search the distinct complete captures in all currently open Desk panes.
+/// mode: 0 literal, 1 expression, 2 whole-token candidate. flags: bit 0 selects
+/// Unicode lowercase matching; bit 1 requests exhaustive counting. Scope and
+/// options remain frozen for later pages. This performs no source-path I/O.
+/// # Safety
+/// For an admitted length (1..=1024), query must address query_bytes initialized
+/// readable bytes in one allocation, stable until return. UTF-8 is required;
+/// NUL/newline are data. No borrowed pointer escapes. Unknown modes/flags and
+/// oversized lengths are rejected before dereference. Free each non-null
+/// response exactly once with fcb_free_string, including error responses.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fcb_desk_find_captures(handle: u64, expected: u64, generation: u64,
+    mode: u64, flags: u64, start_after: u64, max_matches: u64, max_scan_bytes: u64,
+    query: *const u8, query_bytes: u64) -> *mut c_char {
+    reply(|| answer(handle, |desks| {
+        let options = capture_find_options(mode, flags, start_after)?;
+        let max_matches = number(max_matches)?;
+        if max_matches > fcb_app::host::desk::MAX_DESK_MATCHES { return Err(AccessError::InvalidArgument); }
+        let needle = unsafe { capture_query(query, query_bytes) }?;
+        desks.execute(handle, Command::FindCaptures { expected, generation, needle,
+            max_matches, max_scan_bytes, options }, || false)
+    }))
+}
+fn capture_find_options(mode: u64, flags: u64, start_after: u64) -> Result<DeskFindOptions, AccessError> {
+    if flags & !3 != 0 { return Err(AccessError::InvalidArgument); }
+    let mode = match mode {
+        0 => DeskFindMode::Literal, 1 => DeskFindMode::Expression, 2 => DeskFindMode::Identifier,
+        _ => return Err(AccessError::InvalidArgument),
+    };
+    Ok(DeskFindOptions { mode, case_sensitive: flags & 1 == 0,
+        count_all_matches: flags & 2 != 0, start_after })
+}
+unsafe fn capture_query<'a>(query: *const u8, query_bytes: u64) -> Result<&'a str, AccessError> {
+    let length = number(query_bytes)?;
+    if !(1..=MAX_DESK_NEEDLE_BYTES).contains(&length) || query.is_null() {
+        return Err(AccessError::InvalidArgument);
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(query, length) };
+    std::str::from_utf8(bytes).map_err(|_| AccessError::InvalidArgument)
+}
+/// Replay the accepted frozen scope under a fresh query generation. The core
+/// advances by the retained row count and keeps mode/options/budgets unchanged.
+#[unsafe(no_mangle)]
+pub extern "C" fn fcb_desk_find_captures_next(handle: u64, expected: u64,
+    accepted_generation: u64, generation: u64) -> *mut c_char {
+    reply(|| answer(handle, |desks| desks.execute(handle,
+        Command::NextCaptureMatches { expected, accepted_generation, generation }, || false)))
+}
+/// Activate a zero-based row from the exact accepted page. The desk revision
+/// and mutation attempt guard focus/navigation; a lost response is not rollback.
+#[unsafe(no_mangle)]
+pub extern "C" fn fcb_desk_activate_capture_hit(handle: u64, expected: u64, attempt: u64,
+    generation: u64, index: u64) -> *mut c_char {
+    reply(|| answer(handle, |desks| desks.execute(handle,
+        Command::ActivateCaptureHit { expected, attempt, generation, index: number(index)? }, || false)))
+}
+/// Release only the exact accepted all-open-capture query. Its generation must
+/// match; clearing leaves the query-attempt high-water unchanged.
+#[unsafe(no_mangle)]
+pub extern "C" fn fcb_desk_clear_capture_query(handle: u64, expected: u64, generation: u64) -> *mut c_char {
+    reply(|| answer(handle, |desks| desks.execute(handle,
+        Command::ClearCaptureQuery { expected, generation }, || false)))
 }
 /// Read-only bounded correspondence from a bookmark's retained capture to an
 /// explicit destination pane. The original pane need not remain open. No
@@ -307,3 +371,7 @@ mod annotation_tests;
 #[cfg(all(test, unix))]
 #[path = "desk_observed_ffi_tests.rs"]
 mod observed_tests;
+
+#[cfg(all(test, unix))]
+#[path = "desk_capture_find_ffi_tests.rs"]
+mod capture_find_tests;

@@ -10,6 +10,7 @@ use fcb::{ByteOffset, ByteRange, FileId, SourceRevision};
 use fcb::search::{ReadingTarget, ReadingWindowOptions};
 use fcb::ui::reading_panes::desk::{MAX_ANNOTATION_BODY_BYTES, MAX_BOOKMARK_LABEL_BYTES};
 use fcb_app::host::{HostResponse, desk::{DeskCommand, DeskError, DeskLimits, DeskSession, DeskSessionError,
+    DeskFindOptions,
     imports::ImportedSourceId, persistence::CheckpointIoError, reader::DeskReaderError,
     comparison::{DeskComparisonError, DeskComparisonLimits}}};
 use fcb_core::{ArenaOwnerId, ByteLength, ResourceAllocationId, ResourceBudget, ResourceLease};
@@ -105,6 +106,11 @@ pub(super) enum Command<'a> {
     ReattachRange { expected: u64, attempt: u64, bookmark: u64, sequence: u64, pane: u64,
         file: u64, revision: u64, start: u64, end: u64 },
     Window { expected: u64, pane: u64, offset: u64, bytes: usize },
+    FindCaptures { expected: u64, generation: u64, needle: &'a str,
+        max_matches: usize, max_scan_bytes: u64, options: DeskFindOptions },
+    NextCaptureMatches { expected: u64, accepted_generation: u64, generation: u64 },
+    ActivateCaptureHit { expected: u64, attempt: u64, generation: u64, index: usize },
+    ClearCaptureQuery { expected: u64, generation: u64 },
     Restore { expected: u64, attempt: u64, path: &'a Path },
 }
 
@@ -185,6 +191,20 @@ impl DeskSessions {
         self.with_session(handle, canceled, |desk, stop| {
             match command {
                 Command::State => return Ok(desk.state(&mut *stop)?),
+                Command::FindCaptures { expected, generation, needle, max_matches, max_scan_bytes, options } => {
+                    return Ok(desk.search_open_captures(expected, generation, needle,
+                        max_matches, max_scan_bytes, options, &mut *stop)?);
+                }
+                Command::NextCaptureMatches { expected, accepted_generation, generation } => {
+                    return Ok(desk.next_open_capture_matches(expected, accepted_generation,
+                        generation, &mut *stop)?);
+                }
+                Command::ActivateCaptureHit { expected, attempt, generation, index } => {
+                    desk.activate_open_capture_hit(expected, attempt, generation, index, &mut *stop)?;
+                }
+                Command::ClearCaptureQuery { expected, generation } => {
+                    return Ok(desk.clear_open_capture_query(expected, generation, &mut *stop)?);
+                }
                 Command::ObservedPassage { expected, passage } => {
                     return Ok(desk.observed_passage(expected, passage, &mut *stop)?);
                 }

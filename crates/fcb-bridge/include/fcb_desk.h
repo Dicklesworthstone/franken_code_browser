@@ -126,6 +126,48 @@ char *fcb_desk_reattach_range(uint64_t handle, uint64_t expected, uint64_t attem
  * bytes, <=1024 rows. Page text is not copied back into source storage. */
 char *fcb_desk_window(uint64_t handle, uint64_t expected, uint64_t pane,
     uint64_t offset, uint64_t bytes);
+/* Find across all distinct COMPLETE captures in currently open panes. The
+ * accepted scope freezes their original file/revision identities and bytes;
+ * duplicate panes do not duplicate a source. History-only captures and saved
+ * observed passages are outside this scope. Pane labels confer no path access.
+ * mode: 0 decoded literal, 1 bounded expression, 2 whole-token text candidate.
+ * flags: bit 0 Unicode lowercase matching; bit 1 count every match. Other bits
+ * are invalid. Lowercase is not Unicode normalization or compiler resolution.
+ * Expressions qualify within each complete source; path/lang filters fail.
+ * query is 1..1024 exact UTF-8 bytes, including NUL/newline, stable through
+ * return. Pointer/length, flags and mode are checked before source work. Limit
+ * is 0..4096 stored rows; scan_bytes is the aggregate original-byte allowance.
+ * Zero rows plus counting yields count-only results. Counts, scan coverage,
+ * omitted rows and continuation are distinct in the response.
+ * generation is fresh and independent of pane-local Find. Search/next/clear
+ * leave the model revision unchanged. Failure/cancellation before publication
+ * preserves the prior accepted query. A late canceled/lost foreign response may
+ * follow acceptance: inspect desk_state's accepted_capture_query_generation
+ * before retrying. Use the returned query_generation and zero-based
+ * hit index for exact activation. All calls belong on the serialized worker;
+ * fcb_desk_cancel invalidates in-flight work through the normal Desk epoch.
+ * Every non-null response is Desk JSON owned by fcb_free_string. */
+char *fcb_desk_find_captures(uint64_t handle, uint64_t expected, uint64_t generation,
+    uint64_t mode, uint64_t flags, uint64_t start_after, uint64_t max_matches,
+    uint64_t max_scan_bytes, const uint8_t *query, uint64_t query_bytes);
+/* Advance the SAME accepted frozen scope. Reuses query/options/row limit/scan
+ * allowance; does not add newly opened panes or reread source paths. Requires
+ * the exact accepted generation and a fresh generation for the next page.
+ * Offset advances by actual retained rows. No-progress/count-only/end requests
+ * are explicitly refused; inspect continuation before requesting another page. */
+char *fcb_desk_find_captures_next(uint64_t handle, uint64_t expected,
+    uint64_t accepted_generation, uint64_t generation);
+/* Navigate/focus the exact source and range from an accepted row. This is a
+ * model mutation requiring expected revision and a fresh attempt. Requires a
+ * current pane displaying that exact capture; if every alias closed or changed
+ * source, activation is stale and does not implicitly reopen it. Later query
+ * pages still retain the frozen source. A canceled or lost reply may follow a
+ * committed navigation: reconcile with desk_state. */
+char *fcb_desk_activate_capture_hit(uint64_t handle, uint64_t expected,
+    uint64_t attempt, uint64_t generation, uint64_t index);
+/* Clear requires the CURRENT ACCEPTED generation and leaves the attempt
+ * high-water unchanged. A stale clear cannot release a newer query. */
+char *fcb_desk_clear_capture_query(uint64_t handle, uint64_t expected, uint64_t generation);
 /* Import exact retained reader bytes across owner domains without reopening a
  * path. Caller holds reader+native grant through return. start/end select the
  * original range. Repeated source identities reuse the receiving capture. */

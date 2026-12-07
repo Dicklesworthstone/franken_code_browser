@@ -54,6 +54,10 @@ Commands (arguments separated by literal TABs, not spaces):\n\
   find-page PANE QUERY_GEN MODE CASE COUNT START_AFTER LIMIT SCAN_BYTES TEXT\n\
   find-page-text-hex PANE QUERY_GEN MODE CASE COUNT START_AFTER LIMIT SCAN_BYTES UTF8_TEXT_HEX\n\
   hit PANE QUERY_GEN ZERO_BASED_HIT | clear-query QUERY_GEN\n\
+  find-captures QUERY_GEN MODE CASE COUNT START_AFTER LIMIT SCAN_BYTES TEXT\n\
+  find-captures-text-hex QUERY_GEN MODE CASE COUNT START_AFTER LIMIT SCAN_BYTES UTF8_TEXT_HEX\n\
+  find-captures-next ACCEPTED_QUERY_GEN NEW_QUERY_GEN\n\
+  capture-hit QUERY_GEN ZERO_BASED_HIT | clear-capture-query ACCEPTED_QUERY_GEN\n\
   bookmark PANE LABEL | recall BOOKMARK | forget BOOKMARK\n\
   annotate PANE LABEL BODY | annotate-hex PANE LABEL_UTF8_HEX BODY_UTF8_HEX\n\
   edit-bookmark BOOKMARK LABEL BODY | edit-bookmark-hex BOOKMARK LABEL_UTF8_HEX BODY_UTF8_HEX\n\
@@ -95,6 +99,19 @@ earlier or later rows yield partial exit status even when the count is complete.
 hit takes the accepted page's zero-based index and QUERY_GEN; occurrence_id is\n\
 one-based across the capture. Advance START_AFTER by the accepted retained_hits.\n\
 Failed/canceled replacements preserve old rows. Find preserves notes and selection.\n\
+find-captures searches all distinct complete captures in the CURRENT OPEN panes,\n\
+once per file/revision even when multiple panes show it. History-only captures\n\
+and observed passages are outside that scope. MODE/CASE/COUNT match find-page.\n\
+SCAN_BYTES is shared by all captures. The accepted query freezes its sources,\n\
+order and options; find-captures-next replays that SAME scope with a fresh\n\
+generation and advances by actual retained rows. Newly opened panes do not\n\
+join later pages. No source path is reopened. Query generations are separate\n\
+from pane-local Find. A capture-hit activates the exact retained source/range\n\
+and changes the model revision; query/next/clear do not. Count-only, exhausted,\n\
+or no-progress pages cannot advance. Check has_more_matches and next_start_after.\n\
+Activation needs a current pane showing the same capture; closing or replacing\n\
+all its panes makes activation stale, while later pages retain the frozen scope.\n\
+Clear requires the CURRENT ACCEPTED generation, preserving its attempt high-water.\n\
 Notes use the same exact anchors as bookmarks: 256-byte labels and 16 KiB UTF-8\n\
 bodies. Empty bodies are allowed; hex accepts multiline text, tabs and NUL.\n\
 Editing changes personal text only, preserving the capture and original range.\n\
@@ -235,6 +252,8 @@ pub(crate) fn run(arguments: &[OsString], stdin: &mut impl Read, stdout: &mut im
             output.literal(",\"effect\":")?; output.quoted(effect.code())?;
             output.literal(",\"accepted_query_generation\":")?;
             match session.accepted_query() { Some(n) => output.integer(n)?, None => output.literal("null")? }
+            output.literal(",\"accepted_capture_query_generation\":")?;
+            match session.accepted_open_query() { Some(n) => output.integer(n)?, None => output.literal("null")? }
             output.literal(",\"repository_token\":")?;
             match repository.token() { Some(n) => output.integer(n)?, None => output.literal("null")? }
             output.literal(",\"repository_query_generation\":")?;
@@ -367,6 +386,7 @@ fn execute(session: &mut DeskSession, attempt: u64, frame: &str,
         | "repo-begin-indexed-matching" | "repo-begin-indexed-matching-text-hex"
         | "repo-begin-indexed-expression" | "repo-begin-indexed-expression-text-hex" => 12,
         "find-page" | "find-page-text-hex" => 11,
+        "find-captures" | "find-captures-text-hex" => 10,
         _ => 10,
     };
     if used > field_limit { return Err(Failure::Protocol("DESK_FIELD_LIMIT")); }
@@ -469,6 +489,37 @@ fn execute(session: &mut DeskSession, attempt: u64, frame: &str,
         }
         ("hit", [p, generation, index]) => { session.activate_hit(expected, attempt, pane(session, p)?, number(generation)?, count(index)?, &mut *canceled)?; None }
         ("clear-query", [generation]) => { session.clear_query(number(generation)?)?; None }
+        ("find-captures" | "find-captures-text-hex", [generation, mode, case, counting, after, limit, bytes, text]) => {
+            let mode = match *mode {
+                "literal" => DeskFindMode::Literal,
+                "expression" => DeskFindMode::Expression,
+                "identifier" => DeskFindMode::Identifier,
+                _ => return Err(Failure::Protocol("DESK_FIND_MODE")),
+            };
+            let case_sensitive = match *case {
+                "sensitive" => true, "unicode-lowercase" => false,
+                _ => return Err(Failure::Protocol("DESK_FIND_CASE")),
+            };
+            let count_all_matches = match *counting {
+                "bounded" => false, "count-all" => true,
+                _ => return Err(Failure::Protocol("DESK_FIND_COUNT")),
+            };
+            let decoded;
+            let needle = if command == "find-captures-text-hex" {
+                decoded = String::from_utf8(hex(text, 1024)?).map_err(|_| Failure::Protocol("DESK_INVALID_TEXT"))?;
+                decoded.as_str()
+            } else { text };
+            let options = DeskFindOptions { mode, case_sensitive, count_all_matches, start_after: number(after)? };
+            return Ok((session.search_open_captures(expected, number(generation)?, needle,
+                count(limit)?, number(bytes)?, options, &mut *canceled)?, false));
+        }
+        ("find-captures-next", [accepted, generation]) => return Ok((session.next_open_capture_matches(
+            expected, number(accepted)?, number(generation)?, &mut *canceled)?, false)),
+        ("capture-hit", [generation, index]) => {
+            session.activate_open_capture_hit(expected, attempt, number(generation)?, count(index)?, &mut *canceled)?; None
+        }
+        ("clear-capture-query", [generation]) => return Ok((session.clear_open_capture_query(
+            expected, number(generation)?, &mut *canceled)?, false)),
         ("focus", [p]) => Some(DeskCommand::Focus(pane(session, p)?)),
         ("pin" | "unpin", [p]) => Some(DeskCommand::Pin { pane: pane(session, p)?, pinned: command == "pin" }),
         ("duplicate", [p]) => Some(DeskCommand::Duplicate(pane(session, p)?)),

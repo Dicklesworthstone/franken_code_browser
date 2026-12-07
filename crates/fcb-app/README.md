@@ -1531,6 +1531,82 @@ No page reopens a source path. Regression sources cover exact encoded ranges,
 later windows, count-only results, late expression predicates, cancellation,
 offline restoration and protocol framing; independent execution is pending.
 
+## Find across the Reading Desk's open sources
+
+Use `find-captures` to search the complete retained source captures represented
+by the Desk's currently open panes as one working set. This includes captures
+restored from a checkpoint and sources imported from different repositories.
+It uses their retained bytes; it does not reopen their original paths. A source
+shown in several panes is searched once. Different captured revisions remain
+separate even when their display labels are identical.
+
+The stdio commands are below. As with other Desk commands, prefix each request
+with the current expected model revision and separate fields with tabs.
+
+```text
+find-captures QUERY_GEN MODE CASE COUNT START_AFTER LIMIT SCAN_BYTES TEXT
+find-captures-text-hex QUERY_GEN MODE CASE COUNT START_AFTER LIMIT SCAN_BYTES UTF8_TEXT_HEX
+find-captures-next ACCEPTED_QUERY_GEN NEW_QUERY_GEN
+capture-hit QUERY_GEN ZERO_BASED_HIT
+clear-capture-query ACCEPTED_QUERY_GEN
+```
+
+`MODE` is `literal`, `expression` or `identifier`; `CASE` is `sensitive` or
+`unicode-lowercase`; `COUNT` is `bounded` or `count-all`. Matching uses the same
+decoded UTF-8/BOM UTF-16 engines as pane Find. Identifier results are whole-token
+textual candidates, including comments and strings. Expressions qualify their
+required and excluded terms within each individual capture. Labels do not
+provide repository metadata, so path and language filters are refused.
+
+The query freezes its source membership, order, text, options and budgets.
+`SCAN_BYTES` is one aggregate original-byte allowance, including read-ahead and
+bytes examined again to reach later occurrence windows. `LIMIT` retains at most
+4096 rows; zero with `count-all` provides counts without navigable results.
+A query that cannot examine all sources reports partial coverage. Unsupported
+text in one capture leaves the other captures searchable, with that omission
+visible. Each visited capture finishes its admitted scan before contributing
+rows, so later pages cannot change a source's contribution after encountering
+malformed text. `bounded` can stop between captures after proving that a later
+match exists; `count-all` continues through the frozen membership.
+
+For example, after opening the desired files, start with `START_AFTER` zero,
+`LIMIT` 64, `SCAN_BYTES` 33554432 and `COUNT` `count-all`. The default Desk retains
+at most 32 MiB of original source bytes, so this scan allowance covers its open
+captures. Read the response's match counts and completion fields separately
+from its retained rows. A complete count can still have omitted result rows.
+
+When the response supplies `next_start_after`, use `find-captures-next` with
+its accepted query generation and a fresh generation. The engine advances by
+the actual retained row count and replays the same frozen scope. Opening or
+closing a pane does not silently change later pages. Count-only, exhausted or
+nonadvancing pages have no next page. A new `find-captures` request deliberately
+replaces the scope with the panes open at that time.
+
+Each hit identifies its exact captured source, original byte range, source
+occurrence and dense observed occurrence in the frozen source order. An
+unavailable source makes the total incomplete. Use a hit's page-local `hit` and
+accepted generation with `capture-hit`. Activation focuses an existing pane
+that still represents the same capture, falling back to another matching pane
+if the preferred one has closed. If no such pane remains, activation is stale;
+the display label is never used to open a path. Search and paging do not change
+the Desk revision, selection, notes or history. Activating a hit is a normal
+navigation mutation and returns the new accepted model revision.
+
+This scope includes at most eight open panes. Captures retained only by history
+or bookmarks, and separately retained observed passages, are outside it. Open
+the desired complete captures before starting a new query to include them.
+Open-source query generations are independent of pane-local Find. A failure
+before publication preserves the previous accepted query; after a lost reply,
+reconcile `accepted_capture_query_generation` in Desk state before retrying.
+Clear requires that accepted generation; it preserves the query-attempt
+high-water. Successful checkpoint replacement clears the old open-source query.
+
+Rust hosts use `DeskSession::search_open_captures`,
+`next_open_capture_matches`, `activate_open_capture_hit` and
+`clear_open_capture_query`. The corresponding C entrypoints are
+`fcb_desk_find_captures`, `fcb_desk_find_captures_next`,
+`fcb_desk_activate_capture_hit` and `fcb_desk_clear_capture_query`.
+
 ## Search and count text in a live Reading Desk
 
 A repository attached with `repo-open` supports scoped literal, expression and regex
