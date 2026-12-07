@@ -384,7 +384,7 @@ struct AtlasSavedStructureWitness: Decodable, Sendable {
         }
         value = AtlasSearchStructure(name: name, kind: kind, language: language, evidence: evidence,
             candidate: candidate, headingSlug: slug, evidenceStart: range.start, evidenceEnd: range.end,
-            qualifiedName: qualifiedName, isGoReceiver: basis == AtlasSearchQualification.goReceiver)
+            qualifiedName: qualifiedName, qualificationOrigin: basis.flatMap(AtlasSearchQualification.Origin.init(rawValue:)) ?? .lexical)
     }
     enum CodingKeys: CodingKey { case name, kind, language, evidence_level, candidate_id, heading_slug, evidence_range, qualified_name, qualification_basis }
 }

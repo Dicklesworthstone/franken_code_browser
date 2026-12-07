@@ -18,7 +18,7 @@
 use franken_markdown::highlight::{Span, Tok, highlight_into};
 use super::source_map::SourceMap;
 
-use super::{MAX_RECURSIVE_SCOPES, SymbolCandidate, SymbolError, mapped};
+use super::{MAX_RECURSIVE_SCOPES, SymbolCandidate, SymbolError, SymbolScopeName, mapped};
 use crate::OutlineItemKind;
 
 const UNPAIRED: usize = usize::MAX;
@@ -85,7 +85,15 @@ struct Scope {
 #[derive(Clone, Copy)]
 struct Body { open: usize, close: usize, container: Container }
 
+#[derive(Clone, Copy)]
+enum DeclaratorScope {
+    Unqualified,
+    ExplicitOnly,
+    Written { first: usize, leaf: usize },
+}
+
 struct Declaration {
+    declarator_scope: DeclaratorScope,
     name: Name,
     kind: OutlineItemKind,
     end: usize,
@@ -96,6 +104,7 @@ struct Declaration {
 struct Prefix { cursor: usize, linkage: bool }
 
 struct QualifiedName {
+    scope: DeclaratorScope,
     name: Name,
     previous: Option<Name>,
     next: usize,
@@ -310,6 +319,8 @@ impl<'text> Tokens<'text> {
         -> Result<Option<QualifiedName>, SymbolError> {
         let global = self.word(i) == "::";
         if global { i += 1; }
+        let qualifier_start = i;
+        let mut simple_qualifiers = true;
         let mut previous = None;
         loop {
             check(canceled)?;
@@ -320,14 +331,45 @@ impl<'text> Tokens<'text> {
             if destructor { name.start = self.spans[first].start; }
             let Some(next) = self.generic_end(i + 1, end, canceled)? else { return Ok(None); };
             if self.word(next) != "::" {
-                return Ok(Some(QualifiedName { name, previous, next, destructor }));
+                let scope = if previous.is_some() && simple_qualifiers {
+                    DeclaratorScope::Written { first: qualifier_start, leaf: first }
+                } else if global || previous.is_some() {
+                    DeclaratorScope::ExplicitOnly
+                } else { DeclaratorScope::Unqualified };
+                return Ok(Some(QualifiedName { scope, name, previous, next, destructor }));
             }
             if destructor { return Ok(None); }
+            simple_qualifiers &= next == i + 1;
             previous = Some(name);
             i = next + 1;
-            if self.word(i) == "template" { i += 1; }
+            if self.word(i) == "template" { simple_qualifiers = false; i += 1; }
             if i >= end { return Ok(None); }
         }
+    }
+
+    // Use the parser's declarator tokens. A qualified return type or a lexical
+    // namespace cannot establish an unwritten owner of an out-of-line body.
+    fn declarator_scope(&self, scope: DeclaratorScope, map: &SourceMap<'_>,
+        canceled: &mut impl FnMut() -> bool) -> Result<Option<SymbolScopeName>, SymbolError> {
+        let (first, leaf) = match scope {
+            DeclaratorScope::Unqualified => return Ok(None),
+            DeclaratorScope::ExplicitOnly => return Ok(Some(SymbolScopeName::CppDeclarator(None))),
+            DeclaratorScope::Written { first, leaf } => (first, leaf),
+        };
+        // Exclude the final :: separating the qualifier from the leaf. A
+        // Written span consists solely of simple names and interior separators.
+        let tokens = &self.spans[first..leaf - 1];
+        let mut bytes = 0usize;
+        for span in tokens {
+            check(canceled)?;
+            bytes += span.end - span.start; // Disjoint spans of one bounded capture.
+        }
+        let mut qualifier = map.name_buffer(bytes)?;
+        for span in tokens {
+            check(canceled)?;
+            qualifier.push_str(&self.text[span.start..span.end]);
+        }
+        Ok(Some(SymbolScopeName::CppDeclarator(Some(qualifier))))
     }
 
     fn primitive(&self, i: usize) -> bool {
@@ -383,12 +425,12 @@ impl<'text> Tokens<'text> {
         if self.word(next) == "=" {
             let Some(target) = self.qualified_name(next + 1, scope.end, canceled)? else { return Ok(None); };
             if target.destructor || self.word(target.next) != ";" { return Ok(None); }
-            return Ok(Some(Declaration { name, kind: OutlineItemKind::Module,
+            return Ok(Some(Declaration { declarator_scope: DeclaratorScope::Unqualified, name, kind: OutlineItemKind::Module,
                 end: self.spans[target.next].end, next: target.next + 1, body: None }));
         }
         if self.word(next) != "{" { return Ok(None); }
         let close = self.closes[next];
-        Ok(Some(Declaration { name, kind: OutlineItemKind::Module, end: self.spans[close].end,
+        Ok(Some(Declaration { declarator_scope: DeclaratorScope::Unqualified, name, kind: OutlineItemKind::Module, end: self.spans[close].end,
             next: close + 1, body: Some(Body { open: next, close, container: Container::Namespace }) }))
     }
 
@@ -413,7 +455,7 @@ impl<'text> Tokens<'text> {
             let close = self.closes[i];
             let Some(name) = self.name(close + 1) else { return Ok(None); };
             if self.word(close + 2) != ";" { return Ok(None); }
-            return Ok(Some(Declaration { name, kind, end: self.spans[close + 2].end, next: close + 3,
+            return Ok(Some(Declaration { declarator_scope: DeclaratorScope::Unqualified, name, kind, end: self.spans[close + 2].end, next: close + 3,
                 body: Some(Body { open: i, close, container: Container::Enumerators }) }));
         }
         let Some(name) = self.name(i) else { return Ok(None); };
@@ -432,7 +474,7 @@ impl<'text> Tokens<'text> {
             }
         }
         if self.word(next) == ";" && !is_typedef {
-            return Ok(Some(Declaration { name, kind, end: self.spans[next].end,
+            return Ok(Some(Declaration { declarator_scope: DeclaratorScope::Unqualified, name, kind, end: self.spans[next].end,
                 next: next + 1, body: None }));
         }
         if self.word(next) != "{" { return Ok(None); }
@@ -443,7 +485,7 @@ impl<'text> Tokens<'text> {
         if is_typedef && self.name(after).is_some() && self.word(after + 1) == ";" { after += 1; }
         if self.word(after) == ";" { after += 1; }
         let container = if is_enum { Container::Enumerators } else { Container::Type(name) };
-        Ok(Some(Declaration { name, kind, end: self.spans[after - 1].end, next: after,
+        Ok(Some(Declaration { declarator_scope: DeclaratorScope::Unqualified, name, kind, end: self.spans[after - 1].end, next: after,
             body: Some(Body { open: next, close, container }) }))
     }
 
@@ -466,7 +508,7 @@ impl<'text> Tokens<'text> {
             if next == start { return Ok(None); }
         }
         if next != scope.end && self.word(next) != "," { return Ok(None); }
-        Ok(Some(Declaration { name, kind: OutlineItemKind::Variant,
+        Ok(Some(Declaration { declarator_scope: DeclaratorScope::Unqualified, name, kind: OutlineItemKind::Variant,
             end: self.spans[next - 1].end, next: next + usize::from(next < scope.end), body: None }))
     }
 
@@ -489,7 +531,7 @@ impl<'text> Tokens<'text> {
         // Array typedefs are a declaration shape, not function-pointer parsing.
         while self.word(next) == "[" { check(canceled)?; next = self.after_group(next); }
         if self.word(next) != ";" { return Ok(None); }
-        Ok(Some(Declaration { name, kind: OutlineItemKind::TypeAlias,
+        Ok(Some(Declaration { declarator_scope: DeclaratorScope::Unqualified, name, kind: OutlineItemKind::TypeAlias,
             end: self.spans[next].end, next: next + 1, body: None }))
     }
 
@@ -611,7 +653,7 @@ impl<'text> Tokens<'text> {
             else if destructor { OutlineItemKind::Deinitializer }
             else if scope.container.type_name().is_some() { OutlineItemKind::Method }
             else { OutlineItemKind::Function };
-        Ok(Some(Declaration { name: name.name, kind, end, next, body: None }))
+        Ok(Some(Declaration { declarator_scope: name.scope, name: name.name, kind, end, next, body: None }))
     }
 
     fn skip_statement(&self, mut i: usize, end: usize, canceled: &mut impl FnMut() -> bool)
@@ -773,7 +815,8 @@ pub(super) fn extract(map: &SourceMap<'_>, line_starts: &[usize], limit: usize,
             candidates.push(SymbolCandidate { id, parent: scope.parent, depth: scope.depth,
                 name: map.copy_name(&tokens.text[name.start..name.end])?, kind: declaration.kind,
                 range: mapped(map, begin as u64, declaration.end as u64)?,
-                name_range: Some(mapped(map, name.start as u64, name.end as u64)?), scope_name: None,
+                name_range: Some(mapped(map, name.start as u64, name.end as u64)?),
+                scope_name: tokens.declarator_scope(declaration.declarator_scope, map, canceled)?,
                 line: line_starts.partition_point(|&line| line <= begin) as u64 });
             if let Some(body) = declaration.body {
                 scopes.last_mut().ok_or(SymbolError::InvalidEvidence)?.cursor = declaration.next;

@@ -13,6 +13,14 @@ import Foundation
             AtlasSearchQualification.admits(name: name, qualifiedName: qualified, qualificationBasis: basis,
                 language: language, evidence: evidence, headingSlug: slug, kind: kind)
         }
+        let cpp = AtlasSearchQualification.Origin.cppDeclarator.rawValue
+        check(accepts("net::Server::run", basis: cpp, language: "cpp", kind: "function"),
+            "A written C++ declarator qualifies an out-of-line function")
+        check(!accepts("Server::run", basis: cpp, language: "rust", kind: "function")
+            && !accepts("Server::run", basis: cpp, language: "cpp", kind: "class")
+            && !accepts("Box<T>::run", basis: cpp, language: "cpp", kind: "function")
+            && !accepts("net::::run", basis: cpp, language: "cpp", kind: "function"),
+            "Written C++ qualification requires the admitted callable and simple name path")
         let receiver = AtlasSearchQualification.goReceiver
         check(accepts("Service.run", basis: receiver, language: "go", kind: "method"), "Go receiver method admitted")
         check(!accepts("Service.run", basis: receiver, kind: "method")
@@ -46,6 +54,10 @@ import Foundation
             "Presentation uses ancestry while source and selection witnesses keep the leaf")
         check(first != second && first != leaf && Set([leaf, first, second]).count == 3,
             "Qualification equality and hashing preserve canonical UTF-8 differences")
+        var declarator = first
+        declarator.qualificationOrigin = .cppDeclarator
+        check(first != declarator && Set([first, declarator]).count == 2,
+            "Lookup basis contributes to result identity even for the same display name")
         check(first.metadataBytes == leaf.metadataBytes + first.qualifiedName!.utf8.count,
             "Qualified label bytes are charged to retained metadata")
         for (query, mode, accepted) in [

@@ -235,3 +235,34 @@ fn unsupported_go_receiver_forms_do_not_acquire_qualified_names() {
         assert!(symbols.candidates().iter().all(|candidate| candidate.declared_go_receiver().is_none()), "{receiver}");
     }
 }
+
+#[test]
+fn cpp_callable_search_uses_written_declarators_and_keeps_exact_leaf_bytes() {
+    let text = "// 😀\nnamespace lexical { int net /* trivia */ :: Client :: read() { return 1; }
+int Other::read() { return 2; } int Vector<int>::read() { return 3; }
+ret::Type plain(); } net::Client::Client() {} net::Client::~Client() {}";
+    for (bytes, encoding) in [(text.as_bytes().to_vec(), None), (utf16(text, true), Some(true)),
+        (utf16(text, false), Some(false))] {
+        let budget = budget();
+        let symbols = build(&bytes, SymbolLanguage::Cpp, &budget);
+        assert_eq!(matches(&symbols, "read", SymbolNameMode::Exact, true).len(), 3);
+        for (query, name) in [("net::Client::read", "read"), ("Client::Client", "Client"),
+            ("Client::~Client", "~Client"), ("Other::read", "read")] {
+            let ids = matches(&symbols, query, SymbolNameMode::Exact, true);
+            assert_eq!(ids.len(), 1, "{query}");
+            let id = ids[0];
+            let qualified = symbols.qualified_name(id, || false).unwrap().unwrap();
+            assert_eq!(qualified.basis(), "cpp-written-declarator-v1");
+            let owned = qualified.try_to_owned().unwrap();
+            assert!(owned.matches_qualified(name, SymbolLanguage::Cpp, query,
+                SymbolNameMode::Exact, true, || false).unwrap());
+            let expected = encoding.map_or_else(|| name.as_bytes().to_vec(), |le| utf16(name, le)[2..].to_vec());
+            assert_eq!(symbols.name_bytes(id).unwrap().unwrap(), expected);
+        }
+        assert_eq!(matches(&symbols, "client::RE", SymbolNameMode::Prefix, false).len(), 1);
+        assert_eq!(matches(&symbols, "lexical::plain", SymbolNameMode::Exact, true).len(), 1);
+        for wrong in ["lexical::read", "lexical::net::Client::read", "Vector::read", "ret::Type::plain"] {
+            assert!(matches(&symbols, wrong, SymbolNameMode::Exact, true).is_empty(), "{wrong}");
+        }
+    }
+}

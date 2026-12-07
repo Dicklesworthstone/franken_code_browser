@@ -889,7 +889,7 @@ private struct SearchStream {
             structure = AtlasSearchStructure(name: value.name, kind: value.kind, language: value.language,
                 evidence: value.evidence_level, candidate: candidate, headingSlug: value.heading_slug,
                 evidenceStart: evidenceStart, evidenceEnd: evidenceEnd, qualifiedName: value.qualified_name,
-                isGoReceiver: value.qualification_basis == AtlasSearchQualification.goReceiver)
+                qualificationOrigin: value.qualification_basis.flatMap(AtlasSearchQualification.Origin.init(rawValue:)) ?? .lexical)
         }
         return SearchHit(id: position, path: wire.path.display, sourcePath: String(bytes: raw, encoding: .utf8),
             start: start, end: end, captureSHA256: wire.capture_sha256, captureByteLength: length,

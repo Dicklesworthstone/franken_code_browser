@@ -185,3 +185,30 @@ fn oversized_reader_ancestry_reports_omission_and_keeps_bare_leaf_navigation() {
     let range = reader.symbol_range(1, id, false).unwrap();
     assert_eq!(&reader.capture().bytes()[range.start().get() as usize..range.end().get() as usize], b"run");
 }
+
+#[test]
+fn saved_cpp_declarator_selects_its_exact_out_of_line_body_after_archive_move() {
+    let text = "// 😀\nint First::run() {return 1;}\nint other::Second::run() {return 2;}\n";
+    let source = utf16(text, false);
+    let fixture = Fixture::new(&[entry(b"run.cpp", &source)], true);
+    let mut saved = fixture.open(88495);
+    let page = json(&saved.structure_search_scoped_page(1, StructureMode::Symbols, SymbolNameMode::Exact,
+        "other::Second::run", 4, source.len() as u64, true, true, 0, StructureScope::Archive,
+        || false).unwrap());
+    assert_eq!(page.get("matches_seen").number(), 1);
+    let row = &page.get("hits").array()[0];
+    let structure = row.get("structure");
+    assert_eq!(structure.get("qualified_name").text(), "other::Second::run");
+    assert_eq!(structure.get("qualification_basis").text(), "cpp-written-declarator-v1");
+    let (mut reader, receipt) = saved.open_structure_hit_reader(owner(88496), 1, 1, || false).unwrap();
+    assert_eq!(json(&receipt).get("selection").get("original_hex").text(), hex(&utf16("run", false)[2..]));
+    drop(saved);
+    fs::rename(&fixture.path, fixture.root.join("moved.fcbs")).unwrap();
+    reader.prepare_outline(1, Default::default(), || false).unwrap();
+    let page = json(&reader.symbol_page(1, "Second::run", SymbolNameMode::Exact, 0, 4, || false).unwrap());
+    let row = &page.get("symbols").array()[0];
+    let range = reader.symbol_range(1, row.get("symbol_id").number(), false).unwrap();
+    assert_eq!(range.start().get(), 2 + 2 * text[..text.rfind("run").unwrap()].encode_utf16().count() as u64);
+    assert_eq!(&reader.capture().bytes()[range.start().get() as usize..range.end().get() as usize],
+        &utf16("run", false)[2..]);
+}

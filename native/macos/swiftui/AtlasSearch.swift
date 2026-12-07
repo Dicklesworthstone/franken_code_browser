@@ -317,8 +317,13 @@ enum AtlasSearchNameMode: String, CaseIterable, Identifiable, Sendable {
 /// Optional names describe lexical named ancestors from the same extraction.
 /// They are presentation and matching witnesses; leaf/source ranges stay exact.
 enum AtlasSearchQualification {
-    static let basis = "lexical-named-ancestors-v1"
-    static let goReceiver = "go-declared-receiver-v1"
+    enum Origin: String, Hashable, Sendable {
+        case lexical = "lexical-named-ancestors-v1"
+        case goReceiver = "go-declared-receiver-v1"
+        case cppDeclarator = "cpp-written-declarator-v1"
+    }
+    static let basis = Origin.lexical.rawValue
+    static let goReceiver = Origin.goReceiver.rawValue
     static let maximumBytes = 4096
 
     static func separator(language: String) -> String? {
@@ -332,7 +337,7 @@ enum AtlasSearchQualification {
     static func admits(name: String, qualifiedName: String?, qualificationBasis: String?,
         language: String, evidence: String, headingSlug: String?, kind: String? = nil) -> Bool {
         guard qualifiedName != nil || qualificationBasis != nil else { return true }
-        guard let qualifiedName, qualificationBasis == basis || qualificationBasis == goReceiver,
+        guard let qualifiedName, let qualificationBasis, let origin = Origin(rawValue: qualificationBasis),
               evidence == AtlasSearchMode.symbols.evidence, headingSlug == nil,
               let separator = separator(language: language),
               !name.isEmpty, !name.utf8.contains(0), !qualifiedName.utf8.contains(0),
@@ -341,8 +346,20 @@ enum AtlasSearchQualification {
         guard qualifiedName.utf8.count > suffix.count,
               qualifiedName.utf8.suffix(suffix.count).elementsEqual(suffix) else { return false }
         let ancestors = String(decoding: qualifiedName.utf8.dropLast(suffix.count), as: UTF8.self)
-        if qualificationBasis == goReceiver {
+        if origin == .goReceiver {
             return language == "go" && kind == "method" && !ancestors.isEmpty && !ancestors.contains(".") && !name.contains(".")
+        }
+        if origin == .cppDeclarator {
+            guard language == "cpp", let kind,
+                  ["function", "method", "initializer", "deinitializer"].contains(kind) else { return false }
+            return ancestors.components(separatedBy: separator).allSatisfy { component in
+                let scalars = component.unicodeScalars
+                func identifierStart(_ scalar: Unicode.Scalar) -> Bool {
+                    scalar.properties.isAlphabetic || scalar == "_" || scalar.value == 0x200C || scalar.value == 0x200D
+                }
+                guard let first = scalars.first, identifierStart(first) else { return false }
+                return scalars.dropFirst().allSatisfy { identifierStart($0) || $0.properties.numericType != nil }
+            }
         }
         // C++ namespace names can contain multiple components and punctuation.
         // Do not impose an identifier grammar on the extractor's exact spelling.
@@ -381,7 +398,7 @@ struct AtlasSearchStructure: Hashable, Sendable {
     /// and live extraction do not provide a cross-window occurrence identity.
     var occurrence: UInt64? = nil
     var qualifiedName: String? = nil
-    var isGoReceiver = false
+    var qualificationOrigin: AtlasSearchQualification.Origin = .lexical
     var displayName: String { qualifiedName ?? name }
     var metadataBytes: Int { name.utf8.count + (headingSlug?.utf8.count ?? 0) + (qualifiedName?.utf8.count ?? 0) }
     var mode: AtlasSearchMode {
@@ -398,7 +415,7 @@ struct AtlasSearchStructure: Hashable, Sendable {
             && AtlasSearchText.sameActualText(a.headingSlug, b.headingSlug)
             && AtlasSearchText.sameActualText(a.qualifiedName, b.qualifiedName)
             && a.evidenceStart == b.evidenceStart && a.evidenceEnd == b.evidenceEnd
-            && a.occurrence == b.occurrence && a.isGoReceiver == b.isGoReceiver
+            && a.occurrence == b.occurrence && a.qualificationOrigin == b.qualificationOrigin
     }
     func hash(into hasher: inout Hasher) {
         hasher.combine(name.utf8.count)
@@ -412,7 +429,7 @@ struct AtlasSearchStructure: Hashable, Sendable {
             for byte in qualifiedName.utf8 { hasher.combine(byte) }
         }
         hasher.combine(evidenceStart); hasher.combine(evidenceEnd)
-        hasher.combine(occurrence); hasher.combine(isGoReceiver)
+        hasher.combine(occurrence); hasher.combine(qualificationOrigin)
     }
 }
 

@@ -102,6 +102,9 @@ pub enum SymbolNameMode { Exact, Prefix, Contains }
 enum SymbolScopeName {
     ImplTarget { label_start: usize, label_end: usize, original_range: ByteRange },
     GoReceiver { name: String, original_range: ByteRange },
+    /// Explicit declarator qualification supersedes lexical ancestry. Complex
+    /// and global-only qualifiers have no supported written parent path.
+    CppDeclarator(Option<String>),
 }
 
 #[derive(Clone, Debug)]
@@ -220,11 +223,11 @@ impl<'source> CapturedSymbols<'source> {
                 .and_then(|bytes| bytes.checked_add(size_of::<Self>()))
                 .ok_or(SymbolError::ResourceDenied)?,
             |bytes, candidate| {
-                let receiver_bytes = match &candidate.scope_name {
-                    Some(SymbolScopeName::GoReceiver { name, .. }) => name.capacity(),
+                let qualifier_bytes = match &candidate.scope_name {
+                    Some(SymbolScopeName::GoReceiver { name, .. } | SymbolScopeName::CppDeclarator(Some(name))) => name.capacity(),
                     _ => 0,
                 };
-                bytes.checked_add(candidate.name.capacity()).and_then(|n| n.checked_add(receiver_bytes))
+                bytes.checked_add(candidate.name.capacity()).and_then(|n| n.checked_add(qualifier_bytes))
                     .ok_or(SymbolError::ResourceDenied)
             })?;
         if retained > charge { return Err(SymbolError::ResourceDenied); }

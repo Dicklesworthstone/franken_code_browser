@@ -5,7 +5,7 @@
 use std::mem::size_of;
 use fcb_search::{SearchMode, UnicodeNormalization};
 use fcb_search::normalized::{NormalizedCursor, SourceScalar, matched_text_capacity};
-use super::{CapturedSymbols, SymbolError, SymbolLanguage, SymbolNameMode, MAX_RECURSIVE_SCOPES};
+use super::{CapturedSymbols, SymbolError, SymbolLanguage, SymbolNameMode, SymbolScopeName, MAX_RECURSIVE_SCOPES};
 
 pub const MAX_SYMBOL_QUERY_BYTES: usize = 1024;
 const GO_RECEIVER_BASIS: &str = "go-declared-receiver-v1";
@@ -92,12 +92,18 @@ impl CapturedSymbols<'_> {
             separator, basis: SYMBOL_QUALIFICATION_BASIS, bytes: candidate.name().len(),
         };
         result.names[0] = candidate.name();
-        if let Some((receiver, _)) = candidate.declared_go_receiver() {
-            result.names[1] = receiver;
+        let declared = match &candidate.scope_name {
+            Some(SymbolScopeName::GoReceiver { name, .. }) => Some((name.as_str(), GO_RECEIVER_BASIS)),
+            Some(SymbolScopeName::CppDeclarator(Some(name))) => Some((name.as_str(), "cpp-written-declarator-v1")),
+            Some(SymbolScopeName::CppDeclarator(None)) => return Ok(None),
+            _ => None,
+        };
+        if let Some((qualifier, basis)) = declared {
+            result.names[1] = qualifier;
             result.count = 2;
-            result.bytes = result.bytes.checked_add(separator.len()).and_then(|n| n.checked_add(receiver.len()))
+            result.bytes = result.bytes.checked_add(separator.len()).and_then(|n| n.checked_add(qualifier.len()))
                 .ok_or(SymbolError::ResourceDenied)?;
-            result.basis = GO_RECEIVER_BASIS;
+            result.basis = basis;
             return Ok(Some(result));
         }
         while let Some(parent) = candidate.parent_id() {

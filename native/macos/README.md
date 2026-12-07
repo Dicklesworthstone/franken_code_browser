@@ -983,6 +983,14 @@ embedded field names and explicit interface methods have their named type as a
 parent, so `Server.Port` and `Service.Read` find those members. Promoted members,
 package ownership and out-of-line receiver types are not inferred.
 
+For an out-of-line C++ definition such as `int net::Client::read() { … }`,
+search for `net::Client::read` or `Client::read` to open the definition at
+the captured `read` token. Constructors and destructors accept the same
+written scope. Whitespace and comments between components do not affect
+matching. The result uses the qualifier spelled in the declarator and keeps
+the outline parent from the enclosing source. Templates in the qualifier
+leave the callable available by its bare name.
+
 For C and C++ enums, `State::Ready` finds the enumerator and selects its
 original name bytes. `api::State::Ready` distinguishes two enums with the same
 name. A single plain typedef alias can supply the name of an anonymous enum.

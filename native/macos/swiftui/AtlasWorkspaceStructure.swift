@@ -96,7 +96,7 @@ struct AtlasWorkspaceStructureHit: Equatable, Sendable, Identifiable {
     let path: [UInt8]
     let displayPath, name, kind, language, digest, encoding: String
     let headingSlug, qualifiedName: String?
-    let isGoReceiver: Bool
+    let qualificationOrigin: AtlasSearchQualification.Origin
     var displayName: String { qualifiedName ?? name }
     var metadataBytes: Int { name.utf8.count + (headingSlug?.utf8.count ?? 0) + (qualifiedName?.utf8.count ?? 0) }
     let range, evidenceRange: AtlasWorkspaceStructureRange
@@ -117,7 +117,7 @@ struct AtlasWorkspaceStructureHit: Equatable, Sendable, Identifiable {
         }
         qualifiedName = try hasQualifiedName ? wire.text("qualified_name") : nil
         let basis = try hasQualifiedName ? wire.text("qualification_basis") : nil
-        isGoReceiver = basis == AtlasSearchQualification.goReceiver
+        qualificationOrigin = basis.flatMap(AtlasSearchQualification.Origin.init(rawValue:)) ?? .lexical
         guard AtlasSearchQualification.admits(name: name, qualifiedName: qualifiedName, qualificationBasis: basis,
             language: language, evidence: summary.request.mode.evidence, headingSlug: headingSlug, kind: kind) else {
             throw AtlasWorkspaceStructureError.invalidResponse
@@ -154,7 +154,7 @@ struct AtlasWorkspaceStructureHit: Equatable, Sendable, Identifiable {
             && a.name.utf8.elementsEqual(b.name.utf8) && a.kind.utf8.elementsEqual(b.kind.utf8)
             && a.language.utf8.elementsEqual(b.language.utf8) && a.digest == b.digest && a.encoding == b.encoding
             && a.headingSlug.map { Array($0.utf8) } == b.headingSlug.map { Array($0.utf8) }
-            && a.isGoReceiver == b.isGoReceiver && AtlasSearchText.sameActualText(a.qualifiedName, b.qualifiedName)
+            && a.qualificationOrigin == b.qualificationOrigin && AtlasSearchText.sameActualText(a.qualifiedName, b.qualifiedName)
     }
 }
 
