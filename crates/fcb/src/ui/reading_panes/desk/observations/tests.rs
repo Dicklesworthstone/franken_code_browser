@@ -228,3 +228,119 @@ fn identical_captured_prefixes_with_different_requests_remain_separate_evidence(
         assert_eq!(extent.range(), range(0, 80)); assert!(!extent.request_filled());
     }
 }
+
+#[test]
+fn original_byte_passages_keep_bom_fragments_and_split_utf8_utf16_units_without_decoding() {
+    for (encoding, bytes, selected) in [
+        (DetectedEncoding::Utf8 { has_bom: true }, b"\xef\xbb\xbf\xc3\xa9\0\xff".as_slice(), range(0, 1)),
+        (DetectedEncoding::Utf8 { has_bom: false }, b"a\xc3\xa9z".as_slice(), range(2, 3)),
+        (DetectedEncoding::Utf16Le, b"\xff\xfe\x3d\xd8\x00\xde\0\0".as_slice(), range(3, 6)),
+        (DetectedEncoding::Utf16Be, b"\xfe\xff\xd8\x3d\xde\x00\0\0".as_slice(), range(3, 6)),
+    ] {
+        let (mut desk, _) = setup(DeskLimits::default());
+        let observed = extent(0, 42, bytes);
+        assert!(desk.import_observation(0, 1, &observed, b"binary", encoding,
+            selected, 100, alloc(2), || false).is_err());
+        let saved = desk.import_observation_bytes(0, 2, &observed, b"binary", encoding,
+            selected, 100, alloc(3), || false).unwrap();
+        let passage = desk.observed_passage(2, saved.passage).unwrap();
+        assert_eq!(passage.kind(), DeskObservedPassageKind::OriginalBytes);
+        assert_eq!(passage.selection(), selected);
+        assert_eq!(desk.observation(2, saved.observation).unwrap().extent().range_bytes(selected).unwrap(),
+            &bytes[selected.start().get() as usize..selected.end().get() as usize]);
+        assert!(matches!(desk.read_observed_passage(2, saved.passage, alloc(4), || false),
+            Err(DeskError::SelectionMismatch)));
+        desk.edit_observed_passage(2, 3, saved.passage, 1, "Binary\0", "Exact bytes\r\n", || false).unwrap();
+        let edited = desk.observed_passage(3, saved.passage).unwrap();
+        assert_eq!(edited.kind(), DeskObservedPassageKind::OriginalBytes);
+        assert_eq!(edited.body(), "Exact bytes\r\n");
+    }
+}
+
+#[test]
+fn raw_and_text_passages_share_observation_bytes_but_never_share_text_semantics() {
+    let (mut desk, _) = setup(DeskLimits::default());
+    let base = 1u64 << 40;
+    let observed = extent(base, 42, b"prefix__needle__suffix");
+    let selected = range(base + 8, base + 14);
+    let text = import(&mut desk, &observed, selected);
+    let raw = desk.import_observation_bytes(1, 2, &observed, b"src/\xff.rs",
+        DetectedEncoding::Utf8 { has_bom: false }, selected, 501, alloc(3000), || false).unwrap();
+    assert_eq!(raw.observation, text.observation);
+    assert_eq!(desk.retained_source_count(), 1);
+    assert_eq!(desk.retained_source_bytes(), observed.bytes().len() as u64);
+    assert_eq!(desk.observed_passage(2, text.passage).unwrap().kind(), DeskObservedPassageKind::DecodedText);
+    assert_eq!(desk.read_observed_passage(2, text.passage, alloc(3001), || false).unwrap().text(), "needle");
+    assert!(matches!(desk.read_observed_passage(2, raw.passage, alloc(3002), || false),
+        Err(DeskError::SelectionMismatch)));
+    let changed = extent(base, 42, b"prefix__NEWEST__suffix");
+    assert_eq!(desk.import_observation_bytes(2, 3, &changed, b"src/\xff.rs",
+        DetectedEncoding::Utf8 { has_bom: false }, selected, 501, alloc(3003), || false),
+        Err(DeskError::IdentityConflict));
+    desk.forget_observed_passage(2, 4, text.passage, 1, || false).unwrap();
+    assert_eq!(desk.observed_passage(4, raw.passage).unwrap().kind(), DeskObservedPassageKind::OriginalBytes);
+    assert_eq!(desk.observation(4, raw.observation).unwrap().extent().range_bytes(selected).unwrap(), b"needle");
+}
+
+#[test]
+fn original_byte_import_uses_retention_budget_without_a_decoder_reservation() {
+    let (mut desk, budget) = setup(DeskLimits::default());
+    let bytes = vec![b'a'; 4096];
+    let observed = extent(0, 42, &bytes);
+    let available = 8192;
+    let blocked = 256 * 1024 * 1024 - budget.accounting().reserved().get() - available;
+    let _blocker = budget.try_reserve_managed(owner(900), alloc(9000), ByteLength::new(blocked)).unwrap();
+    assert_eq!(desk.import_observation(0, 1, &observed, b"p", DetectedEncoding::Utf8 { has_bom: false },
+        range(0, 4096), 1, alloc(2), || false), Err(DeskError::ResourceDenied));
+    assert_eq!(desk.revision(), 0);
+    let saved = desk.import_observation_bytes(0, 2, &observed, b"p", DetectedEncoding::Utf8 { has_bom: false },
+        range(0, 4096), 1, alloc(3), || false).unwrap();
+    assert_eq!(desk.observation(2, saved.observation).unwrap().extent().bytes(), bytes);
+    assert!(matches!(desk.read_observed_passage(2, saved.passage, alloc(4), || false),
+        Err(DeskError::SelectionMismatch)));
+}
+
+#[test]
+fn raw_selection_limits_unknown_holes_and_denied_allocations_leave_desk_unchanged() {
+    let (mut desk, budget) = setup(DeskLimits::default());
+    let bytes = vec![0xff; MAX_EXTENT_TEXT_BYTES + 1];
+    let observed = extent(100, 42, &bytes);
+    for selected in [range(100, 100), range(99, 101), range(100, 100 + bytes.len() as u64),
+        range(100 + bytes.len() as u64, 101 + bytes.len() as u64)] {
+        let attempt = desk.last_attempt() + 1;
+        assert_eq!(desk.import_observation_bytes(0, attempt, &observed, b"p", DetectedEncoding::Utf8 { has_bom: false },
+            selected, 1, alloc(1000 + attempt), || false), Err(DeskError::InvalidLocation));
+        assert_eq!(desk.revision(), 0); assert!(desk.observed_passages().is_empty());
+    }
+    let before = budget.accounting().reserved().get();
+    let attempt = desk.last_attempt() + 1;
+    assert_eq!(desk.import_observation_bytes(0, attempt, &observed, b"p", DetectedEncoding::Utf8 { has_bom: false },
+        range(100, 101), 1, alloc(1), || false), Err(DeskError::ResourceDenied));
+    assert_eq!(budget.accounting().reserved().get(), before);
+    assert_eq!(desk.revision(), 0); assert_eq!(desk.retained_source_count(), 0);
+}
+
+#[test]
+fn every_raw_import_cancellation_boundary_preserves_existing_notes_and_releases_candidate_bytes() {
+    let original = extent(0, 42, b"a saved passage");
+    let raw = extent(0, 43, &[0xff; 8192]);
+    let (mut probe, _) = setup(DeskLimits::default());
+    import(&mut probe, &original, range(2, 7));
+    let mut checks = 0;
+    probe.import_observation_bytes(1, 2, &raw, b"raw", DetectedEncoding::Utf8 { has_bom: false },
+        range(1, 8191), 501, alloc(3000), || { checks += 1; false }).unwrap();
+    let (mut desk, budget) = setup(DeskLimits::default());
+    let saved = import(&mut desk, &original, range(2, 7));
+    desk.edit_observed_passage(1, 2, saved.passage, 1, "Keep", "Original note", || false).unwrap();
+    let before = budget.accounting().reserved().get();
+    for stop in 1..=checks {
+        let attempt = desk.last_attempt() + 1;
+        let mut polls = 0;
+        assert_eq!(desk.import_observation_bytes(2, attempt, &raw, b"raw", DetectedEncoding::Utf8 { has_bom: false },
+            range(1, 8191), 501, alloc(3000 + attempt), || { polls += 1; polls == stop }),
+            Err(DeskError::Canceled));
+        assert_eq!(desk.revision(), 2); assert_eq!(desk.observed_passages().len(), 1);
+        assert_eq!(desk.observed_passage(2, saved.passage).unwrap().body(), "Original note");
+        assert_eq!(budget.accounting().reserved().get(), before);
+    }
+}

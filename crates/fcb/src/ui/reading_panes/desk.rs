@@ -20,7 +20,7 @@ use super::{ReadingPane, ReadingPaneManager, MAX_READING_PATH_BYTES};
 #[cfg(feature = "search")]
 mod observations;
 #[cfg(feature = "search")]
-pub use observations::{DeskObservation, DeskObservationChange, DeskObservedPassage};
+pub use observations::{DeskObservation, DeskObservationChange, DeskObservedPassage, DeskObservedPassageKind};
 
 pub const MAX_DESK_PANES: usize = 8;
 pub const MAX_DESK_SOURCES: usize = 64;

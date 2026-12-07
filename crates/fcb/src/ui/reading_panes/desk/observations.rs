@@ -37,11 +37,18 @@ impl DeskObservation {
     pub const fn extent_sha256(&self) -> Sha256Digest { self.extent_sha256 }
 }
 
+/// A passage preserves the selection semantics under which it was admitted.
+/// Original-byte passages have no promised Unicode projection, even when their
+/// bytes happen to decode under the observation's recorded display encoding.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DeskObservedPassageKind { DecodedText, OriginalBytes }
+
 #[derive(Debug)]
 pub struct DeskObservedPassage {
     pub(super) id: u64,
     pub(super) observation: u64,
     pub(super) selection: ByteRange,
+    pub(super) kind: DeskObservedPassageKind,
     pub(super) label: String,
     pub(super) body: String,
     pub(super) update_sequence: u64,
@@ -50,11 +57,12 @@ impl DeskObservedPassage {
     pub const fn id(&self) -> u64 { self.id }
     pub const fn observation(&self) -> u64 { self.observation }
     pub const fn selection(&self) -> ByteRange { self.selection }
+    pub const fn kind(&self) -> DeskObservedPassageKind { self.kind }
     pub fn label(&self) -> &str { &self.label }
     pub fn body(&self) -> &str { &self.body }
     pub const fn update_sequence(&self) -> u64 { self.update_sequence }
     pub(super) fn try_copy(&self) -> Result<Self, DeskError> {
-        Ok(Self { id: self.id, observation: self.observation, selection: self.selection,
+        Ok(Self { id: self.id, observation: self.observation, selection: self.selection, kind: self.kind,
             label: personal_text(&self.label, MAX_BOOKMARK_LABEL_BYTES)?,
             body: personal_text(&self.body, MAX_ANNOTATION_BODY_BYTES)?,
             update_sequence: self.update_sequence })
@@ -90,10 +98,31 @@ impl ReadingDesk {
     pub fn import_observation(&mut self, expected: u64, attempt: u64, extent: &ObservedExtent,
         path: &[u8], encoding: DetectedEncoding, selection: ByteRange,
         first_source_identity: u64, allocation: ResourceAllocationId,
+        canceled: impl FnMut() -> bool) -> Result<DeskObservationChange, DeskError> {
+        self.import_observation_kind(expected, attempt, extent, path, encoding, selection,
+            first_source_identity, allocation, DeskObservedPassageKind::DecodedText, canceled)
+    }
+
+    /// Retain a reviewed original-byte selection without decoding it. Endpoints
+    /// may split a BOM, scalar or malformed unit; the saved kind prevents later
+    /// text APIs from interpreting those bytes as an accepted Unicode passage.
+    /// Encoding remains observation provenance, not a text selection contract.
+    pub fn import_observation_bytes(&mut self, expected: u64, attempt: u64, extent: &ObservedExtent,
+        path: &[u8], encoding: DetectedEncoding, selection: ByteRange,
+        first_source_identity: u64, allocation: ResourceAllocationId,
+        canceled: impl FnMut() -> bool) -> Result<DeskObservationChange, DeskError> {
+        self.import_observation_kind(expected, attempt, extent, path, encoding, selection,
+            first_source_identity, allocation, DeskObservedPassageKind::OriginalBytes, canceled)
+    }
+
+    fn import_observation_kind(&mut self, expected: u64, attempt: u64, extent: &ObservedExtent,
+        path: &[u8], encoding: DetectedEncoding, selection: ByteRange,
+        first_source_identity: u64, allocation: ResourceAllocationId, kind: DeskObservedPassageKind,
         mut canceled: impl FnMut() -> bool) -> Result<DeskObservationChange, DeskError> {
         let mut next = self.begin(expected, attempt, &mut canceled)?;
         if first_source_identity == 0 { return Err(DeskError::IdentityExhausted); }
         if path.is_empty() || path.len() > MAX_READING_PATH_BYTES { return Err(DeskError::InvalidLocation); }
+        if encoding == DetectedEncoding::Unsupported { return Err(DeskError::InvalidLocation); }
         validate_selection_range(extent, selection)?;
         if personal_count(&next) == self.limits.bookmarks { return Err(DeskError::BookmarkLimit); }
         let origin = extent.request();
@@ -127,13 +156,15 @@ impl ReadingDesk {
             next.next_observation = id.checked_add(1).filter(|_| id != 0).ok_or(DeskError::IdentityExhausted)?;
             id
         };
-        // Decode in the origin owner's domain while charging the full scratch
-        // reservation to this desk. Drop scratch before reserving retained bytes;
-        // the same allocation key is never active for both reservations.
-        let scratch = self.budget.try_reserve_managed(self.owner, allocation,
-            ByteLength::new(decode_charge(selection)?)).map_err(|_| DeskError::ResourceDenied)?;
-        validate_selection_with_scratch(extent, encoding, selection, &mut canceled)?;
-        drop(scratch);
+        if kind == DeskObservedPassageKind::DecodedText {
+            // Decode in the origin owner's domain while charging the full
+            // scratch reservation to this desk. Raw selections reserve none.
+            // Drop scratch before reusing the allocation for retained bytes.
+            let scratch = self.budget.try_reserve_managed(self.owner, allocation,
+                ByteLength::new(decode_charge(selection)?)).map_err(|_| DeskError::ResourceDenied)?;
+            validate_selection_with_scratch(extent, encoding, selection, &mut canceled)?;
+            drop(scratch);
+        }
         if existing.is_none() {
             let identity = self.source_high_water;
             let request = rebound_request(extent.request(), self.owner, identity)?;
@@ -154,7 +185,7 @@ impl ReadingDesk {
         }
         let passage = next.next_bookmark;
         next.next_bookmark = passage.checked_add(1).filter(|_| passage != 0).ok_or(DeskError::IdentityExhausted)?;
-        next.observed_passages.push(DeskObservedPassage { id: passage, observation: id, selection,
+        next.observed_passages.push(DeskObservedPassage { id: passage, observation: id, selection, kind,
             label: personal_text("Retained passage", MAX_BOOKMARK_LABEL_BYTES)?, body: String::new(), update_sequence: 1 });
         let next_source_identity = self.next_source_identity()?.max(first_source_identity);
         let change = self.publish(next, attempt, None, &mut canceled)?;
@@ -166,6 +197,8 @@ impl ReadingDesk {
     pub fn read_observed_passage(&self, expected: u64, id: u64, allocation: ResourceAllocationId,
         mut canceled: impl FnMut() -> bool) -> Result<ExtentText, DeskError> {
         let passage = self.observed_passage(expected, id)?;
+        check(&mut canceled)?;
+        if passage.kind == DeskObservedPassageKind::OriginalBytes { return Err(DeskError::SelectionMismatch); }
         let observation = self.observation(expected, passage.observation)?;
         let text = decode_selection(&observation.extent, observation.encoding, passage.selection,
             &self.budget, allocation, &mut canceled)?;

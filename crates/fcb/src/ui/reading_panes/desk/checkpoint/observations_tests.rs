@@ -51,6 +51,7 @@ fn checkpoint_roundtrip_preserves_utf8_bom_utf16_endianness_scalars_and_personal
         let receipt = restored.restore_checkpoint(0, 1, saved.bytes(), alloc(2), || false).unwrap();
         assert!(restored.panes().is_empty()); assert!(restored.bookmarks().is_empty());
         let passage = &restored.observed_passages()[0];
+        assert_eq!(passage.kind(), DeskObservedPassageKind::DecodedText);
         assert_eq!(passage.selection(), selection); assert_eq!(passage.update_sequence(), 2);
         assert_eq!(passage.label(), "Question\0"); assert_eq!(passage.body(), "Keep\r\nmy words 😀");
         let observation = restored.observation(1, passage.observation()).unwrap();
@@ -201,7 +202,7 @@ fn independent_wire_reads_and_semantic_corruption_never_replace_existing_persona
         assert_eq!(restored.revision(), 1); assert_eq!(restored.observed_passages()[0].id(), id);
         assert_eq!(restored.observed_passages()[0].body(), "My note");
     }
-    let mut unknown = valid.clone(); unknown[10] = 3;
+    let mut unknown = valid.clone(); unknown[10] = 4;
     let end = unknown.len() - 32;
     let hash = Sha256::digest(&unknown[..end]); unknown[end..].copy_from_slice(hash.as_bytes());
     assert_eq!(restored.restore_checkpoint(1, 20, &unknown, alloc(200), || false), Err(CheckpointError::UnsupportedVersion));
@@ -283,4 +284,168 @@ fn checkpoint_preserves_distinct_extents_from_one_origin_and_each_personal_note(
     assert_eq!(restored.observed_passage(2, second_note).unwrap().body(), "second\r\nnote");
     let surviving = restored.checkpoint(2, alloc(5000), || false).unwrap();
     assert_eq!(surviving.source_bytes(), 240);
+}
+
+#[test]
+fn raw_checkpoint_roundtrip_preserves_byte_semantics_notes_and_full_width_observation_provenance() {
+    let base = (1u64 << 40) + 1;
+    let bytes = b"\x80\xff\0\x3d\xd8\0";
+    let extent = observed(base, base + 12, base + 20, Some(base + bytes.len() as u64),
+        ExtentConsistency::ShortRead, bytes);
+    let mut original = desk(10);
+    let saved = original.import_observation_bytes(0, 1, &extent, b"original/\xff\0.bin", DetectedEncoding::Utf16Le,
+        range(base + 1, base + 5), 100, alloc(2), || false).unwrap();
+    original.edit_observed_passage(1, 2, saved.passage, 1, "Binary\0", "Keep these\r\nbytes 😀", || false).unwrap();
+    let checkpoint = original.checkpoint(2, alloc(3), || false).unwrap();
+    assert_eq!(&checkpoint.bytes()[10..12], &3u16.to_le_bytes());
+    assert_eq!(&checkpoint.bytes()[HEADER_LEN + 64..HEADER_LEN + 72], &0u64.to_le_bytes());
+    drop(original);
+    drop(extent);
+    let mut restored = desk(11);
+    restored.restore_checkpoint(0, 1, checkpoint.bytes(), alloc(2), || false).unwrap();
+    let passage = &restored.observed_passages()[0];
+    assert_eq!(passage.kind(), DeskObservedPassageKind::OriginalBytes);
+    assert_eq!(passage.selection(), range(base + 1, base + 5));
+    assert_eq!(passage.label(), "Binary\0"); assert_eq!(passage.body(), "Keep these\r\nbytes 😀");
+    assert_eq!(passage.update_sequence(), 2);
+    let observation = restored.observation(1, passage.observation()).unwrap();
+    assert_eq!(observation.encoding(), DetectedEncoding::Utf16Le);
+    assert_eq!(observation.path_bytes(), b"original/\xff\0.bin");
+    assert_eq!(observation.extent().range_bytes(passage.selection()).unwrap(), &bytes[1..5]);
+    assert_eq!(observation.extent().request().range(), Some(range(base, base + 12)));
+    assert_eq!(observation.extent().consistency(), ExtentConsistency::ShortRead);
+    assert_eq!(observation.extent().observed_length().get(), base + 20);
+    assert_eq!(observation.extent().final_length().unwrap().get(), base + bytes.len() as u64);
+    assert!(!observation.extent().request_filled());
+    assert!(matches!(restored.read_observed_passage(1, passage.id(), alloc(3), || false),
+        Err(DeskError::SelectionMismatch)));
+    let again = restored.checkpoint(1, alloc(4), || false).unwrap();
+    assert_eq!(again.bytes(), checkpoint.bytes());
+    integrity::verify_checkpoint_integrity(&mut std::io::Cursor::new(checkpoint.bytes()),
+        checkpoint.bytes().len() as u64, checkpoint.digest(), || false).unwrap();
+}
+
+#[test]
+fn mixed_checkpoint_preserves_shared_bytes_and_returns_to_exact_v12_after_last_raw_passage_is_removed() {
+    let bytes = b"\xef\xbb\xbfA\xc3\xa9\r\n\xff";
+    let encoding = DetectedEncoding::Utf8 { has_bom: true };
+    let extent = observed(0, bytes.len() as u64, bytes.len() as u64, Some(bytes.len() as u64),
+        ExtentConsistency::HostSupplied, bytes);
+    let mut original = desk(20);
+    import(&mut original, &extent, encoding, range(3, 6));
+    let text_only = original.checkpoint(1, alloc(2000), || false).unwrap();
+    original.import_observation_bytes(1, 2, &extent, b"original/\xff\0.rs", encoding,
+        range(0, 1), 100, alloc(2001), || false).unwrap();
+    let mixed = original.checkpoint(2, alloc(2002), || false).unwrap();
+    assert_eq!(&text_only.bytes()[10..12], &2u16.to_le_bytes());
+    assert_eq!(&mixed.bytes()[10..12], &3u16.to_le_bytes());
+    assert_eq!(&mixed.bytes()[HEADER_LEN + 64..HEADER_LEN + 72], &3u64.to_le_bytes());
+    let mut restored = desk(21);
+    restored.restore_checkpoint(0, 1, mixed.bytes(), alloc(2), || false).unwrap();
+    let text = &restored.observed_passages()[0];
+    let raw = &restored.observed_passages()[1];
+    assert_eq!(text.kind(), DeskObservedPassageKind::DecodedText);
+    assert_eq!(raw.kind(), DeskObservedPassageKind::OriginalBytes);
+    assert_eq!(text.observation(), raw.observation());
+    assert_eq!(restored.retained_source_count(), 1);
+    assert_eq!(restored.read_observed_passage(1, text.id(), alloc(3), || false).unwrap().text(), "Aé");
+    assert!(matches!(restored.read_observed_passage(1, raw.id(), alloc(4), || false),
+        Err(DeskError::SelectionMismatch)));
+    let raw_id = raw.id();
+    restored.forget_observed_passage(1, 2, raw_id, 1, || false).unwrap();
+    let downgraded = restored.checkpoint(2, alloc(5), || false).unwrap();
+    assert_eq!(downgraded.bytes(), text_only.bytes());
+}
+
+// An independent v1.3 fixture supplies a checked decoder reservation claim,
+// one observation, and explicit raw/text tags. It does not use the production
+// checkpoint writer to construct the hostile semantic cases below.
+fn wire_kinds(data: &[u8], passages: &[(u8, ByteRange)], decoded_max: u64) -> Vec<u8> {
+    let mut out = EnvelopeWriter::new(PASSAGE_KIND_SCHEMA);
+    for n in [0, 0, 0, 0, NONE, 0, 1, passages.len() as u64, decoded_max] { out.put_u64(n); }
+    for n in [17, 18, 19] { out.put_u64(n); }
+    out.put_bytes(b"path\xff"); out.put_u8(0);
+    for n in [0, data.len() as u64, 0, data.len() as u64, data.len() as u64] { out.put_u64(n); }
+    out.put_u8(1); out.put_u64(data.len() as u64); out.put_u8(0); out.put_u8(1);
+    out.put_bytes(Sha256::digest(data).as_bytes()); out.put_bytes(data);
+    for (kind, selection) in passages {
+        out.put_str("Keep"); out.put_str("Original note"); out.put_u64(1); out.put_u64(0);
+        out.put_u64(selection.start().get()); out.put_u64(selection.end().get()); out.put_u8(*kind);
+    }
+    out.finish()
+}
+
+#[test]
+fn checksummed_unknown_kinds_and_false_decoder_maxima_never_replace_existing_personal_state() {
+    let valid = wire_kinds(b"\xc3\xa9\0\xff", &[(1, range(1, 2))], 0);
+    let mut restored = desk(30);
+    restored.restore_checkpoint(0, 1, &valid, alloc(2), || false).unwrap();
+    let old_id = restored.observed_passages()[0].id();
+    let invalid = [
+        wire_kinds(b"abcd", &[(2, range(0, 4))], 0),
+        wire_kinds(b"abcd", &[(1, range(0, 4))], 4),
+        wire_kinds(b"abcd", &[(1, range(0, 4))], u64::MAX),
+        wire_kinds(b"abcd", &[(1, range(0, 1)), (0, range(0, 4))], 0),
+        wire_kinds(b"abcd", &[(1, range(0, 1)), (0, range(0, 4))], 3),
+        wire_kinds(b"abcd", &[(1, range(0, 1)), (0, range(0, 4))], 5),
+        wire_kinds(b"abcd", &[(0, range(0, 4))], 4),
+        wire_kinds(b"abcd", &[(1, range(0, 0))], 0),
+        wire_kinds(b"abcd", &[(1, range(0, 5))], 0),
+        wire_kinds(b"\xc3\xa9\0\xff", &[(1, range(0, 1)), (0, range(1, 2))], 1),
+    ];
+    for bytes in invalid {
+        let attempt = restored.last_attempt() + 1;
+        assert!(restored.restore_checkpoint(1, attempt, &bytes, alloc(1000 + attempt), || false).is_err());
+        assert_eq!(restored.revision(), 1); assert_eq!(restored.observed_passages().len(), 1);
+        let old = restored.observed_passage(1, old_id).unwrap();
+        assert_eq!(old.kind(), DeskObservedPassageKind::OriginalBytes);
+        assert_eq!(old.body(), "Original note");
+        assert_eq!(restored.observation(1, old.observation()).unwrap().extent().range_bytes(old.selection()).unwrap(), b"\xa9");
+    }
+}
+
+#[test]
+fn raw_only_restore_needs_no_decoder_scratch_but_mixed_restore_admits_it_before_decoding() {
+    let data = vec![b'a'; 4096];
+    let raw = wire_kinds(&data, &[(1, range(0, 4096))], 0);
+    let mixed = wire_kinds(&data, &[(1, range(0, 1)), (0, range(0, 4096))], 4096);
+    let mut restored = desk(40);
+    let budget = restored.budget.clone();
+    let available = 32 * 1024;
+    let blocked = 256 * 1024 * 1024 - budget.accounting().reserved().get() - available;
+    let _blocker = budget.try_reserve_managed(owner(40), alloc(9000), ByteLength::new(blocked)).unwrap();
+    let before = budget.accounting().reserved().get();
+    assert_eq!(restored.restore_checkpoint(0, 1, &mixed, alloc(2), || false),
+        Err(CheckpointError::Desk(DeskError::ResourceDenied)));
+    assert_eq!(restored.revision(), 0); assert_eq!(budget.accounting().reserved().get(), before);
+    restored.restore_checkpoint(0, 2, &raw, alloc(3), || false).unwrap();
+    let passage = &restored.observed_passages()[0];
+    assert_eq!(passage.kind(), DeskObservedPassageKind::OriginalBytes);
+    assert_eq!(restored.observation(2, passage.observation()).unwrap().extent().range_bytes(passage.selection()).unwrap(), data);
+    assert!(matches!(restored.read_observed_passage(2, passage.id(), alloc(4), || false),
+        Err(DeskError::SelectionMismatch)));
+}
+
+#[test]
+fn raw_restore_cancellation_preserves_notes_and_releases_every_staged_source_reservation() {
+    let raw = wire_kinds(&[0xff; 8192], &[(1, range(1, 8191))], 0);
+    let mut probe = desk(50);
+    let mut checks = 0;
+    probe.restore_checkpoint(0, 1, &raw, alloc(2), || { checks += 1; false }).unwrap();
+    let mut target = desk(51);
+    let old = wire(range(0, 4), 0, 1, Sha256::digest(b"abcd").as_bytes(), 0, 1);
+    target.restore_checkpoint(0, 1, &old, alloc(2), || false).unwrap();
+    let old_id = target.observed_passages()[0].id();
+    let before = target.budget.accounting().reserved().get();
+    for stop in 1..=checks {
+        let attempt = target.last_attempt() + 1;
+        let mut polls = 0;
+        assert_eq!(target.restore_checkpoint(1, attempt, &raw, alloc(1000 + attempt),
+            || { polls += 1; polls == stop }), Err(CheckpointError::Desk(DeskError::Canceled)));
+        assert_eq!(target.revision(), 1);
+        let saved = target.observed_passage(1, old_id).unwrap();
+        assert_eq!(saved.kind(), DeskObservedPassageKind::DecodedText);
+        assert_eq!(saved.body(), "My note");
+        assert_eq!(target.budget.accounting().reserved().get(), before);
+    }
 }

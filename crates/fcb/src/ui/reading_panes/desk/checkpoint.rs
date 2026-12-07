@@ -10,6 +10,10 @@
 //! immutable observation records after complete sources, and passage records
 //! after ordinary bookmarks. Passages refer to observation indexes; all live
 //! identities are rebased on restore. Recorded origin IDs remain provenance.
+//! Version 1.3 adds the maximum decoded passage length after the counts and a
+//! kind byte after every passage range. It is emitted only when original-byte
+//! passages exist. The checked maximum admits decoder scratch only for text;
+//! a raw-only checkpoint never allocates or invokes a source decoder.
 //! Empty observation state keeps the exact 1.1 encoding for older consumers.
 //! Encoding/decoding are bounded worker operations; the existing envelope's
 //! checksum pass is synchronous, with cancellation checked before and after it.
@@ -17,7 +21,8 @@
 pub mod integrity;
 
 use super::*;
-use super::observations::{decode_charge, extent_error, hash_extent, owned_path, validate_selection_with_scratch};
+use super::observations::{decode_charge, extent_error, hash_extent, owned_path,
+    validate_selection_range, validate_selection_with_scratch};
 use fcb_source::{CaptureRequest, DetectedEncoding};
 use crate::search::extents::{ExtentConsistency, ObservedExtent};
 use crate::store::envelope::{EnvelopeError, EnvelopeLimits, EnvelopeReader,
@@ -28,6 +33,7 @@ const SCHEMA: EnvelopeSchema = EnvelopeSchema {
     magic: *b"FCBK", schema_id: 0x4b53_4544, major: 1, minor: 1,
 };
 const OBSERVATION_SCHEMA: EnvelopeSchema = EnvelopeSchema { minor: 2, ..SCHEMA };
+const PASSAGE_KIND_SCHEMA: EnvelopeSchema = EnvelopeSchema { minor: 3, ..SCHEMA };
 // The 1.0 record has only a label/location. Ordinary desks still emit 1.1, including
 // an empty body for ordinary bookmarks. A 1.0 reader explicitly rejects a
 // nonzero minor version rather than opening then resaving a desk without notes.
@@ -105,7 +111,9 @@ impl ReadingDesk {
             ByteLength::new((4 * bound + size_of::<DeskCheckpoint>()) as u64))
             .map_err(|_| DeskError::ResourceDenied)?;
         let has_observations = !state.observations.is_empty() || !state.observed_passages.is_empty();
-        let mut out = EnvelopeWriter::new(if has_observations { OBSERVATION_SCHEMA } else { SCHEMA });
+        let has_byte_passages = state.observed_passages.iter().any(|p| p.kind == DeskObservedPassageKind::OriginalBytes);
+        let mut out = EnvelopeWriter::new(if has_byte_passages { PASSAGE_KIND_SCHEMA }
+            else if has_observations { OBSERVATION_SCHEMA } else { SCHEMA });
         out.put_u64(state.sources.len() as u64);
         out.put_u64(state.panes.len() as u64);
         out.put_u64(state.history.len() as u64);
@@ -115,6 +123,10 @@ impl ReadingDesk {
         if has_observations {
             out.put_u64(state.observations.len() as u64);
             out.put_u64(state.observed_passages.len() as u64);
+        }
+        if has_byte_passages {
+            out.put_u64(state.observed_passages.iter().filter(|p| p.kind == DeskObservedPassageKind::DecodedText)
+                .map(|p| p.selection.len().get()).max().unwrap_or(0));
         }
         for retained in &state.sources {
             check(&mut canceled)?;
@@ -146,6 +158,11 @@ impl ReadingDesk {
                 .ok_or(CheckpointError::InvalidDocument)?;
             out.put_u64(index as u64);
             put_range(&mut out, passage.selection);
+            if has_byte_passages {
+                out.put_u8(match passage.kind {
+                    DeskObservedPassageKind::DecodedText => 0, DeskObservedPassageKind::OriginalBytes => 1,
+                });
+            }
         }
         check(&mut canceled)?;
         let bytes = out.finish();
@@ -172,8 +189,9 @@ impl ReadingDesk {
         // Accept only the explicitly defined layouts, with no extension
         // fields or header flags. Check wide
         // lengths BEFORE the underlying envelope's usize conversions as well.
-        let (has_annotations, has_observations) = match input.schema().minor {
-            0 => (false, false), 1 => (true, false), 2 => (true, true),
+        let (has_annotations, has_observations, has_passage_kinds) = match input.schema().minor {
+            0 => (false, false, false), 1 => (true, false, false), 2 => (true, true, false),
+            3 => (true, true, true),
             _ => return Err(CheckpointError::UnsupportedVersion),
         };
         if bytes[12..16] != [0, 0, 0, 0] {
@@ -190,6 +208,13 @@ impl ReadingDesk {
         let active = input.get_u64()?;
         let no = if has_observations { bounded_count(input.get_u64()?, self.limits.sources - ns)? } else { 0 };
         let npa = if has_observations { bounded_count(input.get_u64()?, self.limits.bookmarks - nb)? } else { 0 };
+        let declared_decoded_length = if has_passage_kinds {
+            let length = input.get_u64()?;
+            if length > crate::search::extents::MAX_EXTENT_TEXT_BYTES as u64 {
+                return Err(CheckpointError::Limit);
+            }
+            Some(length)
+        } else { None };
         if (no == 0) != (npa == 0) { return Err(CheckpointError::InvalidDocument); }
         if (nh == 0 && cursor != NONE) || (nh != 0 && cursor >= nh as u64)
             || ((np == 0) != (active == 0)) { return Err(CheckpointError::InvalidDocument); }
@@ -223,9 +248,12 @@ impl ReadingDesk {
         // Admit old + candidate overlap while the old desk is still retained.
         // Imported captures share a batch lease, conservatively held until its
         // LAST source/exported view retires. Conversion scratch is precharged.
-        let observation_scratch = if no == 0 { 0 } else {
-            let length = observation_records[..no].iter().flatten().map(|r| r.data.len() as u64)
-                .max().unwrap_or(0).min(crate::search::extents::MAX_EXTENT_TEXT_BYTES as u64);
+        let decoded_length = declared_decoded_length.unwrap_or_else(|| {
+            observation_records[..no].iter().flatten().map(|r| r.data.len() as u64)
+                .max().unwrap_or(0).min(crate::search::extents::MAX_EXTENT_TEXT_BYTES as u64)
+        });
+        let observation_scratch = if decoded_length == 0 { 0 } else {
+            let length = decoded_length;
             decode_charge(ByteRange::new(ByteOffset::new(0), ByteOffset::new(length))
                 .map_err(|_| CheckpointError::InvalidDocument)?)?
         };
@@ -320,6 +348,8 @@ impl ReadingDesk {
             next.next_bookmark = id.checked_add(1).filter(|_| id != 0).ok_or(DeskError::IdentityExhausted)?;
             next.bookmarks.push(DeskBookmark { id, label, body, update_sequence, location: at });
         }
+        let mut actual_decoded_length = 0;
+        let mut saw_byte_passage = false;
         for _ in 0..npa {
             check(&mut canceled)?;
             let label = get_label(&mut input, MAX_BOOKMARK_LABEL_BYTES)?;
@@ -331,13 +361,30 @@ impl ReadingDesk {
             if index >= no as u64 { return Err(CheckpointError::InvalidDocument); }
             let observation = &next.observations[index as usize];
             let selection = get_range(&mut input)?;
-            validate_selection_with_scratch(&observation.extent, observation.encoding, selection, &mut canceled)?;
+            let kind = if has_passage_kinds {
+                match input.get_u8()? {
+                    0 => DeskObservedPassageKind::DecodedText,
+                    1 => DeskObservedPassageKind::OriginalBytes,
+                    _ => return Err(CheckpointError::InvalidDocument),
+                }
+            } else { DeskObservedPassageKind::DecodedText };
+            validate_selection_range(&observation.extent, selection)?;
+            match kind {
+                DeskObservedPassageKind::DecodedText => {
+                    actual_decoded_length = actual_decoded_length.max(selection.len().get());
+                    if actual_decoded_length > decoded_length { return Err(CheckpointError::InvalidDocument); }
+                    validate_selection_with_scratch(&observation.extent, observation.encoding, selection, &mut canceled)?;
+                }
+                DeskObservedPassageKind::OriginalBytes => saw_byte_passage = true,
+            }
             let id = next.next_bookmark;
             next.next_bookmark = id.checked_add(1).filter(|_| id != 0).ok_or(DeskError::IdentityExhausted)?;
-            next.observed_passages.push(DeskObservedPassage { id, observation: observation.id, selection,
+            next.observed_passages.push(DeskObservedPassage { id, observation: observation.id, selection, kind,
                 label: personal_text(label, MAX_BOOKMARK_LABEL_BYTES)?, body: personal_text(body, MAX_ANNOTATION_BODY_BYTES)?,
                 update_sequence });
         }
+        if declared_decoded_length.is_some_and(|length| length != actual_decoded_length)
+            || (has_passage_kinds && !saw_byte_passage) { return Err(CheckpointError::InvalidDocument); }
         if input.remaining() != 0 { return Err(CheckpointError::InvalidDocument); }
         // Reject hidden/unreferenced source payloads, rather than silently
         // discarding part of an allegedly complete personal-state checkpoint.
