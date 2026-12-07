@@ -212,7 +212,7 @@ enum AtlasReaderCurrentComparisonScope: Equatable, Sendable {
     var canPin: Bool {
         guard let page, !busy, !pinning, !documentPreview.busy,
               !resolvingTextSelection, coordinator.canFork else { return false }
-        if let selected = currentByteSelection,
+        if let selected = selectedOriginalRange,
            selected.start < page.start || selected.end > page.end {
             // A legacy fork receipt without a digest proves only the shown
             // page. Off-page selection transfer needs whole-capture evidence.
@@ -778,7 +778,9 @@ enum AtlasReaderCurrentComparisonScope: Equatable, Sendable {
         guard canPin, let original = page else { throw AtlasReaderError.unavailable }
         let ticket = UUID()
         let sourceNavigation = navigation
-        let sourceByteSelection = currentByteSelection
+        let selected = selectedOriginalRange
+        let byteSelectionID = currentByteSelection?.id
+        let textIntentID = textSelectionIntent?.id
         let allowedRefresh = refreshInput
         let allowedImages = refreshImageSource
         let accessLease = refreshAccessLease
@@ -798,9 +800,13 @@ enum AtlasReaderCurrentComparisonScope: Equatable, Sendable {
         do {
             let copied = try await child.coordinator.fork(from: coordinator, page: original)
             try Task.checkCancellation()
+            let currentSelection = selectedOriginalRange
             guard pinOperation == ticket, navigation == sourceNavigation,
                   page?.identity.matches(original.identity) == true,
-                  currentByteSelection?.id == sourceByteSelection?.id else { throw AtlasReaderError.canceled }
+                  currentByteSelection?.id == byteSelectionID, textSelectionIntent?.id == textIntentID,
+                  currentSelection?.start == selected?.start, currentSelection?.end == selected?.end else {
+                throw AtlasReaderError.canceled
+            }
             child.refreshInput = allowedRefresh
             child.refreshImageSource = allowedImages
             child.refreshAccessLease = accessLease
@@ -808,14 +814,18 @@ enum AtlasReaderCurrentComparisonScope: Equatable, Sendable {
             child.retainedOnly = retainedOnly
             child.install(copied, request: copied.position?.request ?? .window(offset: copied.start,
                 bytes: max(4, min(AtlasReaderLimits.maximumPageBytes, copied.end - copied.start))))
-            if let sourceByteSelection {
-                guard child.selectOriginalBytes(start: sourceByteSelection.start, end: sourceByteSelection.end) else {
+            if let selected {
+                // The fork attests the whole digest when supplied, otherwise
+                // only the common original-byte extent of these two pages.
+                guard retainedCaptureSHA256 != nil || (selected.start >= copied.start && selected.end <= copied.end),
+                      child.selectOriginalBytes(start: selected.start, end: selected.end) else {
                     throw AtlasReaderError.invalidResponse
                 }
             }
             child.notice = copied.position == nil
                 ? "Pinned the exact captured source at this byte window. Find, Outline and Markdown use independent selections."
                 : "Pinned the exact captured source at this logical position. Find, Outline and Markdown use independent selections."
+            if let selected { child.notice += " Selected original bytes \(selected.start)..<\(selected.end)." }
             return child
         } catch {
             child.close()

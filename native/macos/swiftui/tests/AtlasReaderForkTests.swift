@@ -244,6 +244,9 @@ private final class Driver: @unchecked Sendable {
             let parent = opened(driver)
             check(parent.canPin && parent.canFind && parent.canKeep,
                   "large capture lost reading/pinning or bounded passage eligibility")
+            check(parent.selectOriginalBytes(start: 0, end: UInt64(tail)) && !parent.canPin,
+                  "a digestless reader could pin bytes outside its verified page")
+            parent.clearOriginalByteSelection()
             check(parent.coverage.contains("4 MiB") && parent.coverage.contains("256 KiB"),
                   "independent passage and whole-capture limits were hidden")
             parent.offsetInput = String(tail); parent.goToByte()
@@ -287,6 +290,7 @@ private final class Driver: @unchecked Sendable {
             check(child.page?.originalHex == original.originalHex, "pin changed visible original bytes")
             check(child.page?.identity.owner != original.identity.owner && !child.canGoBack && !child.canGoForward,
                   "pin inherited parent owner/history")
+            check(child.currentByteSelection == nil, "pinning an ordinary page selected its whole contents")
             check(child.findReport == nil && child.outlinePage == nil && child.fileQuery.isEmpty
                   && !child.documentPreview.authorized && child.nativeSelectionRange == nil,
                   "pin inherited selection authority")
@@ -332,6 +336,9 @@ private final class Driver: @unchecked Sendable {
             let child = pin(source)
             check(source.findReport?.generation == query && source.nativeSelectionRange == selection
                   && source.matchHex == "6f6e65", "fork revoked parent's accepted search")
+            check(child.currentByteSelection?.start == 5 && child.currentByteSelection?.end == 8
+                && child.currentByteSelection?.identity.owner == child.page?.identity.owner,
+                  "pinned Find target lost its original range or retained the parent source identity")
             check(child.fileQuery.isEmpty && child.matchHex == nil && child.findReport == nil,
                   "child borrowed parent hit IDs")
             child.fileQuery = "two"; child.find()
@@ -341,6 +348,26 @@ private final class Driver: @unchecked Sendable {
             source.close()
             check(child.matchHex == "74776f", "parent close revoked child's selected hit")
             child.close()
+        }
+
+        // The source stays open when its selected hit changes during a fork.
+        do {
+            let driver = Driver(), source = opened(driver)
+            source.fileQuery = "one"; source.find()
+            wait("find target did not open") { !source.busy && source.matchHex != nil }
+            driver.blockFork()
+            var rejected = false
+            Task {
+                do { _ = try await source.fork(); fatalError("pin published an obsolete selected hit") }
+                catch { rejected = true }
+            }
+            wait("selected hit fork did not enter") { driver.entered.wait(timeout: .now()) == .success }
+            source.fileQuery = "two"
+            driver.gate.signal()
+            wait("stale hit fork did not retire") { rejected && driver.log.contains("close:2") }
+            check(source.page != nil && source.selectedOriginalRange == nil && source.canPin,
+                  "rejected pin changed the parent's query or selection")
+            source.close()
         }
 
         // Denied capacity and malformed/foreign fork responses preserve the

@@ -614,10 +614,23 @@ private final class Driver: @unchecked Sendable {
             }
             check(input.ranges.before == .init(start: 4, end: 8) && input.ranges.after == .init(start: 3, end: 5),
                   "selection comparison rebased UTF-16 or rounded a partial UTF-8 scalar")
-            let report = compared(before, after, ranges: input.ranges)
+            var pinned: AtlasPagedReaderModel?
+            Task {
+                do { pinned = try await before.fork() }
+                catch { fatalError("native selection pin failed: " + String(describing: error)) }
+            }
+            wait("UTF-16 selection did not reach a pin") { pinned != nil }
+            guard let pinned, let transferred = AtlasReaderComparisonInput(selectionsIn: pinned, and: after) else {
+                fatalError("the pinned native selection was unavailable for comparison")
+            }
+            check(pinned.textSelection == nil && transferred.ranges == input.ranges
+                && transferred.before.owner != input.before.owner,
+                  "pin reused a native receipt or changed the selected UTF-16 byte interval")
+            before.close()
+            let report = compared(pinned, after, ranges: transferred.ranges)
             check(report.ranges == input.ranges && report.relation == "different",
-                  "comparison lost the encoded source intervals")
-            before.close(); after.close()
+                  "comparison lost the encoded source intervals after the original reader closed")
+            pinned.close(); after.close()
         }
     }
 
