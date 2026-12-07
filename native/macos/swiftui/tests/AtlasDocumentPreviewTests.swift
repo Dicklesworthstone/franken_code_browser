@@ -472,6 +472,7 @@ import Foundation
         await anchoredPreparation()
         await documentLinks()
         await externalWebLinks()
+        await styledWheelPaging()
         await styledPredecessor()
         await styledLifecycle()
         await styledDeliveries()
@@ -637,6 +638,57 @@ import Foundation
                       "Unavailable preview remains explicit and does not loop on view updates")
             }
         }
+    }
+
+    @MainActor private static func styledWheelPaging() async {
+        var paging = AtlasDocumentWheelPaging()
+        func wheel(_ delta: Double, x: Double = 0, top: Bool = false, bottom: Bool = false,
+                   previous: Bool = true, next: Bool = true, begin: Bool = false,
+                   phased: Bool = true, inertia: Bool = false) -> AtlasDocumentPageTurn? {
+            paging.turn(deltaX: x, deltaY: delta, atTop: top, atBottom: bottom,
+                canPrevious: previous, canNext: next, beginsGesture: begin, phased: phased, inertial: inertia)
+        }
+        check(wheel(-5, begin: true) == nil && wheel(-4, x: 5, bottom: true) == nil,
+              "Interior and predominantly horizontal movement stay in the native scroll view")
+        check(wheel(-5, bottom: true) == .next && wheel(-5, bottom: true) == nil,
+              "A held trackpad gesture cannot drain short pages")
+        check(wheel(-8, bottom: true, begin: true, inertia: true) == nil,
+              "A momentum event never requests a page")
+        check(wheel(4, top: true, begin: true) == .previous && wheel(-5, top: true) == nil,
+              "A new upward gesture can turn exactly once from the top")
+        check(wheel(1, top: true, previous: false, phased: false) == nil
+              && wheel(-1, bottom: true, next: false, phased: false) == nil,
+              "Unavailable boundaries never request work")
+        check(wheel(-1, bottom: true, phased: false) == .next && wheel(-1, bottom: true, phased: false) == .next,
+              "Separate phase-less mouse wheel ticks need no gesture reset")
+
+        let f = Fixture(), m = f.model(richSupported: true)
+        f.providesPreviousDisplayCursor = true
+        await ready(f, m)
+        let first = m.displayPage!
+        check(!m.turnDisplayPage(.previous, from: first.id), "The document start has no previous page")
+        f.holdDisplay = true
+        check(m.turnDisplayPage(.next, from: first.id), "The visible edge requests one bounded shaped window")
+        check(!m.turnDisplayPage(.next, from: first.id), "Repeated input cannot replace an in-flight request")
+        await wait { f.pending.count == 1 }
+        check(m.displayPage?.id == first.id && m.wheelArrival(for: first.id) == nil,
+              "The accepted viewport stays put while its successor is loading")
+        f.release(); await wait { !m.busy }
+        let second = m.displayPage!
+        check(second.first == first.next && m.wheelArrival(for: second.id) == .next
+              && !m.turnDisplayPage(.previous, from: first.id), "Only the accepted successor can issue a new turn")
+        check(m.turnDisplayPage(.previous, from: second.id), "The previous boundary is available")
+        await wait { f.pending.count == 1 }
+        f.reject(.unavailable); await wait { !m.busy }
+        check(m.displayPage?.id == second.id && m.canDisplayBack,
+              "A failed predecessor keeps the reader and its retryable cursor")
+        f.holdDisplay = false
+        check(m.turnDisplayPage(.previous, from: second.id), "A deliberate retry can recover the prior page")
+        await wait { !m.busy }
+        check(m.displayPage?.first == first.first && m.wheelArrival(for: m.displayPage!.id) == .previous,
+              "Backward wheel arrival is anchored at the bottom of the accepted predecessor")
+        m.nextDisplay(); await wait { !m.busy }
+        check(m.wheelArrival(for: m.displayPage!.id) == nil, "Toolbar navigation uses its ordinary page-start placement")
     }
 
     @MainActor private static func styledPredecessor() async {

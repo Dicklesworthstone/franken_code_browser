@@ -9,6 +9,10 @@ import CoreText
     let page: AtlasDocumentDisplayPage
     let fonts: [AtlasDocumentDisplayFont]
     let enabled: Bool
+    var canPrevious = false
+    var canNext = false
+    var arrival: AtlasDocumentPageTurn?
+    var turnPage: ((AtlasDocumentPageTurn) -> Bool)?
     let openSource: (AtlasDocumentDisplayItem) -> Void
     @AtlasAppearance private var appearance
 
@@ -26,41 +30,104 @@ import CoreText
                 .disabled(!enabled || !page.inventory.qualifiedSources)
                 .accessibilityLabel("Show the enclosing Markdown for a displayed element")
             }.padding(8)
-            ScrollView([.horizontal, .vertical]) {
-                DisplayCanvas(page: page, fonts: fonts, palette: appearance,
-                    enabled: enabled, openSource: openSource)
-                    .frame(width: max(160, page.inventory.bounds.width) + 32,
-                           height: max(48, page.bottom - page.top) + 32)
-                    .accessibilityRepresentation {
-                        VStack(alignment: .leading) {
-                            ForEach(page.items) { item in
-                                if let text = item.readingText {
-                                    if item.original != nil {
-                                        Button(text) { openSource(item) }
-                                            .disabled(!enabled)
-                                            .accessibilityHint("Shows the enclosing captured Markdown")
-                                    } else { Text(verbatim: text) }
-                                }
+            DisplayScrollCanvas(page: page, fonts: fonts, palette: appearance,
+                enabled: enabled, canPrevious: canPrevious, canNext: canNext,
+                arrival: arrival, turnPage: turnPage, openSource: openSource)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .accessibilityRepresentation {
+                    VStack(alignment: .leading) {
+                        ForEach(page.items) { item in
+                            if let text = item.readingText {
+                                if item.original != nil {
+                                    Button(text) { openSource(item) }
+                                        .disabled(!enabled)
+                                        .accessibilityHint("Shows the enclosing captured Markdown")
+                                } else { Text(verbatim: text) }
                             }
                         }
                     }
-            }
-            .id(page.id)
-            .background(Color(nsColor: appearance.background.nsColor))
+                }
         }
     }
 }
 
-@MainActor private struct DisplayCanvas: NSViewRepresentable {
+@MainActor private struct DisplayScrollCanvas: NSViewRepresentable {
     let page: AtlasDocumentDisplayPage
     let fonts: [AtlasDocumentDisplayFont]
     let palette: AtlasAppearancePalette
     let enabled: Bool
+    let canPrevious, canNext: Bool
+    let arrival: AtlasDocumentPageTurn?
+    let turnPage: ((AtlasDocumentPageTurn) -> Bool)?
     let openSource: (AtlasDocumentDisplayItem) -> Void
 
-    func makeNSView(context: Context) -> DisplayCanvasView { DisplayCanvasView() }
-    func updateNSView(_ view: DisplayCanvasView, context: Context) {
-        view.install(page, fonts: fonts, palette: palette, enabled: enabled, openSource: openSource)
+    func makeNSView(context: Context) -> DocumentScrollView {
+        let scroll = DocumentScrollView()
+        scroll.hasHorizontalScroller = true
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.documentView = scroll.canvas
+        return scroll
+    }
+
+    func updateNSView(_ scroll: DocumentScrollView, context: Context) {
+        scroll.backgroundColor = palette.background.nsColor
+        scroll.canPrevious = canPrevious && enabled
+        scroll.canNext = canNext && enabled
+        scroll.turnPage = turnPage
+        scroll.canvas.install(page, fonts: fonts, palette: palette, enabled: enabled, openSource: openSource)
+        scroll.installGeometry(page, arrival: arrival)
+    }
+}
+
+@MainActor private final class DocumentScrollView: NSScrollView {
+    let canvas = DisplayCanvasView(frame: .zero)
+    var canPrevious = false
+    var canNext = false
+    var turnPage: ((AtlasDocumentPageTurn) -> Bool)?
+    private var paging = AtlasDocumentWheelPaging()
+    private var pageID: UUID?
+    private var landing: (x: CGFloat, bottom: Bool)?
+
+    func installGeometry(_ page: AtlasDocumentDisplayPage, arrival: AtlasDocumentPageTurn?) {
+        guard pageID != page.id else { return }
+        pageID = page.id
+        // Capture the horizontal reading position before changing document
+        // size. Clipping, image completion and appearance changes within a
+        // page must never reset the reader's scroll position.
+        landing = (arrival == nil ? 0 : contentView.bounds.minX, arrival == .previous)
+        canvas.setFrameSize(NSSize(width: max(160, page.inventory.bounds.width) + 32,
+            height: max(48, page.bottom - page.top) + 32))
+        needsLayout = true
+    }
+
+    override func layout() {
+        super.layout()
+        guard let landing, contentView.bounds.height > 0 else { return }
+        self.landing = nil
+        let viewport = contentView.bounds.size
+        let origin = CGPoint(x: landing.x,
+            y: landing.bottom ? max(0, canvas.bounds.height - viewport.height) : 0)
+        let destination = contentView.constrainBoundsRect(CGRect(origin: origin, size: viewport))
+        contentView.scroll(to: destination.origin)
+        reflectScrolledClipView(contentView)
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        guard let turnPage,
+              event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
+              event.phase.intersection([.ended, .cancelled, .mayBegin]).isEmpty else {
+            super.scrollWheel(with: event)
+            return
+        }
+        let visible = contentView.documentVisibleRect
+        let turn = paging.turn(deltaX: Double(event.scrollingDeltaX), deltaY: Double(event.scrollingDeltaY),
+            atTop: visible.minY <= canvas.bounds.minY + 0.5,
+            atBottom: visible.maxY >= canvas.bounds.maxY - 0.5,
+            canPrevious: canPrevious, canNext: canNext, beginsGesture: event.phase.contains(.began),
+            phased: !event.phase.isEmpty, inertial: !event.momentumPhase.isEmpty)
+        if let turn, turnPage(turn) { return }
+        super.scrollWheel(with: event)
     }
 }
 

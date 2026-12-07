@@ -111,7 +111,9 @@ import AppKit
                 Button("Forward", action: model.forwardInStyled).disabled(!model.canGoForwardInStyled)
                     .help("Revisit a styled location after Back")
                 Button("Previous page", action: model.previousDisplay).disabled(!model.canDisplayBack)
+                    .help("Read the preceding elements, or scroll upward at the top of the page")
                 Button("Next page", action: model.nextDisplay).disabled(!model.canDisplayNext)
+                    .help("Continue reading, or scroll downward at the bottom of the page")
                 if let page = model.displayPage {
                     Text("Elements \(page.first + (page.items.isEmpty ? 0 : 1))–\(page.first + UInt64(page.items.count))")
                         .font(.caption).foregroundStyle(.secondary)
@@ -159,7 +161,10 @@ import AppKit
 
     @ViewBuilder private var flow: some View {
         if model.showsStyled, let page = model.displayPage {
-            AtlasDocumentDisplayView(page: page, fonts: model.displayFonts, enabled: model.canNavigate) { item in
+            AtlasDocumentDisplayView(page: page, fonts: model.displayFonts, enabled: model.canNavigate,
+                canPrevious: model.canDisplayBack, canNext: model.canDisplayNext,
+                arrival: model.wheelArrival(for: page.id),
+                turnPage: { model.turnDisplayPage($0, from: page.id) }) { item in
                 model.showDisplaySource(item, pageID: page.id, navigate: embedded ? openSource : nil)
             }
         } else if let page = model.page {

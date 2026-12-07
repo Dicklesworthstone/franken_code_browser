@@ -82,6 +82,29 @@ struct AtlasMarkdownPreviewPreference {
     }
 }
 
+enum AtlasDocumentPageTurn: Equatable { case previous, next }
+
+/// One explicit boundary crossing per trackpad gesture. Navigation requires
+/// outward vertical input at an already-visible edge. Layout, image delivery
+/// and inertial scrolling alone cannot schedule more work on a short page.
+struct AtlasDocumentWheelPaging {
+    private var turnedDuringGesture = false
+
+    mutating func turn(deltaX: Double, deltaY: Double, atTop: Bool, atBottom: Bool,
+                       canPrevious: Bool, canNext: Bool, beginsGesture: Bool,
+                       phased: Bool, inertial: Bool) -> AtlasDocumentPageTurn? {
+        if beginsGesture { turnedDuringGesture = false }
+        guard !inertial, !phased || !turnedDuringGesture,
+              abs(deltaY) > abs(deltaX) else { return nil }
+        let direction: AtlasDocumentPageTurn
+        if deltaY > 0, atTop, canPrevious { direction = .previous }
+        else if deltaY < 0, atBottom, canNext { direction = .next }
+        else { return nil }
+        if phased { turnedDuringGesture = true }
+        return direction
+    }
+}
+
 /// User-facing Markdown navigation over the reader's existing immutable capture.
 /// The injected operation is the retained reader coordinator, not a parser or a
 /// new source provider. Source-only hosts do not prepare a document implicitly.
@@ -117,6 +140,10 @@ struct AtlasMarkdownPreviewPreference {
     private(set) var followsSource = false
     private var prefersStyled = true
     private var displayHistory: [UInt64] = []
+    private var wheelArrival: (page: UUID, turn: AtlasDocumentPageTurn)?
+    func wheelArrival(for pageID: UUID) -> AtlasDocumentPageTurn? {
+        wheelArrival?.page == pageID ? wheelArrival?.turn : nil
+    }
     // Logical rows and shaped elements advance independently. Keep numeric
     // cursors only for this prepared layout, never old page/action tokens.
     private struct StyledLocation: Equatable {
@@ -525,7 +552,15 @@ struct AtlasMarkdownPreviewPreference {
         guard let first = previousDisplayStart else { return }
         loadDisplay(first: first, goingBack: true)
     }
-    private func loadDisplay(first: UInt64, goingBack: Bool) {
+    func turnDisplayPage(_ turn: AtlasDocumentPageTurn, from pageID: UUID) -> Bool {
+        guard showsStyled, canNavigate, let displayPage, displayPage.id == pageID else { return false }
+        let goesBack = turn == .previous
+        guard let first = goesBack ? previousDisplayStart : displayPage.next else { return false }
+        loadDisplay(first: first, goingBack: goesBack, wheelTurn: turn)
+        return true
+    }
+
+    private func loadDisplay(first: UInt64, goingBack: Bool, wheelTurn: AtlasDocumentPageTurn? = nil) {
         guard canNavigate, let previous = displayPage, let page else { return }
         perform(.displayPage(first: first), notice: "Reading document typography…") { model, result in
             guard case .display(let received, nil) = result,
@@ -541,6 +576,7 @@ struct AtlasMarkdownPreviewPreference {
                 if model.displayHistory.count > 128 { model.displayHistory.removeFirst() }
             }
             model.styledLocations.replaceCurrent(StyledLocation(row: page.first, element: display.first))
+            model.wheelArrival = wheelTurn.map { (page: display.id, turn: $0) }
             model.displayPage = display
             model.showsStyled = model.prefersStyled
         }
