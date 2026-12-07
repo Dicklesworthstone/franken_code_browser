@@ -2818,3 +2818,30 @@ uses only independently known file-prefix evidence. Missing lines, missing
 columns, scalar splits, scan exhaustion and read-call exhaustion remain distinct.
 Source, host and C-boundary regression cases are authored; independent executable
 verification remains pending.
+
+## Comparing part of a saved repository
+
+`fcb snapshot diff` compares two archived observations. Select a directory to
+inspect its changed members or an exact path to inspect a single file. The
+directory comparison uses slash-delimited native components. Use
+`--member-hex` or `--directory-hex` for paths containing non-UTF-8 bytes.
+
+```sh
+fcb snapshot diff before.fcbs after.fcbs --directory src --limit 25 --json
+fcb snapshot diff before.fcbs after.fcbs --directory src --limit 25 --skip-changes 25 --json
+fcb snapshot diff before.fcbs after.fcbs --member src/lib.rs --json
+```
+
+Both archives are validated. The membership totals cover the selected scope.
+Only changed pairs on the requested page are reloaded for byte-level detail.
+Pass the reported `next_change_offset` with the same pair of archive digests
+and scope to continue. `window_detail_complete` concerns displayed rows.
+Exit 3 also covers skipped or omitted rows. A member observed in both archives
+can be compared even when discovery stopped elsewhere. Unknown membership or
+unavailable content stays visible in the coverage fields.
+
+For large edits the bounded comparison keeps verified unchanged byte ranges
+inside a partly resolved file. Their offsets may differ between versions.
+Remaining gaps carry the `unresolved` label and the shortest edit distance
+stays unknown. Selecting a smaller pair of byte ranges in the retained reader
+can give a comparison more precision.

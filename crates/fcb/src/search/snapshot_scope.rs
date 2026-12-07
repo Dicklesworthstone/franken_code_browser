@@ -37,16 +37,19 @@ impl<'a> SnapshotScope<'a> {
         match self { Self::Archive => b"", Self::Directory(path) | Self::Member(path) => path }
     }
 
-    /// Select a contiguous interval in the raw-byte ordered directory. Count
-    /// captured members using retained metadata only; no candidate bitmap,
-    /// source loading, path cloning or index-page I/O is necessary.
-    pub(crate) fn select(self, directory: &SnapshotDirectory) -> Result<SnapshotSelection, PagedSearchError> {
+    /// Resolve the selected raw paths without visiting payloads or counting
+    /// members. The interval retains original archive ordinals.
+    pub(crate) fn member_range(self, directory: &SnapshotDirectory) -> Result<Range<usize>, PagedSearchError> {
         self.validate()?;
-        let members = match self {
+        Ok(match self {
             Self::Archive => 0..directory.len(),
             Self::Directory(prefix) => directory.descendants(prefix),
             Self::Member(path) => directory.find_path(path).map_or(0..0, |n| n..n + 1),
-        };
+        })
+    }
+
+    pub(crate) fn select(self, directory: &SnapshotDirectory) -> Result<SnapshotSelection, PagedSearchError> {
+        let members = self.member_range(directory)?;
         let captured = if self == Self::Archive { directory.captured_files() } else {
             members.clone().filter(|&ordinal| directory.member(ordinal)
                 .is_some_and(|member| matches!(member.data, PagedMemberData::Captured { .. }))).count()

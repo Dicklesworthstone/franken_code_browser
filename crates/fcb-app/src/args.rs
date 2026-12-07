@@ -367,7 +367,7 @@ pub fn decimal(text: &str) -> Result<u64, ArgumentError> {
     }
     Ok(result)
 }
-fn hex_bytes(text: &str, invalid: ArgumentError) -> Result<Vec<u8>, ArgumentError> {
+pub(crate) fn hex_bytes(text: &str, invalid: ArgumentError) -> Result<Vec<u8>, ArgumentError> {
     if text.is_empty() || text.len() % 2 != 0 { return Err(invalid); }
     let mut bytes = Vec::new();
     bytes.try_reserve_exact(text.len() / 2).map_err(|_| ArgumentError::Limit)?;

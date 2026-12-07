@@ -9,16 +9,18 @@ use std::{ffi::OsString, fs::File, io::Write, path::PathBuf};
 use fcb::{ByteLength, ByteOffset, ByteRange, FileId, SourceRevision};
 use fcb::search::{CaptureRequest, RawPath, ResourceBudget};
 use fcb::search::snapshot::SnapshotLimits;
+use fcb::search::snapshot_scope::SnapshotScope;
 use fcb::search::paged_snapshot::{PagedSnapshot, PagedSnapshotError, PagedMember, PagedMemberData};
 use fcb::search::snapshot_comparison::{SnapshotComparison, SnapshotPair, SnapshotChangeKind,
     SnapshotCompareError, ComparisonLimits, ComparisonQuality, CorrespondenceKind, ComparisonSide};
 use crate::{AppError, SCHEMA, MANAGED_BYTES, EXIT_OK, EXIT_ERROR, EXIT_PARTIAL, EXIT_CANCELED,
     owner, generation, allocation, input};
-use crate::args::{decimal, MAX_ARGUMENTS, MAX_ARGUMENT_BYTES, MAX_SINGLE_ARGUMENT};
+use crate::args::{ArgumentError, decimal, hex_bytes, MAX_ARGUMENTS, MAX_ARGUMENT_BYTES, MAX_SINGLE_ARGUMENT};
 use crate::output::{Output, OutputError, MAX_RESPONSE_BYTES};
 
 const HELP: &str = "fcb snapshot diff BEFORE.fcbs AFTER.fcbs [--json] [--limit N] [--hunks N]\n\
-    [--max-work N] [--max-edits N]\n\
+    [--max-work N] [--max-edits N] [--skip-changes N]\n\
+    [--directory PATH | --directory-hex HEX | --member PATH | --member-hex HEX]\n\
 Compares saved native-path membership and original bytes, never live source or Git history.\n\
 Defaults: 100 changed/unavailable paths, 64 spans per pair, 8388608 total diff work, 256 edits.\n\
 Exit: 0 equal comparable snapshots; 1 differences; 3 partial evidence/detail/output; 2 error; 130 canceled.\n";
@@ -40,8 +42,19 @@ impl From<SnapshotCompareError> for Failure {
         Self { code: e.to_string(), canceled }
     }
 }
-struct Options { paths: Vec<PathBuf>, json: bool, help: bool, limit: usize, hunks: usize, work: u64, edits: usize }
-fn takes_value(arg: &str) -> bool { matches!(arg, "--limit" | "--hunks" | "--max-work" | "--max-edits") }
+struct Options {
+    paths: Vec<PathBuf>, json: bool, help: bool, limit: usize, hunks: usize, work: u64, edits: usize,
+    skip: u64, member: Option<Vec<u8>>, directory: Option<Vec<u8>>,
+}
+impl Options {
+    fn scope(&self) -> SnapshotScope<'_> {
+        if let Some(raw) = &self.member { SnapshotScope::Member(raw) }
+        else if let Some(raw) = &self.directory { SnapshotScope::Directory(raw) }
+        else { SnapshotScope::Archive }
+    }
+}
+fn takes_value(arg: &str) -> bool { matches!(arg, "--limit" | "--hunks" | "--max-work" | "--max-edits"
+    | "--skip-changes" | "--directory" | "--directory-hex" | "--member" | "--member-hex") }
 fn wants_json(args: &[OsString]) -> bool {
     let mut i = 0;
     while i < args.len().min(MAX_ARGUMENTS + 1) {
@@ -60,7 +73,7 @@ fn parse(args: &[OsString]) -> Result<Options, Failure> {
         if arg.len() > MAX_SINGLE_ARGUMENT || total > MAX_ARGUMENT_BYTES { return Err(Failure::new("CLI_ARGUMENT_LIMIT")); }
     }
     let mut out = Options { paths: Vec::with_capacity(2), json: false, help: false,
-        limit: 100, hunks: 64, work: 8 * 1024 * 1024, edits: 256 };
+        limit: 100, hunks: 64, work: 8 * 1024 * 1024, edits: 256, skip: 0, member: None, directory: None };
     let (mut i, mut seen, mut positional) = (0, 0u8, false);
     while i < args.len() {
         let arg = &args[i]; i += 1;
@@ -74,11 +87,23 @@ fn parse(args: &[OsString]) -> Result<Options, Failure> {
         if !positional && arg.to_str().is_some_and(|a| a.starts_with('-')) {
             let option = arg.to_str().ok_or_else(|| Failure::new("CLI_UNKNOWN_OPTION"))?;
             let bit = match option { "--limit" => 1, "--hunks" => 2, "--max-work" => 4, "--max-edits" => 8,
+                "--directory" | "--directory-hex" | "--member" | "--member-hex" => 16, "--skip-changes" => 32,
                 _ => return Err(Failure::new("CLI_UNKNOWN_OPTION")) };
             if seen & bit != 0 { return Err(Failure::new("CLI_DUPLICATE_OPTION")); } seen |= bit;
-            let value = args.get(i).and_then(|a| a.to_str()).ok_or_else(|| Failure::new("CLI_MISSING_VALUE"))?; i += 1;
+            let raw = args.get(i).ok_or_else(|| Failure::new("CLI_MISSING_VALUE"))?; i += 1;
+            if bit == 16 {
+                let path = if option.ends_with("-hex") {
+                    hex_bytes(raw.to_str().ok_or_else(|| Failure::new("CLI_INVALID_SCOPE_HEX"))?,
+                        ArgumentError::InvalidScopeHex).map_err(|e| Failure::new(e.code()))?
+                } else { raw.as_encoded_bytes().to_vec() };
+                if option.starts_with("--directory") { out.directory = Some(path); } else { out.member = Some(path); }
+                out.scope().validate().map_err(|_| Failure::new("SNAPSHOT_DIFF_INVALID_SCOPE"))?;
+                continue;
+            }
+            let value = raw.to_str().ok_or_else(|| Failure::new("CLI_INVALID_NUMBER"))?;
             let value = decimal(value).map_err(|e| Failure::new(e.code()))?;
             match option {
+                "--skip-changes" => out.skip = value,
                 "--limit" if value <= 4096 => out.limit = value as usize,
                 "--hunks" if (1..=1024).contains(&value) => out.hunks = value as usize,
                 "--max-work" if value <= 64 * 1024 * 1024 => out.work = value,
@@ -147,19 +172,29 @@ fn execute(options: &Options, out: &mut Output, budget: &ResourceBudget,
     }
     let mut before = open(&options.paths[0], budget, 201, canceled)?;
     let mut after = open(&options.paths[1], budget, 202, canceled)?;
-    let mut cursor = SnapshotComparison::new(before.directory(), after.directory(), generation())?;
+    let mut cursor = SnapshotComparison::in_scope(before.directory(), after.directory(), generation(), options.scope())?;
     let (mut shown, mut omitted, mut work, mut peak_pair) = (0usize, 0usize, 0u64, 0usize);
     let mut detail_complete = true;
+    let mut skipped = 0u64;
     if options.json {
         out.literal("{\"schema\":")?; out.quoted(SCHEMA)?;
         out.literal(",\"status\":\"ok\",\"command\":\"snapshot-diff\",\"source_scope\":\"saved-observations-only\",\"live_roots_accessed\":false,\"history_inferred\":false,\"identity_scope\":\"response-local\",\"alignment\":\"native-path-pair-not-logical-file-continuity\",\"granularity\":\"original-bytes\",\"algorithm\":\"bounded-myers\",\"before_digest\":")?;
         out.quoted(&before.directory().digest().to_hex())?; out.literal(",\"after_digest\":")?; out.quoted(&after.directory().digest().to_hex())?;
         out.literal(",\"before_policy\":")?; out.quoted(before.directory().policy())?;
         out.literal(",\"after_policy\":")?; out.quoted(after.directory().policy())?;
+        out.literal(",\"scope\":")?; out.quoted(options.scope().label())?;
+        out.literal(",\"scope_path_hex\":")?; out.hex(options.scope().path())?;
         out.literal(",\"changes\":[")?;
-    } else { out.literal("Saved-source byte comparison; no live root or Git history accessed.\n")?; }
+    } else {
+        out.literal("Saved-source byte comparison; no live root or Git history accessed.\n")?;
+        if options.scope() != SnapshotScope::Archive {
+            out.literal(options.scope().label())?; out.literal(" ")?;
+            out.path(&RawPath::from_bytes(options.scope().path()).to_path_buf())?; out.literal("\n")?;
+        }
+    }
     while let Some(change) = cursor.next(before.directory(), after.directory(), generation(), &mut *canceled)? {
         if change.kind() == SnapshotChangeKind::Unchanged { continue; }
+        if skipped < options.skip { skipped += 1; continue; }
         if shown == options.limit { omitted += 1; continue; }
         let path = RawPath::from_bytes(change.path(before.directory(), after.directory())?).to_path_buf();
         if options.json {
@@ -228,17 +263,25 @@ fn execute(options: &Options, out: &mut Output, budget: &ResourceBudget,
     if canceled() { return Err(Failure::canceled()); }
     let stats = cursor.stats();
     let evidence_complete = cursor.membership_comparable() && stats.uncertain_paths() == 0;
-    let complete = evidence_complete && detail_complete && omitted == 0;
+    let all_details = detail_complete && skipped == 0 && omitted == 0;
+    let complete = evidence_complete && all_details;
     if options.json {
         out.literal("],\"membership_comparable\":")?; out.boolean(cursor.membership_comparable())?;
         out.literal(",\"content_evidence_complete\":")?; out.boolean(evidence_complete)?;
-        out.literal(",\"detail_complete\":")?; out.boolean(detail_complete && omitted == 0)?;
+        out.literal(",\"detail_complete\":")?; out.boolean(all_details)?;
         out.literal(",\"complete\":")?; out.boolean(complete)?;
-        out.literal(",\"listing_truncated\":")?; out.boolean(omitted > 0)?;
+        out.literal(",\"listing_truncated\":")?; out.boolean(skipped > 0 || omitted > 0)?;
+        out.literal(",\"window_detail_complete\":")?; out.boolean(detail_complete)?;
+        out.literal(",\"change_offset\":")?; out.integer(options.skip)?;
+        out.literal(",\"skipped_changes\":")?; out.integer(skipped)?;
+        out.literal(",\"shown_changes\":")?; out.integer(shown as u64)?;
+        out.literal(",\"next_change_offset\":")?;
+        if shown > 0 && omitted > 0 { out.integer(skipped + shown as u64)?; }
+        else { out.literal("null")?; }
         for (key, number) in [("compared_paths", stats.compared_paths as u64), ("unchanged", stats.unchanged as u64),
             ("changed", stats.changed as u64), ("added", stats.added as u64), ("removed", stats.removed as u64),
             ("only_before", stats.only_before as u64), ("only_after", stats.only_after as u64), ("unavailable", stats.unavailable as u64),
-            ("omitted_changes", omitted as u64), ("diff_work_units", work), ("peak_retained_pair_bytes", peak_pair as u64),
+            ("omitted_changes", skipped + omitted as u64), ("remaining_changes", omitted as u64), ("diff_work_units", work), ("peak_retained_pair_bytes", peak_pair as u64),
             ("archive_validation_bytes", before.directory().validation_stats().bytes_read + after.directory().validation_stats().bytes_read),
             ("member_payload_bytes_loaded", before.load_stats().bytes_read + after.load_stats().bytes_read)] {
             out.literal(",")?; out.quoted(key)?; out.literal(":")?; out.integer(number)?;
@@ -246,6 +289,9 @@ fn execute(options: &Options, out: &mut Output, budget: &ResourceBudget,
         out.literal("}\n")?;
     } else {
         out.literal(if complete { "Comparison complete within saved scope.\n" } else { "PARTIAL comparison: consult evidence, detail and listing limits.\n" })?;
+        if shown > 0 && omitted > 0 {
+            out.literal("Continue with --skip-changes ")?; out.literal(&(skipped + shown as u64).to_string())?; out.literal("\n")?;
+        }
         out.literal("Known differences: ")?; out.literal(&stats.known_differences().to_string())?;
         out.literal("; uncertain paths: ")?; out.literal(&stats.uncertain_paths().to_string())?; out.literal("\n")?;
     }

@@ -205,3 +205,55 @@ fn actual_binary_compares_captured_source_without_an_original_repository() {
     assert!(result.get("complete").flag()); assert!(!result.get("live_roots_accessed").flag());
     assert_eq!(result.get("changes").array()[0].get("refinement").text(), "exact");
 }
+
+#[test]
+fn scoped_pages_keep_original_ordinals_and_refine_only_the_selected_pairs() {
+    let f = Fixture::new();
+    f.write(true, &[entry(b"a", b"red"), entry(b"src-old/f", b"red"),
+        entry(b"src/a", b"old"), entry(b"src/b\xff", b"old")], true, "same");
+    f.write(false, &[entry(b"a", b"blue"), entry(b"src-old/f", b"blue"),
+        entry(b"src/a", b"new"), entry(b"src/b\xff", b"new")], true, "same");
+    let (code, first) = invoke(&extra(&f, &["--directory", "src", "--limit", "1"]), || false);
+    assert_eq!(code, EXIT_PARTIAL);
+    assert_eq!(first.get("scope").text(), "saved-directory");
+    assert_eq!(first.get("compared_paths").number(), 2);
+    assert_eq!(first.get("next_change_offset").number(), 1);
+    assert_eq!(first.get("changes").array()[0].get("path").get("hex").text(), "7372632f61");
+    let (code, second) = invoke(&extra(&f, &["--directory-hex", "737263", "--skip-changes", "1", "--limit", "1"]), || false);
+    assert_eq!(code, EXIT_PARTIAL);
+    assert_eq!(second.get("changed").number(), 2);
+    assert_eq!(second.get("skipped_changes").number(), 1);
+    assert_eq!(second.get("remaining_changes").number(), 0);
+    assert_eq!(second.get("member_payload_bytes_loaded").number(), 6);
+    let row = &second.get("changes").array()[0];
+    assert_eq!(row.get("path").get("hex").text(), "7372632f62ff");
+    assert_eq!(row.get("before").get("ordinal").number(), 3);
+    assert!(second.get("window_detail_complete").flag());
+    let (code, member) = invoke(&extra(&f, &["--member-hex", "7372632f62ff"]), || false);
+    assert_eq!(code, 1);
+    assert_eq!(&member.get("changes").array()[0], row);
+    assert_eq!(member.get("compared_paths").number(), 1);
+    let (_, beyond) = invoke(&extra(&f, &["--skip-changes", "18446744073709551615"]), || false);
+    assert_eq!(beyond.get("skipped_changes").number(), 4);
+    assert_eq!(beyond.get("member_payload_bytes_loaded").number(), 0);
+}
+
+#[test]
+fn exact_present_member_in_partial_archives_is_comparable_but_missing_members_stay_unknown() {
+    let f = Fixture::new();
+    f.write(true, &[entry(b"known", b"same")], false, "same");
+    f.write(false, &[entry(b"known", b"same"), entry(b"other", b"x")], false, "same");
+    let (code, known) = invoke(&extra(&f, &["--member", "known"]), || false);
+    assert_eq!(code, EXIT_OK);
+    assert!(known.get("membership_comparable").flag());
+    let (code, uncertain) = invoke(&extra(&f, &["--member", "other"]), || false);
+    assert_eq!(code, EXIT_PARTIAL); assert_eq!(uncertain.get("only_after").number(), 1);
+    let (code, missing) = invoke(&extra(&f, &["--member", "absent"]), || false);
+    assert_eq!(code, EXIT_PARTIAL); assert!(!missing.get("content_evidence_complete").flag());
+    for args in [vec!["--directory", "../x"], vec!["--directory-hex", "fg"],
+        vec!["--member", "a", "--directory", "a"]] {
+        let (code, error) = invoke(&extra(&f, &args), || false);
+        assert_eq!(code, EXIT_ERROR);
+        assert_eq!(error.get("effect").text(), "none");
+    }
+}

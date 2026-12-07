@@ -12,6 +12,7 @@ use crate::SourceCapture;
 use super::{CaptureRequest, CompleteCapture, RawPath, ReaderError, ReaderLimits,
     ReadingAnchor, ReadingSeek, ReadingTarget, ReadingWindow, ReadingWindowOptions, SourceReader};
 use super::paged_snapshot::{PagedSnapshot, PagedSnapshotError, PagedMemberData, SnapshotDirectory, Sha256Digest};
+use super::snapshot_scope::SnapshotScope;
 use fcb_analysis::CaptureComparison;
 pub use fcb_analysis::{ComparisonError, ComparisonLimits, ComparisonQuality, ComparisonRelation,
     ComparisonStats, Correspondence, CorrespondenceKind};
@@ -19,7 +20,7 @@ pub use fcb_analysis::{ComparisonError, ComparisonLimits, ComparisonQuality, Com
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SnapshotCompareError {
     Archive(PagedSnapshotError), Analysis(ComparisonError), OwnerMismatch,
-    Stale, InvalidPair, ResourceDenied, Canceled,
+    Stale, InvalidPair, InvalidScope, ResourceDenied, Canceled,
 }
 impl std::fmt::Display for SnapshotCompareError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -28,6 +29,7 @@ impl std::fmt::Display for SnapshotCompareError {
             Self::OwnerMismatch => f.write_str("SNAPSHOT_DIFF_OWNER_MISMATCH"),
             Self::Stale => f.write_str("SNAPSHOT_DIFF_STALE"),
             Self::InvalidPair => f.write_str("SNAPSHOT_DIFF_UNAVAILABLE_PAIR"),
+            Self::InvalidScope => f.write_str("SNAPSHOT_DIFF_INVALID_SCOPE"),
             Self::ResourceDenied => f.write_str("SNAPSHOT_DIFF_RESOURCE_DENIED"),
             Self::Canceled => f.write_str("SNAPSHOT_DIFF_CANCELED"),
         }
@@ -94,18 +96,33 @@ impl SnapshotChange {
 /// Reopening a different archive cannot reuse a cursor's ordinals.
 pub struct SnapshotComparison {
     before_archive: Sha256Digest, after_archive: Sha256Digest, generation: QueryGeneration,
-    before: usize, after: usize, policies_match: bool, membership_comparable: bool,
+    before: usize, after: usize, before_end: usize, after_end: usize,
+    policies_match: bool, membership_comparable: bool,
     finished: bool, stats: SnapshotComparisonStats,
 }
 impl SnapshotComparison {
     pub fn new(before: &SnapshotDirectory, after: &SnapshotDirectory, generation: QueryGeneration) -> Result<Self, SnapshotCompareError> {
+        Self::in_scope(before, after, generation, SnapshotScope::Archive)
+    }
+
+    /// Compare just the requested raw path or directory interval in each
+    /// archive. A captured exact member closes its own membership even when
+    /// discovery stopped elsewhere. An unknown member in that archive cannot
+    /// prove absence; differing policies still prevent addition/removal claims.
+    pub fn in_scope(before: &SnapshotDirectory, after: &SnapshotDirectory,
+        generation: QueryGeneration, scope: SnapshotScope<'_>) -> Result<Self, SnapshotCompareError> {
         if before.owner() != generation.owner() || after.owner() != generation.owner() {
             return Err(SnapshotCompareError::OwnerMismatch);
         }
+        let a = scope.member_range(before).map_err(|_| SnapshotCompareError::InvalidScope)?;
+        let b = scope.member_range(after).map_err(|_| SnapshotCompareError::InvalidScope)?;
+        let exact = matches!(scope, SnapshotScope::Member(_));
+        let before_known = before.discovery_complete() || (exact && !a.is_empty());
+        let after_known = after.discovery_complete() || (exact && !b.is_empty());
         let policies_match = before.policy() == after.policy();
         Ok(Self { before_archive: before.digest(), after_archive: after.digest(), generation,
-            before: 0, after: 0, policies_match,
-            membership_comparable: policies_match && before.discovery_complete() && after.discovery_complete(),
+            before: a.start, after: b.start, before_end: a.end, after_end: b.end, policies_match,
+            membership_comparable: policies_match && before_known && after_known,
             finished: false, stats: SnapshotComparisonStats::default() })
     }
     pub const fn stats(&self) -> SnapshotComparisonStats { self.stats }
@@ -119,7 +136,8 @@ impl SnapshotComparison {
         change.validate(before, after, generation)?;
         if canceled() { return Err(SnapshotCompareError::Canceled); }
         if self.finished { return Ok(None); }
-        let (a, b) = (before.member(self.before), after.member(self.after));
+        let a = if self.before < self.before_end { before.member(self.before) } else { None };
+        let b = if self.after < self.after_end { after.member(self.after) } else { None };
         match (a, b) {
             (None, None) => { self.finished = true; return Ok(None); }
             (Some(a), Some(b)) if a.path == b.path => {
