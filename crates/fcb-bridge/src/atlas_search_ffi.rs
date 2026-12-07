@@ -135,7 +135,7 @@ fn parse_case_sensitive(value: u64) -> Result<bool, AccessError> {
 }
 
 /// Another bounded result window from the exact matching captures of a
-/// finished counted live literal/expression query. No source is reopened.
+/// finished counted live literal/expression/regex query. No source is reopened.
 /// A fresh generation names this window; source_generation is the initial
 /// query echoed as result_source_generation. Pin the displayed accepted_generation
 /// for activation across canceled replacements. Resume with ordinary step/page.
@@ -265,6 +265,8 @@ mod index;
 mod structure;
 #[path = "atlas_expression_ffi.rs"]
 mod expression;
+#[path = "atlas_regex_ffi.rs"]
+mod regex;
 #[path = "atlas_links_ffi.rs"]
 mod links;
 #[path = "atlas_imports_ffi.rs"]

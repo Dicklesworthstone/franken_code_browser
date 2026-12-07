@@ -14,8 +14,8 @@ pub(super) struct LiveResultWindow {
     // Always the initial finished snapshot, never the preceding window. This
     // bounds retained history and keeps one source/capture admission alive.
     origin: Option<Arc<Snapshot>>,
-    offset: u64,
-    verified_bytes: u64,
+    pub(super) offset: u64,
+    pub(super) verified_bytes: u64,
 }
 impl LiveResultWindow {
     pub(super) fn initial() -> Self { Self { origin: None, offset: 0, verified_bytes: 0 } }
@@ -51,8 +51,8 @@ pub(super) struct LiveWindowWork {
 }
 
 impl RetainedAtlasSearch {
-    /// Materialize another occurrence window from a finished counted literal
-    /// or expression query. The source generation identifies the initial query;
+    /// Materialize another occurrence window from a finished counted literal,
+    /// expression or Regex query. The source generation identifies the initial query;
     /// every window uses a fresh query generation and the unchanged scopes,
     /// decoder, matching options, captured bytes, and original coverage.
     /// accepted_generation identifies the snapshot actually displayed by the
@@ -106,21 +106,25 @@ impl RetainedAtlasSearch {
             .and_then(|n| n.checked_add(MAX_DIAGNOSTICS * size_of::<Unavailable>()
                 + 64 * 1024 + size_of::<SearchWork>()))
             .and_then(|n| n.checked_add(retained_text_bytes(max_matches, origin.matched_text_capacity).ok()?))
+            .and_then(|n| n.checked_add(if origin.regex.is_some() { max_matches * size_of::<u64>() } else { 0 }))
             .ok_or(AppError::Admission)?;
         let lease = self.budget.try_reserve_managed(self.manifest.owner(), state_id,
             ByteLength::new(metadata as u64)).map_err(|_| AppError::Admission)?;
-        let parsed = if let Some(expression) = &origin.expression {
-            ParsedQuery::parse(&expression.raw).map_err(IndexError::from)?
+        let parsed = if origin.regex.is_some() { None }
+        else if let Some(expression) = &origin.expression {
+            Some(ParsedQuery::parse(&expression.raw).map_err(IndexError::from)?)
         } else {
-            ParsedQuery { primary_needle: copy_text(&origin.needle)?, is_phrase: true,
+            Some(ParsedQuery { primary_needle: copy_text(&origin.needle)?, is_phrase: true,
                 conjunction_terms: Vec::new(), exclusion_terms: Vec::new(),
-                path_filters: Vec::new(), lang_filters: Vec::new(), raw_query: copy_text(&origin.needle)? }
+                path_filters: Vec::new(), lang_filters: Vec::new(), raw_query: copy_text(&origin.needle)? })
         };
         let snapshot = Snapshot { generation, needle: copy_text(&origin.needle)?,
-            expression: origin.expression.clone(), structure: None, structure_rows: Vec::new(),
+            expression: origin.expression.clone(),
+            regex: origin.regex.as_ref().map(|regex| regex.replay(max_matches)).transpose()?,
+            structure: None, structure_rows: Vec::new(),
             scope: origin.scope.clone(), scope_files: None, scope_region: origin.scope_region,
             eligible_files: origin.eligible_files, files: reserve(max_matches)?, hits: reserve(max_matches)?,
-            matched_texts: reserve(if origin.scope.case_sensitive() { 0 } else { max_matches })?,
+            matched_texts: reserve(if origin.regex.is_some() || !origin.scope.case_sensitive() { max_matches } else { 0 })?,
             matched_text_capacity: origin.matched_text_capacity,
             diagnostics: origin.diagnostics.clone(), examined: origin.examined, scanned: origin.scanned,
             unavailable: origin.unavailable, pending: origin.pending, matches_seen: origin.matches_seen,
@@ -130,8 +134,15 @@ impl RetainedAtlasSearch {
             step_count: 0, last_step_files: 0, last_step_bytes: 0, last_step_calls: 0, index_usage: None,
             live_window: Some(LiveResultWindow { origin: Some(Arc::clone(&origin)), offset: result_offset,
                 verified_bytes: 0 }), _lease: lease };
-        let work = SearchWork { snapshot, execution: SearchExecution::LiveWindow(LiveWindowWork {
-            origin, parsed, cursor: 0, preceding_matches: 0, capacity: max_matches, scan_id, current: None }) };
+        let execution = if origin.regex.is_some() {
+            SearchExecution::RegexWindow(super::regex::RegexWindowWork::new(origin,
+                max_matches, result_offset, scan_id)?)
+        } else {
+            SearchExecution::LiveWindow(LiveWindowWork { origin,
+                parsed: parsed.ok_or(AtlasSearchError::MissingQuery)?, cursor: 0,
+                preceding_matches: 0, capacity: max_matches, scan_id, current: None })
+        };
+        let work = SearchWork { snapshot, execution };
         let response = self.work_response(atlas, &work, "begin-live-window", &mut canceled)?;
         self.validate(atlas)?; check(&mut canceled)?;
         self.record_attempt(generation)?;
@@ -222,7 +233,7 @@ impl RetainedAtlasSearch {
     }
 }
 
-fn finish_window(snapshot: &mut Snapshot, source: &Snapshot) {
+pub(super) fn finish_window(snapshot: &mut Snapshot, source: &Snapshot) {
     snapshot.stop_reason = source.stop_reason;
     snapshot.complete = source.complete;
     snapshot.truncated = source.matches_seen > snapshot.hits.len() as u64;

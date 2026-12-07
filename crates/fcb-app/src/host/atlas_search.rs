@@ -37,6 +37,9 @@ use text_matching::{matched_text_capacity, retained_text_bytes};
 mod expression;
 pub use expression::MAX_ATLAS_EXPRESSION_SCAN_BYTES;
 use expression::ExpressionSummary;
+mod regex;
+pub use regex::{MAX_ATLAS_REGEX_TRANSITIONS, MAX_ATLAS_REGEX_MATCH_BYTES};
+use regex::RegexSummary;
 mod excerpt;
 use excerpt::Excerpts;
 pub use excerpt::{MAX_ATLAS_EXCERPT_SOURCE_BYTES, MAX_ATLAS_EXCERPT_TEXT_BYTES};
@@ -99,6 +102,8 @@ pub enum AtlasSearchError {
     App(AppError), Atlas(AtlasSessionError), Reader(ReaderSessionError), Index(IndexError),
     Document(fcb::document::links::DocumentLinkError),
     Import(fcb::search::imports::ImportError),
+    Regex(fcb::search::regex::RegexError),
+    RegexCaseUnsupported, RegexMatchLimit, RegexReplayIncomplete,
     InvalidLimits, InvalidScope, WrongAtlas, StaleQuery, MissingQuery, MissingHit, Canceled,
     IdentityExhausted, MissingIndex, StaleIndex, OutOfScope,
     MissingRelationships, StaleRelationships, MissingRelationship, MissingRelationshipPath,
@@ -112,7 +117,11 @@ impl std::fmt::Display for AtlasSearchError {
             Self::Reader(e) => write!(f, "{e}"), Self::Index(e) => write!(f, "{e}"),
             Self::Document(e) => write!(f, "{e}"),
             Self::Import(e) => write!(f, "{e}"),
+            Self::Regex(e) => write!(f, "{e}"),
             other => f.write_str(match other {
+                Self::RegexCaseUnsupported => "ATLAS_REGEX_CASE_UNSUPPORTED",
+                Self::RegexMatchLimit => "ATLAS_REGEX_MATCH_WITNESS_LIMIT",
+                Self::RegexReplayIncomplete => "ATLAS_REGEX_REPLAY_INCOMPLETE",
                 Self::InvalidLimits => "ATLAS_SEARCH_INVALID_LIMITS",
                 Self::InvalidScope => "ATLAS_SEARCH_INVALID_SCOPE",
                 Self::WrongAtlas => "ATLAS_SEARCH_WRONG_ATLAS",
@@ -144,6 +153,9 @@ impl From<AppError> for AtlasSearchError { fn from(e: AppError) -> Self { Self::
 impl From<AtlasSessionError> for AtlasSearchError { fn from(e: AtlasSessionError) -> Self { Self::Atlas(e) } }
 impl From<ReaderSessionError> for AtlasSearchError { fn from(e: ReaderSessionError) -> Self { Self::Reader(e) } }
 impl From<OutputError> for AtlasSearchError { fn from(e: OutputError) -> Self { Self::App(e.into()) } }
+impl From<fcb::search::regex::RegexError> for AtlasSearchError {
+    fn from(e: fcb::search::regex::RegexError) -> Self { Self::Regex(e) }
+}
 
 /// Occurrence IDs are local to one query, not row positions in a UI. A running
 /// query appends occurrences without renumbering its previously delivered hits.
@@ -172,6 +184,7 @@ struct Snapshot {
     generation: u64,
     needle: String,
     expression: Option<Arc<ExpressionSummary>>,
+    regex: Option<RegexSummary>,
     structure: Option<StructureQuery>,
     structure_rows: Vec<StructureRow>,
     scope: AtlasSearchScope,
@@ -180,7 +193,7 @@ struct Snapshot {
     eligible_files: usize,
     files: Vec<RetainedFile>,
     hits: Vec<AtlasSearchHit>,
-    // Unicode lowercase hits retain their original decoded spelling by stable
+    // Unicode lowercase and Regex hits retain their original spelling by stable
     // occurrence ordinal. Exact text reuses needle; structural rows use their
     // own metadata. Retained spelling also verifies optional source context
     // without repeating the query or inventing another matching engine.
@@ -532,6 +545,7 @@ fn summary(out: &mut Output, atlas: &AtlasSession, snapshot: &Snapshot) -> Resul
     }
     if let Some(window) = &snapshot.live_window { window.encode(out, snapshot)?; }
     if let Some(expression) = &snapshot.expression { expression.encode(out, &snapshot.needle)?; }
+    else if let Some(regex) = &snapshot.regex { regex.encode(out)?; }
     else if let Some(structure) = &snapshot.structure { structure.encode(out)?; }
     else {
         out.literal(",\"mode\":")?;
@@ -568,10 +582,23 @@ fn encode_page(out: &mut Output, atlas: &AtlasSession, snapshot: &Snapshot, star
     // This pass performs only metadata encoding; the bounded decoder runs once
     // per returned row on the second pass. Existing capacity covers both passes.
     let checkpoint = out.checkpoint();
-    encode_page_body(out, atlas, snapshot, start, limit, None, canceled)?;
+    // Variable Regex witnesses can make even a bounded row request exceed the
+    // wire budget. Retry a smaller prefix in the same admitted buffer; its
+    // next_offset always names the first row not actually emitted.
+    let mut admitted_limit = limit;
+    loop {
+        match encode_page_body(out, atlas, snapshot, start, admitted_limit, None, canceled) {
+            Ok(()) => break,
+            Err(AtlasSearchError::App(AppError::Output(OutputError::Limit))) if admitted_limit > 1 => {
+                out.restore(checkpoint)?;
+                admitted_limit /= 2;
+            }
+            Err(error) => return Err(error),
+        }
+    }
     excerpts.admit_extra(out.remaining_bytes());
     out.restore(checkpoint)?;
-    encode_page_body(out, atlas, snapshot, start, limit, Some(excerpts), canceled)
+    encode_page_body(out, atlas, snapshot, start, admitted_limit, Some(excerpts), canceled)
 }
 fn encode_page_body(out: &mut Output, atlas: &AtlasSession, snapshot: &Snapshot, start: usize,
     limit: usize, mut excerpts: Option<&mut Excerpts<'_>>, canceled: &mut impl FnMut() -> bool)
@@ -643,11 +670,18 @@ fn encode_hit(out: &mut Output, atlas: &AtlasSession, snapshot: &Snapshot,
     } else if let Some(matched) = matched_text(snapshot, hit)? {
         out.literal(",\"matched_text\":")?; out.quoted(matched)?;
     }
+    if let Some(regex) = &snapshot.regex {
+        out.literal(",\"source_occurrence_id\":")?;
+        out.integer(regex.source_occurrence(hit.id)?)?;
+        let (first, last) = hit.original_range.as_usize_bounds().map_err(|_| AtlasSearchError::WrongAtlas)?;
+        out.literal(",\"original_hex\":")?;
+        out.hex(source.capture.bytes().get(first..last).ok_or(AtlasSearchError::WrongAtlas)?)?;
+    }
     Ok(())
 }
 fn matched_text(snapshot: &Snapshot, hit: AtlasSearchHit) -> Result<Option<&str>, AtlasSearchError> {
     if snapshot.structure.is_some() { return Ok(None); }
-    if snapshot.scope.case_sensitive() { return Ok(Some(&snapshot.needle)); }
+    if snapshot.regex.is_none() && snapshot.scope.case_sensitive() { return Ok(Some(&snapshot.needle)); }
     let position = hit.id.checked_sub(1).and_then(|id| usize::try_from(id).ok())
         .ok_or(AtlasSearchError::MissingHit)?;
     let text = snapshot.matched_texts.get(position).ok_or(AtlasSearchError::MissingHit)?;

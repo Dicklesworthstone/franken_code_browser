@@ -150,7 +150,7 @@ char *fcb_atlas_search_begin_counted_matching(uint64_t handle, uint64_t generati
     uint64_t max_file_bytes, uint64_t max_source_bytes);
 char *fcb_atlas_search_step(uint64_t handle, uint64_t generation);
 
-/* Revisit a finished counted live literal/expression query without source I/O.
+/* Revisit a finished counted live literal/expression/regex query without source I/O.
  * source_generation is its original result_source_generation, even after later
  * windows. generation is fresh and greater than every accepted attempt.
  * accepted_generation names the displayed report creating this request. Its

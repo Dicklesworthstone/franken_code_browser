@@ -104,7 +104,7 @@ impl RetainedAtlasSearch {
         let excluded = admitted.summary.excluded;
         let case_sensitive = scope.case_sensitive();
         let snapshot = Snapshot { generation, needle: copy_text(&admitted.parsed.primary_needle)?,
-            expression: Some(Arc::new(admitted.summary)), structure: None, structure_rows: Vec::new(),
+            expression: Some(Arc::new(admitted.summary)), regex: None, structure: None, structure_rows: Vec::new(),
             scope, scope_files: Some(admitted.files), scope_region: admitted.region,
             eligible_files: admitted.eligible, files: reserve(capacity)?,
             hits: reserve(options.max_matches)?, diagnostics: reserve(MAX_DIAGNOSTICS)?,

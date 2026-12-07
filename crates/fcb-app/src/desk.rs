@@ -83,7 +83,8 @@ and strings; they do not establish compiler references. Expressions support phra
 required terms and exclusions within the same capture. They always scan to EOF\n\
 before qualifying hits; partial expressions expose no tentative rows or count.\n\
 Pane labels do not authorize path/type/lang filters; those expressions are refused.\n\
-Regex syntax is not enabled. Needles/expressions are limited to 1024 UTF-8 bytes.\n\
+Pane-local Find does not enable Regex; use explicit repo-begin-regex for a repository.\n\
+Needles/expressions are limited to 1024 UTF-8 bytes.\n\
 START_AFTER skips matching occurrences; LIMIT retains 0..4096 rows. A zero LIMIT\n\
 with count-all counts only; bounded mode instead tests for another occurrence.\n\
 Each window needs a fresh QUERY_GEN and replays retained bytes from byte zero;\n\

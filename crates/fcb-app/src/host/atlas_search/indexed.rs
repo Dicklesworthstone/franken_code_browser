@@ -459,7 +459,7 @@ impl RetainedAtlasSearch {
             .ok_or(AtlasSearchError::WrongAtlas)?;
         let pending = eligible_files.checked_sub(examined).ok_or(AtlasSearchError::WrongAtlas)?;
         let case_sensitive = scope.case_sensitive();
-        let mut snapshot = Snapshot { generation, needle, expression, structure: None,
+        let mut snapshot = Snapshot { generation, needle, expression, regex: None, structure: None,
             structure_rows: Vec::new(), files: reserve(capacity)?,
             scope, scope_files, scope_region, eligible_files,
             hits: reserve(max_matches)?, diagnostics: reserve(MAX_DIAGNOSTICS)?, examined, scanned: 0,

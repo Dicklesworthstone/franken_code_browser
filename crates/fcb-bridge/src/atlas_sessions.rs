@@ -90,6 +90,8 @@ pub(super) enum Command<'a> {
         options: AtlasSearchOptions, max_scan_bytes: u64 },
     SearchBeginCountedExpression { generation: u64, expression: &'a str, scope: &'a AtlasSearchScope,
         options: AtlasSearchOptions, max_scan_bytes: u64 },
+    SearchBeginRegex { generation: u64, pattern: &'a str, scope: &'a AtlasSearchScope,
+        options: AtlasSearchOptions, max_transitions: u64 },
     SearchLiveWindow { generation: u64, source_generation: u64, accepted_generation: u64, result_offset: u64, max_matches: usize },
     StructureBegin { generation: u64, needle: &'a str, scope: &'a AtlasSearchScope, options: AtlasStructureOptions },
     SearchStep { generation: u64 },
@@ -265,6 +267,9 @@ impl AtlasSessions {
             Command::SearchBeginCountedExpression { generation, expression, scope, options, max_scan_bytes } =>
                 session.search.begin_expression_counted_scoped(&session.atlas, generation, expression,
                     scope.clone(), options, max_scan_bytes, &mut stop).map_err(AccessError::from),
+            Command::SearchBeginRegex { generation, pattern, scope, options, max_transitions } =>
+                session.search.begin_regex_scoped(&session.atlas, generation, pattern,
+                    scope.clone(), options, max_transitions, &mut stop).map_err(AccessError::from),
             Command::SearchLiveWindow { generation, source_generation, accepted_generation, result_offset, max_matches } =>
                 session.search.begin_live_result_window(&session.atlas, generation, source_generation,
                     accepted_generation, result_offset, max_matches, &mut stop).map_err(AccessError::from),

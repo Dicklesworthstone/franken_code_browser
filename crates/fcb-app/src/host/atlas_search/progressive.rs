@@ -1,7 +1,9 @@
 #![forbid(unsafe_code)]
 
 //! Resumable verification over the live-capture and retained-index pipelines.
-//! Each call verifies at most 64 KiB from at most one source member. Capturing
+//! Literal/expression calls verify at most 64 KiB from one source member. Regex
+//! has its own explicitly reported complete-capture and transition allowance.
+//! Capturing
 //! a new member, hashing retained hits, and encoding excerpts retain their
 //! separate bounds; this is not a fixed-duration UI or native latency claim.
 //! A member's hits and counts publish together only after its scan finishes.
@@ -13,13 +15,14 @@ use fcb::search::{CaptureQueryScan, CaptureRequest, ParsedQuery,
 use super::indexed::IndexedWork;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum AtlasSearchStop { AllFilesExamined, FileLimit, SourceByteLimit, MatchLimit, VerificationByteLimit, CaptureScope }
+pub enum AtlasSearchStop { AllFilesExamined, FileLimit, SourceByteLimit, MatchLimit, VerificationByteLimit, VerificationWorkLimit, CaptureScope }
 impl AtlasSearchStop {
     pub const fn code(self) -> &'static str {
         match self {
             Self::AllFilesExamined => "all-files-examined",
             Self::FileLimit => "file-limit", Self::SourceByteLimit => "source-byte-limit",
             Self::MatchLimit => "match-limit", Self::VerificationByteLimit => "verification-byte-limit",
+            Self::VerificationWorkLimit => "verification-work-limit",
             Self::CaptureScope => "capture-scope",
         }
     }
@@ -73,6 +76,7 @@ pub(super) enum SearchExecution {
     Live(LiveWork), LiveWindow(super::live_windows::LiveWindowWork),
     Indexed(IndexedWork), Structure(super::structure::StructureWork),
     Expression(super::expression::ExpressionWork),
+    Regex(super::regex::RegexWork), RegexWindow(super::regex::RegexWindowWork),
 }
 /// Raw source bytes offered to the shared verifier by one host step. File
 /// capture and result presentation have independent, explicitly larger limits.
@@ -213,7 +217,7 @@ impl RetainedAtlasSearch {
             .map_err(|_| AppError::Admission)?;
         let scope_files = scope.freeze(atlas, eligible_files, canceled)?;
         let case_sensitive = scope.case_sensitive();
-        let snapshot = Snapshot { generation, needle: copy_text(needle)?, expression: None, structure: None,
+        let snapshot = Snapshot { generation, needle: copy_text(needle)?, expression: None, regex: None, structure: None,
             structure_rows: Vec::new(), files: reserve(capacity)?,
             scope, scope_files, scope_region, eligible_files,
             hits: reserve(options.max_matches)?, diagnostics: reserve(MAX_DIAGNOSTICS)?,
@@ -256,6 +260,8 @@ impl RetainedAtlasSearch {
             SearchExecution::Indexed(indexed) => self.advance_indexed_work(atlas, snapshot, indexed, canceled)?,
             SearchExecution::Structure(structure) => self.advance_structure_work(atlas, snapshot, structure, canceled)?,
             SearchExecution::Expression(expression) => self.advance_expression_work(atlas, snapshot, expression, canceled)?,
+            SearchExecution::Regex(regex) => self.advance_regex_work(atlas, snapshot, regex, canceled)?,
+            SearchExecution::RegexWindow(regex) => self.advance_regex_window(atlas, snapshot, regex, canceled)?,
         }
         self.validate(atlas)?; check(canceled)?;
         // Every execution variant publishes at most one finalized member.

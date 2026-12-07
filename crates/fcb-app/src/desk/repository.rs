@@ -55,7 +55,29 @@ Inspect match_count_complete separately from retained_hits and truncated.\n\
 SOURCE_BYTES is 1..33554432. VERIFY_BYTES is 0..33554432 for indexed literals,\n\
 or 0..268435456 for expressions. Source capture remains capped at 32 MiB.\n\
 Expressions support phrases, conjunctions, exclusions, path: and lang: filters;\n\
-only expression commands parse operators. Regex is not qualified or enabled.\n\
+only expression commands parse those operators; Regex has its own commands.\n\
+\nBounded case-sensitive Regex over live captured members:\n\
+  repo-begin-regex TOKEN QUERY_GEN LIMIT SOURCE_BYTES TRANSITIONS SCOPE SCOPE_VALUE PATTERN\n\
+  repo-begin-regex-text-hex TOKEN QUERY_GEN LIMIT SOURCE_BYTES TRANSITIONS SCOPE SCOPE_VALUE UTF8_PATTERN_HEX\n\
+Regex always counts all complete member matches; LIMIT is 0..4096 retained rows.\n\
+TRANSITIONS is a cumulative verifier allowance, 0..1073741824 for the query.\n\
+Patterns admit 1..1024 UTF-8 bytes, with explicit fcb-bounded-regex/1 syntax.\n\
+Each step considers one complete member, at most 1 MiB original and decoded text.\n\
+Matches are leftmost-longest and nonoverlapping; anchors name the whole capture.\n\
+Lookaround, backreferences, flags and nullable patterns are specific errors.\n\
+Malformed text and exhausted work are incomplete coverage, never proven absence.\n\
+Retained match witnesses must fit 16 KiB original and decoded bytes; larger\n\
+witnesses refuse the candidate and preserve accepted results. No literal index\n\
+prefilter is used. repo-step/page/progress/cancel/hit use the ordinary lifecycle.\n\
+\nLater counted live result windows (literal, expression or Regex):\n\
+  repo-begin-live-window TOKEN QUERY_GEN SOURCE_QUERY_GEN ACCEPTED_QUERY_GEN OFFSET LIMIT\n\
+SOURCE_QUERY_GEN names the initial finished counted query. ACCEPTED_QUERY_GEN\n\
+names its displayed window. LIMIT is 1..4096; OFFSET skips occurrences.\n\
+Use next_match_offset with a fresh QUERY_GEN. All matching captures stay frozen,\n\
+even after live files change. Counts retain the initial coverage; replay reads\n\
+no live source. Hit IDs belong to the new query; source_occurrence_id identifies\n\
+a Regex occurrence within its original file. repo-page can return fewer rows\n\
+than requested to fit a complete response; always follow its actual next_offset.\n\
 \nLater captured-index result windows:\n\
   repo-begin-indexed-matching-window TOKEN INDEX_GEN QUERY_GEN CASE COUNT OFFSET LIMIT VERIFY_BYTES SCOPE SCOPE_VALUE TEXT\n\
   repo-begin-indexed-expression-window TOKEN INDEX_GEN QUERY_GEN CASE COUNT OFFSET LIMIT VERIFY_BYTES SCOPE SCOPE_VALUE EXPRESSION\n\
@@ -276,6 +298,31 @@ impl RepositoryCommands {
                         number(verify)?, &mut *canceled)?
                 } else { repo.begin_expression_scoped(generation, expression, scope, options,
                     number(verify)?, &mut *canceled)? };
+                self.progress_reply = repo.work_state().pending_query == Some(generation);
+                Ok(response)
+            }
+            ("repo-begin-regex" | "repo-begin-regex-text-hex",
+                [token, generation, limit, bytes, transitions, scope, scope_value, text]) => {
+                let scope = text_scope(scope, scope_value, "sensitive")?;
+                let decoded;
+                let pattern = if command.ends_with("text-hex") {
+                    decoded = String::from_utf8(hex(text, 1024)?).map_err(|_| Failure::Protocol("DESK_INVALID_TEXT"))?;
+                    decoded.as_str()
+                } else { text };
+                let options = AtlasSearchOptions { max_matches: count(limit)?, max_source_bytes: count(bytes)?,
+                    ..AtlasSearchOptions::default() };
+                let generation = number(generation)?;
+                let repo = self.get(number(token)?)?;
+                let response = repo.begin_regex_scoped(generation, pattern, scope, options,
+                    number(transitions)?, &mut *canceled)?;
+                self.progress_reply = repo.work_state().pending_query == Some(generation);
+                Ok(response)
+            }
+            ("repo-begin-live-window", [token, generation, source, accepted, offset, limit]) => {
+                let generation = number(generation)?;
+                let repo = self.get(number(token)?)?;
+                let response = repo.begin_live_query_window(generation, number(source)?, number(accepted)?,
+                    number(offset)?, count(limit)?, &mut *canceled)?;
                 self.progress_reply = repo.work_state().pending_query == Some(generation);
                 Ok(response)
             }

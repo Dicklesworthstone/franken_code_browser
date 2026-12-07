@@ -59,6 +59,28 @@ impl DeskRepository {
         Ok(self.search.begin_counted_scoped(&self.atlas, generation, needle, scope, options, canceled)?)
     }
 
+    /// Explicit case-sensitive Regex over the frozen repository scope. Every
+    /// complete capture contributes its full count independently of retained
+    /// rows; the shared engine owns syntax, UTF-8/UTF-16 mapping and work limits.
+    pub fn begin_regex_scoped(&mut self, generation: u64, pattern: &str,
+        scope: AtlasSearchScope, options: AtlasSearchOptions, max_transitions: u64,
+        canceled: impl FnMut() -> bool) -> Result<HostResponse, DeskRepositoryError> {
+        Ok(self.search.begin_regex_scoped(&self.atlas, generation, pattern,
+            scope, options, max_transitions, canceled)?)
+    }
+
+    /// Obtain a later window from the initial counted live query's exact
+    /// matching captures. Literal, expression and Regex semantics stay pinned;
+    /// no source is reopened, even after files change or move. The displayed
+    /// generation is retained until the caller accepts its replacement.
+    #[allow(clippy::too_many_arguments)]
+    pub fn begin_live_query_window(&mut self, generation: u64, source_generation: u64,
+        accepted_generation: u64, result_offset: u64, max_matches: usize,
+        canceled: impl FnMut() -> bool) -> Result<HostResponse, DeskRepositoryError> {
+        Ok(self.search.begin_live_result_window(&self.atlas, generation, source_generation,
+            accepted_generation, result_offset, max_matches, canceled)?)
+    }
+
     /// Explicit bounded expression syntax: phrases, required/excluded terms,
     /// and path/language filters. All content predicates use the same complete
     /// capture before a primary occurrence becomes a hit. Source-read bytes and

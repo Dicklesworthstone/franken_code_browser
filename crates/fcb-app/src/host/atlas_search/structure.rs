@@ -332,7 +332,7 @@ impl RetainedAtlasSearch {
         };
         let unavailable = index_usage.as_ref().map_or(0, IndexQueryUsage::capture_unavailable);
         let pending = eligible_files.checked_sub(unavailable).ok_or(AtlasSearchError::WrongAtlas)?;
-        let snapshot = Snapshot { generation, needle: copy_text(needle)?, expression: None,
+        let snapshot = Snapshot { generation, needle: copy_text(needle)?, expression: None, regex: None,
             structure: Some(StructureQuery { mode: options.mode, name_mode: options.name_mode,
                 case_sensitive: scope.case_sensitive(),
                 source_limit: options.limits.max_file_bytes, metadata_limit, metadata_bytes: 0, metadata_omitted: 0,
