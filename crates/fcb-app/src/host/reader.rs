@@ -655,6 +655,9 @@ impl ReaderSession {
             out.literal(",\"position\":")?;
             position.encode(&mut out, &text)?;
         }
+        // The requested raw window includes BOM and partial scalar bytes even
+        // when the independent text window trims or rounds those boundaries.
+        super::byte_window::encode(&mut out, visible, view.extent())?;
         self.encode_highlight(&mut out, text.range(), text.text(), text.has_replacements(), canceled)?;
         out.literal("}\n")?;
         self.finish_output(out, if limited { EXIT_PARTIAL } else { EXIT_OK }, canceled)

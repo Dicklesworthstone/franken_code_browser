@@ -427,6 +427,7 @@ impl ObservedReaderSession {
         out.literal(",\"next_offset\":")?;
         if let Some(next) = text.next_offset() { out.integer(next.get())?; } else { out.literal("null")?; }
         search::encode_find_hit(&mut out, page.find_hit.as_ref())?;
+        super::byte_window::encode(&mut out, page.plan.visible, &page.extent)?;
         out.literal("}\n")?;
         let exit = if whole_observation(&page.extent) { EXIT_OK } else { EXIT_PARTIAL };
         self.finish_output(out, exit, canceled)

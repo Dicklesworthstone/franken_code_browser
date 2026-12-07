@@ -20,6 +20,7 @@ pub mod snapshot_export;
 pub mod snapshot_comparison;
 pub mod catalog_session;
 mod document_fragment;
+mod byte_window;
 pub use catalog_session::finder as file_finder_session;
 pub use crate::stream_context::RetainedSearchExcerpt;
 
