@@ -141,6 +141,30 @@ import CryptoKit
         precondition(sampled.rows.first == crowded.first!.match.focusRect && sampled.rows.last == crowded.last!.match.focusRect)
         // Compare batched results with the established scalar resolver for all
         // byte boundaries, including invalid UTF8 interiors and overlapping hits.
+        var consultedRows = 0
+        let nearEnd = AtlasMatch.intersectingIndices(count: 1_000_000,
+            match: NSRange(location: 1_999_995, length: 4)) { row in
+            consultedRows += 1
+            return NSRange(location: row * 2, length: 2)
+        }
+        precondition(nearEnd == (999_997..<1_000_000) && consultedRows <= 42)
+        let gapped = [NSRange(location: 0, length: 2), NSRange(location: 2, length: 0),
+                      NSRange(location: 7, length: 2)]
+        precondition(AtlasMatch.intersectingIndices(count: 3, match: NSRange(location: 2, length: 5)) { gapped[$0] }.isEmpty)
+        let lateTargets = [(UInt64(prefix.utf8.count), UInt64(prefix.utf8.count + 3)), (0, UInt64(3))]
+        for capture in [warm, document(text)] {
+            let windows = AtlasMatch.resolveBatch(document: capture, ranges: lateTargets,
+                expectedSHA256: hash(text), expectedByteCount: UInt64(text.utf8.count))
+            for (n, target) in lateTargets.enumerated() {
+                let original = AtlasMatch.resolve(document: capture, byteStart: target.0, byteEnd: target.1,
+                    expectedSHA256: hash(text), expectedByteCount: UInt64(text.utf8.count))
+                precondition(original != nil && original?.rowRects == windows[n]?.rowRects && original?.focusRect == windows[n]?.focusRect)
+            }
+            capture.displayTiles = Array(capture.tiles.reversed())
+            let reversed = AtlasMatch.resolveBatch(document: capture, ranges: lateTargets,
+                expectedSHA256: hash(text), expectedByteCount: UInt64(text.utf8.count))
+            precondition(reversed[0]?.rowRects == windows[0]?.rowRects && reversed[1]?.rowRects == windows[1]?.rowRects)
+        }
         let batchDoc = document("a😀e\u{301}日本語\nlast\n")
         let batchText = batchDoc.source.text
         let n = UInt64(batchText.utf8.count)

@@ -89,9 +89,14 @@ struct AtlasMatch {
                        expectedByteCount: expectedByteCount)
         else { return ranges.map { _ in nil } }
         let length = document.source.text.utf16.count
+        // The shaped and restored tile/row arrays already carry source ranges.
+        // Establish their ordering once per presentation and reuse them for all
+        // occurrences. Unordered renderings retain their original resolver.
+        let ordered = ranges.count > 1 && document.presentation != .markdown
+            && orderedSourceRows(document.renderTiles, sourceLength: length)
         return document.source.utf16Ranges(byteRanges: ranges).map { range in
             guard let range else { return nil }
-            return geometry(document: document, match: range, sourceLength: length)
+            return geometry(document: document, match: range, sourceLength: length, ordered: ordered)
         }
     }
 
@@ -127,7 +132,50 @@ struct AtlasMatch {
         return digest == expectedSHA256.lowercased()
     }
 
-    private static func geometry(document: AtlasDocument, match: NSRange, sourceLength: Int) -> AtlasMatch? {
+    private static func sourceRange(in tile: AtlasTextTile, row: Int) -> NSRange {
+        if let prepared = tile.preparedLines { return prepared[row].sourceRange }
+        let raw = CTLineGetStringRange(tile.lines[row])
+        return NSRange(location: raw.location, length: raw.length)
+    }
+
+    private static func orderedSourceRows(_ tiles: [AtlasTextTile], sourceLength: Int) -> Bool {
+        var previousTileEnd = 0
+        for tile in tiles {
+            let range = tile.sourceRange
+            guard range.location >= previousTileEnd, range.location <= sourceLength,
+                  range.length >= 0, range.length <= sourceLength - range.location else { return false }
+            previousTileEnd = NSMaxRange(range)
+            var previousRowEnd = range.location
+            for row in 0..<tile.lineCount {
+                let part = sourceRange(in: tile, row: row)
+                guard part.location >= previousRowEnd, part.location <= previousTileEnd,
+                      part.length >= 0, part.length <= previousTileEnd - part.location else { return false }
+                previousRowEnd = NSMaxRange(part)
+            }
+        }
+        return true
+    }
+
+    /// Locate candidate intervals in an already validated, monotonically
+    /// ordered source-range table. Empty intervals may occur between hits;
+    /// the exact intersection and coverage checks still handle those.
+    static func intersectingIndices(count: Int, match: NSRange, rangeAt: (Int) -> NSRange) -> Range<Int> {
+        var low = 0, high = count
+        while low < high {
+            let mid = low + (high - low) / 2
+            if NSMaxRange(rangeAt(mid)) <= match.location { low = mid + 1 } else { high = mid }
+        }
+        let first = low, end = NSMaxRange(match)
+        high = count
+        while low < high {
+            let mid = low + (high - low) / 2
+            if rangeAt(mid).location < end { low = mid + 1 } else { high = mid }
+        }
+        return first..<low
+    }
+
+    private static func geometry(document: AtlasDocument, match: NSRange, sourceLength: Int,
+                                 ordered: Bool = false) -> AtlasMatch? {
         if document.presentation == .markdown {
             return documentGeometry(document: document, match: match, sourceLength: sourceLength)
         }
@@ -141,7 +189,11 @@ struct AtlasMatch {
         }
         var focus: CGRect?
         var coveredUntil = start
-        for tile in document.renderTiles {
+        let tiles = document.renderTiles
+        let candidates = ordered ? intersectingIndices(count: tiles.count, match: match, rangeAt: { tiles[$0].sourceRange })
+            : tiles.indices
+        for index in candidates {
+            let tile = tiles[index]
             let tileRange = tile.sourceRange
             guard tileRange.location >= 0, tileRange.length >= 0,
                   tileRange.location <= sourceLength,
@@ -155,13 +207,10 @@ struct AtlasMatch {
             // File headers, column gaps and separate tiles are never bridged.
             var run: CGRect?
             var previousRow: Int?
-            for row in 0..<tile.lineCount {
-                let range: NSRange
-                if let prepared = tile.preparedLines { range = prepared[row].sourceRange }
-                else {
-                    let raw = CTLineGetStringRange(tile.lines[row])
-                    range = NSRange(location: raw.location, length: raw.length)
-                }
+            let candidates = ordered ? intersectingIndices(count: tile.lineCount, match: match,
+                rangeAt: { sourceRange(in: tile, row: $0) }) : 0..<tile.lineCount
+            for row in candidates {
+                let range = sourceRange(in: tile, row: row)
                 guard range.location >= tileRange.location, range.length >= 0,
                       range.location <= tileRange.location + tileRange.length,
                       range.length <= tileRange.location + tileRange.length - range.location else { return nil }
