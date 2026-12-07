@@ -80,7 +80,7 @@ fn self_references_and_private_imports_follow_only_selected_literal_targets() {
     unresolved(resolve(paths[0], "#blocked", Some((paths[1], package)), None, paths), BLOCKED);
     unresolved(resolve(paths[0], "#conditional", Some((paths[1], package)), None, paths), UNMODELED);
     unresolved(resolve(paths[0], "#external", Some((paths[1], package)), None, paths), UNMODELED);
-    unresolved(resolve(paths[0], "#feature/hidden", Some((paths[1], package)), None, paths), UNMODELED);
+    local(resolve(paths[0], "#feature/hidden", Some((paths[1], package)), None, paths), 5, TARGET);
     unresolved(resolve(paths[0], "@acme/app/hidden", Some((paths[1], package)), None, paths), BLOCKED);
     let no_exports = br#"{"name":"@acme/app","main":"./src/index.ts"}"#;
     assert_eq!(resolve(paths[0], "@acme/app", Some((paths[1], no_exports)), None, paths).kind,
@@ -143,7 +143,7 @@ fn exports_block_fallbacks_even_when_main_and_unselected_files_exist() {
     }
     let exact = br#"{"exports":{"./allowed":"./allowed.js","./*":"./*.js"}}"#;
     local(resolve(paths[0], "core/allowed", Some((paths[1], app)), Some((paths[2], exact)), paths), 5, TARGET);
-    unresolved(resolve(paths[0], "core/hidden", Some((paths[1], app)), Some((paths[2], exact)), paths), UNMODELED);
+    local(resolve(paths[0], "core/hidden", Some((paths[1], app)), Some((paths[2], exact)), paths), 4, TARGET);
 }
 
 #[test]
@@ -302,4 +302,35 @@ fn every_candidate_path_is_admitted_before_partial_enumeration_can_claim_uniquen
     candidates(copied_path(&admitted).unwrap(), true, false, &mut matches,
         &mut |path| (!path.ends_with(b".d.ts") && path.ends_with(b".ts")).then_some(7usize)).unwrap();
     local(matches.finish(TARGET), 7, TARGET);
+}
+
+#[test]
+fn patterns_bind_the_most_specific_key_before_target_lookup() {
+    let package = br##"{"name":"app","exports":{
+        "./*":"./wide/*.js", "./tool/*.js":"./specific/*.js",
+        "./tool/*":"./fallback/*.js", "./tool/private/*":null, "./tool/pin.js":"./pinned.js"
+    },"imports":{"#pair/*":"./pairs/*/*.js","#constant/*":"./pinned.js"}}"##;
+    let paths: &[&[u8]] = &[b"\xff/main.ts", b"\xff/package.json", b"\xff/specific/dir/run.ts",
+        b"\xff/fallback/dir/run.js.js", b"\xff/wide/tool/private/x.js", b"\xff/pinned.js",
+        b"\xff/pairs/dir/x/dir/x.js", b"\xff/wide/tool/missing.js.js"];
+    let search = |name| resolve(paths[0], name, Some((paths[1], package)), None, paths);
+    local(search("app/tool/dir/run.js"), 2, TARGET);
+    local(search("app/tool/pin.js"), 5, TARGET);
+    local(search("#pair/dir/x"), 6, TARGET);
+    local(search("#constant/foo"), 5, TARGET);
+    unresolved(search("app/tool/private/x"), BLOCKED);
+    unresolved(search("#constant/NODE_MODULES"), UNMODELED);
+    assert_eq!(search("app/tool/missing.js").kind, ImportResolutionKind::Missing);
+}
+
+#[test]
+fn unsafe_or_oversize_expansion_never_becomes_a_catalog_lookup() {
+    let pkg = br##"{"name":"a","exports":{"./*":"./safe*/*","./syntax":"./x*.js"}}"##;
+    let paths: &[&[u8]] = &[b"main.js", b"package.json", b"safe/target.js"];
+    unresolved(resolve(paths[0], "a/syntax", Some((paths[1], pkg)), None, paths), UNMODELED);
+    // A substring assembled during expansion can itself become a forbidden component.
+    let pkg = br##"{"name":"a","exports":{"./*":"./node_*/*.js"}}"##;
+    unresolved(resolve(paths[0], "a/modules", Some((paths[1], pkg)), None, paths), UNMODELED);
+    let long = format!("a/{}", "z".repeat(600));
+    unresolved(resolve(paths[0], &long, Some((paths[1], pkg)), None, paths), UNMODELED);
 }

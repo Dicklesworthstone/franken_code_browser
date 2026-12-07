@@ -1883,3 +1883,23 @@ fn private_package_aliases_self_exports_and_absent_context_remain_distinct() {
         "javascript-package-context-unavailable");
     assert_eq!(link(&page, b"main.js", "registry-only").get("resolution").text(), "external");
 }
+
+#[test]
+fn package_patterns_navigate_captured_targets_and_preserve_private_exclusions() {
+    let manifest = br##"{"name":"app","imports":{"#tools/*":"./lib/*.js"},
+        "exports":{"./*":"./lib/*.js","./internal/*":null}}"##;
+    let source = b"import '#tools/work';\nexport {work} from 'app/work';\nimport 'app/internal/work';\n";
+    let mut f = Fixture::new(&[("package.json", manifest), ("src/main.ts", source),
+        ("lib/work.ts", b"export const work = true;"), ("lib/internal/work.js", b"")]);
+    f.build(1);
+    fs::write(f.root.join("package.json"), b"{}").unwrap();
+    let page = f.prepare(1, 1);
+    for spelling in ["#tools/work", "app/work"] {
+        let row = link(&page, b"src/main.ts", spelling);
+        assert_eq!(row.get("resolution").text(), "captured");
+        assert_eq!(row.get("resolution_basis").text(), "javascript-package-target");
+        assert_eq!(row.get("target_path").get("hex").text(), hex(b"lib/work.ts"));
+    }
+    assert_eq!(link(&page, b"src/main.ts", "app/internal/work").get("resolution_basis").text(),
+        "javascript-package-export-blocked");
+}

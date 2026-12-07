@@ -6,7 +6,7 @@
 
 use super::{CapturedPackageManifest, Dependency, ImportError, Mapping, PackageTarget,
     TextRange, Terminal, Tok, MAX_DEPENDENCIES, MAX_MAPPINGS, check, package_name,
-    private_specifier, relative_target};
+    private_specifier, relative_target, valid_components};
 
 const MAX_DEPTH: usize = 32;
 
@@ -75,6 +75,9 @@ impl<'a> Grammar<'a> {
             let value = self.string()?;
             return Ok(if relative_target(value.text(self.text), require_dot) {
                 PackageTarget::Literal(value)
+            } else if require_dot && value.text(self.text).strip_prefix("./").is_some_and(|body|
+                body.contains('*') && valid_components(body, false, true)) {
+                PackageTarget::Template(value)
             } else { PackageTarget::Unsupported });
         }
         self.value(2, canceled)?;
@@ -117,8 +120,6 @@ impl<'a> Grammar<'a> {
                 return Err(ImportError::InvalidEvidence);
             }
             if private {
-                // Pattern keys are retained as unmodeled; exact keys can still
-                // be selected without guessing a wildcard or condition.
                 if !private_specifier(key) && !private_pattern(key) {
                     return Err(ImportError::InvalidEvidence);
                 }
