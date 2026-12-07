@@ -477,3 +477,69 @@ fn exact_names_do_not_weaken_capture_or_generation_validation() {
         generation()), Err(SymbolError::StaleSource));
     assert_eq!(symbols.name_bytes(2), Err(SymbolError::NotFound));
 }
+
+#[test]
+fn named_export_lists_keep_public_values_and_do_not_promote_initializer_names() {
+    let source = br#"const internal = 0;
+export const config = { run() { return 42; }, nested: { ignored: true } },
+    store = factory({ current: internal }),
+    compute = (x) => x + 1;
+export let cache, visits = 0;
+export var enabled = true;
+export const bound = function Inner() { return 1; }.bind(null);
+export { internal as alias };
+export default factory(internal);
+export const { hidden } = config, hasKey = "key"
+    in store, [ignored] = [0], isDate = store
+    instanceof Date;
+"#;
+    for language in [SymbolLanguage::JavaScript, SymbolLanguage::Jsx,
+        SymbolLanguage::TypeScript, SymbolLanguage::Tsx] {
+        let budget = budget();
+        let symbols = build(source, language, 32, &budget);
+        assert_eq!(names(&symbols), ["config", "store", "compute", "cache", "visits", "enabled", "bound", "hasKey", "isDate"]);
+        let kinds: Vec<_> = symbols.candidates().iter().map(|item| item.kind().label()).collect();
+        assert_eq!(kinds, ["const", "const", "function", "variable", "variable", "variable", "const", "const", "const"]);
+        assert_eq!(symbols.source_bytes(2).unwrap(), b"store = factory({ current: internal })");
+        assert_eq!(symbols.source_bytes(7).unwrap(),
+            b"export const bound = function Inner() { return 1; }.bind(null);");
+        assert_eq!(symbols.source_bytes(8).unwrap(), b"hasKey = \"key\"\n    in store");
+        assert_eq!(symbols.source_bytes(9).unwrap(), b"isDate = store\n    instanceof Date;");
+        check_utf8_evidence(&symbols, source);
+    }
+}
+
+#[test]
+fn typed_exported_values_have_exact_utf16_ranges_and_keep_semicolonless_siblings() {
+    let source = concat!("// 😀\r\n", "export namespace API {\r\n",
+        "  export declare const tag: string;\r\n",
+        "  export const modes = { ready: true } as const\r\n",
+        "  const privateState = 1\r\n",
+        "  export const Café: Item = make<string, number>(1, 2)\r\n",
+        "  export function read() {}\r\n", "}\r\n");
+    for little in [true, false] {
+        let encode = |text: &str| text.encode_utf16().flat_map(|unit|
+            if little { unit.to_le_bytes() } else { unit.to_be_bytes() }).collect::<Vec<_>>();
+        let mut bytes = if little { vec![0xff, 0xfe] } else { vec![0xfe, 0xff] };
+        bytes.extend(encode(source));
+        let budget = budget();
+        let symbols = build(&bytes, SymbolLanguage::TypeScript, 32, &budget);
+        assert_eq!(names(&symbols), ["API", "tag", "modes", "Café", "read"]);
+        let id = symbols.candidates()[3].id();
+        assert!(symbols.matches_qualified_name(id, "API.Café", SymbolNameMode::Exact, true, || false).unwrap());
+        assert_eq!(symbols.name_bytes(id).unwrap().unwrap(), encode("Café"));
+        assert_eq!(symbols.source_bytes(id).unwrap(),
+            encode("export const Café: Item = make<string, number>(1, 2)"));
+        assert_eq!(symbols.source_bytes(3).unwrap(), encode("export const modes = { ready: true } as const"));
+    }
+}
+
+#[test]
+fn semicolonless_exports_preserve_keyword_property_and_unary_expression_boundaries() {
+    let source = b"export const plugin = hooks.default\nfunction start() {}\nexport const result = void\nfunction Hidden() {};\n";
+    let budget = budget();
+    let symbols = build(source, SymbolLanguage::JavaScript, 32, &budget);
+    assert_eq!(names(&symbols), ["plugin", "start", "result"]);
+    assert_eq!(symbols.source_bytes(1).unwrap(), b"export const plugin = hooks.default");
+    assert_eq!(symbols.source_bytes(3).unwrap(), b"export const result = void\nfunction Hidden() {};");
+}

@@ -5,7 +5,8 @@
 //!
 //! Upstream owns comments, strings, templates, regexes and JSX boundaries.
 //! This source-specific recognizer traverses module and class/interface scopes;
-//! function bodies, initializers, computed names and destructuring stay opaque.
+//! function bodies, computed names and destructuring stay opaque. Directly
+//! exported data bindings retain their complete bounded initializer as evidence.
 //! It recognizes a useful declaration subset, not compiler definitions or a
 //! complete symbol inventory. All names and enclosing evidence are mapped back
 //! to the same original capture, including UTF-16 sources.
@@ -265,13 +266,23 @@ impl<'text> Tokens<'text> {
     }
 
     fn value_end(&self, i: usize) -> bool {
+        // Reserved words are valid property names after member access. In
+        // expression position bare void is a unary operator, even across LF.
+        if i > 0 && matches!(self.word(i - 1), "." | "?.") && self.name(i, true).is_some() {
+            return true;
+        }
+        if self.word(i) == "void" {
+            return self.typescript() && i > 0 && matches!(self.word(i - 1), "as" | "satisfies");
+        }
         let span = self.spans[i];
         match span.kind {
             Tok::Str | Tok::Number | Tok::Type | Tok::Func => true,
             Tok::Plain => self.name(i, false).is_some(),
             Tok::Keyword => matches!(self.word(i), "this" | "super" | "true" | "false" | "null"
-                | "undefined" | "any" | "unknown" | "never" | "void" | "number" | "string"
-                | "boolean" | "bigint" | "symbol" | "object") || self.name(i, false).is_some(),
+                | "undefined" | "any" | "unknown" | "never" | "number" | "string"
+                | "boolean" | "bigint" | "symbol" | "object")
+                || self.typescript() && self.word(i) == "const" && i > 0 && self.word(i - 1) == "as"
+                || self.name(i, false).is_some(),
             Tok::Punct => matches!(self.word(i), ")" | "]" | "}"),
             Tok::Operator => matches!(self.word(i), "++" | "--"),
             Tok::Comment => false,
@@ -281,7 +292,7 @@ impl<'text> Tokens<'text> {
     fn continuation(&self, i: usize) -> bool {
         let span = self.spans[i];
         (span.kind == Tok::Operator && !matches!(self.word(i), "++" | "--" | "!" | "~" | "..."))
-            || matches!(self.word(i), "(" | "[" | "." | "as" | "satisfies")
+            || matches!(self.word(i), "(" | "[" | "." | "as" | "satisfies" | "in" | "instanceof")
             || (span.kind == Tok::Str && self.word(i).starts_with('\u{60}'))
     }
 
@@ -372,7 +383,8 @@ impl<'text> Tokens<'text> {
             checkpoint(canceled)?;
             if matches!(self.word(i), ";" | ",") { break; }
             if i > start && self.newline(i - 1, i)
-                && (previous_group || self.value_end(i - 1)) && !self.continuation(i) { break; }
+                && ((previous_group || self.value_end(i - 1)) && !self.continuation(i)
+                    || self.keyword(i, "export") && !matches!(self.word(i - 1), "." | "?.")) { break; }
             if let Some(next) = self.jsx_end(i, end, previous_group, canceled)? {
                 i = next; previous_group = true;
             } else if let Some(next) = self.expression_generic(i, end, previous_group, canceled)? {
@@ -527,17 +539,67 @@ impl<'text> Tokens<'text> {
         self.arrow_end(at, scope, canceled)
     }
 
-    fn binding(&self, at: usize, scope: Scope, canceled: &mut impl FnMut() -> bool)
-        -> Result<Option<Declaration>, SymbolError> {
-        let Some(name) = self.name(at + 1, false) else { return Ok(None); };
-        let mut i = name.next;
+    /// Only directly exported bindings opt into data-value navigation.
+    /// A re-export is a reference and never supplies a new declaration here.
+    fn exported_binding_keyword(&self, start: usize, scope: Scope) -> Option<usize> {
+        if scope.context != Context::Module || !self.keyword(start, "export") { return None; }
+        let mut at = start + 1;
+        if self.typescript() && self.word(at) == "declare" { at += 1; }
+        (at < scope.end && matches!(self.word(at), "const" | "let" | "var")
+            && self.spans[at].kind == Tok::Keyword
+            && !(self.typescript() && self.keyword(at + 1, "enum"))).then_some(at)
+    }
+
+    // A destructuring pattern supplies no single written name for this
+    // recognizer. Skip its complete initializer and continue with its siblings.
+    fn pattern_binding_end(&self, at: usize, scope: Scope, canceled: &mut impl FnMut() -> bool)
+        -> Result<Option<usize>, SymbolError> {
+        if !matches!(self.word(at), "{" | "[") { return Ok(None); }
+        let mut i = self.after_group(at);
         if self.typescript() && self.word(i) == ":" {
+            let Some(typed) = self.type_end(i + 1, scope, false, canceled)? else { return Ok(None); };
+            i = typed;
+        }
+        if self.word(i) != "=" { return Ok(None); }
+        self.expression_finish(i + 1, scope.end, canceled)
+    }
+
+    fn binding(&self, keyword: usize, name_at: usize, scope: Scope, exported: bool,
+        canceled: &mut impl FnMut() -> bool) -> Result<Option<Declaration>, SymbolError> {
+        let Some(name) = self.name(name_at, false) else { return Ok(None); };
+        let mut i = name.next;
+        let typed = self.typescript() && self.word(i) == ":";
+        if typed {
             let Some(next) = self.type_end(i + 1, scope, false, canceled)? else { return Ok(None); };
             i = next;
         }
-        if self.word(i) != "=" { return Ok(None); }
-        let Some(next) = self.binding_value(i + 1, scope, canceled)? else { return Ok(None); };
-        Ok(Some(Declaration { name, kind: OutlineItemKind::Function, next, body: None }))
+        let immutable = self.word(keyword) == "const";
+        let next = if self.word(i) == "=" {
+            let value = i + 1;
+            if value >= scope.end || self.keyword(value, "export") {
+                return Ok(None);
+            }
+            if let Some(next) = self.binding_value(value, scope, canceled)? {
+                // A function expression followed by a call or property access
+                // initializes a value. Include the complete expression below.
+                if !exported || next >= scope.end || self.word(next - 1) == ";"
+                    || self.word(next) == "," || self.newline(next - 1, next) && !self.continuation(next) {
+                    return Ok(Some(Declaration { name, kind: OutlineItemKind::Function, next, body: None }));
+                }
+            }
+            if !exported { return Ok(None); }
+            let Some(next) = self.expression_finish(value, scope.end, canceled)? else { return Ok(None); };
+            next
+        } else {
+            let ambient = typed && keyword > 0 && self.word(keyword - 1) == "declare";
+            if !exported || immutable && !ambient { return Ok(None); }
+            if i < scope.end && !matches!(self.word(i), ";" | ",") && !self.newline(i - 1, i) {
+                return Ok(None);
+            }
+            i + usize::from(i < scope.end && self.word(i) == ";")
+        };
+        let kind = if immutable { OutlineItemKind::Const } else { OutlineItemKind::Variable };
+        Ok(Some(Declaration { name, kind, next, body: None }))
     }
 
     fn member(&self, mut i: usize, scope: Scope, canceled: &mut impl FnMut() -> bool)
@@ -605,7 +667,7 @@ impl<'text> Tokens<'text> {
             return Ok(Some(Declaration { name, kind: OutlineItemKind::TypeAlias, next, body: None }));
         }
         if matches!(self.word(i), "const" | "let" | "var") && self.spans[i].kind == Tok::Keyword {
-            return self.binding(i, scope, canceled);
+            return self.binding(i, i + 1, scope, false, canceled);
         }
         Ok(None)
     }
@@ -642,11 +704,22 @@ pub(super) fn extract(map: &SourceMap<'_>, language: SymbolLanguage, line_starts
     let mut candidates = reserved(limit)?;
     let mut scopes = reserved(MAX_RECURSIVE_SCOPES + 1)?;
     scopes.push(Scope { cursor: 0, end: tokens.spans.len(), parent: None, context: Context::Module });
+    // An exported declaration list is traversed on the existing cursor.
+    // Its following identifier keeps the original const/let/var kind and
+    // lexical parent without recursively visiting its initializer.
+    let mut next_binding_keyword = None;
     while let Some(scope) = scopes.last().copied() {
         checkpoint(canceled)?;
         let i = scope.cursor;
         if i >= scope.end { scopes.pop(); continue; }
-        let next = if let Some(declaration) = tokens.declaration(i, scope, canceled)? {
+        let exported = next_binding_keyword.take().or_else(|| tokens.exported_binding_keyword(i, scope));
+        let mut pattern_end = None;
+        let declaration = if let Some(keyword) = exported {
+            let name_at = if keyword < i { i } else { keyword + 1 };
+            pattern_end = tokens.pattern_binding_end(name_at, scope, canceled)?;
+            if pattern_end.is_some() { None } else { tokens.binding(keyword, name_at, scope, true, canceled)? }
+        } else { tokens.declaration(i, scope, canceled)? };
+        let next = if let Some(declaration) = declaration {
             if candidates.len() == limit { return Ok((candidates, true)); }
             if declaration.next <= i || declaration.next > scope.end { return Err(SymbolError::InvalidEvidence); }
             let start = tokens.spans[i].start;
@@ -667,7 +740,12 @@ pub(super) fn extract(map: &SourceMap<'_>, language: SymbolLanguage, line_starts
                 continue;
             }
             declaration.next
-        } else { tokens.skip_statement(i, scope.end, canceled)? };
+        } else if let Some(next) = pattern_end { next }
+        else { tokens.skip_statement(i, scope.end, canceled)? };
+        let next = if exported.is_some() && next + 1 < scope.end && tokens.word(next) == "," {
+            next_binding_keyword = exported;
+            next + 1
+        } else { next };
         if next <= i || next > scope.end { return Err(SymbolError::InvalidEvidence); }
         scopes.last_mut().ok_or(SymbolError::InvalidEvidence)?.cursor = next;
     }
