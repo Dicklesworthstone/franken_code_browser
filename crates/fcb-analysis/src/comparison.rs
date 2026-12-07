@@ -174,7 +174,12 @@ impl<'a> CaptureComparison<'a> {
             ComparisonQuality::Exact
         } else {
             let mut result = ComparisonQuality::EditLimit;
-            'search: for distance in 0..=d {
+            // Every insert/delete script spends at least the length difference.
+            // If no admitted script can reach the opposite corner, keep the
+            // remaining work for verified interior blocks.
+            let levels = if n.abs_diff(m) <= d { d + 1 } else { 0 };
+            if levels == 0 && work.used == work.limit { result = ComparisonQuality::WorkLimit; }
+            'search: for distance in 0..levels {
                 for diagonal in (-(distance as isize)..=distance as isize).step_by(2) {
                     if !work.spend(&mut canceled)? { result = ComparisonQuality::WorkLimit; break 'search; }
                     stats.frontier_cells += 1;
@@ -219,6 +224,9 @@ impl<'a> CaptureComparison<'a> {
                 }
             }
             if result == ComparisonQuality::EditLimit && n.min(m) >= anchors::WINDOW {
+                if trace.is_empty() {
+                    trace.resize(trace_capacity.min(anchors::MAX_SAMPLES), 0);
+                }
                 anchors::refine(a, b, prefix, old_end, new_end, (span_capacity - 3) / 2,
                     &mut trace, &mut spans, &mut work, &mut canceled)?;
             } else if result != ComparisonQuality::Exact {
@@ -465,6 +473,7 @@ mod tests {
         verify(&diff);
         assert_eq!(diff.quality(), ComparisonQuality::EditLimit);
         assert_eq!(diff.stats().edit_distance, None);
+        assert_eq!(diff.stats().frontier_cells, 0, "length difference exceeds the edit bound");
         let shared_range = selected(160, (160 + shared.len()) as u64);
         // Repeated input permits more than one alignment. A separately
         // verified slice must still equal the exact bytes it maps to.
@@ -479,7 +488,7 @@ mod tests {
     #[test]
     fn edit_limited_anchor_probe_is_bounded_and_obeys_cancellation() {
         let old = capture(1, &b"old source 0123456789\n".repeat(300));
-        let new = capture(2, &b"new content ABCDEFGH\n".repeat(300));
+        let new = capture(2, &b"new content ABCDEFGH!".repeat(300));
         for limit in [0, 3, 33, 100, 2048, 8192] {
             let diff = CaptureComparison::build(&old, &new, generation(), ComparisonLimits {
                 max_edit_distance: 0, max_work: limit, ..Default::default() },

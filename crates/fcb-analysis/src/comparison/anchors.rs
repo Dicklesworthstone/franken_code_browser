@@ -6,7 +6,7 @@
 use super::{ComparisonError, Correspondence, CorrespondenceKind, Work, append};
 
 pub(super) const WINDOW: usize = 32;
-const SLOTS: usize = 256;
+pub(super) const MAX_SAMPLES: usize = 256;
 const BASE: u64 = 257;
 const LEADING: u64 = BASE.wrapping_pow((WINDOW - 1) as u32);
 
@@ -28,7 +28,7 @@ pub(super) fn refine(a: &[u8], b: &[u8], start: usize, old_end: usize, new_end: 
     canceled: &mut impl FnMut() -> bool) -> Result<(), ComparisonError> {
     // Backtracking is over. Reuse its already admitted frontier cells, even
     // for a zero-edit search (one sample near the middle of the old range).
-    let slots = (trace.len().min(SLOTS) + 1).next_power_of_two() / 2;
+    let slots = (trace.len().min(MAX_SAMPLES) + 1).next_power_of_two() / 2;
     let samples = &mut trace[..slots];
     samples.fill(usize::MAX);
     let stride = (old_end - start).div_ceil(slots).max(WINDOW);
