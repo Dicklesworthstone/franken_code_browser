@@ -332,6 +332,7 @@ enum AtlasReaderCurrentComparisonScope: Equatable, Sendable {
     }
     var retainedRegistryDomain: UUID? { coordinator.retainedRegistryDomain }
     var retainedCaptureSHA256: String? { coordinator.retainedCaptureSHA256 }
+    var openedSearchTargetID: UUID? { refreshedFromDisk ? nil : capturedTarget?.id }
     /// Only a ready, currently displayed capture can authorize an export.
     /// The returned lifetime keeps its immutable source alive off this view.
     func retainedExportSource(matching identity: AtlasReaderIdentity, registryDomain: UUID)

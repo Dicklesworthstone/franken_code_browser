@@ -49,6 +49,62 @@ import Foundation
                      "Independent mouse-wheel events are routed at the current hit")
     }
 
+    static func streamedSearchFocus() {
+        let layout = UUID(), request = UUID()
+        let size = CGSize(width: 800, height: 600), center = CGPoint(x: 400, y: 300)
+        let overview = CGRect(x: 0, y: 0, width: 4096, height: 4096)
+        let parcel = CGRect(x: 200, y: 450, width: 720, height: 1000)
+        let band = CGRect(x: 250, y: 1300, width: 550, height: 18)
+        for reducedMotion in [false, true] {
+            let camera = AtlasCamera()
+            camera.reducedMotion = reducedMotion
+            camera.bindNavigation(to: layout)
+            precondition(camera.fit(bounds: overview, viewport: size))
+            let original = camera.worldPoint(at: center), initialScale = camera.scale
+            precondition(camera.navigateFocus(bounds: parcel, viewport: size, revision: layout, awaitingMatch: request))
+            precondition(!camera.refineMatchFocus(UUID(), bounds: band, viewport: size, revision: layout))
+            precondition(!camera.refineMatchFocus(request, bounds: band, viewport: size, revision: UUID()))
+            precondition(camera.refineMatchFocus(request, bounds: band, viewport: size, revision: layout))
+            precondition(!camera.refineMatchFocus(request, bounds: band, viewport: size, revision: layout))
+            for i in 0...360 { camera.tick(now: Double(i) / 120, viewport: size) }
+            near(camera.worldPoint(at: center).y, band.midY, "cold search lands at the verified row")
+            precondition(camera.retainedNavigationCount == 1 && camera.goBack(viewport: size, revision: layout))
+            for i in 0...360 { camera.tick(now: 5 + Double(i) / 120, viewport: size) }
+            near(camera.worldPoint(at: center).x, original.x, "Back skips the interim parcel")
+            near(camera.scale, initialScale, "Back restores original overview scale")
+            precondition(camera.goForward(viewport: size, revision: layout))
+            for i in 0...360 { camera.tick(now: 10 + Double(i) / 120, viewport: size) }
+            near(camera.worldPoint(at: center).y, band.midY, "Forward restores exact search landing")
+        }
+
+        let camera = AtlasCamera()
+        camera.reducedMotion = true
+        camera.bindNavigation(to: layout)
+        precondition(camera.navigateFocus(bounds: parcel, viewport: size, revision: layout))
+        let previous = camera.retainedNavigationCount
+        precondition(camera.navigateFocus(bounds: parcel, viewport: size, revision: layout, awaitingMatch: request))
+        precondition(camera.retainedNavigationCount == previous)
+        precondition(camera.refineMatchFocus(request, bounds: band, viewport: size, revision: layout))
+        precondition(camera.retainedNavigationCount == previous + 1 && camera.goBack(viewport: size, revision: layout))
+        near(camera.worldPoint(at: center).y, parcel.midY, "already-framed parcel remains the original Back destination")
+
+        for action in 0..<5 {
+            precondition(camera.navigateFocus(bounds: parcel, viewport: size, revision: layout, awaitingMatch: request))
+            switch action {
+            case 0: camera.scroll(dx: 12, dy: -1)
+            case 1: camera.steerZoom(by: 1.4, at: center, immediate: true)
+            case 2:
+                camera.drag(translation: CGSize(width: 3, height: 4), now: 18)
+                camera.endPan(now: 18)
+            case 3: camera.cancelMatchFocus(request)
+            default: precondition(camera.navigateFocus(bounds: overview, viewport: size, revision: layout))
+            }
+            let explored = camera.worldPoint(at: center)
+            precondition(!camera.refineMatchFocus(request, bounds: band, viewport: size, revision: layout))
+            precondition(camera.worldPoint(at: center) == explored, "late geometry cannot interrupt newer navigation")
+        }
+    }
+
     static func semanticFolderPlaces() {
         let revision = UUID(), replacement = UUID()
         let viewport = CGSize(width: 800, height: 600)
@@ -186,6 +242,7 @@ import Foundation
     }
 
     static func main() {
+        streamedSearchFocus()
         trackpadRouting()
         fileFocusAtZoomLimit()
         semanticFolderPlaces()

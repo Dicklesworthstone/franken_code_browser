@@ -116,6 +116,7 @@ final class AtlasPresentedFrame {
     }
     private var navigationRevision: UUID?
     private var navigationHistory = AtlasNavigationHistory<Location>()
+    @ObservationIgnored private var pendingMatchFocus: (request: UUID, addedParcel: Bool)?
     private enum PresentationDestination {
         case parcel(AtlasParcelCameraAnchor, CGRect)
         case overview(CGRect)
@@ -294,12 +295,29 @@ final class AtlasPresentedFrame {
     }
 
     @discardableResult
-    func navigateFocus(bounds: CGRect, viewport: CGSize, revision: UUID) -> Bool {
+    func navigateFocus(bounds: CGRect, viewport: CGSize, revision: UUID, awaitingMatch request: UUID? = nil) -> Bool {
         guard navigationRevision == revision, let origin = navigationLocation(viewport: viewport),
               focus(bounds: bounds, viewport: viewport),
               let target = navigationLocation(viewport: viewport) else { return false }
-        recordNavigation(from: origin, to: target)
+        let added = recordNavigation(from: origin, to: target)
+        pendingMatchFocus = request.map { ($0, added) }
         return true
+    }
+
+    /// A cold result first frames its file so viewport demand can load the
+    /// source. Its verified row completes that same intentional history visit.
+    @discardableResult
+    func refineMatchFocus(_ request: UUID, bounds: CGRect, viewport: CGSize, revision: UUID) -> Bool {
+        guard navigationRevision == revision, let pending = pendingMatchFocus, pending.request == request,
+              let origin = navigationLocation(viewport: viewport), focus(bounds: bounds, viewport: viewport),
+              let target = navigationLocation(viewport: viewport) else { return false }
+        if pending.addedParcel { navigationHistory.replaceCurrent(target) }
+        else { recordNavigation(from: origin, to: target) }
+        return true
+    }
+
+    func cancelMatchFocus(_ request: UUID) {
+        if pendingMatchFocus?.request == request { pendingMatchFocus = nil }
     }
 
     @discardableResult
@@ -331,17 +349,17 @@ final class AtlasPresentedFrame {
         return Location(center: center, scale: value)
     }
 
-    private func recordNavigation(from origin: Location, to target: Location) {
+    @discardableResult private func recordNavigation(from origin: Location, to target: Location) -> Bool {
         // Floating-point inversion at a settled endpoint can differ by a
         // fraction of a pixel. Repeating the same focus must not add a step.
         if abs(log(origin.scale / target.scale)) < 1e-10,
            hypot(origin.center.x - target.center.x, origin.center.y - target.center.y) * target.scale < 1e-6 {
             navigationHistory.replaceCurrent(target)
-            return
+            return false
         }
         navigationHistory.replaceCurrent(origin)
         let move = navigationHistory.visit(target)
-        navigationHistory.commit(move, resolved: target)
+        return navigationHistory.commit(move, resolved: target)
     }
 
     private func navigateHistory(back: Bool, viewport: CGSize, revision: UUID) -> Bool {
@@ -404,6 +422,7 @@ final class AtlasPresentedFrame {
     }
 
     func stopMotion() {
+        pendingMatchFocus = nil
         targetScale = scale
         focusCenter = nil
         anchorActive = false
@@ -547,6 +566,7 @@ final class AtlasPresentedFrame {
 
     func steerZoom(by factor: Double, at point: CGPoint, immediate: Bool = false) {
         guard factor.isFinite, factor > 0, point.x.isFinite, point.y.isFinite else { return }
+        pendingMatchFocus = nil
         pendingPresentationRestore = nil
         if focusCenter != nil { stopMotion() }
         panVelocity = .zero

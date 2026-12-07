@@ -12,6 +12,17 @@ struct AtlasMatch {
     let focusRect: CGRect
     var mapsEnclosingBlocks = false
 
+    /// Keep the accepted reader's exact bands visible even when earlier hits
+    /// already fill the shared renderer budget. The input rows stay in report order.
+    func highlightedRows(in reportRows: [CGRect]) -> [CGRect] {
+        var result = Array(rowRects.prefix(256))
+        for row in reportRows {
+            if result.count == 256 { break }
+            if !rowRects.contains(row) { result.append(row) }
+        }
+        return result
+    }
+
     /// Hash and map a captured file once for all occurrences. Result order and
     /// per-occurrence refusal are identical to resolving each range separately.
     static func resolveBatch(document: AtlasDocument, ranges: [(UInt64, UInt64)],

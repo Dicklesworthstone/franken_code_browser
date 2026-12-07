@@ -37,6 +37,13 @@ import CryptoKit
         let result = resolve(cold, "שלום target")!
         precondition(result.sourceRange == (text as NSString).range(of: "שלום target"))
         precondition(result.rowRects.count == 1)
+        let fullOverlay = (0..<256).map { CGRect(x: 0, y: Double($0), width: 1, height: 1) }
+        let selectedBands = result.highlightedRows(in: fullOverlay)
+        precondition(selectedBands.count == 256 && selectedBands.first == result.rowRects[0]
+                     && selectedBands.last == fullOverlay[254], "selected late result displaces the last global band")
+        let duplicate = result.highlightedRows(in: [result.rowRects[0], fullOverlay[0]])
+        precondition(duplicate == [result.rowRects[0], fullOverlay[0]],
+                     "selected and report geometry share one band when both identify the same row")
         let lastTile = cold.tiles.last!
         precondition(lastTile.rect.contains(result.rowRects[0]))
         precondition(result.rowRects[0].minX == lastTile.rect.minX + 8)

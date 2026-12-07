@@ -429,6 +429,8 @@ private struct AtlasPreparedProjectRefresh: Sendable {
     @State private var addedFilesFocusRevision: UUID?
     @State private var focusRequest = UUID()
     @State private var selectedMatch: AtlasMatch?
+    @State private var acceptedAtlasSearchRow: AtlasSearchRowID?
+    @State private var readerSearchImport: (target: UUID, row: AtlasSearchRowID)?
     @State private var sourceError: String?
     @State private var status = "Choose a project, then search exact text or click any file."
     @State private var contentBounds = CGRect(x: 0, y: 0, width: 4096, height: 4096)
@@ -1097,6 +1099,10 @@ private struct AtlasPreparedProjectRefresh: Sendable {
             }
         }
         .onChange(of: selectedHit) { _, selected in
+            if selected != acceptedAtlasSearchRow {
+                acceptedAtlasSearchRow = nil
+                selectedMatch = nil
+            }
             guard let selected else { return }
             // Admit this report's immutable witness, not a reusable integer.
             // Exact source verification happens before installing the reader;
@@ -2086,8 +2092,11 @@ private struct AtlasPreparedProjectRefresh: Sendable {
                             revision: atlasRevision,
                             contentRevision: atlasResidency.contentRevision,
                             focusRequest: focusRequest,
+                            focusPath: usesPagedReader ? workspaceReader?.relativePath : selectedPath.map { Array($0.utf8) },
+                            matchRequest: acceptedAtlasSearchRow != nil && acceptedAtlasSearchRow == selectedHit && searchIsCurrent
+                                ? focusRequest : nil,
                             selectedMatch: overlayIsCurrent ? selectedMatch : nil,
-                            searchRows: overlayIsCurrent ? searchRows : [],
+                            searchRows: overlayIsCurrent ? (selectedMatch?.highlightedRows(in: searchRows) ?? searchRows) : [],
                             scopeLabel: atlasScopeLabel,
                             metadata: atlasEntries,
                             residency: atlasResidency,
@@ -2728,11 +2737,14 @@ private struct AtlasPreparedProjectRefresh: Sendable {
         guard let capture = readerHistory.current else { return }
         markdownPreview.activate(capture.id)
         cancelSourceLoad()
-        selectedMatch = selectedHit.flatMap { row in
-            guard searchIsCurrent,
-                  let hit = searchPresentation?.captureCandidate(for: row, in: searchContext),
-                  hit.pathBytes == capture.relativePath else { return nil }
-            return resolvedMatches[hit.id]
+        acceptedAtlasSearchRow = nil
+        selectedMatch = nil
+        if let imported = readerSearchImport, imported.target == capture.reader.openedSearchTargetID,
+           imported.row == selectedHit, searchIsCurrent,
+           let hit = searchPresentation?.captureCandidate(for: imported.row, in: searchContext),
+           hit.pathBytes == capture.relativePath {
+            acceptedAtlasSearchRow = imported.row
+            selectedMatch = resolvedMatches[hit.id]
         }
         selectedReaderSelection = nil
         selectedSource = nil; sourceError = nil; fileText = ""
@@ -3610,8 +3622,9 @@ private struct AtlasPreparedProjectRefresh: Sendable {
               report.countAllMatches == effectiveSearchCountAllMatches,
               !loadingProject, canRebind else { return }
         prepareSearchOverlay(report, context: searchContext, retainingReportID: reportID)
-        selectedMatch = selectedHit.flatMap { row in
-            searchPresentation?.captureCandidate(for: row, in: searchContext) == nil ? nil : resolvedMatches[row.hit]
+        selectedMatch = acceptedAtlasSearchRow.flatMap { row in
+            guard selectedHit == row, searchPresentation?.captureCandidate(for: row, in: searchContext) != nil else { return nil }
+            return resolvedMatches[row.hit]
         }
     }
 
@@ -3673,6 +3686,7 @@ private struct AtlasPreparedProjectRefresh: Sendable {
         searchCoordinator?.cancel()
         searchPending = false; searchWindowPending = false
         hits = []; selectedHit = nil; selectedMatch = nil
+        acceptedAtlasSearchRow = nil; readerSearchImport = nil
         selectedReaderSelection = nil
         searchReport = nil; searchPresentation = nil
         resolvedMatches = [:]; searchRows = []; searchPaths = []
@@ -3695,7 +3709,7 @@ private struct AtlasPreparedProjectRefresh: Sendable {
         for pathBytes in grouped.keys.sorted(by: { $0.lexicographicallyPrecedes($1) }) {
             guard !hasRetainedAtlas, let path = String(bytes: pathBytes, encoding: .utf8),
                   fileScope.includes(path, custom: customExtensions),
-                  let document = atlasDocuments[path],
+                  let document = atlasResidency.document(forRawPath: pathBytes),
                   document.source.path.utf8.elementsEqual(pathBytes),
                   let entries = grouped[pathBytes] else { continue }
             // A single workspace query names one capture per file. Reject any
@@ -4063,6 +4077,7 @@ private struct AtlasPreparedProjectRefresh: Sendable {
             }
             // This current row authorizes one independent capture transfer.
             // Query edits cannot revoke its accepted reader or lend it a path.
+            readerSearchImport = (target.id, row)
             openWorkspaceReader(path, captured: target)
             return
         }
@@ -4166,6 +4181,7 @@ private struct AtlasPreparedProjectRefresh: Sendable {
         }
         usesPagedReader = false
         selectedPath = source.path
+        acceptedAtlasSearchRow = hit == nil ? nil : searchRow
         selectedMatch = nil
         focusRequest = UUID()
         showsReader = true
@@ -4183,7 +4199,6 @@ private struct AtlasPreparedProjectRefresh: Sendable {
         // eager capture membership. Only verified geometry adds atlas bands.
         if let match = resolvedMatches[hit.id], match.sourceRange == range {
             selectedMatch = match
-            searchRows = Array((match.rowRects + searchRows.filter { !match.rowRects.contains($0) }).prefix(256))
             status = "Matching source rows highlighted in the captured file."
         } else {
             status = "Exact match located in captured source; atlas highlighting is unavailable."
@@ -4348,6 +4363,8 @@ struct AtlasCanvas: View {
     let revision: UUID
     let contentRevision: UUID
     let focusRequest: UUID
+    let focusPath: [UInt8]?
+    let matchRequest: UUID?
     let selectedMatch: AtlasMatch?
     let searchRows: [CGRect]
     let scopeLabel: String
@@ -4390,7 +4407,7 @@ struct AtlasCanvas: View {
             TimelineView(.animation(paused: !active || !camera.isAnimating)) { timeline in
                 AtlasRetainedView(tiles: tiles, revision: revision, scale: camera.scale,
                     offset: CGPoint(x: camera.offsetX, y: camera.offsetY),
-                    selectedPath: selectedPath, hitPaths: hitPaths, matchRows: searchRows.isEmpty ? (selectedMatch?.rowRects ?? []) : searchRows,
+                    selectedPath: selectedPath, hitPaths: hitPaths, matchRows: searchRows,
                     keyboardParcel: focusedParcel, preparedMetadata: residency.displayGeometry, contentRevision: contentRevision,
                     onPresentedContent: { acceptedLayout, acceptedContent, scale, offset in
                         guard active, acceptedLayout == revision, acceptedContent == contentRevision,
@@ -4399,6 +4416,7 @@ struct AtlasCanvas: View {
                             contentRevision: contentRevision)
                         prepareFileNavigation()
                         acknowledgeFileNavigation()
+                        refineSearchLanding(in: size)
                         requestVisibleSource(in: size)
                     })
                 .onChange(of: timeline.date) { _, _ in
@@ -4467,7 +4485,10 @@ struct AtlasCanvas: View {
                 fileNavigation.setActive(active)
                 acknowledgeFileNavigation()
             }
-            .onDisappear { fileNavigation.setActive(false) }
+            .onDisappear {
+                camera.cancelMatchFocus(focusRequest)
+                fileNavigation.setActive(false)
+            }
             .onChange(of: contentRevision) { _, _ in
                 prepareFileNavigation()
                 acknowledgeFileNavigation()
@@ -4482,12 +4503,20 @@ struct AtlasCanvas: View {
                 guard active, camera.acceptsNavigation(revision: value) else { return }
                 initialFitPending = !preservesNavigation && !camera.fit(bounds: contentBounds, viewport: size)
             }
-            .onChange(of: focusRequest) { _, _ in
-                guard active, let path = selectedPath,
-                      let file = residency.file(rawPath: Array(path.utf8), revision: revision) else { return }
-                let parcel = CGRect(x: file.x, y: file.y, width: file.width, height: file.height)
-                camera.navigateFocus(bounds: selectedMatch?.focusRect ?? parcel, viewport: size, revision: revision)
+            .onChange(of: focusRequest) { previous, _ in
+                camera.cancelMatchFocus(previous)
+                guard active, let path = focusPath, let file = residency.file(rawPath: path, revision: revision) else { return }
+                if matchRequest != nil, let match = selectedMatch, fileNavigationReady(navigationFrame) {
+                    camera.navigateFocus(bounds: match.focusRect, viewport: size, revision: revision)
+                } else {
+                    camera.navigateFocus(bounds: AtlasViewportIndex.rect(file), viewport: size, revision: revision,
+                                         awaitingMatch: matchRequest)
+                }
             }
+            .onChange(of: matchRequest) { previous, _ in
+                if let previous { camera.cancelMatchFocus(previous) }
+            }
+            .onChange(of: selectedMatch?.focusRect) { _, _ in refineSearchLanding(in: size) }
             .onChange(of: selectedPath.map { Array($0.utf8) }) { _, _ in requestVisibleSource(in: size) }
             .onChange(of: size, initial: true) { _, newSize in
                 viewport = newSize
@@ -4782,6 +4811,11 @@ struct AtlasCanvas: View {
         } else if doubleClick {
             revealNavigationFile(row.id, expected: frame)
         }
+    }
+
+    private func refineSearchLanding(in size: CGSize) {
+        guard let request = matchRequest, let match = selectedMatch, fileNavigationReady(navigationFrame) else { return }
+        camera.refineMatchFocus(request, bounds: match.focusRect, viewport: size, revision: revision)
     }
 
     private var navigationFrame: AtlasCatalogNavigation.Frame {
