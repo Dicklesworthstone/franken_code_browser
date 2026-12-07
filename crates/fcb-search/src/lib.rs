@@ -23,6 +23,7 @@ pub mod indexed_query;
 pub mod oracle;
 pub mod paths;
 pub mod query;
+pub mod regex;
 pub mod stream;
 mod text;
 

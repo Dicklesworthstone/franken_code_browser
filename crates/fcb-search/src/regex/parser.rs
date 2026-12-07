@@ -1,0 +1,214 @@
+use super::*;
+use std::{iter::Peekable, str::Chars};
+
+const MAX_NESTING: usize = 32;
+
+enum NodeKind {
+    Empty, Atom(Predicate), Anchor(Anchor), Concat(usize, usize), Alt(usize, usize),
+    Repeat { child: usize, kind: char },
+}
+struct Node { kind: NodeKind, nullable: bool }
+struct Parser<'a> { chars: Peekable<Chars<'a>>, nodes: Vec<Node>, depth: usize }
+
+pub(super) fn compile(pattern: &str) -> Result<RegexPattern, RegexError> {
+    if pattern.is_empty() { return Err(RegexError::EmptyPattern); }
+    if pattern.len() > MAX_REGEX_PATTERN_BYTES { return Err(RegexError::PatternTooLong); }
+    let mut parser = Parser { chars: pattern.chars().peekable(), nodes: Vec::new(), depth: 0 };
+    reserve(&mut parser.nodes, MAX_REGEX_STATES)?;
+    let root = parser.alternative()?;
+    if parser.chars.next().is_some() { return Err(RegexError::Syntax); }
+    if parser.nodes[root].nullable { return Err(RegexError::NullablePattern); }
+    let mut instructions = Vec::new();
+    reserve(&mut instructions, MAX_REGEX_STATES)?;
+    instructions.push(Instruction::Accept);
+    let start = emit(&parser.nodes, root, 0, &mut instructions)?;
+    let mut order = Vec::new();
+    reserve(&mut order, instructions.len())?;
+    let mut visited = vec![0u8; instructions.len()];
+    for state in 0..instructions.len() {
+        ordered(state, &instructions, &mut visited, &mut order)?;
+    }
+    Ok(RegexPattern { instructions, start, order })
+}
+
+impl Parser<'_> {
+    fn node(&mut self, kind: NodeKind, nullable: bool) -> Result<usize, RegexError> {
+        if self.nodes.len() == MAX_REGEX_STATES { return Err(RegexError::StateLimit); }
+        let id = self.nodes.len(); self.nodes.push(Node { kind, nullable }); Ok(id)
+    }
+    fn alternative(&mut self) -> Result<usize, RegexError> {
+        let mut node = self.sequence()?;
+        while self.chars.peek() == Some(&'|') {
+            self.chars.next();
+            let right = self.sequence()?;
+            let nullable = self.nodes[node].nullable || self.nodes[right].nullable;
+            node = self.node(NodeKind::Alt(node, right), nullable)?;
+        }
+        Ok(node)
+    }
+    fn sequence(&mut self) -> Result<usize, RegexError> {
+        let mut sequence: Option<usize> = None;
+        while self.chars.peek().is_some_and(|&ch| ch != ')' && ch != '|') {
+            let atom = self.atom()?;
+            let node = if let Some(&kind @ ('*' | '+' | '?')) = self.chars.peek() {
+                self.chars.next();
+                if self.nodes[atom].nullable { return Err(RegexError::NullableRepetition); }
+                if self.chars.peek().is_some_and(|ch| matches!(ch, '*' | '+' | '?' | '{')) {
+                    return Err(RegexError::UnsupportedSyntax);
+                }
+                self.node(NodeKind::Repeat { child: atom, kind }, kind != '+')?
+            } else { atom };
+            sequence = Some(if let Some(left) = sequence {
+                let nullable = self.nodes[left].nullable && self.nodes[node].nullable;
+                self.node(NodeKind::Concat(left, node), nullable)?
+            } else { node });
+        }
+        match sequence { Some(node) => Ok(node), None => self.node(NodeKind::Empty, true) }
+    }
+    fn atom(&mut self) -> Result<usize, RegexError> {
+        let kind = match self.chars.next().ok_or(RegexError::Syntax)? {
+            '(' => {
+                if self.chars.peek() == Some(&'?') { return Err(RegexError::UnsupportedSyntax); }
+                if self.depth == MAX_NESTING { return Err(RegexError::NestingLimit); }
+                self.depth += 1;
+                let child = self.alternative()?;
+                self.depth -= 1;
+                if self.chars.next() != Some(')') { return Err(RegexError::Syntax); }
+                return Ok(child);
+            }
+            '[' => NodeKind::Atom(self.class()?),
+            '.' => NodeKind::Atom(Predicate::Dot),
+            '^' => NodeKind::Anchor(Anchor::Start),
+            '$' => NodeKind::Anchor(Anchor::End),
+            '\\' => match self.escape(false)? {
+                Escape::Literal(ch) => NodeKind::Atom(Predicate::Literal(ch)),
+                Escape::Class(item) => NodeKind::Atom(single_class(item)?),
+                Escape::Anchor(anchor) => NodeKind::Anchor(anchor),
+            },
+            '{' | '}' => return Err(RegexError::UnsupportedSyntax),
+            '*' | '+' | '?' | ')' | ']' => return Err(RegexError::Syntax),
+            ch => NodeKind::Atom(Predicate::Literal(ch)),
+        };
+        let nullable = matches!(kind, NodeKind::Anchor(_));
+        self.node(kind, nullable)
+    }
+    fn escape(&mut self, in_class: bool) -> Result<Escape, RegexError> {
+        let ch = self.chars.next().ok_or(RegexError::Syntax)?;
+        Ok(match ch {
+            'n' => Escape::Literal('\n'), 'r' => Escape::Literal('\r'),
+            't' => Escape::Literal('\t'), 'f' => Escape::Literal('\x0c'),
+            'v' => Escape::Literal('\x0b'), '0' => Escape::Literal('\0'),
+            'd' | 'D' => Escape::Class(ClassItem::Digit(ch == 'D')),
+            'w' | 'W' => Escape::Class(ClassItem::Word(ch == 'W')),
+            's' | 'S' => Escape::Class(ClassItem::Space(ch == 'S')),
+            'A' if !in_class => Escape::Anchor(Anchor::Start),
+            'z' if !in_class => Escape::Anchor(Anchor::End),
+            ch if ch.is_ascii_punctuation() || ch == ' ' => Escape::Literal(ch),
+            _ => return Err(RegexError::UnsupportedSyntax),
+        })
+    }
+    fn class_atom(&mut self) -> Result<ClassItem, RegexError> {
+        match self.chars.next().ok_or(RegexError::Syntax)? {
+            '\\' => match self.escape(true)? {
+                Escape::Literal(ch) => Ok(ClassItem::Range(ch, ch)),
+                Escape::Class(item) => Ok(item),
+                Escape::Anchor(_) => Err(RegexError::UnsupportedSyntax),
+            },
+            ']' => Err(RegexError::Syntax),
+            ch => Ok(ClassItem::Range(ch, ch)),
+        }
+    }
+    fn class(&mut self) -> Result<Predicate, RegexError> {
+        let negated = self.chars.peek() == Some(&'^');
+        if negated { self.chars.next(); }
+        let mut items = Vec::new();
+        while self.chars.peek().is_some_and(|&ch| ch != ']') {
+            if items.len() == MAX_REGEX_STATES { return Err(RegexError::StateLimit); }
+            // Reserve set-operation spellings for a separately qualified
+            // grammar rather than silently treating them as literal unions.
+            let mut look = self.chars.clone();
+            if matches!((look.next(), look.next()),
+                (Some('&'), Some('&')) | (Some('~'), Some('~'))
+                | (Some('|'), Some('|')) | (Some('-'), Some('-'))) {
+                return Err(RegexError::UnsupportedSyntax);
+            }
+            let first = self.class_atom()?;
+            let item = if self.chars.peek() == Some(&'-') {
+                self.chars.next();
+                if self.chars.peek() == Some(&'-') { return Err(RegexError::UnsupportedSyntax); }
+                if self.chars.peek() == Some(&']') {
+                    reserve(&mut items, 2)?; items.push(first); items.push(ClassItem::Range('-', '-'));
+                    continue;
+                }
+                let last = self.class_atom()?;
+                match (first, last) {
+                    (ClassItem::Range(a, b), ClassItem::Range(c, d)) if a == b && c == d && a <= c =>
+                        ClassItem::Range(a, c),
+                    _ => return Err(RegexError::Syntax),
+                }
+            } else { first };
+            reserve(&mut items, 1)?; items.push(item);
+        }
+        if self.chars.next() != Some(']') || items.is_empty() { return Err(RegexError::Syntax); }
+        Ok(Predicate::Class { negated, items })
+    }
+}
+
+enum Escape { Literal(char), Class(ClassItem), Anchor(Anchor) }
+fn single_class(item: ClassItem) -> Result<Predicate, RegexError> {
+    let mut items = Vec::new(); reserve(&mut items, 1)?; items.push(item);
+    Ok(Predicate::Class { negated: false, items })
+}
+fn append(instructions: &mut Vec<Instruction>, instruction: Instruction) -> Result<usize, RegexError> {
+    if instructions.len() == MAX_REGEX_STATES { return Err(RegexError::StateLimit); }
+    let id = instructions.len(); instructions.push(instruction); Ok(id)
+}
+fn copy_predicate(predicate: &Predicate) -> Result<Predicate, RegexError> {
+    Ok(match predicate {
+        Predicate::Literal(ch) => Predicate::Literal(*ch),
+        Predicate::Dot => Predicate::Dot,
+        Predicate::Class { negated, items } => {
+            let mut copy = Vec::new(); reserve(&mut copy, items.len())?; copy.extend_from_slice(items);
+            Predicate::Class { negated: *negated, items: copy }
+        }
+    })
+}
+fn emit(nodes: &[Node], node: usize, next: usize, code: &mut Vec<Instruction>) -> Result<usize, RegexError> {
+    match &nodes[node].kind {
+        NodeKind::Empty => Ok(next),
+        NodeKind::Atom(predicate) => append(code, Instruction::Consume(copy_predicate(predicate)?, next)),
+        NodeKind::Anchor(anchor) => append(code, Instruction::Assert(*anchor, next)),
+        NodeKind::Concat(left, right) => {
+            let right = emit(nodes, *right, next, code)?;
+            emit(nodes, *left, right, code)
+        }
+        NodeKind::Alt(left, right) => {
+            let left = emit(nodes, *left, next, code)?;
+            let right = emit(nodes, *right, next, code)?;
+            append(code, Instruction::Split(left, right))
+        }
+        NodeKind::Repeat { child, kind: '?' } => {
+            let child = emit(nodes, *child, next, code)?;
+            append(code, Instruction::Split(child, next))
+        }
+        NodeKind::Repeat { child, kind } => {
+            let repeat = append(code, Instruction::Split(next, next))?;
+            let child = emit(nodes, *child, repeat, code)?;
+            code[repeat] = Instruction::Split(child, next);
+            Ok(if *kind == '+' { child } else { repeat })
+        }
+    }
+}
+fn ordered(state: usize, code: &[Instruction], visited: &mut [u8], order: &mut Vec<usize>)
+    -> Result<(), RegexError> {
+    match visited[state] { 2 => return Ok(()), 1 => return Err(RegexError::NullableRepetition), _ => {} }
+    visited[state] = 1;
+    match code[state] {
+        Instruction::Split(left, right) => {
+            ordered(left, code, visited, order)?; ordered(right, code, visited, order)?;
+        }
+        Instruction::Assert(_, next) => ordered(next, code, visited, order)?,
+        Instruction::Accept | Instruction::Consume(_, _) => {},
+    }
+    visited[state] = 2; order.push(state); Ok(())
+}

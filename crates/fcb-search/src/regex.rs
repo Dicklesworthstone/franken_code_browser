@@ -1,0 +1,166 @@
+#![forbid(unsafe_code)]
+
+//! Bounded, first-party regular-expression search over an explicitly complete input.
+//!
+//! The version-one repertoire is case-sensitive Unicode scalar matching. It supports
+//! literals, `.`, classes/ranges/negation, groups, alternation, `*`, `+`, `?`, and
+//! ASCII `\d`, `\w`, `\s` classes (including their uppercase complements).
+//! `^`/`$` and `\A`/`\z` denote the complete input's boundaries; dot excludes LF.
+//! Escapes include `\n`, `\r`, `\t`, `\f`, `\v`, `\0` and literal punctuation.
+//! Flags, lookaround, backreferences, lazy/count repetitions and unknown escapes
+//! are rejected rather than interpreted as a different expression.
+//!
+//! Matches are leftmost-longest and nonoverlapping. Nullable whole patterns and
+//! repetitions of nullable operands are rejected. The latter keeps the NFA's
+//! epsilon graph acyclic. Reverse dynamic programming visits each instruction
+//! once per input scalar, records one endpoint per decoded byte, then enumerates
+//! matches forward. Greedy alternatives never restart a scan or backtrack.
+//! A byte, transition or cancellation cutoff exposes no tentative suffix hits.
+//! Returned matches contain ranges only, so an unbounded-width expression cannot
+//! allocate a string for every matched source range.
+
+mod capture;
+mod engine;
+mod parser;
+
+use fcb_core::{ByteRange, DecodedUtf8Range};
+pub use capture::{regex_workspace_bytes, scan_regex_capture};
+pub use engine::scan_regex_text;
+
+pub const MAX_REGEX_SOURCE_BYTES: usize = 1024 * 1024;
+pub const MAX_REGEX_PATTERN_BYTES: usize = 1024;
+pub const MAX_REGEX_STATES: usize = 256;
+pub const MAX_REGEX_MATCHES: usize = 4096;
+pub const DEFAULT_REGEX_TRANSITIONS: u64 = 64 * 1024 * 1024;
+/// Reserve before compiling: parser, instructions, class copies, DFS stacks and
+/// transient vector-growth overlap are bounded independently of source length.
+pub const REGEX_PATTERN_WORKSPACE_BYTES: usize = 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum RegexError {
+    EmptyPattern, PatternTooLong, Syntax, UnsupportedSyntax, StateLimit,
+    NestingLimit, NullablePattern, NullableRepetition, InvalidOptions,
+    AllocationFailed, InvalidRange,
+}
+impl RegexError {
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::EmptyPattern => "REGEX_EMPTY",
+            Self::PatternTooLong => "REGEX_PATTERN_TOO_LONG",
+            Self::Syntax => "REGEX_SYNTAX",
+            Self::UnsupportedSyntax => "REGEX_UNSUPPORTED_SYNTAX",
+            Self::StateLimit => "REGEX_STATE_LIMIT",
+            Self::NestingLimit => "REGEX_NESTING_LIMIT",
+            Self::NullablePattern => "REGEX_NULLABLE_PATTERN",
+            Self::NullableRepetition => "REGEX_NULLABLE_REPETITION",
+            Self::InvalidOptions => "REGEX_INVALID_OPTIONS",
+            Self::AllocationFailed => "REGEX_ALLOCATION_FAILED",
+            Self::InvalidRange => "REGEX_INVALID_RANGE",
+        }
+    }
+}
+impl std::fmt::Display for RegexError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(self.code()) }
+}
+impl std::error::Error for RegexError {}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RegexOptions {
+    pub max_matches: usize,
+    pub skip_matches: u64,
+    /// Complete original input admission, not an artificial EOF for a prefix.
+    pub max_bytes_scanned: u64,
+    /// Instruction and character-class comparison work, independent of bytes.
+    pub max_transitions: u64,
+}
+impl Default for RegexOptions {
+    fn default() -> Self {
+        Self { max_matches: MAX_REGEX_MATCHES, skip_matches: 0,
+            max_bytes_scanned: MAX_REGEX_SOURCE_BYTES as u64,
+            max_transitions: DEFAULT_REGEX_TRANSITIONS }
+    }
+}
+impl RegexOptions {
+    fn validate(self) -> Result<(), RegexError> {
+        if self.max_matches > MAX_REGEX_MATCHES { return Err(RegexError::InvalidOptions); }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RegexCoverage { Complete, ByteLimit, DecodedLimit, WorkLimit, Canceled, UnsupportedText }
+impl RegexCoverage {
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Complete => "complete",
+            Self::ByteLimit => "byte-limit",
+            Self::DecodedLimit => "decoded-limit",
+            Self::WorkLimit => "work-limit",
+            Self::Canceled => "canceled",
+            Self::UnsupportedText => "unsupported-text",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RegexMatch {
+    /// One-based ordinal in the complete, nonoverlapping match sequence.
+    pub occurrence_id: u64,
+    pub original_byte_range: ByteRange,
+    pub decoded_range: DecodedUtf8Range,
+}
+
+#[derive(Debug)]
+pub struct RegexResult {
+    pub matches: Vec<RegexMatch>,
+    /// Exact only for Complete; incomplete attempts deliberately expose zero.
+    pub matches_seen: u64,
+    pub coverage: RegexCoverage,
+    /// Original bytes inspected by decoding (UTF-8 bytes for scan_regex_text).
+    pub scanned_bytes: u64,
+    pub transitions: u64,
+    page_start_after: u64,
+}
+impl RegexResult {
+    fn empty(coverage: RegexCoverage, options: RegexOptions) -> Self {
+        Self { matches: Vec::new(), matches_seen: 0, coverage, scanned_bytes: 0,
+            transitions: 0, page_start_after: options.skip_matches }
+    }
+    pub const fn is_complete(&self) -> bool { matches!(self.coverage, RegexCoverage::Complete) }
+    pub fn rows_truncated(&self) -> bool { self.matches_seen > self.matches.len() as u64 }
+    pub fn has_more_matches(&self) -> bool {
+        self.matches_seen.saturating_sub(self.page_start_after) > self.matches.len() as u64
+    }
+    pub fn skipped_matches(&self) -> u64 { self.page_start_after.min(self.matches_seen) }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ClassItem { Range(char, char), Digit(bool), Word(bool), Space(bool) }
+#[derive(Clone, Debug)]
+enum Predicate { Literal(char), Dot, Class { negated: bool, items: Vec<ClassItem> } }
+#[derive(Clone, Copy, Debug)]
+enum Anchor { Start, End }
+#[derive(Debug)]
+enum Instruction {
+    Accept,
+    Consume(Predicate, usize),
+    Split(usize, usize),
+    Assert(Anchor, usize),
+}
+
+#[derive(Debug)]
+pub struct RegexPattern {
+    instructions: Vec<Instruction>,
+    start: usize,
+    /// Each same-position dependency precedes its consuming instruction.
+    order: Vec<usize>,
+}
+impl RegexPattern {
+    pub fn compile(pattern: &str) -> Result<Self, RegexError> { parser::compile(pattern) }
+    pub fn state_count(&self) -> usize { self.instructions.len() }
+}
+
+fn reserve<T>(items: &mut Vec<T>, count: usize) -> Result<(), RegexError> {
+    items.try_reserve_exact(count).map_err(|_| RegexError::AllocationFailed)
+}
