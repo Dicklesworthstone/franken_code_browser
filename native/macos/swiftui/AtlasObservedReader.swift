@@ -388,6 +388,9 @@ struct AtlasObservedReaderPage: Sendable {
     var positionNavigation: AtlasObservedReaderPositionNavigation? = nil
     var positionSelection: NSRange? = nil
     var isTail = false
+    /// Only bytes retained by this observation, before decoder boundary trims.
+    /// An absent field on an older transport does not imply raw-byte coverage.
+    var byteWindow: AtlasByteWindow? = nil
 
     var verifiedSearchSelection: NSRange? {
         guard let findHit else { return nil }
@@ -400,6 +403,7 @@ struct AtlasObservedReaderPage: Sendable {
             && boundariesAdjusted == other.boundariesAdjusted && firstPhysicalLine == other.firstPhysicalLine
             && text.utf8.elementsEqual(other.text.utf8) && originalHex == other.originalHex
             && hasReplacements == other.hasReplacements && nextOffset == other.nextOffset
+            && byteWindow == other.byteWindow
             && findHit == other.findHit && lineNavigation == other.lineNavigation
             && isTail == other.isTail && positionNavigation == other.positionNavigation && positionSelection == other.positionSelection
     }
@@ -495,13 +499,20 @@ struct AtlasObservedReaderPage: Sendable {
                   next == nil || next! > observation.request.offset else {
                 throw AtlasObservedReaderError.invalidResponse
             }
+            let byteWindow = try w.byte_window.map { bytes in
+                try AtlasByteWindow.decode(bytes,
+                    expectedStart: max(observation.requestedVisible.start, observation.capturedRange.start),
+                    expectedEnd: min(observation.requestedVisible.end, observation.capturedRange.end),
+                    sourceLength: observation.observedLength,
+                    textStart: w.visible_range.start, textEnd: w.visible_range.end, textHex: w.original_hex)
+            }
             let page = Self(observation: observation, visibleRange: w.visible_range,
                 boundariesAdjusted: w.boundaries_adjusted, firstPhysicalLine: first,
                 text: w.text, originalHex: w.original_hex, hasReplacements: w.has_replacements, nextOffset: next,
                 findHit: w.find_hit, lineNavigation: w.line_navigation, positionNavigation: w.position_navigation,
                 positionSelection: try w.position_navigation?.nativeSelection(text: w.text, originalHex: w.original_hex,
                     visible: w.visible_range, encoding: observation.request.encoding, hasReplacements: w.has_replacements),
-                isTail: tail != nil || retained?.isTail == true)
+                isTail: tail != nil || retained?.isTail == true, byteWindow: byteWindow)
             if let hit = hit ?? capturedHit { try hit.validateVerifiedContext(page) }
             else if retained == nil, w.find_hit != nil { throw AtlasObservedReaderError.invalidResponse }
             guard retained == nil || page.matches(retained!) else { throw AtlasObservedReaderError.invalidResponse }
@@ -510,6 +521,7 @@ struct AtlasObservedReaderPage: Sendable {
     }
     private struct Wire: Decodable {
         let text_kind, text, original_hex: String
+        let byte_window: AtlasByteWindow.Wire?
         let visible_range: AtlasObservedByteRange
         let boundaries_adjusted, has_replacements: Bool
         let first_physical_line, next_offset: AtlasObservedReaderWire.Number?

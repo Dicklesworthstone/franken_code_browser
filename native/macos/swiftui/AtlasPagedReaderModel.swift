@@ -179,6 +179,9 @@ enum AtlasReaderCurrentComparisonScope: Equatable, Sendable {
     var canGoForward: Bool { history.canForward && !busy }
     var canGoPrevious: Bool { page?.previousWindow != nil && !busy }
     var canGoNext: Bool { page?.nextOffset != nil && !busy }
+    /// Raw paging uses the pre-decoder window, including BOMs and partial units.
+    var canPreviousBytePage: Bool { !busy && (page?.byteWindow?.start ?? 0) > 0 }
+    var canNextBytePage: Bool { !busy && page?.byteWindow?.nextOffset != nil }
     /// The visible split pane opts in. Binding an accepted source page only
     /// queues its latest anchor; automatic preview work never preempts a source
     /// navigation, pin, or a canceled selection call that is still draining.
@@ -282,6 +285,16 @@ enum AtlasReaderCurrentComparisonScope: Equatable, Sendable {
         bracketSelection = nil
         byteSelection = selected
         return true
+    }
+
+    /// A Hex-grid callback belongs to one accepted page presentation. It must
+    /// not select an old address in a replacement capture or a newer page.
+    @discardableResult func selectOriginalBytes(start: UInt64, end: UInt64,
+        navigation: UUID, identity: AtlasReaderIdentity) -> Bool {
+        guard self.navigation == navigation, let page, page.identity.matches(identity),
+              let window = page.byteWindow, start < end,
+              start >= window.start, end <= window.end else { return false }
+        return selectOriginalBytes(start: start, end: end)
     }
 
     @discardableResult func selectAllOriginalBytes() -> Bool {
@@ -619,7 +632,6 @@ enum AtlasReaderCurrentComparisonScope: Equatable, Sendable {
     func updateTextSelection(source: AtlasSource, navigation: UUID, range: NSRange?) {
         guard self.source === source, self.navigation == navigation, let page else { return }
         if range != nil { updateCaret(source: source, navigation: navigation, location: nil) }
-        byteSelection = nil
         comparisonSelection = nil
         if range != bracketSelection?.nativeRange { bracketSelection = nil }
         guard let range, range.length != 0 else {
@@ -628,6 +640,9 @@ enum AtlasReaderCurrentComparisonScope: Equatable, Sendable {
             resumeDeferredReaderWork()
             return
         }
+        // Mounting or resetting native text selection does not revoke a raw
+        // selection. Only a new nonempty text intent replaces it.
+        byteSelection = nil
         if let intent = textSelectionIntent, intent.source === source,
            intent.navigation == navigation, intent.range == range,
            textSelection != nil || resolvingTextSelection { return }
@@ -1222,6 +1237,17 @@ enum AtlasReaderCurrentComparisonScope: Equatable, Sendable {
                 notice = "Refresh failed. The previous retained source is unchanged. " + notice
             }
         }
+    }
+
+    func previousBytePage() {
+        guard canPreviousBytePage, let start = page?.byteWindow?.start else { return }
+        offsetInput = String(start > AtlasReaderLimits.pageBytes ? start - AtlasReaderLimits.pageBytes : 0)
+        goToByte()
+    }
+    func nextBytePage() {
+        guard canNextBytePage, let offset = page?.byteWindow?.nextOffset else { return }
+        offsetInput = String(offset)
+        goToByte()
     }
 
     func previousPage() {

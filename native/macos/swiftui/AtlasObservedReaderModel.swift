@@ -45,6 +45,16 @@ struct AtlasObservedReaderSelectionQuery: Sendable {
     }
 }
 
+/// A bounded byte selection names one retained observation and presentation.
+/// It never becomes a complete-capture anchor or a decoded text selection.
+struct AtlasObservedReaderByteSelection: Equatable, Identifiable, Sendable {
+    let id = UUID()
+    let navigation: UUID
+    let observation: AtlasObservedReaderObservation
+    let start, end: UInt64
+    var summary: String { "Original bytes \(start)..<\(end) in observation \(observation.id)" }
+}
+
 /// Created by a current-project or exact-file UI action, never by a saved label
 /// or an old exact search anchor. Authority is retained until close/drain.
 @MainActor struct AtlasObservedReaderSource: Identifiable {
@@ -210,6 +220,7 @@ private final class AtlasObservedReaderSession: @unchecked Sendable {
     private(set) var externalContext: AtlasObservedReaderSearchContext?
     private(set) var searchSelection: NSRange?
     private(set) var textSelection: AtlasObservedReaderSelection?
+    private var byteSelection: AtlasObservedReaderByteSelection?
     private(set) var resolvingTextSelection = false
     private(set) var hasTextSelectionIntent = false
     private(set) var textSelectionNotice = ""
@@ -291,6 +302,13 @@ private final class AtlasObservedReaderSession: @unchecked Sendable {
         return next > page.observation.request.offset
     }
     var canObserve: Bool { !closed && session != nil }
+    /// The decoded range may omit a BOM or adjust a partial scalar. These
+    /// controls instead follow the exact bounded original-byte receipt.
+    var canPreviousBytePage: Bool { canObserve && !busy && (page?.byteWindow?.start ?? 0) > 0 }
+    var canNextBytePage: Bool {
+        guard canObserve, !busy, let window = page?.byteWindow, let next = window.nextOffset else { return false }
+        return next > window.start
+    }
     var canReadTail: Bool { canObserve && !busy && transport.tail != nil }
     var canReadLines: Bool { canObserve && transport.lines != nil && (try? lineRequest()) != nil }
     var supportsPosition: Bool { transport.position != nil }
@@ -308,6 +326,35 @@ private final class AtlasObservedReaderSession: @unchecked Sendable {
         return (authority.input, authority.access, authority.identity, info.identity)
     }
     var canCopy: Bool { !busy && page != nil && session != nil && !closed }
+    var currentByteSelection: AtlasObservedReaderByteSelection? {
+        guard let selected = byteSelection, let page, let window = page.byteWindow,
+              selected.navigation == navigation, selected.observation == page.observation,
+              selected.start < selected.end, selected.start >= window.start,
+              selected.end <= window.end else { return nil }
+        return selected
+    }
+
+    /// Selection and copying use only the admitted byte witness. Delayed
+    /// callbacks cannot borrow a later observation at the same byte offsets.
+    @discardableResult func selectOriginalBytes(start: UInt64, end: UInt64,
+        navigation: UUID, observation: AtlasObservedReaderObservation) -> Bool {
+        guard canCopy, self.navigation == navigation, let page,
+              page.observation == observation, let window = page.byteWindow,
+              start < end, start >= window.start, end <= window.end else { return false }
+        clearTextSelection()
+        byteSelection = .init(navigation: navigation, observation: observation, start: start, end: end)
+        return true
+    }
+    func clearOriginalByteSelection() {
+        guard !busy else { return }
+        byteSelection = nil
+    }
+    func selectedOriginalHex(selectionID: UUID) -> String? {
+        guard canCopy, let selected = currentByteSelection, selected.id == selectionID,
+              let window = page?.byteWindow else { return nil }
+        return window.sliceHex(start: selected.start, end: selected.end)
+    }
+
     var canCopySelection: Bool {
         guard !closed, !busy, let selection = textSelection, let page,
               let intent = textSelectionIntent else { return false }
@@ -490,6 +537,7 @@ private final class AtlasObservedReaderSession: @unchecked Sendable {
     func updateTextSelection(source: AtlasSource, navigation: UUID, range: NSRange?) {
         guard self.source === source, self.navigation == navigation, let page else { return }
         guard let range, range.length != 0 else { clearTextSelection(); return }
+        byteSelection = nil
         if let intent = textSelectionIntent, intent.source === source,
            intent.navigation == navigation, intent.range == range,
            textSelection != nil || resolvingTextSelection { return }
@@ -678,6 +726,17 @@ private final class AtlasObservedReaderSession: @unchecked Sendable {
         }
         observe(offset: offset)
     }
+    func previousBytePage() {
+        guard canPreviousBytePage, let start = page?.byteWindow?.start else { return }
+        offsetInput = String(start > pageBytes ? start - pageBytes : 0)
+        observeInput()
+    }
+    func nextBytePage() {
+        guard canNextBytePage, let offset = page?.byteWindow?.nextOffset else { return }
+        offsetInput = String(offset)
+        observeInput()
+    }
+
     func previousRange() {
         guard canPrevious, let page else { return }
         observe(offset: page.visibleRange.start > pageBytes ? page.visibleRange.start - pageBytes : 0)
@@ -1151,7 +1210,7 @@ private final class AtlasObservedReaderSession: @unchecked Sendable {
         startTextSelectionWork()
     }
     func close() {
-        cancelWork(); clearTextSelection(); closed = true
+        cancelWork(); clearTextSelection(); byteSelection = nil; closed = true
         session = nil; pendingSession = nil; authority = nil
         info = nil; page = nil; source = nil; history = []; historyIndex = 0
         latestObservation = 0
@@ -1229,6 +1288,7 @@ private final class AtlasObservedReaderSession: @unchecked Sendable {
     }
     private func install(_ page: AtlasObservedReaderPage, append: Bool) {
         clearTextSelection()
+        byteSelection = nil
         clearSearchContext()
         // Updating controls to an accepted historical request must not revoke
         // the operation that is installing that exact immutable receipt.

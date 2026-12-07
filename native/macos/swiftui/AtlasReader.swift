@@ -505,6 +505,9 @@ struct AtlasReaderPage: Sendable {
     let text: String
     /// Lossless original capture bytes, not the possibly replaced decoded text.
     let originalHex: String
+    /// Exact requested bytes before decoding. Legacy transports may omit this;
+    /// their trimmed text witness cannot establish a complete byte window.
+    let byteWindow: AtlasByteWindow?
     let firstPhysicalLine: UInt64?
     let rangeLimited: Bool
     /// A bounded line scan can prove the page before locating the final
@@ -542,9 +545,11 @@ struct AtlasReaderPage: Sendable {
          selection: AtlasReaderHitSelection?, symbolSelection: AtlasReaderSymbolSelection?,
          position: AtlasReaderPosition? = nil, referenceSelection: AtlasReaderReferenceSelection? = nil,
          requestedFromStart: Bool = false, firstLineStartsHere: Bool = false,
-         requestedRangeComplete: Bool = true, rawSelection: AtlasReaderHitTarget? = nil) {
+         requestedRangeComplete: Bool = true, rawSelection: AtlasReaderHitTarget? = nil,
+         byteWindow: AtlasByteWindow? = nil) {
         self.identity = identity; self.start = start; self.end = end; self.text = text
         self.originalHex = originalHex; self.firstPhysicalLine = firstPhysicalLine
+        self.byteWindow = byteWindow
         self.rangeLimited = rangeLimited; self.boundariesAdjusted = boundariesAdjusted
         self.requestedRangeComplete = requestedRangeComplete
         self.hasReplacements = hasReplacements; self.highlight = highlight
@@ -804,6 +809,11 @@ struct AtlasReaderPage: Sendable {
                 referenceSelection = AtlasReaderReferenceSelection(target: target,
                     utf8Start: utf8.start, utf8End: utf8.end, originalHex: selected.original_hex)
             }
+            let byteWindow = try wire.byte_window.map { bytes in
+                try AtlasByteWindow.decode(bytes, expectedStart: requested.start, expectedEnd: end,
+                    sourceLength: identity.capturedBytes, textStart: visible.start, textEnd: visible.end,
+                    textHex: wire.original_hex)
+            }
             let highlight = try wire.highlight?.validated(text: wire.text, encoding: identity.encoding,
                                                          hasReplacements: wire.has_replacements)
             return Self(identity: identity, start: visible.start, end: visible.end,
@@ -814,7 +824,7 @@ struct AtlasReaderPage: Sendable {
                 referenceSelection: referenceSelection, requestedFromStart: requested.start == 0,
                 firstLineStartsHere: firstLine != nil,
                 requestedRangeComplete: wire.requested_range_complete ?? true,
-                rawSelection: rawSelection)
+                rawSelection: rawSelection, byteWindow: byteWindow)
         } catch let error as AtlasReaderError { throw error }
         catch { throw AtlasReaderError.invalidResponse }
     }
@@ -827,6 +837,7 @@ struct AtlasReaderPage: Sendable {
         let requested_range_complete: Bool?
         let first_physical_line, visible_start_line, next_offset: String?
         let highlight: AtlasReaderHighlight.Wire?
+        let byte_window: AtlasByteWindow.Wire?
         // A matching accepted search, outline or occurrence request admits its
         // own namespace. Byte/line pages cannot borrow selection authority.
         let selection: Selection?
@@ -854,7 +865,7 @@ struct AtlasReaderPage: Sendable {
         enum CodingKeys: CodingKey {
             case text_kind, text, original_hex, requested_original_range, visible_range,
                  range_limited, requested_range_complete, boundaries_adjusted, has_replacements, first_physical_line, visible_start_line, next_offset, selection, highlight, position,
-                 raw_selection, selection_namespace, mode
+                 raw_selection, selection_namespace, mode, byte_window
         }
         init(from decoder: Decoder) throws {
             header = try .init(from: decoder)
@@ -879,6 +890,7 @@ struct AtlasReaderPage: Sendable {
             else { selectionIsNull = false }
             position = try c.decodeIfPresent(Position.self, forKey: .position)
             highlight = try c.decodeIfPresent(AtlasReaderHighlight.Wire.self, forKey: .highlight)
+            byte_window = try c.decodeIfPresent(AtlasByteWindow.Wire.self, forKey: .byte_window)
         }
     }
 }

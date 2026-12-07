@@ -111,6 +111,8 @@ import AppKit
     @State private var showsLineNumbers = true
     @State private var showsWhitespace = false
     @State private var showsIndentGuides = false
+    @State private var showsHex = false
+    @State private var readerPresentation = UUID()
     @State private var linkHistory = AtlasDocumentLinkHistory<AtlasProjectBrowserCapture>(
         retire: { $0.reader.close() },
         failureMessage: { ($0 as? AtlasProjectBrowserError)?.message
@@ -219,6 +221,7 @@ import AppKit
             updateSourceFollowing()
         }
         .onDisappear {
+            readerPresentation = UUID()
             if let source = model.source {
                 model.updateCaret(source: source, navigation: model.navigation, location: nil)
             }
@@ -239,6 +242,9 @@ import AppKit
             if current != nil { showsLinked = true }
         }
         .onChange(of: model.navigation) { _, _ in copyNotice = "" }
+        .onChange(of: model.page?.byteWindow != nil) { _, available in
+            if !available { setShowsHex(false) }
+        }
         .onChange(of: model.textSelection?.id) { _, _ in copyNotice = "" }
         .onChange(of: model.currentByteSelection?.id) { _, _ in copyNotice = "" }
         .onChange(of: Array(model.fileQuery.utf8)) { _, _ in copyNotice = "" }
@@ -439,11 +445,12 @@ import AppKit
             }
             if let page = model.page {
                 HStack {
-                    Text("Bytes \(page.start)..<\(page.end) / \(page.identity.capturedBytes) · \(page.identity.encoding)")
+                    let bytes = showsHex ? page.byteWindow : nil
+                    Text("Bytes \(bytes?.start ?? page.start)..<\(bytes?.end ?? page.end) / \(page.identity.capturedBytes) · \(showsHex ? "original bytes" : page.identity.encoding)")
                         .font(.system(size: 10.5, design: .monospaced))
-                    if let line = physicalLineBase(page) {
+                    if !showsHex, let line = physicalLineBase(page) {
                         Text("from line \(line)").font(.caption)
-                    } else if showsLineNumbers && !page.text.isEmpty {
+                    } else if !showsHex && showsLineNumbers && !page.text.isEmpty {
                         Text("Page lines (+)").font(.caption)
                             .help("The gutter counts lines within this page. Use Go line to request a known physical file line.")
                     }
@@ -482,7 +489,7 @@ import AppKit
                         .disabled(model.busy)
                 }.padding(.horizontal, 10).controlSize(.small)
             }
-            if model.hasTextSelectionIntent {
+            if !showsHex && model.hasTextSelectionIntent {
                 HStack(spacing: 10) {
                     if model.resolvingTextSelection { ProgressView().controlSize(.small) }
                     Text(model.textSelectionNotice)
@@ -530,10 +537,30 @@ import AppKit
                     }
                 }.padding(.horizontal, 10).controlSize(.small)
             }
-            if let source = model.source {
+            if showsHex, let page = model.page, let window = page.byteWindow {
+                let navigation = model.navigation
+                let presentation = readerPresentation
+                AtlasHexReaderView(window: window, selection: selectedHexRange,
+                    isEnabled: !model.busy && model.canSelectOriginalBytes,
+                    onSelect: { start, end in
+                        guard showsHex, readerPresentation == presentation else { return }
+                        copyNotice = ""
+                        model.selectOriginalBytes(start: start, end: end,
+                            navigation: navigation, identity: page.identity)
+                    }, onCopy: { start, end in
+                        guard showsHex, readerPresentation == presentation,
+                              !model.busy, model.navigation == navigation,
+                              model.page?.identity.matches(page.identity) == true,
+                              selectedHexRange == (start..<end),
+                              let hex = window.sliceHex(start: start, end: end) else { return }
+                        publishHex(hex, count: end - start)
+                    })
+                    .id(AtlasReaderPresentationID(navigation: navigation, generation: presentation))
+            } else if let source = model.source {
                 // Equal page text can have different lexical context. Retain
                 // the accepted page/source pair for this presentation update.
                 let page = model.page
+                let presentation = readerPresentation
                 AtlasSourceReader(source: source, navigation: model.navigation,
                     selection: model.nativeSelectionRange.map { AtlasReaderSelection(source: source, range: $0) },
                     selectionReset: model.currentByteSelection?.id,
@@ -543,9 +570,11 @@ import AppKit
                     firstPhysicalLine: physicalLineBase(page),
                     usesSyntaxPalette: true, readerCommands: readerCommands,
                     onSelectionChange: { source, navigation, range in
+                        guard !showsHex, readerPresentation == presentation else { return }
                         copyNotice = ""
                         model.updateTextSelection(source: source, navigation: navigation, range: range)
                     }, onCaretChange: { source, navigation, location in
+                        guard !showsHex, readerPresentation == presentation else { return }
                         model.updateCaret(source: source, navigation: navigation, location: location)
                     }) {
                     if let page, page.text.utf8.elementsEqual(source.text.utf8),
@@ -555,6 +584,7 @@ import AppKit
                     }
                     return AtlasDocument.style(text: source.text, runs: [])
                 }
+                .id(AtlasReaderPresentationID(navigation: model.navigation, generation: presentation))
             } else {
                 VStack(spacing: 8) {
                     Text(model.busy ? "Opening retained source…" : "Retained source unavailable")
@@ -672,9 +702,13 @@ import AppKit
                     .help("Return to the previous retained byte window")
                 Button("Forward", action: model.forward).disabled(!model.canGoForward)
                     .help("Revisit the retained window left by Back; this does not restore an expired search selection")
-                Button("Previous page", action: model.previousPage).disabled(!model.canGoPrevious)
+                Button("Previous page") {
+                    if showsHex { model.previousBytePage() } else { model.previousPage() }
+                }.disabled(showsHex ? !model.canPreviousBytePage : !model.canGoPrevious)
                     .help("Read the source immediately before this page from the same capture")
-                Button("Next page", action: model.next).disabled(!model.canGoNext)
+                Button("Next page") {
+                    if showsHex { model.nextBytePage() } else { model.next() }
+                }.disabled(showsHex ? !model.canNextBytePage : !model.canGoNext)
                     .help("Continue after this page without reopening the file; distinct from navigation history")
                 TextField("Byte offset", text: $model.offsetInput)
                     .frame(width: 88).textFieldStyle(.roundedBorder)
@@ -700,6 +734,13 @@ import AppKit
                 Button("Go location", action: model.goToPosition)
                     .disabled(!model.canGoToPosition)
                     .help("Jump to the one-based line and column in this retained source. Columns use the selected logical unit; tabs are not expanded and visual order is not inferred.")
+                Picker("Source view", selection: Binding(get: { showsHex }, set: setShowsHex)) {
+                    Text("Text").tag(false)
+                    Text("Hex").tag(true).disabled(model.page?.byteWindow == nil)
+                }
+                .pickerStyle(.segmented).frame(width: 110)
+                .disabled(model.page == nil)
+                .help("Hex shows exact original bytes, including BOMs and malformed text, from this retained capture.")
                 Menu("Display") {
                     Toggle("Line numbers", isOn: $showsLineNumbers)
                     Toggle("Visible whitespace", isOn: $showsWhitespace)
@@ -707,7 +748,7 @@ import AppKit
                         .help("Mark leading tabs and groups of four spaces on visible source lines.")
                     Toggle("Wrap lines", isOn: $wrapsLines)
                 }
-                .disabled(model.source == nil)
+                .disabled(model.source == nil || showsHex)
                 .help("Show line numbers or whitespace, or wrap long lines. These display choices preserve the captured source and selection.")
                 Spacer()
                 AtlasEditorActionView(source: { model.externalEditorSource() })
@@ -965,12 +1006,41 @@ import AppKit
         }
     }
 
+    /// A display switch retires callbacks even when the accepted page is unchanged.
+    private func setShowsHex(_ hex: Bool) {
+        guard showsHex != hex, !hex || model.page?.byteWindow != nil else { return }
+        readerPresentation = UUID()
+        showsHex = hex
+        copyNotice = ""
+        if hex, let source = model.source {
+            model.updateCaret(source: source, navigation: model.navigation, location: nil)
+        }
+    }
+
+    private var selectedHexRange: Range<UInt64>? {
+        if let selected = model.currentByteSelection { return selected.start..<selected.end }
+        if let selected = model.textSelection { return selected.originalStart..<selected.originalEnd }
+        return nil
+    }
+
     private func copyHex() {
         guard let page = model.page else { return }
-        NSPasteboard.general.clearContents()
-        copyNotice = NSPasteboard.general.setString(page.originalHex, forType: .string)
-            ? "Copied \(page.end - page.start) original bytes as hex."
-            : "The clipboard did not accept this page's original hex."
+        if showsHex, let window = page.byteWindow {
+            publishHex(window.originalHex, count: window.end - window.start)
+        } else {
+            publishHex(page.originalHex, count: page.end - page.start)
+        }
+    }
+
+    private func publishHex(_ hex: String, count: UInt64) {
+        let pasteboard = NSPasteboard.general
+        switch AtlasReaderSelectionClipboard.publish(hex, to: pasteboard,
+            expectedChangeCount: pasteboard.changeCount) {
+        case .copied: copyNotice = "Copied \(count) original bytes as hexadecimal."
+        case .tooLarge: copyNotice = "This hex selection exceeds the clipboard budget. Use Export bytes."
+        case .changed: copyNotice = "The clipboard changed before publication. Copy again to replace it."
+        case .failed: copyNotice = "Clipboard publication failed."
+        }
     }
 }
 

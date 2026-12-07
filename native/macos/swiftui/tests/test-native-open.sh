@@ -19,7 +19,7 @@ swiftc "$@" -swift-version 6 -warnings-as-errors "$out/Cancellation.swift" \
 swiftc "$@" -swift-version 6 -warnings-as-errors \
     "$src/AtlasSearch.swift" "$src/AtlasSearchExpression.swift" "$src/AtlasSearchCapture.swift" \
     "$src/AtlasSearchCoordinator.swift" "$src/AtlasProjectIO.swift" \
-    "$src/AtlasReader.swift" "$src/AtlasReaderSearch.swift" "$src/AtlasReaderComparison.swift" \
+    "$src/AtlasByteWindow.swift" "$src/AtlasReader.swift" "$src/AtlasReaderSearch.swift" "$src/AtlasReaderComparison.swift" \
     "$src/AtlasReaderOutline.swift" "$src/AtlasReaderReferences.swift" "$src/AtlasReaderDocument.swift" "$src/AtlasDocumentDisplay.swift" \
     "$src/AtlasReaderTextSelection.swift" "$src/AtlasReaderCoordinator.swift" "$src/AtlasCapturedReader.swift" "$src/AtlasSuppliedReader.swift" \
     "$src/AtlasNavigationHistory.swift" "$src/AtlasSource.swift" \
@@ -30,7 +30,7 @@ swiftc "$@" -swift-version 6 -warnings-as-errors \
     "$src/AtlasSearch.swift" "$src/AtlasSearchExpression.swift" "$src/AtlasSearchCoordinator.swift" \
     "$src/AtlasProjectIO.swift" "$src/AtlasRootAccessLoader.swift" "$src/AppStoreRootAccess.swift" \
     "$src/AtlasSource.swift" "$src/AtlasNativeOpen.swift" \
-    "$src/AtlasObservedReader.swift" "$src/AtlasObservedReaderSearch.swift" "$src/AtlasObservedReaderModel.swift" \
+    "$src/AtlasByteWindow.swift" "$src/AtlasObservedReader.swift" "$src/AtlasObservedReaderSearch.swift" "$src/AtlasObservedReaderModel.swift" \
     "$src/tests/AtlasObservedReaderFixture.swift" "$src/tests/AtlasSelectedRangeReaderTests.swift" -o "$out/selected-range-reader"
 "$out/selected-range-reader"
 printf 'Retained native-open fixture artifacts: %s\n' "$out"

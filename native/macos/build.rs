@@ -21,6 +21,8 @@ fn main() {
         "swiftui/AtlasFolderNavigation.swift",
         "swiftui/AtlasSource.swift",
         "swiftui/AtlasSourceReader.swift",
+        "swiftui/AtlasByteWindow.swift",
+        "swiftui/AtlasHexReaderView.swift",
         "swiftui/AtlasReader.swift",
         "swiftui/AtlasReaderAtlasNavigation.swift",
         "swiftui/AtlasReaderDocument.swift",

@@ -40,6 +40,7 @@ import Foundation
         try await latestAndReopen()
         try await currentFileEditorAuthority()
         try await cancellationAndGrantDrain()
+        checks += try await AtlasObservedReaderByteWindowTests.run()
         try await quarantineAndCapacity()
         print("AtlasObservedReaderTests: \(checks) checks passed")
     }

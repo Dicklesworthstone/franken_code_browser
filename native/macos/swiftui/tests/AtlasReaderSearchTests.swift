@@ -724,6 +724,7 @@ private final class Transport: @unchecked Sendable {
         pagingNavigation()
         checks += try AtlasReaderExpressionTests.run()
         checks += try AtlasReaderRawSearchTests.run()
+        checks += try AtlasByteWindowTests.run()
         print("PASS: \(checks) retained-file find, UTF-16 hit, generation, copy and cancellation checks")
     }
 }

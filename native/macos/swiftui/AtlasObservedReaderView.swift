@@ -30,6 +30,8 @@ extension AtlasObservedReaderModel {
     @State private var showsLineNumbers = true
     @State private var showsWhitespace = false
     @State private var showsIndentGuides = false
+    @State private var showsHex = false
+    @State private var readerPresentation = UUID()
     @State private var matchNumber = ""
     @State private var copyNotice = ""
     @State private var showsReadingDesk = false
@@ -97,7 +99,8 @@ extension AtlasObservedReaderModel {
                 }
                 HStack(alignment: .firstTextBaseline) {
                     VStack(alignment: .leading, spacing: 3) {
-                        Text("Observation \(observation.id) · original bytes \(page.visibleRange.start)..<\(page.visibleRange.end)")
+                        let bytes = showsHex ? page.byteWindow : nil
+                        Text("Observation \(observation.id) · original bytes \(bytes?.start ?? page.visibleRange.start)..<\(bytes?.end ?? page.visibleRange.end)")
                             .font(.system(.caption, design: .monospaced))
                         Text((observation.retainedSearchContext == nil ? "File length observed before read: " : "File length recorded by the original search: ")
                             + "\(observation.observedLength) bytes · \(observation.request.encoding.label)")
@@ -127,7 +130,35 @@ extension AtlasObservedReaderModel {
                     Button("Copy original hex", action: copyOriginalHex).disabled(!model.canCopy)
                         .help("Copy the exact original bytes of this retained observation, not a new file read or the decoded selection")
                 }
-                if let source = model.source {
+                if let selected = model.currentByteSelection {
+                    HStack {
+                        Text(selected.summary).font(.caption).textSelection(.enabled)
+                        Spacer()
+                        Button("Clear byte selection", action: model.clearOriginalByteSelection)
+                            .disabled(model.busy)
+                    }.controlSize(.small)
+                }
+                if showsHex, let window = page.byteWindow {
+                    let navigation = model.navigation
+                    let presentation = readerPresentation
+                    AtlasHexReaderView(window: window, selection: selectedHexRange,
+                        isEnabled: model.canCopy,
+                        onSelect: { start, end in
+                            guard showsHex, readerPresentation == presentation else { return }
+                            copyNotice = ""
+                            model.selectOriginalBytes(start: start, end: end,
+                                navigation: navigation, observation: observation)
+                        }, onCopy: { start, end in
+                            guard showsHex, readerPresentation == presentation,
+                                  model.canCopy, model.navigation == navigation,
+                                  model.page?.observation == observation,
+                                  selectedHexRange == (start..<end),
+                                  let hex = window.sliceHex(start: start, end: end) else { return }
+                            publishHex(hex, count: end - start)
+                        })
+                        .id(AtlasReaderPresentationID(navigation: navigation, generation: presentation))
+                } else if let source = model.source {
+                    let presentation = readerPresentation
                     HStack(spacing: 8) {
                         if model.resolvingTextSelection { ProgressView().controlSize(.small) }
                         Text(model.textSelectionNotice.isEmpty
@@ -177,7 +208,9 @@ extension AtlasObservedReaderModel {
                         }
                     }.controlSize(.small)
                     AtlasSourceReader(source: source, navigation: model.navigation,
-                        selection: model.searchSelection.map { AtlasReaderSelection(source: source, range: $0) },
+                        selection: model.currentByteSelection == nil
+                            ? model.searchSelection.map { AtlasReaderSelection(source: source, range: $0) } : nil,
+                        selectionReset: model.currentByteSelection?.id,
                         wrapsLines: wrapsLines, showsLineNumbers: showsLineNumbers,
                         showsWhitespace: showsWhitespace, showsIndentGuides: showsIndentGuides,
                         firstLineStartsHere: page.visibleRange.start == 0 || page.observation.requestedVisible.start == 0 || page.lineNavigation != nil,
@@ -185,10 +218,12 @@ extension AtlasObservedReaderModel {
                         backgroundColor: Monokai.background, foregroundColor: Monokai.color("plain"),
                         readerCommands: readerCommands,
                         onSelectionChange: { source, navigation, range in
+                            guard !showsHex, readerPresentation == presentation else { return }
                             model.updateTextSelection(source: source, navigation: navigation, range: range)
                         }) {
                             AtlasDocument.style(text: source.text, runs: [])
                         }
+                        .id(AtlasReaderPresentationID(navigation: model.navigation, generation: presentation))
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             } else {
@@ -207,17 +242,21 @@ extension AtlasObservedReaderModel {
                         .disabled(desk.closed || desk.busy)
                 }
                 Text(model.coverage)
-                Text("Copy selection preserves the displayed decoding, original selected bytes, or extent provenance. Original hex copies the whole visible observation. At most eight observations are retained; an evicted range is unavailable until you explicitly observe it again.")
+                Text("Copy selection preserves the displayed decoding, original selected bytes, or extent provenance. In Hex view, copying uses the exact byte window, including BOMs and partial characters. At most eight observations are retained; an evicted range is unavailable until you explicitly observe it again.")
             }
             .font(.caption).foregroundStyle(.secondary)
         }
         .padding(14).frame(minWidth: 880, idealWidth: 1120, minHeight: 740, idealHeight: 900)
         .onAppear { presentation.start() }
-        .onDisappear { presentation.close() }
+        .onDisappear { readerPresentation = UUID(); presentation.close() }
         .sheet(isPresented: $showsReadingDesk) {
             if let desk { AtlasReadingDeskView(model: desk) }
         }
         .onChange(of: model.navigation) { _, _ in copyNotice = "" }
+        .onChange(of: model.currentByteSelection?.id) { _, _ in copyNotice = "" }
+        .onChange(of: model.page?.byteWindow != nil) { _, available in
+            if !available { setShowsHex(false) }
+        }
         .onChange(of: model.searchText) { _, _ in copyNotice = "" }
         .onChange(of: model.searchMode) { _, _ in copyNotice = "" }
         .onChange(of: model.textSelection?.id) { _, _ in copyNotice = "" }
@@ -234,15 +273,26 @@ extension AtlasObservedReaderModel {
                 Button("Forward", action: model.forward).disabled(!model.canForward)
                     .help("Restore a later retained observation without rereading the file")
                 Divider().frame(height: 20)
-                Button("Previous bytes", action: model.previousRange).disabled(!model.canPrevious)
+                Button("Previous bytes") {
+                    if showsHex { model.previousBytePage() } else { model.previousRange() }
+                }.disabled(showsHex ? !model.canPreviousBytePage : !model.canPrevious)
                     .help("Read a new observation before this byte range")
-                Button("Next bytes", action: model.nextRange).disabled(!model.canNext)
+                Button("Next bytes") {
+                    if showsHex { model.nextBytePage() } else { model.nextRange() }
+                }.disabled(showsHex ? !model.canNextBytePage : !model.canNext)
                     .help("Read a new observation after this byte range")
                 Button("Read file end", action: model.observeTail).disabled(!model.canReadTail)
                     .help("Read the last range of the opened file at its current length, including newly appended bytes")
                 Button("Observe again", action: model.observeAgain).disabled(model.page == nil || model.busy)
                     .help("Repeat this page’s byte, file-end, line or column request on the same open file")
                 Spacer()
+                Picker("Source view", selection: Binding(get: { showsHex }, set: setShowsHex)) {
+                    Text("Text").tag(false)
+                    Text("Hex").tag(true).disabled(model.page?.byteWindow == nil)
+                }
+                .pickerStyle(.segmented).frame(width: 110)
+                .disabled(model.page == nil)
+                .help("Hex shows exact original bytes from this accepted observation. Switching views never reads the file.")
                 Menu("Display") {
                     Toggle("Line numbers", isOn: $showsLineNumbers)
                     Toggle("Visible whitespace", isOn: $showsWhitespace)
@@ -250,7 +300,7 @@ extension AtlasObservedReaderModel {
                         .help("Mark leading tabs and groups of four spaces on visible source lines.")
                     Toggle("Wrap lines", isOn: $wrapsLines)
                 }
-                .menuStyle(.borderlessButton).fixedSize()
+                .menuStyle(.borderlessButton).fixedSize().disabled(showsHex)
             }
             HStack(spacing: 7) {
                 Text("Byte offset").font(.caption)
@@ -542,15 +592,48 @@ extension AtlasObservedReaderModel {
             : "Clipboard write failed."
     }
 
+    /// A display switch retires callbacks even when the accepted page is unchanged.
+    private func setShowsHex(_ hex: Bool) {
+        guard showsHex != hex, !hex || model.page?.byteWindow != nil else { return }
+        readerPresentation = UUID()
+        showsHex = hex
+        copyNotice = ""
+    }
+
+    private var selectedHexRange: Range<UInt64>? {
+        if let selected = model.currentByteSelection { return selected.start..<selected.end }
+        if model.canCopySelection, let selected = model.textSelection {
+            return selected.originalRange.start..<selected.originalRange.end
+        }
+        return nil
+    }
+
+    private func publishHex(_ hex: String, count: UInt64, expectedChangeCount: Int? = nil) {
+        let pasteboard = NSPasteboard.general
+        switch AtlasReaderSelectionClipboard.publish(hex, to: pasteboard,
+            expectedChangeCount: expectedChangeCount ?? pasteboard.changeCount) {
+        case .copied: copyNotice = "Copied \(count) original observed bytes as hexadecimal."
+        case .tooLarge: copyNotice = "This hex selection exceeds the clipboard budget."
+        case .changed: copyNotice = "The clipboard changed before publication. Copy again to replace it."
+        case .failed: copyNotice = "Clipboard publication failed."
+        }
+    }
+
     private func copyOriginalHex() {
+        if showsHex {
+            guard model.canCopy, let window = model.page?.byteWindow else { return }
+            publishHex(window.originalHex, count: window.end - window.start)
+            return
+        }
         let navigation = model.navigation
+        let presentation = readerPresentation
+        let expectedChange = NSPasteboard.general.changeCount
         copyNotice = ""
         Task {
             guard let hex = await model.copyOriginalHex(), !model.closed,
+                  !showsHex, readerPresentation == presentation,
                   model.navigation == navigation else { return }
-            NSPasteboard.general.clearContents()
-            copyNotice = NSPasteboard.general.setString(hex, forType: .string)
-                ? "Copied this observation's original bytes as hexadecimal." : "Clipboard write failed."
+            publishHex(hex, count: UInt64(hex.utf8.count / 2), expectedChangeCount: expectedChange)
         }
     }
 }
