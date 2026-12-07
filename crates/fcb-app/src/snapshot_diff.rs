@@ -7,12 +7,14 @@
 
 use std::{ffi::OsString, fs::File, io::Write, path::PathBuf};
 use fcb::{ByteLength, ByteOffset, ByteRange, FileId, SourceRevision};
+use fcb::analysis::comparison::MAX_DIFF_RANGE_BYTES;
 use fcb::search::{CaptureRequest, RawPath, ResourceBudget};
 use fcb::search::snapshot::SnapshotLimits;
 use fcb::search::snapshot_scope::SnapshotScope;
 use fcb::search::paged_snapshot::{PagedSnapshot, PagedSnapshotError, PagedMember, PagedMemberData};
 use fcb::search::snapshot_comparison::{SnapshotComparison, SnapshotPair, SnapshotChangeKind,
-    SnapshotCompareError, ComparisonLimits, ComparisonQuality, CorrespondenceKind, ComparisonSide};
+    SnapshotCompareError, SnapshotPairComparison, ComparisonLimits, ComparisonQuality, ComparisonRelation,
+    CorrespondenceKind, ComparisonSide};
 use crate::{AppError, SCHEMA, MANAGED_BYTES, EXIT_OK, EXIT_ERROR, EXIT_PARTIAL, EXIT_CANCELED,
     owner, generation, allocation, input};
 use crate::args::{ArgumentError, decimal, hex_bytes, MAX_ARGUMENTS, MAX_ARGUMENT_BYTES, MAX_SINGLE_ARGUMENT};
@@ -21,6 +23,7 @@ use crate::output::{Output, OutputError, MAX_RESPONSE_BYTES};
 const HELP: &str = "fcb snapshot diff BEFORE.fcbs AFTER.fcbs [--json] [--limit N] [--hunks N]\n\
     [--max-work N] [--max-edits N] [--skip-changes N]\n\
     [--directory PATH | --directory-hex HEX | --member PATH | --member-hex HEX]\n\
+Use --member with --before-range START..END and --after-range START..END to refine at most 1 MiB per side.\n\
 Compares saved native-path membership and original bytes, never live source or Git history.\n\
 Defaults: 100 changed/unavailable paths, 64 spans per pair, 8388608 total diff work, 256 edits.\n\
 Exit: 0 equal comparable snapshots; 1 differences; 3 partial evidence/detail/output; 2 error; 130 canceled.\n";
@@ -45,6 +48,7 @@ impl From<SnapshotCompareError> for Failure {
 struct Options {
     paths: Vec<PathBuf>, json: bool, help: bool, limit: usize, hunks: usize, work: u64, edits: usize,
     skip: u64, member: Option<Vec<u8>>, directory: Option<Vec<u8>>,
+    before_range: Option<ByteRange>, after_range: Option<ByteRange>,
 }
 impl Options {
     fn scope(&self) -> SnapshotScope<'_> {
@@ -54,7 +58,7 @@ impl Options {
     }
 }
 fn takes_value(arg: &str) -> bool { matches!(arg, "--limit" | "--hunks" | "--max-work" | "--max-edits"
-    | "--skip-changes" | "--directory" | "--directory-hex" | "--member" | "--member-hex") }
+    | "--before-range" | "--after-range" | "--skip-changes" | "--directory" | "--directory-hex" | "--member" | "--member-hex") }
 fn wants_json(args: &[OsString]) -> bool {
     let mut i = 0;
     while i < args.len().min(MAX_ARGUMENTS + 1) {
@@ -73,7 +77,7 @@ fn parse(args: &[OsString]) -> Result<Options, Failure> {
         if arg.len() > MAX_SINGLE_ARGUMENT || total > MAX_ARGUMENT_BYTES { return Err(Failure::new("CLI_ARGUMENT_LIMIT")); }
     }
     let mut out = Options { paths: Vec::with_capacity(2), json: false, help: false,
-        limit: 100, hunks: 64, work: 8 * 1024 * 1024, edits: 256, skip: 0, member: None, directory: None };
+        limit: 100, hunks: 64, work: 8 * 1024 * 1024, edits: 256, skip: 0, member: None, directory: None, before_range: None, after_range: None };
     let (mut i, mut seen, mut positional) = (0, 0u8, false);
     while i < args.len() {
         let arg = &args[i]; i += 1;
@@ -88,6 +92,7 @@ fn parse(args: &[OsString]) -> Result<Options, Failure> {
             let option = arg.to_str().ok_or_else(|| Failure::new("CLI_UNKNOWN_OPTION"))?;
             let bit = match option { "--limit" => 1, "--hunks" => 2, "--max-work" => 4, "--max-edits" => 8,
                 "--directory" | "--directory-hex" | "--member" | "--member-hex" => 16, "--skip-changes" => 32,
+                "--before-range" => 64, "--after-range" => 128,
                 _ => return Err(Failure::new("CLI_UNKNOWN_OPTION")) };
             if seen & bit != 0 { return Err(Failure::new("CLI_DUPLICATE_OPTION")); } seen |= bit;
             let raw = args.get(i).ok_or_else(|| Failure::new("CLI_MISSING_VALUE"))?; i += 1;
@@ -101,6 +106,12 @@ fn parse(args: &[OsString]) -> Result<Options, Failure> {
                 continue;
             }
             let value = raw.to_str().ok_or_else(|| Failure::new("CLI_INVALID_NUMBER"))?;
+            if matches!(option, "--before-range" | "--after-range") {
+                let selected = parse_range(value)?;
+                if option == "--before-range" { out.before_range = Some(selected); }
+                else { out.after_range = Some(selected); }
+                continue;
+            }
             let value = decimal(value).map_err(|e| Failure::new(e.code()))?;
             match option {
                 "--skip-changes" => out.skip = value,
@@ -118,7 +129,21 @@ fn parse(args: &[OsString]) -> Result<Options, Failure> {
     if (out.help && (!out.paths.is_empty() || seen != 0)) || (!out.help && out.paths.len() != 2) {
         return Err(Failure::new("SNAPSHOT_DIFF_TWO_INPUTS_REQUIRED"));
     }
+    if (out.before_range.is_some() || out.after_range.is_some()) &&
+        (out.before_range.is_none() || out.after_range.is_none() || out.member.is_none() || seen & 33 != 0) {
+        return Err(Failure::new("SNAPSHOT_DIFF_RANGE_OPTIONS"));
+    }
     Ok(out)
+}
+
+fn parse_range(value: &str) -> Result<ByteRange, Failure> {
+    let invalid = || Failure::new("SNAPSHOT_DIFF_RANGE");
+    let (first, last) = value.split_once("..").ok_or_else(invalid)?;
+    let first = decimal(first).map_err(|_| invalid())?;
+    let last = decimal(last).map_err(|_| invalid())?;
+    let range = ByteRange::new(ByteOffset::new(first), ByteOffset::new(last)).map_err(|_| invalid())?;
+    if range.len().get() > MAX_DIFF_RANGE_BYTES as u64 { return Err(invalid()); }
+    Ok(range)
 }
 
 pub(crate) fn run(args: &[OsString], stdout: &mut impl Write, stderr: &mut impl Write,
@@ -173,6 +198,9 @@ fn execute(options: &Options, out: &mut Output, budget: &ResourceBudget,
     let mut before = open(&options.paths[0], budget, 201, canceled)?;
     let mut after = open(&options.paths[1], budget, 202, canceled)?;
     let mut cursor = SnapshotComparison::in_scope(before.directory(), after.directory(), generation(), options.scope())?;
+    if let (Some(a), Some(b)) = (options.before_range, options.after_range) {
+        return compare_ranges(options, &mut before, &mut after, &mut cursor, a, b, out, budget, canceled);
+    }
     let (mut shown, mut omitted, mut work, mut peak_pair) = (0usize, 0usize, 0u64, 0usize);
     let mut detail_complete = true;
     let mut skipped = 0u64;
@@ -222,40 +250,7 @@ fn execute(options: &Options, out: &mut Output, budget: &ResourceBudget,
                 let diff = pair.compare(generation(), ComparisonLimits { max_work: options.work - work,
                     max_edit_distance: options.edits, ..Default::default() }, budget, allocation(205), &mut *canceled)?;
                 work += diff.stats().work_units;
-                let truncated = diff.spans().len() > options.hunks;
-                detail_complete &= diff.quality() == ComparisonQuality::Exact && !truncated;
-                if options.json {
-                    out.literal(",\"refinement\":")?; out.quoted(match diff.quality() { ComparisonQuality::Exact => "exact", ComparisonQuality::WorkLimit => "work-limit", ComparisonQuality::EditLimit => "edit-limit" })?;
-                    out.literal(",\"before_file_id\":")?; out.integer(requests[0].file().get())?;
-                    out.literal(",\"after_file_id\":")?; out.integer(requests[1].file().get())?;
-                    out.literal(",\"edit_distance\":")?;
-                    if let Some(distance) = diff.stats().edit_distance { out.integer(distance as u64)?; } else { out.literal("null")?; }
-                    out.literal(",\"span_count\":")?; out.integer(diff.spans().len() as u64)?;
-                    out.literal(",\"spans_truncated\":")?; out.boolean(truncated)?;
-                    out.literal(",\"spans\":[")?;
-                }
-                for (i, span) in diff.spans().iter().take(options.hunks).enumerate() {
-                    if canceled() { return Err(Failure::canceled()); }
-                    let kind = match span.kind() { CorrespondenceKind::Equal => "equal", CorrespondenceKind::Changed => "changed", CorrespondenceKind::Unresolved => "unresolved" };
-                    if options.json {
-                        if i > 0 { out.literal(",")?; }
-                        out.literal("{\"kind\":")?; out.quoted(kind)?;
-                        out.literal(",\"before\":")?; out.range(span.before())?;
-                        out.literal(",\"after\":")?; out.range(span.after())?;
-                        if span.kind() != CorrespondenceKind::Equal {
-                            let old = diff.before_bytes(i).ok_or_else(|| Failure::new("SNAPSHOT_DIFF_RANGE"))?;
-                            let new = diff.after_bytes(i).ok_or_else(|| Failure::new("SNAPSHOT_DIFF_RANGE"))?;
-                            out.literal(",\"before_preview_hex\":")?; out.hex(&old[..old.len().min(64)])?;
-                            out.literal(",\"after_preview_hex\":")?; out.hex(&new[..new.len().min(64)])?;
-                            out.literal(",\"preview_truncated\":")?; out.boolean(old.len() > 64 || new.len() > 64)?;
-                        }
-                        out.literal("}")?;
-                    } else if span.kind() != CorrespondenceKind::Equal {
-                        out.literal("  ")?; out.literal(kind)?; out.literal(" before bytes ")?; out.range(span.before())?;
-                        out.literal(" after bytes ")?; out.range(span.after())?; out.literal("\n")?;
-                    }
-                }
-                if options.json { out.literal("]")?; }
+                detail_complete &= write_detail(options, &diff, requests, out, canceled)?;
             }
         }
         if options.json { out.literal("}")?; }
@@ -297,6 +292,98 @@ fn execute(options: &Options, out: &mut Output, budget: &ResourceBudget,
     }
     Ok(if !complete { EXIT_PARTIAL } else if stats.known_differences() > 0 { 1 } else { EXIT_OK })
 }
+/// A range query reads the two verified members even when their full digests
+/// agree: different intervals of identical bytes can still differ.
+#[allow(clippy::too_many_arguments)]
+fn compare_ranges(options: &Options, before: &mut PagedSnapshot<File>, after: &mut PagedSnapshot<File>,
+    cursor: &mut SnapshotComparison, a: ByteRange, b: ByteRange, out: &mut Output,
+    budget: &ResourceBudget, canceled: &mut impl FnMut() -> bool) -> Result<u8, Failure> {
+    let missing = || Failure::new("SNAPSHOT_DIFF_UNAVAILABLE_PAIR");
+    let change = cursor.next(before.directory(), after.directory(), generation(), &mut *canceled)?
+        .ok_or_else(missing)?;
+    let left = change.before_ordinal().and_then(|i| before.directory().member(i)).ok_or_else(missing)?;
+    let right = change.after_ordinal().and_then(|i| after.directory().member(i)).ok_or_else(missing)?;
+    let (PagedMemberData::Captured { byte_length: old_bytes, .. }, PagedMemberData::Captured { byte_length: new_bytes, .. })
+        = (left.data, right.data) else { return Err(missing()); };
+    if a.end().get() > old_bytes as u64 || b.end().get() > new_bytes as u64 { return Err(Failure::new("SNAPSHOT_DIFF_RANGE")); }
+    let requests = [request(left.ordinal as u64 + 1, 1)?, request(right.ordinal as u64 + 65_537, 2)?];
+    if options.json {
+        out.literal("{\"schema\":")?; out.quoted(SCHEMA)?;
+        out.literal(",\"status\":\"ok\",\"command\":\"snapshot-diff-ranges\",\"comparison_scope\":\"explicit-original-ranges\",\"live_roots_accessed\":false,\"granularity\":\"original-bytes\",\"before_digest\":")?;
+        out.quoted(&before.directory().digest().to_hex())?;
+        out.literal(",\"after_digest\":")?; out.quoted(&after.directory().digest().to_hex())?;
+        out.literal(",\"path\":")?; out.path(&RawPath::from_bytes(left.path).to_path_buf())?;
+        out.literal(",\"before\":")?; member(out, Some(left))?;
+        out.literal(",\"after\":")?; member(out, Some(right))?;
+        out.literal(",\"before_input_range\":")?; out.range(a)?;
+        out.literal(",\"after_input_range\":")?; out.range(b)?;
+    } else {
+        out.literal("Comparing original-byte ranges in saved member ")?;
+        out.path(&RawPath::from_bytes(left.path).to_path_buf())?;
+        out.literal("\n  before ")?; out.range(a)?; out.literal(" after ")?; out.range(b)?; out.literal("\n")?;
+    }
+    let pair = SnapshotPair::load(before, after, change, requests, generation(), budget,
+        [allocation(203), allocation(204)], &mut *canceled)?;
+    let limits = ComparisonLimits { max_source_bytes: MAX_DIFF_RANGE_BYTES,
+        max_work: options.work, max_edit_distance: options.edits };
+    let report = pair.compare_ranges(a, b, generation(), limits, budget, allocation(205), &mut *canceled)?;
+    let complete = write_detail(options, &report, requests, out, canceled)?;
+    let relation = match report.relation() {
+        ComparisonRelation::Identical => "identical", ComparisonRelation::Different => "different",
+        ComparisonRelation::Undetermined => "undetermined",
+    };
+    if options.json {
+        out.literal(",\"relation\":")?; out.quoted(relation)?;
+        out.literal(",\"complete\":")?; out.boolean(complete)?;
+        out.literal(",\"diff_work_units\":")?; out.integer(report.stats().work_units)?;
+        out.literal(",\"member_payload_bytes_loaded\":")?;
+        out.integer(before.load_stats().bytes_read + after.load_stats().bytes_read)?; out.literal("}\n")?;
+    } else {
+        out.literal("Selected ranges: ")?; out.literal(relation)?;
+        if !complete { out.literal(" (partial detail)")?; }
+        out.literal("\n")?;
+    }
+    Ok(if !complete { EXIT_PARTIAL } else if report.relation() == ComparisonRelation::Different { 1 } else { EXIT_OK })
+}
+
+fn write_detail(options: &Options, diff: &SnapshotPairComparison<'_>, requests: [CaptureRequest; 2],
+    out: &mut Output, canceled: &mut impl FnMut() -> bool) -> Result<bool, Failure> {
+    let truncated = diff.spans().len() > options.hunks;
+    if options.json {
+        out.literal(",\"refinement\":")?; out.quoted(match diff.quality() { ComparisonQuality::Exact => "exact", ComparisonQuality::WorkLimit => "work-limit", ComparisonQuality::EditLimit => "edit-limit" })?;
+        out.literal(",\"before_file_id\":")?; out.integer(requests[0].file().get())?;
+        out.literal(",\"after_file_id\":")?; out.integer(requests[1].file().get())?;
+        out.literal(",\"edit_distance\":")?;
+        if let Some(distance) = diff.stats().edit_distance { out.integer(distance as u64)?; } else { out.literal("null")?; }
+        out.literal(",\"span_count\":")?; out.integer(diff.spans().len() as u64)?;
+        out.literal(",\"spans_truncated\":")?; out.boolean(truncated)?;
+        out.literal(",\"spans\":[")?;
+    }
+    for (i, span) in diff.spans().iter().take(options.hunks).enumerate() {
+        if canceled() { return Err(Failure::canceled()); }
+        let kind = match span.kind() { CorrespondenceKind::Equal => "equal", CorrespondenceKind::Changed => "changed", CorrespondenceKind::Unresolved => "unresolved" };
+        if options.json {
+            if i > 0 { out.literal(",")?; }
+            out.literal("{\"kind\":")?; out.quoted(kind)?;
+            out.literal(",\"before\":")?; out.range(span.before())?;
+            out.literal(",\"after\":")?; out.range(span.after())?;
+            if span.kind() != CorrespondenceKind::Equal {
+                let old = diff.before_bytes(i).ok_or_else(|| Failure::new("SNAPSHOT_DIFF_RANGE"))?;
+                let new = diff.after_bytes(i).ok_or_else(|| Failure::new("SNAPSHOT_DIFF_RANGE"))?;
+                out.literal(",\"before_preview_hex\":")?; out.hex(&old[..old.len().min(64)])?;
+                out.literal(",\"after_preview_hex\":")?; out.hex(&new[..new.len().min(64)])?;
+                out.literal(",\"preview_truncated\":")?; out.boolean(old.len() > 64 || new.len() > 64)?;
+            }
+            out.literal("}")?;
+        } else if span.kind() != CorrespondenceKind::Equal {
+            out.literal("  ")?; out.literal(kind)?; out.literal(" before bytes ")?; out.range(span.before())?;
+            out.literal(" after bytes ")?; out.range(span.after())?; out.literal("\n")?;
+        }
+    }
+    if options.json { out.literal("]")?; }
+    Ok(diff.quality() == ComparisonQuality::Exact && !truncated)
+}
+
 fn request(file: u64, revision: u64) -> Result<CaptureRequest, Failure> {
     let file = FileId::new(owner(), file).map_err(|_| Failure::new("SNAPSHOT_DIFF_IDENTITY"))?;
     let revision = SourceRevision::new(owner(), revision).map_err(|_| Failure::new("SNAPSHOT_DIFF_IDENTITY"))?;

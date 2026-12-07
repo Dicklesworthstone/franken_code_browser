@@ -222,6 +222,15 @@ impl SnapshotPair {
         Ok(SnapshotPairComparison { inner: CaptureComparison::build(&self.before.capture, &self.after.capture,
             generation, limits, budget, allocation, canceled)? })
     }
+    /// Compare only the given absolute byte ranges of this verified pair.
+    /// Neither a whole-file difference nor a historical identity is inferred.
+    pub fn compare_ranges(&self, before: ByteRange, after: ByteRange, generation: QueryGeneration,
+        limits: ComparisonLimits, budget: &ResourceBudget, allocation: ResourceAllocationId,
+        canceled: impl FnMut() -> bool) -> Result<SnapshotPairComparison<'_>, SnapshotCompareError> {
+        if generation != self.change.generation { return Err(SnapshotCompareError::Stale); }
+        Ok(SnapshotPairComparison { inner: CaptureComparison::build_ranges(&self.before.capture,
+            &self.after.capture, before, after, generation, limits, budget, allocation, canceled)? })
+    }
     pub fn reader(&self, side: ComparisonSide, limits: ReaderLimits, budget: &ResourceBudget,
         allocation: ResourceAllocationId) -> Result<ComparisonReader<'_>, ReaderError> {
         Ok(ComparisonReader { inner: SourceReader::new(&self.side(side).source, limits, budget, allocation)? })

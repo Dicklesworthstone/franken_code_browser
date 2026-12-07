@@ -2845,3 +2845,17 @@ inside a partly resolved file. Their offsets may differ between versions.
 Remaining gaps carry the `unresolved` label and the shortest edit distance
 stays unknown. Selecting a smaller pair of byte ranges in the retained reader
 can give a comparison more precision.
+
+To refine an unresolved span, copy its original byte ranges into a member
+comparison. For example:
+
+```sh
+fcb snapshot diff before.fcbs after.fcbs --member src/lib.rs \
+  --before-range 120..540 --after-range 144..580 --json
+```
+
+Each half-open interval may cover up to 1 MiB. The response carries both
+archive digests, the member digests and absolute original-byte offsets. Exit
+0 means the selected bytes are equal, 1 means different, and 3 means the
+requested detail is partial. Bytes elsewhere in the two files do not affect
+the selected-range relation.

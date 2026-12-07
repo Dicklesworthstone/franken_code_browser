@@ -257,3 +257,47 @@ fn exact_present_member_in_partial_archives_is_comparable_but_missing_members_st
         assert_eq!(error.get("effect").text(), "none");
     }
 }
+
+#[test]
+fn range_refinement_preserves_source_offsets_and_can_differ_inside_identical_files() {
+    let f = Fixture::new();
+    for before in [true, false] { f.write(before, &[entry(b"p\xff", b"zzABC--ABDzzABC")], false, "same"); }
+    let base = ["--member-hex", "70ff", "--before-range", "2..5", "--after-range"];
+    let run_ranges = |target: &str| {
+        let mut flags = base.to_vec(); flags.push(target);
+        invoke(&extra(&f, &flags), || false)
+    };
+    let (code, shifted) = run_ranges("12..15");
+    assert_eq!(code, EXIT_OK); assert_eq!(shifted.get("command").text(), "snapshot-diff-ranges");
+    assert_eq!(shifted.get("relation").text(), "identical");
+    let span = &shifted.get("spans").array()[0];
+    assert_eq!(span.get("before").get("start").number(), 2);
+    assert_eq!(span.get("after").get("end").number(), 15);
+    let (code, changed) = run_ranges("7..10");
+    assert_eq!(code, 1); assert!(changed.get("complete").flag());
+    assert_eq!(changed.get("edit_distance").number(), 2);
+    assert_eq!(changed.get("before").get("source_digest"), changed.get("after").get("source_digest"));
+    let (code, empty) = run_ranges("15..15");
+    assert_eq!(code, 1); assert_eq!(empty.get("edit_distance").number(), 3);
+    let (code, bad) = run_ranges("15..16");
+    assert_eq!(code, EXIT_ERROR); assert_eq!(bad.get("error").get("code").text(), "SNAPSHOT_DIFF_RANGE");
+}
+
+#[test]
+fn range_query_refuses_incomplete_options_invalid_lengths_and_missing_members() {
+    let f = Fixture::new();
+    for before in [true, false] { f.write(before, &[], true, "same"); }
+    for flags in [
+        vec!["--member", "p", "--before-range", "0..5"],
+        vec!["--directory", "p", "--before-range", "0..1", "--after-range", "0..1"],
+        vec!["--member", "p", "--before-range", "5..4", "--after-range", "0..1"],
+        vec!["--member", "p", "--before-range", "0..1048577", "--after-range", "0..1"],
+        vec!["--member", "p", "--before-range", "0..1", "--after-range", "0..1", "--skip-changes", "3"],
+    ] {
+        let (code, rejected) = invoke(&extra(&f, &flags), || false);
+        assert_eq!(code, EXIT_ERROR); assert_eq!(rejected.get("effect").text(), "none");
+    }
+    let (code, missing) = invoke(&extra(&f, &["--member", "p", "--before-range", "0..0", "--after-range", "0..0"]), || false);
+    assert_eq!(code, EXIT_ERROR);
+    assert_eq!(missing.get("error").get("code").text(), "SNAPSHOT_DIFF_UNAVAILABLE_PAIR");
+}
