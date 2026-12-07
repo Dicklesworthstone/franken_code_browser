@@ -38,6 +38,8 @@ pub(crate) enum TextStatus {
     SourceUnavailable,
     NoSelection,
     UnsupportedEncoding,
+    /// The saved selection explicitly names original bytes, not decoded text.
+    OriginalBytes,
 }
 impl TextStatus {
     pub(crate) const fn name(self) -> &'static str {
@@ -49,6 +51,7 @@ impl TextStatus {
             Self::SourceUnavailable => "source-unavailable",
             Self::NoSelection => "no-selection",
             Self::UnsupportedEncoding => "unsupported-encoding",
+            Self::OriginalBytes => "original-bytes",
         }
     }
 }

@@ -66,6 +66,55 @@ fn lost_transfer_reply_is_reconciled_without_duplicating_the_accepted_note() {
     assert_eq!(desks.execute(desk, Command::State, || false).unwrap().as_str(), accepted.as_str());
 }
 
+#[test]
+fn byte_passage_transfer_covers_both_cancel_epochs_and_keeps_accepted_kind_after_close() {
+    for cancel_reader in [true, false] {
+        let (desks, desk, readers, reader) = populated();
+        let mut polls = 0;
+        let rejected = desks.import_observation_bytes(desk, &readers, reader, 0, 1, 1, 0, 5, || {
+            polls += 1;
+            if polls == 2 {
+                if cancel_reader { readers.cancel(reader).unwrap(); } else { desks.cancel(desk).unwrap(); }
+            }
+            false
+        });
+        assert!(rejected.is_err_and(AccessError::canceled));
+        let unchanged = desks.execute(desk, Command::State, || false).unwrap();
+        assert_eq!(field(unchanged.as_str(), "model_revision"), 0);
+        assert!(unchanged.as_str().contains("\"observed_passages\":[]"));
+        let accepted = desks.import_observation_bytes(desk, &readers, reader, 0, 2, 1, 0, 5, || false).unwrap();
+        assert!(accepted.as_str().contains("\"passage_kind\":\"original-bytes\""));
+        let passage = field(accepted.as_str(), "passage");
+        readers.close(reader).unwrap();
+        let read = desks.execute(desk, Command::ObservedPassage { expected: 2, passage }, || false).unwrap();
+        assert!(read.as_str().contains("\"original_hex\":\"6578616374\""));
+        assert!(read.as_str().contains("\"text\":null"));
+        assert!(read.as_str().contains("\"contains_replacements\":null"));
+        assert!(read.as_str().contains("\"text_unavailable_reason\":\"original-bytes\""));
+        assert!(read.as_str().contains("\"additional_source_bytes_read\":\"0\""));
+    }
+}
+
+#[test]
+fn lost_byte_passage_reply_reconciles_once_without_downgrading_to_text() {
+    let (desks, desk, readers, reader) = populated();
+    let lost = desks.with_session(desk, || false, |session, desk_stop| {
+        readers.with_retained(reader, |source, source_stop| {
+            session.import_observation_bytes(0, 1, source, 1, range(0, 5)?, &mut *source_stop)?;
+            readers.cancel(reader)?;
+            Ok(session.state(|| false)?)
+        }, &mut *desk_stop)
+    });
+    assert!(lost.is_err_and(AccessError::canceled));
+    let accepted = desks.execute(desk, Command::State, || false).unwrap();
+    assert_eq!(field(accepted.as_str(), "model_revision"), 1);
+    assert_eq!(accepted.as_str().matches("\"passage\":").count(), 1);
+    assert!(accepted.as_str().contains("\"passage_kind\":\"original-bytes\""));
+    assert!(desks.import_observation_bytes(desk, &readers, reader, 1, 1, 1, 0, 5, || false).is_err());
+    assert!(desks.import_observation_bytes(desk, &readers, desk, 1, 2, 1, 0, 5, || false).is_err());
+    assert_eq!(desks.execute(desk, Command::State, || false).unwrap().as_str(), accepted.as_str());
+}
+
 
 fn populated_stream() -> (DeskSessions, u64, catalog_stream_sessions::CatalogStreamSessions, u64, u64, std::path::PathBuf) {
     let desks = DeskSessions::new(); let desk = desks.create().unwrap();

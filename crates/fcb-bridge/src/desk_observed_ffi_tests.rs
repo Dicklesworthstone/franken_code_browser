@@ -63,6 +63,54 @@ fn c_observed_passage_outlives_source_and_round_trips_length_prefixed_notes() {
     assert!(consume(fcb_desk_observed_passage(desk, 2, passage)).contains("DESK_HANDLE_UNKNOWN"));
 }
 
+#[test]
+fn c_byte_passage_keeps_partial_scalar_without_exposing_decoder_context_or_live_replacement() {
+    let _guard = crate::reader_ffi::FFI_TEST_LOCK.lock().unwrap();
+    let desk = fcb_desk_create(); assert_ne!(desk, 0); ok(fcb_desk_start(desk));
+    let reader = fcb_observed_reader_create(); assert_ne!(reader, 0);
+    let root = std::env::temp_dir().join(format!("fcb-desk-observed-byte-abi-{}-{desk}", std::process::id()));
+    fs::create_dir(&root).unwrap(); let path = root.join("source");
+    fs::write(&path, b"\xef\xbb\xbfA\xf0\x9f\xa6\x80B\x00\xff").unwrap();
+    let path_hex: String = path.as_os_str().as_encoded_bytes().iter().map(|byte| format!("{byte:02x}")).collect();
+    let path_hex = CString::new(path_hex).unwrap();
+    ok(unsafe { fcb_observed_reader_open_file(reader, path_hex.as_ptr(), None, std::ptr::null_mut()) });
+    ok(unsafe { fcb_observed_reader_window(reader, 5, 1, 1, None, std::ptr::null_mut()) });
+    let before = ok(fcb_observed_reader_info(reader));
+    for (source, observation, start, end) in [
+        (desk, 1, 5, 6), (reader, 99, 5, 6), (reader, 1, 4, 5),
+        (reader, 1, 6, 7), (reader, 1, 5, 5), (reader, 1, 6, 5),
+    ] {
+        let rejected = consume(fcb_desk_import_observation_bytes(desk, 0, 1,
+            source, observation, start, end));
+        assert!(rejected.contains("\"status\":\"error\""), "{rejected}");
+    }
+    assert!(consume(fcb_desk_import_observation(desk, 0, 1, reader, 1, 5, 6))
+        .contains("\"status\":\"error\""));
+    assert!(ok(fcb_desk_state(desk)).contains("\"observed_passages\":[]"));
+    let imported = ok(fcb_desk_import_observation_bytes(desk, 0, 1, reader, 1, 5, 6));
+    assert!(imported.contains("\"passage_kind\":\"original-bytes\""));
+    let passage = field(&imported, "passage");
+    let after = ok(fcb_observed_reader_info(reader));
+    for key in ["payload_bytes_read", "read_calls"] { assert_eq!(field(&before, key), field(&after, key)); }
+    assert_eq!(fcb_observed_reader_close(reader), 1);
+    fs::write(&path, b"unrelated current file").unwrap();
+    let label = CString::new("Byte evidence").unwrap(); let body = b"One byte\0not decoded";
+    let edited = ok(unsafe { fcb_desk_edit_observed_passage(desk, 1, 2, passage, 1,
+        label.as_ptr(), body.as_ptr(), body.len() as u64) });
+    assert!(edited.contains("\"passage_kind\":\"original-bytes\""));
+    let pending = fcb_desk_observed_passage(desk, 2, passage);
+    assert_eq!(fcb_desk_close(desk), 1);
+    let read = ok(pending);
+    assert!(read.contains("\"original_hex\":\"9f\""));
+    assert!(read.contains("\"text\":null"));
+    assert!(read.contains("\"contains_replacements\":null"));
+    assert!(read.contains("\"text_unavailable_reason\":\"original-bytes\""));
+    assert!(read.contains("One byte\\u0000not decoded"));
+    assert!(read.contains("\"source_reopened\":false"));
+    assert!(read.contains("\"additional_source_bytes_read\":\"0\""));
+    assert!(!read.contains("unrelated current file"));
+}
+
 
 #[test]
 fn c_stream_excerpt_import_preserves_both_query_families_and_rejects_cross_family_handles() {

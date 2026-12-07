@@ -311,6 +311,19 @@ impl DeskSessions {
             }, &mut *desk_stop)
         })
     }
+    /// Keep an explicit byte selection under both handle epochs. The source
+    /// validates its accepted byte window without decoding or reading again.
+    pub(super) fn import_observation_bytes(&self, handle: u64, readers: &ObservedReaderSessions,
+        reader: u64, expected: u64, attempt: u64, observation: u64, start: u64, end: u64,
+        canceled: impl FnMut() -> bool) -> Result<HostResponse, AccessError> {
+        let selected = range(start, end)?;
+        self.with_session(handle, canceled, |desk, desk_stop| {
+            readers.with_retained(reader, |source, source_stop| {
+                desk.import_observation_bytes(expected, attempt, source, observation, selected, &mut *source_stop)?;
+                Ok(desk.state(&mut *source_stop)?)
+            }, &mut *desk_stop)
+        })
+    }
     /// Preserve a frozen-atlas search excerpt under its accepted query owner.
     pub(super) fn import_atlas_stream_excerpt(&self, handle: u64, streams: &atlas_sessions::AtlasSessions,
         stream: u64, expected: u64, attempt: u64, generation: u64, position: usize,

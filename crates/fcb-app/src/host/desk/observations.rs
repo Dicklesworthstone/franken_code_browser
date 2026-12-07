@@ -5,7 +5,8 @@
 //! original offsets and observation evidence survive live changes and restore.
 
 use fcb::search::{DetectedEncoding, ExtentConsistency};
-use fcb::ui::reading_panes::desk::{DeskObservation, DeskObservedPassage, DeskObservationChange};
+use fcb::ui::reading_panes::desk::{DeskObservation, DeskObservedPassage, DeskObservationChange,
+    DeskObservedPassageKind};
 use super::{DeskSession, DeskSessionError, DeskError, DeskChange, ReadingDesk, ByteRange,
     HostResponse, Output, OutputError, RawPath, check, optional};
 use crate::EXIT_OK;
@@ -42,17 +43,42 @@ impl DeskSession {
     /// a pathname cannot substitute for that authority. No source I/O occurs.
     pub fn import_observation(&mut self, expected: u64, attempt: u64,
         reader: &mut ObservedReaderSession, observation: u64, selection: ByteRange,
+        canceled: impl FnMut() -> bool) -> Result<DeskObservationChange, DeskSessionError> {
+        self.import_observation_selection(expected, attempt, reader, observation, selection, false, canceled)
+    }
+
+    /// Keep an explicit original-byte selection from the accepted byte window.
+    /// Its saved kind survives notes and checkpoint recovery; arbitrary byte
+    /// endpoints never acquire a decoded-text claim. No source I/O occurs.
+    pub fn import_observation_bytes(&mut self, expected: u64, attempt: u64,
+        reader: &mut ObservedReaderSession, observation: u64, selection: ByteRange,
+        canceled: impl FnMut() -> bool) -> Result<DeskObservationChange, DeskSessionError> {
+        self.import_observation_selection(expected, attempt, reader, observation, selection, true, canceled)
+    }
+
+    fn import_observation_selection(&mut self, expected: u64, attempt: u64,
+        reader: &mut ObservedReaderSession, observation: u64, selection: ByteRange, original_bytes: bool,
         mut canceled: impl FnMut() -> bool) -> Result<DeskObservationChange, DeskSessionError> {
         self.validate_mutation(expected, attempt)?;
         check(&mut canceled)?;
         let allocation = self.next_id()?;
         let first_source_identity = self.claim_source_identity()?;
-        let retained = reader.retained_selection(observation, selection, &mut canceled)?;
+        let retained = if original_bytes {
+            reader.retained_byte_selection(observation, selection, &mut canceled)?
+        } else {
+            reader.retained_selection(observation, selection, &mut canceled)?
+        };
         #[cfg(unix)] {
             use std::os::unix::ffi::OsStrExt;
-            let changed = self.desk.import_observation(expected, attempt, &retained.extent,
-                retained.path.as_os_str().as_bytes(), retained.encoding, retained.selection,
-                first_source_identity, allocation, canceled)?;
+            let changed = if original_bytes {
+                self.desk.import_observation_bytes(expected, attempt, &retained.extent,
+                    retained.path.as_os_str().as_bytes(), retained.encoding, retained.selection,
+                    first_source_identity, allocation, canceled)?
+            } else {
+                self.desk.import_observation(expected, attempt, &retained.extent,
+                    retained.path.as_os_str().as_bytes(), retained.encoding, retained.selection,
+                    first_source_identity, allocation, canceled)?
+            };
             self.next_source = self.next_source.max(changed.next_source_identity);
             Ok(changed)
         }
@@ -82,21 +108,34 @@ impl DeskSession {
     /// its checkpoint has been restored. There is no live-path fallback.
     pub fn observed_passage(&mut self, expected: u64, passage: u64,
         mut canceled: impl FnMut() -> bool) -> Result<HostResponse, DeskSessionError> {
-        let allocation = self.next_id()?;
-        let text = self.desk.read_observed_passage(expected, passage, allocation, &mut canceled)?;
+        check(&mut canceled)?;
+        let text = match self.desk.observed_passage(expected, passage)?.kind() {
+            DeskObservedPassageKind::DecodedText => {
+                let allocation = self.next_id()?;
+                Some(self.desk.read_observed_passage(expected, passage, allocation, &mut canceled)?)
+            }
+            DeskObservedPassageKind::OriginalBytes => None,
+        };
         let mut out = self.output("observed-passage")?;
         let saved = self.desk.observed_passage(expected, passage)?;
-        if text.range() != saved.selection() { return Err(DeskError::InvalidLocation.into()); }
+        if text.as_ref().is_some_and(|text| text.range() != saved.selection()) {
+            return Err(DeskError::InvalidLocation.into());
+        }
         let observation = self.desk.observation(expected, saved.observation())?;
         out.literal(",\"capture_kind\":\"observed-extent\",\"whole_file_immutable\":false,\"source_reopened\":false,\"observation\":")?;
         encode_observation(&mut out, observation)?;
         out.literal(",\"passage\":")?; encode_passage(&mut out, saved)?;
-        out.literal(",\"text\":")?; out.quoted(text.text())?;
+        out.literal(",\"passage_kind\":")?; out.quoted(passage_kind(saved.kind()))?;
+        out.literal(",\"text\":")?;
+        if let Some(text) = &text { out.quoted(text.text())?; } else { out.literal("null")?; }
         out.literal(",\"original_hex\":")?;
         let bytes = observation.extent().range_bytes(saved.selection())
             .map_err(super::ObservedReaderError::from)?;
         out.hex(bytes)?;
-        out.literal(",\"contains_replacements\":")?; out.boolean(text.has_replacements())?;
+        out.literal(",\"contains_replacements\":")?;
+        if let Some(text) = &text { out.boolean(text.has_replacements())?; } else { out.literal("null")?; }
+        out.literal(",\"text_unavailable_reason\":")?;
+        if text.is_some() { out.literal("null")?; } else { out.quoted("original-bytes")?; }
         out.literal("}\n")?;
         self.finish(out, EXIT_OK, &mut canceled)
     }
@@ -164,10 +203,16 @@ pub(super) fn encode_observation(out: &mut Output, observation: &DeskObservation
 }
 fn encode_passage(out: &mut Output, passage: &DeskObservedPassage) -> Result<(), OutputError> {
     out.literal("{\"passage\":")?; out.integer(passage.id())?;
+    out.literal(",\"passage_kind\":")?; out.quoted(passage_kind(passage.kind()))?;
     out.literal(",\"observation\":")?; out.integer(passage.observation())?;
     out.literal(",\"update_sequence\":")?; out.integer(passage.update_sequence())?;
     out.literal(",\"label\":")?; out.quoted(passage.label())?;
     out.literal(",\"body\":")?; out.quoted(passage.body())?;
     out.literal(",\"selection\":")?; out.range(passage.selection())?;
     out.literal("}")
+}
+
+pub(super) const fn passage_kind(kind: DeskObservedPassageKind) -> &'static str {
+    match kind { DeskObservedPassageKind::DecodedText => "decoded-text",
+        DeskObservedPassageKind::OriginalBytes => "original-bytes" }
 }

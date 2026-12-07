@@ -152,6 +152,19 @@ pub extern "C" fn fcb_desk_import_observation(handle: u64, expected: u64, attemp
         desks.import_observation(handle, readers, reader, expected, attempt, observation, start, end, || false)
     }))
 }
+/// Keep <=256 KiB of exact original bytes from the observation's accepted byte
+/// window, including partial scalar/BOM bytes and malformed input. No decoder,
+/// live source read or pathname lookup is used. The passage is explicitly
+/// original-bytes; saved text and contains_replacements are null. Both handles
+/// remain alive through return, and a lost reply requires state reconciliation.
+#[unsafe(no_mangle)]
+pub extern "C" fn fcb_desk_import_observation_bytes(handle: u64, expected: u64, attempt: u64,
+    reader: u64, observation: u64, start: u64, end: u64) -> *mut c_char {
+    reply(|| answer(handle, |desks| {
+        let readers = super::observed_reader_ffi::registry().ok_or(AccessError::InvalidArgument)?;
+        desks.import_observation_bytes(handle, readers, reader, expected, attempt, observation, start, end, || false)
+    }))
+}
 /// Keep the accepted search result's full lossless captured excerpt, including
 /// its original observation and bounded decoder context. Family 0 is a frozen
 /// atlas query and requires revision 0; family 1 is a progressive catalog query

@@ -370,6 +370,29 @@ impl ObservedReaderSession {
         Ok(RetainedObservedSelection { extent: page.extent, path: &self.path, encoding, selection })
     }
 
+    /// Retain exact original bytes selected in the observation's accepted byte
+    /// window. This explicit byte route permits BOM bytes, malformed input and
+    /// partial UTF-8/UTF-16 units without claiming that they form logical text.
+    /// Decoder context outside the requested visible window is not selectable.
+    /// No decoding, source I/O or new observation occurs.
+    pub fn retained_byte_selection(&mut self, observation: u64, selection: ByteRange,
+        mut canceled: impl FnMut() -> bool) -> Result<RetainedObservedSelection<'_>, ObservedReaderError> {
+        check(&mut canceled)?;
+        if selection.is_empty() || selection.len().get() > MAX_OBSERVED_READER_WINDOW_BYTES as u64 {
+            return Err(ObservedReaderError::InvalidRange);
+        }
+        let page = self.observation(observation)?.clone();
+        let available = page.extent.range();
+        if selection.start() < page.plan.visible.start().max(available.start())
+            || selection.end() > page.plan.visible.end().min(available.end()) {
+            return Err(ObservedReaderError::InvalidRange);
+        }
+        page.extent.range_bytes(selection)?;
+        check(&mut canceled)?;
+        let encoding = page.encoding.for_extent(&page.extent);
+        Ok(RetainedObservedSelection { extent: page.extent, path: &self.path, encoding, selection })
+    }
+
     /// Exact retained bytes, never a live read or a clipboard side effect.
     /// A stale ID, unknown hole, reversed range or oversized copy is refused.
     pub fn copy_range(&mut self, observation: u64, start: u64, end: u64,

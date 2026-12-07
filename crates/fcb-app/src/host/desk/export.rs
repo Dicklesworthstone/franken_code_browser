@@ -7,7 +7,7 @@
 
 use std::path::Path;
 use fcb::{ArenaOwnerId, ByteLength, ByteRange, SourceCapture,
-    ui::reading_panes::desk::{DeskBookmark, DeskObservation, DeskObservedPassage}};
+    ui::reading_panes::desk::{DeskBookmark, DeskObservation, DeskObservedPassage, DeskObservedPassageKind}};
 use fcb::store::envelope::{Sha256, Sha256Digest};
 use super::{DeskSession, DeskSessionError, DeskError, Output, OutputError, HostResponse,
     check, location_fields, persistence::{self, CheckpointIoError, CheckpointSave, CheckpointSaveEffect}};
@@ -129,9 +129,13 @@ impl DeskSession {
         }
         let [pack_id, metadata_id, decode_id] = self.ids()?;
         let mut pack = Output::new(self.desk.owner(), limits.output_bytes, &self.budget, pack_id)?;
-        let _decode_scratch = self.budget.try_reserve_managed(self.desk.owner(), decode_id,
-            ByteLength::new(source_pack_text::DECODE_SCRATCH_BYTES))
-            .map_err(|_| DeskError::ResourceDenied)?;
+        let needs_text = self.desk.bookmarks().iter().any(|bookmark| bookmark.location().selection.is_some())
+            || self.desk.observed_passages().iter().any(|passage| passage.kind() == DeskObservedPassageKind::DecodedText);
+        let _decode_scratch = if needs_text {
+            Some(self.budget.try_reserve_managed(self.desk.owner(), decode_id,
+                ByteLength::new(source_pack_text::DECODE_SCRATCH_BYTES))
+                .map_err(|_| DeskError::ResourceDenied)?)
+        } else { None };
         header(&mut pack, self, limits)?;
         let with_observations = !self.desk.observed_passages().is_empty();
         let mut metadata = Output::new(self.desk.owner(), METADATA_SCRATCH, &self.budget, metadata_id)?;
@@ -192,7 +196,7 @@ impl DeskSession {
                 Some(range) => {
                     let (start, end) = range.as_usize_bounds().map_err(|_| DeskError::InvalidLocation)?;
                     Some(PackSelection { bytes: source.bytes().get(start..end).ok_or(DeskError::InvalidLocation)?,
-                        source: TextSource::complete(source.bytes()), range })
+                        source: Some(TextSource::complete(source.bytes())), range })
                 }
             };
             selection_output(&mut pack, selected, limits, &mut payload_room, &mut text_room,
@@ -207,9 +211,12 @@ impl DeskSession {
             let selected = observation.extent().range_bytes(passage.selection())
                 .map_err(super::ObservedReaderError::from)?;
             let extent = observation.extent();
-            let selected = PackSelection { bytes: selected,
-                source: TextSource { bytes: extent.bytes(), original_start: extent.range().start().get(),
-                    encoding: observation.encoding() }, range: passage.selection() };
+            let text_source = match passage.kind() {
+                DeskObservedPassageKind::DecodedText => Some(TextSource { bytes: extent.bytes(),
+                    original_start: extent.range().start().get(), encoding: observation.encoding() }),
+                DeskObservedPassageKind::OriginalBytes => None,
+            };
+            let selected = PackSelection { bytes: selected, source: text_source, range: passage.selection() };
             selection_output(&mut pack, Some(selected), limits, &mut payload_room, &mut text_room,
                 output_reason, &mut coverage, canceled)?;
         }
@@ -304,6 +311,8 @@ fn observed_entry_metadata(out: &mut Output, passage: &DeskObservedPassage,
     out.literal("{\"ordinal\":")?; out.integer(ordinal as u64)?;
     out.literal(",\"capture_kind\":\"observed-extent\",\"payload_scope\":\"selected-range-only\",\"passage_id\":")?;
     out.integer(passage.id())?;
+    out.literal(",\"passage_kind\":")?;
+    out.quoted(super::observations::passage_kind(passage.kind()))?;
     out.literal(",\"passage_update_sequence\":")?; out.integer(passage.update_sequence())?;
     out.literal(",\"label\":")?; out.quoted(passage.label())?;
     out.literal(",\"body\":")?; out.quoted(passage.body())?;
@@ -311,7 +320,9 @@ fn observed_entry_metadata(out: &mut Output, passage: &DeskObservedPassage,
     out.literal(",\"observation\":")?;
     super::observations::encode_observation(out, observation)
 }
-struct PackSelection<'a> { bytes: &'a [u8], source: TextSource<'a>, range: ByteRange }
+// A byte passage deliberately has no text source. Its observation's encoding
+// remains provenance and cannot silently opt that passage into Unicode export.
+struct PackSelection<'a> { bytes: &'a [u8], source: Option<TextSource<'a>>, range: ByteRange }
 struct TextRoom { bytes: usize, scalars: usize }
 
 fn selection_output(out: &mut Output, selection: Option<PackSelection<'_>>, limits: DeskSourcePackLimits,
@@ -340,12 +351,16 @@ fn selection_output(out: &mut Output, selection: Option<PackSelection<'_>>, limi
     match selected {
         Some(selection) => {
             source_hex(out, selection.bytes, canceled)?;
-            let text = source_pack_text::prepare(selection.source, selection.range,
-                text_room.bytes.saturating_add(4), text_room.scalars.saturating_add(4), canceled).map_err(text_error)?;
-            source_pack_text::write_fields(out, &text, canceled).map_err(text_error)?;
-            if text.status() == TextStatus::Exact {
-                text_room.bytes -= text.json_bytes().saturating_sub(4);
-                text_room.scalars -= text.json_scalars().saturating_sub(4);
+            if let Some(source) = selection.source {
+                let text = source_pack_text::prepare(source, selection.range,
+                    text_room.bytes.saturating_add(4), text_room.scalars.saturating_add(4), canceled).map_err(text_error)?;
+                source_pack_text::write_fields(out, &text, canceled).map_err(text_error)?;
+                if text.status() == TextStatus::Exact {
+                    text_room.bytes -= text.json_bytes().saturating_sub(4);
+                    text_room.scalars -= text.json_scalars().saturating_sub(4);
+                }
+            } else {
+                source_pack_text::write_unavailable_fields(out, TextStatus::OriginalBytes)?;
             }
         }
         None => {

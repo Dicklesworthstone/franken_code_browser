@@ -29,12 +29,23 @@ char *fcb_desk_state(uint64_t handle);
  * Import binds a retained observed-reader handle plus observation identity and
  * nonempty visible selection. Keep both handles alive until the worker returns.
  * Repeated selections share immutable observation backing, with distinct notes.
- * Read returns command observed-passage, nested observation/passage, logical
- * text, exact selected original_hex and contains_replacements. It performs no
+ * Passage records include passage_kind: decoded-text or original-bytes.
+ * Read returns command observed-passage, nested observation/passage, top-level
+ * passage_kind, exact selected original_hex, text and contains_replacements. It performs no
  * live source reads and never claims the unseen file is immutable.
  * Edit/forget additionally require the accepted passage update_sequence.
  * Label/body contracts match fcb_desk_annotate; late cancel is not rollback. */
 char *fcb_desk_import_observation(uint64_t handle, uint64_t expected, uint64_t attempt,
+    uint64_t reader, uint64_t observation, uint64_t start, uint64_t end);
+/* Explicit original-byte Keep: <=256 KiB inside the accepted byte_window,
+ * including partial UTF-8/UTF-16 units, BOM bytes and malformed input. Decoder
+ * context outside that window is refused. No source I/O or decoding occurs.
+ * The saved kind is original-bytes; observed-passage replies have text:null,
+ * contains_replacements:null and text_unavailable_reason:"original-bytes".
+ * Notes, recovery and exact byte export retain this kind. The text import
+ * above preserves its existing scalar/BOM validation. Handle lifetime,
+ * mutation attempts and returned-string ownership follow the same contract. */
+char *fcb_desk_import_observation_bytes(uint64_t handle, uint64_t expected, uint64_t attempt,
     uint64_t reader, uint64_t observation, uint64_t start, uint64_t end);
 /* Keep a search result's full lossless captured excerpt as an observed passage.
  * family=0: frozen atlas stream, revision MUST be 0. family=1: progressive
