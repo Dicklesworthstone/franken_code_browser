@@ -430,7 +430,7 @@ private struct AtlasPreparedProjectRefresh: Sendable {
     @State private var focusRequest = UUID()
     @State private var selectedMatch: AtlasMatch?
     @State private var acceptedAtlasSearchRow: AtlasSearchRowID?
-    @State private var readerSearchImport: (target: UUID, row: AtlasSearchRowID)?
+    @State private var readerSearchImport: (target: UUID, row: AtlasSearchRowID, navigation: UUID?)?
     @State private var sourceError: String?
     @State private var status = "Choose a project, then search exact text or click any file."
     @State private var contentBounds = CGRect(x: 0, y: 0, width: 4096, height: 4096)
@@ -697,6 +697,16 @@ private struct AtlasPreparedProjectRefresh: Sendable {
     private var wantsCapturedIndex: Bool { useCapturedIndex }
     private var effectiveSearchCaseSensitive: Bool { !searchMode.supportsCaseMatching || searchCaseSensitive }
     private var effectiveSearchCountAllMatches: Bool { (searchMode.isTextual || wantsCapturedIndex) && searchCountAllMatches }
+    private var currentAtlasSearchRow: AtlasSearchRowID? {
+        guard let row = acceptedAtlasSearchRow, row == selectedHit, searchIsCurrent else { return nil }
+        if usesPagedReader {
+            guard let reader = workspaceReader?.reader, let imported = readerSearchImport,
+                  imported.row == row, imported.target == reader.openedSearchTargetID,
+                  imported.navigation == reader.navigation else { return nil }
+        }
+        return row
+    }
+
     private var overlayIsCurrent: Bool {
         !hasRetainedAtlas && searchIsCurrent && overlayContentRevision == atlasResidency.contentRevision
     }
@@ -2103,6 +2113,8 @@ private struct AtlasPreparedProjectRefresh: Sendable {
                     }
                 } else {
                     let acceptedLayout = atlasRevision
+                    let matchRequest = currentAtlasSearchRow.map { _ in focusRequest }
+                    let displayedMatch = overlayIsCurrent && matchRequest != nil ? selectedMatch : nil
                     ZStack {
                         AtlasCanvas(
                             active: !showsCity,
@@ -2111,10 +2123,9 @@ private struct AtlasPreparedProjectRefresh: Sendable {
                             contentRevision: atlasResidency.contentRevision,
                             focusRequest: focusRequest,
                             focusPath: usesPagedReader ? workspaceReader?.relativePath : selectedPath.map { Array($0.utf8) },
-                            matchRequest: acceptedAtlasSearchRow != nil && acceptedAtlasSearchRow == selectedHit && searchIsCurrent
-                                ? focusRequest : nil,
-                            selectedMatch: overlayIsCurrent ? selectedMatch : nil,
-                            searchRows: overlayIsCurrent ? (selectedMatch?.highlightedRows(in: searchRows) ?? searchRows) : [],
+                            matchRequest: matchRequest,
+                            selectedMatch: displayedMatch,
+                            searchRows: overlayIsCurrent ? (displayedMatch?.highlightedRows(in: searchRows) ?? searchRows) : [],
                             scopeLabel: atlasScopeLabel,
                             metadata: atlasEntries,
                             residency: atlasResidency,
@@ -2764,6 +2775,7 @@ private struct AtlasPreparedProjectRefresh: Sendable {
            let hit = searchPresentation?.captureCandidate(for: imported.row, in: searchContext),
            hit.pathBytes == capture.relativePath {
             acceptedAtlasSearchRow = imported.row
+            readerSearchImport = (imported.target, imported.row, capture.reader.navigation)
             selectedMatch = resolvedMatches[hit.id]
         }
         selectedReaderSelection = nil
@@ -3642,9 +3654,8 @@ private struct AtlasPreparedProjectRefresh: Sendable {
               report.countAllMatches == effectiveSearchCountAllMatches,
               !loadingProject, canRebind else { return }
         prepareSearchOverlay(report, context: searchContext, retainingReportID: reportID)
-        selectedMatch = acceptedAtlasSearchRow.flatMap { row in
-            guard selectedHit == row, searchPresentation?.captureCandidate(for: row, in: searchContext) != nil else { return nil }
-            return resolvedMatches[row.hit]
+        selectedMatch = currentAtlasSearchRow.flatMap { row in
+            searchPresentation?.captureCandidate(for: row, in: searchContext) == nil ? nil : resolvedMatches[row.hit]
         }
     }
 
@@ -4097,7 +4108,7 @@ private struct AtlasPreparedProjectRefresh: Sendable {
             }
             // This current row authorizes one independent capture transfer.
             // Query edits cannot revoke its accepted reader or lend it a path.
-            readerSearchImport = (target.id, row)
+            readerSearchImport = (target.id, row, nil)
             openWorkspaceReader(path, captured: target)
             return
         }
