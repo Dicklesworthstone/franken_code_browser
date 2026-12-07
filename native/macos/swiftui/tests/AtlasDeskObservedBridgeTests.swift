@@ -51,13 +51,24 @@ enum AtlasWorkspaceStreamTransport { static let nativeDomain = UUID() }
         precondition(observed.edit(h, r, a, o, 1, "label", String(repeating: "x", count: 16_385)) == nil)
         precondition(calls() == before, "Rejected inputs never cross the ABI")
 
-        reset()
         let keepBytes = observed.keepBytes!
+        reset()
         precondition(keepBytes(h, r, a, reader, o, start, end) == "{}")
-        for (index, value) in [h, r, a, reader, o, start, end, 1].enumerated() {
+        for (index, value) in [h, r, a, reader, o, start, end].enumerated() {
             precondition(argument(UInt64(index)) == value)
         }
-        precondition(keepBytes(h, r, a, reader, o, start, start) == nil && calls() == 1 && frees() == 1)
+        precondition(argument(7) == 1 && calls() == 1 && frees() == 1,
+            "Raw selections cross the additive byte import ABI, never the Unicode import")
+        precondition(keepBytes(h, r, a, 0, o, start, end) == nil)
+        precondition(keepBytes(h, r, a, reader, 0, start, end) == nil)
+        precondition(keepBytes(h, r, a, reader, o, end, start) == nil)
+        precondition(keepBytes(h, r, a, reader, o, start, start) == nil)
+        precondition(keepBytes(h, r, a, reader, o, start, start + 262_145) == nil)
+        precondition(keepBytes(h, r, a, reader, o, 0, UInt64.max) == nil)
+        precondition(calls() == 1 && frees() == 1)
+        mode(1)
+        precondition(keepBytes(h, r, a, reader, o, start, end) == nil && calls() == 2 && frees() == 1,
+            "A lost mutation reply remains uncertain and is not retried by the adapter")
 
         let stream = AtlasReadingDeskTransport.native.stream!
         precondition(stream.domain == AtlasWorkspaceStreamTransport.nativeDomain)
@@ -92,6 +103,28 @@ enum AtlasWorkspaceStreamTransport { static let nativeDomain = UUID() }
             precondition(retained.keep(h, r, a, reader, first, last) == nil)
         }
         precondition(calls() == 1 && frees() == 1, "Rejected retained selections never cross the ABI")
+
+        let keepRetainedBytes = retained.keepBytes!
+        reset()
+        precondition(keepRetainedBytes(h, r, a, reader, retainedStart, retainedEnd) == "{}")
+        for (index, value) in [h, r, a, reader, retainedStart, retainedEnd, 1].enumerated() {
+            precondition(argument(UInt64(index)) == value)
+        }
+        precondition(calls() == 1 && frees() == 1,
+            "Retained original bytes use their additive ABI with full-width handles and exact bounds")
+        precondition(keepRetainedBytes(h, r, a, reader, 1, 2) == "{}")
+        precondition(argument(4) == 1 && argument(5) == 2 && argument(6) == 1,
+            "A partial encoding marker is kept as one byte without boundary expansion")
+        precondition(keepRetainedBytes(h, r, a, 0, retainedStart, retainedEnd) == nil)
+        for (first, last) in [(retainedStart, retainedStart), (retainedEnd, retainedStart),
+            (retainedStart, retainedEnd + 1), (UInt64(0), UInt64.max),
+            (AtlasDeskRetainedPassageImport.maximumCaptureBytes, AtlasDeskRetainedPassageImport.maximumCaptureBytes + 1)] {
+            precondition(keepRetainedBytes(h, r, a, reader, first, last) == nil)
+        }
+        precondition(calls() == 2 && frees() == 2, "Rejected byte passages never cross the ABI")
+        mode(1)
+        precondition(keepRetainedBytes(h, r, a, reader, 1, 2) == nil && calls() == 3 && frees() == 2,
+            "A lost original-byte import reply is delivered once without replay")
 
         reset(); mode(1)
         precondition(observed.read(h, r, o) == nil && calls() == 1 && frees() == 0)

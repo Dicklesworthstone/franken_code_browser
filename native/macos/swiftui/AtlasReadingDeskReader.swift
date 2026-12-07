@@ -53,7 +53,11 @@ enum AtlasDeskReaderTransfer {
     }
 
     func canUpdate(_ desk: AtlasReadingDeskModel) -> Bool {
-        guard desk.canOperate, reader.canKeep, let current = reader.page,
+        // Updating an already retained pane accepts point and cross-page
+        // locations independently of the bounded passage-import limit.
+        guard desk.canOperate, reader.canPin, let current = reader.page,
+              let selected = reader.rangeForReadingDesk, selected.start <= selected.end,
+              selected.end <= current.identity.capturedBytes,
               current.identity.matches(identity), desk.state?.owner == owner,
               let original = desk.state?.panes.first(where: { $0.id == pane.id }) else { return false }
         return original.location.file == pane.location.file && original.location.revision == pane.location.revision
@@ -127,13 +131,13 @@ extension AtlasReadingDeskModel {
             }
             return try await reader.withRetainedReader(work)
         }
-        if original.identity.capturedBytes > AtlasReaderLimits.transferBytes {
+        if byteSelectionID != nil || original.identity.capturedBytes > AtlasReaderLimits.transferBytes {
             guard let range = try? AtlasDeskObservedRange(start: selected.start, end: selected.end) else { return }
             let identity = original.identity
             let target = AtlasDeskRetainedPassageImport(originOwner: identity.owner, originFile: identity.file,
                 originRevision: identity.revision, capturedBytes: identity.capturedBytes,
                 pathHex: identity.pathBytes.map { String(format: "%02x", $0) }.joined(),
-                encoding: identity.encoding, selection: range)
+                encoding: identity.encoding, selection: range, kind: byteSelectionID == nil ? .text : .bytes)
             keepRetainedPassage(target, sourceDomain: expectedDomain, using: retain)
         } else {
             keepCapture(start: selected.start, end: selected.end, sourceDomain: expectedDomain, using: retain)

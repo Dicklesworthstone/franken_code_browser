@@ -376,6 +376,16 @@ private final class AtlasObservedReaderSession: @unchecked Sendable {
     }
     var retentionDomain: UUID? { transport.domain }
     var selectionForRetention: AtlasObservedReaderSelection? { searchableSelection }
+    /// Raw retention has its own authority. It may include bytes omitted by
+    /// decoding, so it must never borrow a native text-selection receipt.
+    var byteSelectionForRetention: AtlasObservedReaderByteSelection? {
+        guard canCopy, let selected = currentByteSelection, let page, let session, let authority,
+              selected.end - selected.start <= AtlasByteWindow.maximumBytes,
+              selected.observation.identity.owner == session.handle,
+              selected.observation.identity.path == authority.input.absolutePath,
+              page.observation == selected.observation else { return nil }
+        return selected
+    }
 
     /// Transfer one already resolved observation through its original worker.
     /// The descriptor and file grant survive close/cancel until the foreign
@@ -383,14 +393,12 @@ private final class AtlasObservedReaderSession: @unchecked Sendable {
     func withRetainedObservation<Value: Sendable>(selectionID: UUID,
         observation: AtlasObservedReaderObservation, originalBytes: Bool = false,
         _ work: @escaping @Sendable (UInt64) throws -> Value) async throws -> Value {
-        try Task.checkCancellation()
-        let accepted: Bool
         if originalBytes {
-            accepted = canCopy && currentByteSelection?.id == selectionID && currentByteSelection?.observation == observation
-        } else {
-            accepted = searchableSelection?.id == selectionID && searchableSelection?.observation == observation
+            return try await withRetainedByteObservation(selectionID: selectionID, observation: observation, work)
         }
-        guard accepted, let original = session else {
+        try Task.checkCancellation()
+        guard let selected = searchableSelection, selected.id == selectionID,
+              selected.observation == observation, let original = session else {
             throw AtlasObservedReaderError.unavailable
         }
         let (ticket, cancellation) = begin("Keeping the selected observed passage…")
@@ -404,6 +412,36 @@ private final class AtlasObservedReaderSession: @unchecked Sendable {
                   page?.observation == observation else { throw AtlasObservedReaderError.canceled }
             finish(ticket)
             notice = "The reading desk is checking the retained passage. The rest of this file remains unobserved."
+            return value
+        } catch {
+            fail(error, ticket: ticket)
+            throw error
+        }
+    }
+
+    /// Lease the exact raw selection's original owner across a foreign import.
+    /// The receiver may have committed even when navigation or cancellation
+    /// suppresses delivery, so its attempt must be reconciled before retry.
+    func withRetainedByteObservation<Value: Sendable>(selectionID: UUID,
+        observation: AtlasObservedReaderObservation,
+        _ work: @escaping @Sendable (UInt64) throws -> Value) async throws -> Value {
+        try Task.checkCancellation()
+        guard let selected = byteSelectionForRetention, selected.id == selectionID,
+              selected.observation == observation, let original = session else {
+            throw AtlasObservedReaderError.unavailable
+        }
+        let (ticket, cancellation) = begin("Keeping the selected original bytes…")
+        do {
+            let value = try await withTaskCancellationHandler(operation: {
+                try await io.perform(cancellation: cancellation, keepingAlive: [original]) {
+                    try work(original.handle)
+                }
+            }, onCancel: { cancellation.cancel(); original.cancel() })
+            guard accepts(ticket, cancellation), session === original,
+                  currentByteSelection == selected, navigation == selected.navigation,
+                  page?.observation == observation else { throw AtlasObservedReaderError.canceled }
+            finish(ticket)
+            notice = "The reading desk is checking the retained original bytes. Other ranges remain unknown."
             return value
         } catch {
             fail(error, ticket: ticket)

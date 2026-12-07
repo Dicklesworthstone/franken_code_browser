@@ -149,8 +149,9 @@ private final class AtlasDeskCancellation: @unchecked Sendable {
     var canOperate: Bool { !busy && !closed }
     var readerDomain: UUID? { transport.readerDomain }
     var observedDomain: UUID? { transport.observed?.domain }
-    var supportsObservedBytePassages: Bool { transport.observed?.keepBytes != nil }
     var supportsObservedPassages: Bool { transport.observed != nil }
+    var supportsObservedBytePassages: Bool { transport.observed?.keepBytes != nil }
+    var supportsRetainedBytePassages: Bool { transport.observed != nil && transport.retainedPassage?.keepBytes != nil }
     var streamDomain: UUID? { transport.stream?.domain }
     var supportsStreamExcerpts: Bool { transport.stream != nil && transport.observed != nil }
     var supportsRecovery: Bool { recovery != nil }
@@ -703,13 +704,15 @@ private final class AtlasDeskCancellation: @unchecked Sendable {
     func keepObserved(_ target: AtlasDeskObservedImport, sourceDomain: UUID,
         using source: @escaping @MainActor (@escaping @Sendable (UInt64) throws -> String?) async throws -> String?) {
         guard let observed = transport.observed, observed.domain == sourceDomain else { return }
-        let keep: AtlasDeskObservedTransport.Keep
-        if target.kind == .bytes {
+        let importing: AtlasDeskObservedTransport.Keep
+        switch target.kind {
+        case .text: importing = observed.keep
+        case .bytes:
             guard let keepBytes = observed.keepBytes else { return }
-            keep = keepBytes
-        } else { keep = observed.keep }
+            importing = keepBytes
+        }
         keepObservation(target, using: source) { desk, revision, attempt, reader in
-            keep(desk, revision, attempt, reader, target.originObservation,
+            importing(desk, revision, attempt, reader, target.originObservation,
                 target.selection.start, target.selection.end)
         }
     }
@@ -726,15 +729,28 @@ private final class AtlasDeskCancellation: @unchecked Sendable {
     func keepRetainedPassage(_ target: AtlasDeskRetainedPassageImport, sourceDomain: UUID,
         using source: @escaping @MainActor (@escaping @Sendable (UInt64) throws -> String?) async throws -> String?) {
         guard canOperate, !hasUnverifiedChanges, target.isValid else { return }
+        let unavailable = target.kind == .bytes
+            ? "This reader connection cannot save original-byte passages. Its exact selection remains available in the reader."
+            : "This reader connection cannot save a bounded passage. Its retained source remains open."
         guard transport.observed != nil, let retained = transport.retainedPassage,
               retained.domain == sourceDomain, readerDomain == sourceDomain else {
-            notice = "This reader connection cannot save a bounded passage. Its retained source remains open."
+            notice = unavailable
             return
+        }
+        let importing: AtlasDeskRetainedPassageTransport.Keep
+        switch target.kind {
+        case .text: importing = retained.keep
+        case .bytes:
+            guard let keepBytes = retained.keepBytes else {
+                notice = unavailable
+                return
+            }
+            importing = keepBytes
         }
         keepPassage(originOwner: target.originOwner, using: source,
             matching: { observation, passage in target.matches(observation, passage: passage) }) {
                 desk, revision, attempt, reader in
-                retained.keep(desk, revision, attempt, reader, target.selection.start, target.selection.end)
+                importing(desk, revision, attempt, reader, target.selection.start, target.selection.end)
             }
     }
 
@@ -824,9 +840,11 @@ private final class AtlasDeskCancellation: @unchecked Sendable {
         let lease = try await ensureStarted(cancellation)
         guard let original = state, target.isCurrent(in: original) else { throw AtlasReadingDeskError.staleNote }
         let transport = transport
-        let json = try await withTaskCancellationHandler(operation: {
+        let page = try await withTaskCancellationHandler(operation: {
             try await io.perform(keepingAlive: [lease], cancellation: cancellation) {
-                observed.read(lease.handle, original.revision, target.id)
+                let json = observed.read(lease.handle, original.revision, target.id)
+                try cancellation.check()
+                return try AtlasDeskObservedPage.decode(json, state: original, target: target)
             }
         }, onCancel: { cancellation.cancel(); _ = transport.cancel(lease.handle) })
         try cancellation.check()
@@ -834,7 +852,7 @@ private final class AtlasDeskCancellation: @unchecked Sendable {
         guard !closed, target.isCurrent(in: state), state?.revision == original.revision else {
             throw AtlasReadingDeskError.staleNote
         }
-        return try AtlasDeskObservedPage.decode(json, state: original, target: target)
+        return page
     }
 
     func saveObservedNote(target: AtlasDeskObservedTarget, label: String, body: String) async throws -> AtlasDeskObservedNoteOutcome {

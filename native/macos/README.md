@@ -3108,6 +3108,19 @@ the text, text with location, or exact original bytes as hex. **Keep note in
 desk** accepts the personal edit. The passage remains readable after the source
 reader closes, the live file changes, or the Desk is recovered on a later launch.
 
+In **Hex**, select a range and choose **Keep selected bytes**. This accepts
+arbitrary original-byte boundaries, including individual BOM bytes, partial
+UTF-8 scalars, UTF-16 code units and malformed input. The accepted byte window
+and observation identify the selection; hidden decoder context is unavailable
+to this action. Raw-byte Find excerpts can be kept by the same route. No source
+read or decoding occurs during this handoff.
+
+Saved byte passages open in the Desk's Hex view with absolute offsets and offer
+exact Hex copy and Hex with provenance. They support the same notes, recovery,
+and export as text passages. Their kind remains `original-bytes` even when their
+bytes happen to decode successfully; they never claim Unicode text or a text
+selection. Text passages keep their existing decoder-boundary validation.
+
 **Keep in reading desk** also accepts selected passages from immutable reader
 captures larger than 4 MiB, up to the reader's 32 MiB capture limit. It retains at
 most 256 KiB of selected original bytes plus eight decoder-context bytes per
@@ -3120,6 +3133,15 @@ retain their independent 4 MiB limits. Changed source/selection intent is refuse
 an uncertain save is reconciled against accepted Desk state without automatically
 importing again.
 
+Keeping a Hex selection in an ordinary, pinned or comparison reader saves a
+bounded original-byte passage at any supported capture size. It preserves up to
+256 KiB of selected bytes plus the same bounded context, including selections
+inside BOMs and Unicode characters. Readers reopened from the Desk and their
+pinned readers expose this passage action too. Their separate header action
+continues to update the original Desk pane's saved location, including point
+locations and ranges larger than the passage budget. Older embedded hosts that
+lack the byte-passage capability report it as unavailable.
+
 This handoff is available from a selected file, project-file reading, Quick Open,
 and streamed search context. They all use the same Reading Desk. Ordinary
 retained readers opened through **Open…** also expose their existing Keep action.
@@ -3131,7 +3153,7 @@ input retains its exact original bytes while replacement text is disclosed.
 
 The Desk shares 32 retained-source slots, 32 personal-record slots and 32 MiB of
 original bytes across complete captures, bookmarks and observed passages.
-Selections from the same captured extent share its backing bytes. Different
+Text and byte selections from the same captured extent share its backing bytes. Different
 excerpts from one source observation retain separate extents and personal
 records; their metadata and overlapping original bytes must agree. Each new
 extent and passage counts against the existing limits. Selected passages are
@@ -3139,8 +3161,11 @@ bounded to 256 KiB. Forgetting the last passage releases its observation;
 forgetting one passage preserves any others that share it.
 
 Explicit checkpoints and **Recovery… → Enable automatic recovery** include
-observed context and accepted notes in FCBK 1.2. Existing 1.0 and 1.1 checkpoints
-still open, and a Desk without observed passages still writes 1.1. Recovery never
+observed context and accepted notes. A Desk with original-byte passages writes
+FCBK 1.3, preserving each passage's explicit kind; a Desk with only observed text
+passages keeps the 1.2 format, and a Desk without observed passages writes 1.1.
+Existing 1.0, 1.1 and 1.2 checkpoints still open with their text semantics intact.
+Recovery never
 reopens stored source paths. Unsaved note drafts retain the existing close
 protection, and an unconfirmed Keep or note response is reconciled before another
 copy can be submitted.
@@ -3154,7 +3179,7 @@ it never claims a complete immutable file. Source and JSON limits apply to the
 whole export. A selection that does not fit retains its metadata and note with
 an omission reason. If all metadata cannot fit, no destination is created.
 
-Each exported selection also provides readable `selected_text` when exact
+Each exported text selection also provides readable `selected_text` when exact
 decoding and the remaining JSON byte and scalar budgets permit. This works for
 retained UTF-8 and UTF-16 captures and for observed passages recovered offline,
 using their saved encoding and absolute offsets. Original line endings remain
@@ -3162,6 +3187,11 @@ intact. `selected_text_status` explains a malformed, split or budget-limited
 selection; the authoritative original hex is preserved. Initial BOM omission is
 explicit, and optional text cannot consume space reserved for later original
 selections or notes. `complete` continues to describe original-byte coverage.
+Every observed entry records `passage_kind`. Original-byte passages export
+`selected_text: null` with `selected_text_status: "original-bytes"`, retaining
+their selected hex and full note without invoking the decoder. Whole-selection
+source and output limits apply equally to text and byte passages; omitted
+payloads retain their kind, location and personal metadata.
 
 Complete-capture-only exports retain `fcb.desk-source-pack/1`. Exports with
 observed passages use `fcb.desk-source-pack/2`, preserving bookmarks followed by
@@ -3170,7 +3200,8 @@ selected evidence; a checkpoint preserves the entire recoverable Desk.
 
 Core, host, actual C transport and native regression sources cover bounded
 retention, full-width offsets, UTF-16, malformed bytes, source closure, stale note
-versions, canceled/lost responses and checkpoint recovery. The implementation
+versions, canceled/lost responses, byte-only and mixed checkpoint recovery,
+unknown passage kinds, and exact original-byte source-pack budgets. The implementation
 remains code-first; Rust/Swift execution and physical-Mac qualification are pending.
 
 ## Finding text in one large file

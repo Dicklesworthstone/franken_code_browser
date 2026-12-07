@@ -49,7 +49,7 @@ import AppKit
                     : "The retained capture changed. Close this panel and choose the range again.")
                     .font(.callout).foregroundStyle(.orange)
             }
-            Text("The selection can cross reader pages. Keep and Export use its full original-byte range, including encoding bytes and line endings. Selecting does not copy text or load the range; equal endpoints retain a point bookmark.")
+            Text("The selection can cross reader pages and includes original encoding bytes and line endings. Keep saves a nonempty selection up to 256 KiB as an original-byte passage; Export can use wider ranges. Equal endpoints select a location that can update an existing Desk pane. Selecting does not copy text or load the range.")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             HStack {
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
@@ -674,7 +674,7 @@ import AppKit
                             : (model.currentComparisonSelection != nil ? "Keep compared range" : "Keep in reading desk"), systemImage: "books.vertical")
                     }
                         .disabled(!canKeep || !model.canKeep)
-                        .help("Keep this exact selection or page. Sources up to 4 MiB become complete Desk panes; larger captures keep passages up to 256 KiB with original offsets and personal notes. A compared range preserves its full byte target within that limit, even when only part is displayed.")
+                        .help("An original-byte selection becomes a passage up to 256 KiB, at any source size, with exact bytes, offsets and personal notes. Without an original-byte selection, sources up to 4 MiB become complete Desk panes; larger captures keep text passages up to 256 KiB. A selected range preserves its full target even when only part is displayed.")
                 }
                 Menu("Select source range") {
                     Button("Select entire captured file") { model.selectAllOriginalBytes() }

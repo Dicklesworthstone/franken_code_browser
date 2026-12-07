@@ -4,18 +4,28 @@ import Dispatch
 /// Exercises the real native model/decoders and observed-reader lifetime
 /// adapter. This injected transport does not qualify Rust persistence or Mac UI.
 private final class ObservedDeskFixture: @unchecked Sendable {
+    private struct Input {
+        let observation: AtlasObservedReaderObservation
+        let originalRange: AtlasObservedByteRange
+        let text: String?
+        let originalHex: String
+        let containsReplacements: Bool?
+        let kind: AtlasDeskPassageKind
+    }
     let owner: UInt64 = 0x8000000000000011
     let domain = UUID()
+    let supportsBytes: Bool
     private let lock = NSLock()
     private var revision: UInt64 = 0, attempt: UInt64 = 0, nextPassage: UInt64 = 1
     private var observation: [String: Any]?
-    private var input: AtlasObservedReaderSelection?
+    private var input: Input?
     private var passages: [[String: Any]] = []
     private var checkpoint: [[String: Any]]?
     private var lost = false, failedReads = 0, calls = 0
     private var exports = 0, lostExportResponse = false
     private var lastExport: String?
     private var gate: ObservedReaderGate?
+    init(supportsBytes: Bool = true) { self.supportsBytes = supportsBytes }
     var mutationCount: Int { locked { calls } }
     var exportCount: Int { locked { exports } }
     var lastExportJSON: String? { locked { lastExport } }
@@ -23,6 +33,16 @@ private final class ObservedDeskFixture: @unchecked Sendable {
     func loseReply(stateFailures: Int = 0) { locked { lost = true; failedReads = stateFailures } }
     func blockNextKeep(_ gate: ObservedReaderGate) { locked { self.gate = gate } }
     func configure(_ selected: AtlasObservedReaderSelection) {
+        configure(Input(observation: selected.observation, originalRange: selected.originalRange,
+            text: selected.text, originalHex: selected.originalHex,
+            containsReplacements: selected.containsReplacements, kind: .text))
+    }
+    func configureBytes(_ selected: AtlasObservedReaderByteSelection, originalHex: String) throws {
+        configure(Input(observation: selected.observation,
+            originalRange: try AtlasObservedByteRange(start: selected.start, end: selected.end),
+            text: nil, originalHex: originalHex, containsReplacements: nil, kind: .bytes))
+    }
+    private func configure(_ selected: Input) {
         locked {
             input = selected
             let o = selected.observation
@@ -99,6 +119,23 @@ private final class ObservedDeskFixture: @unchecked Sendable {
         self.attempt = attempt
         return true
     }
+    private func keep(_ h: UInt64, _ expected: UInt64, _ next: UInt64, _ reader: UInt64,
+        _ id: UInt64, _ start: UInt64, _ end: UInt64, kind: AtlasDeskPassageKind) -> String? {
+        let block = locked { () -> ObservedReaderGate? in
+            let current = gate; gate = nil; return current
+        }
+        block?.wait()
+        return locked {
+            guard admits(h, expected, next), let input, reader == input.observation.identity.owner,
+                  id == input.observation.id, start == input.originalRange.start, end == input.originalRange.end,
+                  kind == input.kind else { return nil }
+            passages.append(["passage": String(nextPassage), "observation": "1", "update_sequence": "1",
+                "label": "Kept passage", "body": "", "selection": ObservedReaderFixture.range(start, end),
+                "passage_kind": kind.rawValue])
+            nextPassage += 1; revision = next
+            return mutationReply()
+        }
+    }
     var transport: AtlasReadingDeskTransport {
         AtlasReadingDeskTransport(create: { [self] in owner }, run: { [self] handle, request in
             locked {
@@ -134,30 +171,17 @@ private final class ObservedDeskFixture: @unchecked Sendable {
             }
         }, cancel: { _ in true }, close: { _ in true }, retirementFailed: { },
         observed: .init(domain: domain, keep: { [self] h, expected, next, reader, id, start, end in
-            let block = locked { () -> ObservedReaderGate? in
-                let current = gate; gate = nil; return current
-            }
-            block?.wait()
-            return locked {
-                guard admits(h, expected, next), let input, reader == input.observation.identity.owner,
-                      id == input.observation.id, start == input.originalRange.start, end == input.originalRange.end else { return nil }
-                passages.append(["passage": String(nextPassage), "observation": "1", "update_sequence": "1",
-                    "label": "Kept passage", "body": "", "selection": ObservedReaderFixture.range(start, end)])
-                nextPassage += 1; revision = next
-                return mutationReply()
-            }
+            keep(h, expected, next, reader, id, start, end, kind: .text)
         }, read: { [self] h, expected, id in
             locked {
                 guard h == owner, expected == revision, let input,
                       let passage = passages.first(where: { $0["passage"] as? String == String(id) }) else { return nil }
                 var out = header("observed-passage")
                 out["observation"] = observation!; out["passage"] = passage
-                out["text"] = input.text; out["original_hex"] = input.originalHex
-                out["contains_replacements"] = input.containsReplacements
-                if passage["passage_kind"] as? String == "original-bytes" {
-                    out["passage_kind"] = "original-bytes"; out["text"] = NSNull()
-                    out["contains_replacements"] = NSNull(); out["text_unavailable_reason"] = "original-bytes"
-                }
+                out["passage_kind"] = input.kind.rawValue
+                out["text"] = input.text as Any? ?? NSNull(); out["original_hex"] = input.originalHex
+                out["contains_replacements"] = input.containsReplacements as Any? ?? NSNull()
+                out["text_unavailable_reason"] = input.kind == .bytes ? "original-bytes" as Any : NSNull()
                 out["capture_kind"] = "observed-extent"; out["whole_file_immutable"] = false; out["source_reopened"] = false
                 return encode(out)
             }
@@ -178,17 +202,9 @@ private final class ObservedDeskFixture: @unchecked Sendable {
                 passages.remove(at: index); revision = next
                 return mutationReply()
             }
-        }, keepBytes: { [self] h, expected, next, reader, id, start, end in
-            locked {
-                guard admits(h, expected, next), let input, reader == input.observation.identity.owner,
-                      id == input.observation.id, start == input.originalRange.start, end == input.originalRange.end else { return nil }
-                passages.append(["passage": String(nextPassage), "observation": "1", "update_sequence": "1",
-                    "passage_kind": "original-bytes", "label": "Kept bytes", "body": "",
-                    "selection": ObservedReaderFixture.range(start, end)])
-                nextPassage += 1; revision = next
-                return mutationReply()
-            }
-        }))
+        }, keepBytes: supportsBytes ? { [self] h, expected, next, reader, id, start, end in
+            keep(h, expected, next, reader, id, start, end, kind: .bytes)
+        } : nil))
     }
 }
 
@@ -223,10 +239,10 @@ private final class ObservedDeskFixture: @unchecked Sendable {
         reader.updateTextSelection(source: reader.source!, navigation: reader.navigation, range: NSRange(location: 0, length: 3))
         await wait("fixture origin") { reader.selectionForRetention != nil }
         let sample = reader.selectionForRetention!
-        fixture.configure(sample)
         precondition(reader.selectOriginalBytes(start: sample.originalRange.start, end: sample.originalRange.end,
             navigation: reader.navigation, observation: sample.observation))
         let selected = reader.currentByteSelection!, reads = probe.windowOffsets.count
+        try fixture.configureBytes(selected, originalHex: sample.originalHex)
         precondition(!desk.keepObservedBytes(reader: reader, selectionID: UUID()) && reader.selectionForRetention == nil)
         fixture.loseReply()
         precondition(desk.keepObservedBytes(reader: reader, selectionID: selected.id))
@@ -280,6 +296,8 @@ private final class ObservedDeskFixture: @unchecked Sendable {
         precondition(page.target.passage.selection.start > UInt64(UInt32.max))
         precondition(page.withLocationText.contains("\"whole_file_immutable\":false"))
         precondition(page.withLocationText.contains(String(passage.selection.start)))
+        precondition(passage.kind == .text && page.byteWindow == nil)
+        try legacyTextPages(state: state, target: target, fixture: fixture)
 
         // Saved provenance and labels are counted bytes, not fresh C path or
         // label arguments. Embedded NUL from a valid checkpoint survives read.
@@ -411,7 +429,218 @@ private final class ObservedDeskFixture: @unchecked Sendable {
         precondition(racingFixture.mutationCount == 1)
         await wait("racing source retired") { racingProbe.closedCount == 1 }
         racingDesk.close()
+        try await originalBytePassages()
         print("Observed passage native model, provenance, note, export and lifecycle regressions passed")
+    }
+
+    private static func legacyTextPages(state: AtlasDeskState, target: AtlasDeskObservedTarget,
+        fixture: ObservedDeskFixture) throws {
+        let json = fixture.transport.observed!.read(state.owner, state.revision, target.id)!
+        var wire = try JSONSerialization.jsonObject(with: Data(json.utf8)) as! [String: Any]
+        var passage = wire["passage"] as! [String: Any]
+        passage.removeValue(forKey: "passage_kind")
+        wire["passage"] = passage
+        wire.removeValue(forKey: "passage_kind"); wire.removeValue(forKey: "text_unavailable_reason")
+        let page = try AtlasDeskObservedPage.decode(ObservedReaderFixture.encode(wire), state: state, target: target)
+        precondition(page.text == "old" && page.containsReplacements == false && page.byteWindow == nil,
+            "Legacy text passages retain strict decoded-text semantics without a new discriminator")
+        wire["text"] = NSNull(); wire["contains_replacements"] = NSNull()
+        rejects { _ = try AtlasDeskObservedPage.decode(ObservedReaderFixture.encode(wire), state: state, target: target) }
+    }
+
+    private static func byteWindow(_ json: String?) throws -> String? {
+        guard let json else { return nil }
+        var wire = try JSONSerialization.jsonObject(with: Data(json.utf8)) as! [String: Any]
+        guard wire["status"] as? String == "ok" else { return json }
+        let range = wire["requested_visible_range"] as! [String: String]
+        let originalHex = wire["original_hex"] as! String
+        wire["byte_window"] = ["original_range": range, "original_hex": originalHex,
+            "next_offset": wire["next_offset"]!] as [String: Any]
+        if range["start"] == "0" && originalHex == "efbbbf0a" {
+            wire["visible_range"] = ObservedReaderFixture.range(3, 4)
+            wire["text"] = "\n"; wire["original_hex"] = "0a"; wire["boundaries_adjusted"] = true
+        }
+        return try ObservedReaderFixture.encode(wire)
+    }
+
+    private static func byteTransport(_ probe: ObservedReaderProbe, domain: UUID) -> AtlasObservedReaderTransport {
+        let base = probe.transport
+        return .init(create: base.create, open: base.open, info: base.info,
+            window: { owner, request, flag in try byteWindow(base.window(owner, request, flag)) },
+            retained: { owner, id in try byteWindow(base.retained(owner, id)) }, copy: base.copy,
+            cancel: base.cancel, close: base.close, retirementFailed: base.retirementFailed, domain: domain)
+    }
+
+    @MainActor private static func originalBytePassages() async throws {
+        let probe = ObservedReaderProbe(firstUTF8WindowBytes: [0xef, 0xbb, 0xbf, 0x0a])
+        let fixture = ObservedDeskFixture()
+        let source = AtlasObservedReaderModel(transport: byteTransport(probe, domain: fixture.domain))
+        source.pageBytes = 4
+        let input = try AtlasObservedReaderInput(root: "/repo", relativePath: Array("binary.bin".utf8))
+        source.open(.init(input: input, project: UUID(), access: nil))
+        await wait("byte source opened") { !source.busy && source.page != nil }
+        let initial = source.page!, navigation = source.navigation
+        precondition(initial.visibleRange.start == 3 && initial.byteWindow?.start == 0)
+        precondition(source.selectOriginalBytes(start: 1, end: 2, navigation: navigation,
+            observation: initial.observation))
+        let obsolete = source.byteSelectionForRetention!
+        precondition(source.selectionForRetention == nil && !source.canCopySelection,
+            "A partial BOM selection never obtains Unicode selection authority")
+        let desk = AtlasReadingDeskModel(transport: fixture.transport)
+        precondition(desk.canKeepObservedBytes(reader: source, selectionID: obsolete.id))
+
+        // The numeric handles and domain are identical; only the additive byte
+        // import capability is withheld by this earlier host connection.
+        let base = fixture.transport, observed = base.observed!
+        let legacy = AtlasReadingDeskModel(transport: .init(create: base.create, run: base.run,
+            cancel: base.cancel, close: base.close, retirementFailed: base.retirementFailed,
+            observed: .init(domain: observed.domain, keep: observed.keep, read: observed.read,
+                edit: observed.edit, forget: observed.forget)))
+        precondition(!legacy.canKeepObservedBytes(reader: source)
+            && !legacy.keepObservedBytes(reader: source, selectionID: obsolete.id)
+            && fixture.mutationCount == 0, "Missing raw import capability never falls back to a text import")
+        legacy.close()
+        let foreign = AtlasReadingDeskModel(transport: ObservedDeskFixture().transport)
+        precondition(!foreign.canKeepObservedBytes(reader: source))
+        foreign.close()
+
+        precondition(source.selectOriginalBytes(start: 0, end: 1, navigation: navigation,
+            observation: initial.observation))
+        precondition(!desk.keepObservedBytes(reader: source, selectionID: obsolete.id) && fixture.mutationCount == 0,
+            "A delayed Keep click cannot borrow a later selection in the same observation")
+        precondition(source.selectOriginalBytes(start: 1, end: 2, navigation: navigation,
+            observation: initial.observation))
+        let selected = source.byteSelectionForRetention!
+        try fixture.configureBytes(selected, originalHex: source.selectedOriginalHex(selectionID: selected.id)!)
+        let reads = probe.windowOffsets.count
+        fixture.loseReply()
+        precondition(desk.keepObservedBytes(reader: source, selectionID: selected.id))
+        await wait("raw lost import reconciled") { !desk.busy && desk.state?.observedPassages.count == 1 }
+        precondition(fixture.mutationCount == 1 && probe.windowOffsets.count == reads && probe.selectionCount == 0,
+            "Keeping raw bytes uses the retained owner without a reread, Unicode resolution or duplicate mutation")
+        let state = desk.state!, target = AtlasDeskObservedTarget(state: state, passage: state.observedPassages[0])!
+        let page = try await desk.readObservedPassage(target)
+        precondition(target.passage.kind == .bytes && page.isOriginalBytes
+            && page.text == nil && page.containsReplacements == nil && page.originalHex == "bb")
+        precondition(page.byteWindow?.start == 1 && page.byteWindow?.end == 2
+            && page.byteWindow?.row(at: 0)?.bytes == [0xbb])
+        precondition(page.withLocationText.contains("\"passage_kind\":\"original-bytes\"")
+            && page.withLocationText.contains("\"copy_domain\":\"original-bytes-hex\"")
+            && page.withLocationText.hasSuffix("\n\nbb"))
+        try rawWireAdmission(state: state, target: target, fixture: fixture)
+
+        source.observe(offset: 4)
+        await wait("replacement byte observation") { !source.busy && source.page?.observation.id != initial.observation.id }
+        precondition(!desk.canKeepObservedBytes(reader: source, selectionID: selected.id)
+            && source.byteSelectionForRetention == nil)
+        source.close()
+        await wait("raw source retired") { probe.closedCount == 1 }
+        let offline = try await desk.readObservedPassage(target)
+        precondition(offline.originalHex == "bb" && offline.text == nil,
+            "Original-byte passages remain readable after source replacement and closure")
+        let draft = AtlasDeskObservedNoteDraft(target: target)
+        draft.label = "Partial BOM evidence"; draft.body = "Retain byte BB exactly.\nNote with NUL:\0 and emoji:😀"
+        fixture.loseReply()
+        let saved = await draft.save(in: desk)
+        precondition(saved && fixture.mutationCount == 2 && draft.target.passage.kind == .bytes)
+        try noteKindCannotChange(state: desk.state!, target: draft.target)
+        desk.save(path: "/chosen/raw.fcbdesk", accessLease: nil)
+        await wait("raw checkpoint saved") { !desk.busy }
+        precondition(desk.lastSave?.succeeded == true)
+        desk.forgetObservedPassage(draft.target)
+        await wait("raw passage forgotten") { !desk.busy }
+        desk.restore(path: "/chosen/raw.fcbdesk", accessLease: nil)
+        await wait("raw checkpoint restored") { !desk.busy }
+        let restored = AtlasDeskObservedTarget(state: desk.state!, passage: desk.state!.observedPassages[0])!
+        let restoredPage = try await desk.readObservedPassage(restored)
+        precondition(restored.passage.kind == .bytes && restored.passage.body == draft.body
+            && restoredPage.text == nil && restoredPage.originalHex == "bb" && !draft.target.isCurrent(in: desk.state))
+        desk.exportSourcePack(AtlasDeskSourcePackTarget(state: desk.state!), limits: .init(sourceBytes: 64 * 1024),
+            path: "/chosen/raw.json", accessLease: nil)
+        await wait("raw source-pack receipt") { !desk.busy }
+        precondition(desk.lastExport?.succeeded == true && desk.lastExport?.selectedBytes == 1
+            && desk.lastExport?.includedObservedPassages == 1)
+        desk.close()
+        try await rawCloseDuringKeep(input: input)
+    }
+
+    private static func rawWireAdmission(state: AtlasDeskState, target: AtlasDeskObservedTarget,
+        fixture: ObservedDeskFixture) throws {
+        let json = fixture.transport.observed!.read(state.owner, state.revision, target.id)!
+        let accepted = try JSONSerialization.jsonObject(with: Data(json.utf8)) as! [String: Any]
+        for (key, value) in [("text", "" as Any), ("text", "�" as Any),
+            ("contains_replacements", false as Any), ("contains_replacements", true as Any),
+            ("text_unavailable_reason", NSNull()), ("text_unavailable_reason", "unsupported-encoding" as Any),
+            ("passage_kind", "decoded-text" as Any), ("passage_kind", NSNull()),
+            ("original_hex", "BB" as Any), ("original_hex", "b" as Any)] {
+            var wrong = accepted; wrong[key] = value
+            rejects { _ = try AtlasDeskObservedPage.decode(ObservedReaderFixture.encode(wrong), state: state, target: target) }
+        }
+        for key in ["text", "contains_replacements", "text_unavailable_reason", "passage_kind"] {
+            var wrong = accepted; wrong.removeValue(forKey: key)
+            rejects { _ = try AtlasDeskObservedPage.decode(ObservedReaderFixture.encode(wrong), state: state, target: target) }
+        }
+        for kind in [NSNull(), "decoded-text" as Any, "unknown" as Any] {
+            var wrong = accepted, row = wrong["passage"] as! [String: Any]
+            row["passage_kind"] = kind; wrong["passage"] = row
+            rejects { _ = try AtlasDeskObservedPage.decode(ObservedReaderFixture.encode(wrong), state: state, target: target) }
+        }
+    }
+
+    private static func noteKindCannotChange(state: AtlasDeskState, target: AtlasDeskObservedTarget) throws {
+        let attempt = state.lastAttempt + 1
+        let submission = try AtlasDeskObservedNoteSubmission(target: target, state: state, attempt: attempt,
+            label: "New label", body: "New note")
+        // The apparent accepted edit matches every existing field but changes
+        // the source domain. It must remain uncertain, never become success.
+        var object: [String: Any] = ["schema": "fcb.reading-desk/1", "status": "ok", "command": "state",
+            "owner": String(state.owner), "model_revision": String(attempt), "last_attempt": String(attempt),
+            "panes": [String](), "bookmarks": [String](), "active_pane": NSNull(),
+            "retained_sources": "1", "retained_source_bytes": String(state.retainedBytes),
+            "can_go_back": false, "can_go_forward": false, "persistence": "explicit-checkpoint", "autosave": false,
+            "additional_source_bytes_read": "0", "native_presented": false]
+        let o = target.observation
+        object["observations"] = [["observation": String(o.id), "origin_owner": String(o.originOwner),
+            "origin_file": String(o.originFile), "origin_observation": String(o.originObservation),
+            "path": o.path, "path_hex": o.pathHex, "encoding": o.encoding, "consistency": o.consistency,
+            "extent_sha256": o.extentSHA256, "captured_range": ObservedReaderFixture.range(o.capturedRange.start, o.capturedRange.end),
+            "observed_length": String(o.observedLength), "final_observed_length": o.finalObservedLength.map(String.init) as Any? ?? NSNull(),
+            "capture_kind": "observed-extent", "whole_file_immutable": false, "source_reopened": false]] as [[String: Any]]
+        object["observed_passages"] = [["passage": String(target.id), "observation": String(o.id),
+            "update_sequence": String(target.passage.updateSequence + 1), "label": submission.label, "body": submission.body,
+            "selection": ObservedReaderFixture.range(target.passage.selection.start, target.passage.selection.end),
+            "passage_kind": "decoded-text"]] as [[String: Any]]
+        let changed = try AtlasDeskState.decode(ObservedReaderFixture.encode(object), handle: state.owner)
+        guard case .unconfirmed = submission.outcome(in: changed) else {
+            preconditionFailure("A note-edit reply changed raw passage semantics")
+        }
+    }
+
+    @MainActor private static func rawCloseDuringKeep(input: AtlasObservedReaderInput) async throws {
+        let probe = ObservedReaderProbe(firstUTF8WindowBytes: [0xff, 0x00, 0x0d, 0x0a])
+        let fixture = ObservedDeskFixture(), gate = ObservedReaderGate()
+        let source = AtlasObservedReaderModel(transport: byteTransport(probe, domain: fixture.domain))
+        source.pageBytes = 4; source.open(.init(input: input, project: UUID(), access: nil))
+        await wait("malformed-byte source open") { !source.busy && source.page != nil }
+        precondition(source.selectOriginalBytes(start: 0, end: 2, navigation: source.navigation,
+            observation: source.page!.observation))
+        let selected = source.byteSelectionForRetention!
+        try fixture.configureBytes(selected, originalHex: "ff00")
+        let desk = AtlasReadingDeskModel(transport: fixture.transport)
+        fixture.blockNextKeep(gate)
+        precondition(desk.keepObservedBytes(reader: source, selectionID: selected.id))
+        await wait("raw import entered") { gate.entered }
+        precondition(source.byteSelectionForRetention == nil, "Pending transfer disables repeated imports")
+        source.close()
+        precondition(probe.closedCount == 0, "Entered byte transfers retain their source owner through close")
+        gate.release()
+        await wait("closed raw import reconciled") { !desk.busy && desk.state?.observedPassages.count == 1 }
+        precondition(fixture.mutationCount == 1 && desk.state!.observedPassages[0].kind == .bytes)
+        await wait("closed raw source retired") { probe.closedCount == 1 }
+        let target = AtlasDeskObservedTarget(state: desk.state!, passage: desk.state!.observedPassages[0])!
+        let page = try await desk.readObservedPassage(target)
+        precondition(page.originalHex == "ff00" && page.text == nil && page.byteWindow?.count == 2)
+        desk.close()
     }
 
     @MainActor private static func observedExports(_ desk: AtlasReadingDeskModel,

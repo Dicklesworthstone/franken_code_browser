@@ -134,16 +134,18 @@ extension AtlasObservedReaderModel {
                     HStack {
                         Text(selected.summary).font(.caption).textSelection(.enabled)
                         Spacer()
+                        if let desk {
+                            Button("Keep selected bytes") {
+                                if desk.keepObservedBytes(reader: model, selectionID: selected.id) {
+                                    keptPassageRequested = true
+                                }
+                            }.disabled(!desk.canKeepObservedBytes(reader: model, selectionID: selected.id))
+                            .help("Keep these exact original bytes for personal notes, recovery and source-pack export, including bytes that have no decoded text.")
+                        }
                         Button("Find selected bytes in file") {
                             model.findSelectedBytes(selectionID: selected.id)
                         }.disabled(!model.canFindSelectedBytes)
                         .help("Search the opened file from byte zero for these exact original bytes, up to the selected Find scan limit. Select 1–1024 bytes.")
-                        if let desk {
-                            Button("Keep selected bytes in Desk") {
-                                if desk.keepObservedBytes(reader: model, selectionID: selected.id) { keptPassageRequested = true }
-                            }.disabled(!desk.canKeepObservedBytes(reader: model, selectionID: selected.id))
-                            .help("Keep the original bytes and file offsets for notes, checkpoints and source-pack export.")
-                        }
                         Button("Clear byte selection", action: model.clearOriginalByteSelection)
                             .disabled(model.busy)
                     }.controlSize(.small)

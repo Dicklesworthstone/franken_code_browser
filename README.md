@@ -280,16 +280,24 @@ preserves the original capture identity, path, encoding and byte offsets and
 supports notes, checkpoint recovery and source-pack export. It stays available
 after the reader closes or the live file changes. The separate 4 MiB limit for
 importing a complete source into a Desk pane remains in effect.
+Hex selections in retained and pinned readers can be kept as original-byte
+passages at any supported capture size. The same action works in comparison
+readers and in readers reopened from the Desk. A byte passage retains up to
+256 KiB of selected bytes plus bounded context, with its exact capture identity.
 
-In the Observed Range Reader, select text and choose **Keep selected passage**.
+In the Observed Range Reader, select text and choose **Keep selected passage**,
+or select original bytes in **Hex** and choose **Keep selected bytes**.
 The Reading Desk's **Observed passages** section keeps the original byte offsets,
 exact observed bytes, decoding context and personal notes through checkpoint
 save and recovery. Closing the reader or replacing the live file does not change
-that saved evidence. See [keeping observed passages](native/macos/README.md#keeping-large-file-passages-in-the-reading-desk)
+that saved evidence. Saved byte passages open in Hex and preserve arbitrary
+binary data, BOM bytes and selections inside Unicode characters without decoding
+or widening the selection. See [keeping observed passages](native/macos/README.md#keeping-large-file-passages-in-the-reading-desk)
 for limits. **Export source pack…** also includes saved observed passages and
 all their notes, including desks recovered without access to the source files.
 The pack preserves each absolute selection and its observation evidence, with
-readable Unicode text beside authoritative original-byte hex. UTF-8 and UTF-16
+readable Unicode text beside authoritative original-byte hex for text passages.
+Byte passages remain explicitly byte-only in the pack. UTF-8 and UTF-16 text
 selections keep their line endings. Each entry reports when a split scalar,
 malformed encoding or output limit prevents including readable text; original
 bytes and notes remain available. This source implementation awaits

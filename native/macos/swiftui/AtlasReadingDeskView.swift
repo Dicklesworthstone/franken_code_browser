@@ -196,7 +196,7 @@ private final class AtlasDeskFileAccess {
             Text("\(model.state?.annotationCount ?? 0) / 32 bookmarks and passages in this desk")
                 .font(.caption2).foregroundStyle(.secondary)
             if model.state?.observedPassages.isEmpty != false {
-                Text("Keep a text or hex selection from an Observed Range Reader. Checkpoints preserve its original byte offsets and personal note.")
+                Text("In an Observed Range Reader, select text and Keep selected passage, or select Hex bytes and Keep selected bytes. Checkpoints retain the exact original bytes and personal note.")
                     .font(.caption).foregroundStyle(.secondary)
             } else {
                 ScrollView {
@@ -210,7 +210,7 @@ private final class AtlasDeskFileAccess {
                                 VStack(alignment: .leading, spacing: 3) {
                                     Label(passage.label, systemImage: passage.id == model.lastKeptObservedPassage
                                         ? "text.badge.checkmark" : "text.quote").lineLimit(2)
-                                    Text("\(passage.kind == .bytes ? "Hex passage" : "Text passage") · original bytes \(passage.selection.start)..<\(passage.selection.end)")
+                                    Text("\(passage.kind == .bytes ? "Hex bytes" : "Text selection") · original bytes \(passage.selection.start)..<\(passage.selection.end)")
                                         .font(.caption2).foregroundStyle(.secondary)
                                     if !passage.body.isEmpty {
                                         Text(String(passage.body.prefix(160))).font(.caption).lineLimit(3)
@@ -270,7 +270,7 @@ private final class AtlasDeskFileAccess {
                     systemImage: "books.vertical",
                     description: Text(model.state?.observedPassages.isEmpty == false
                         ? "Choose an Observed passage on the left to read its exact source and add a personal note. Save a checkpoint to preserve this desk."
-                        : "Use Keep in reading desk from a retained reader, Keep selected passage from an Observed Range Reader, capture a file explicitly, or open a checkpoint."))
+                        : "Use Keep in reading desk from a retained reader, keep selected text or Hex bytes from an Observed Range Reader, capture a file explicitly, or open a checkpoint."))
             }
         }.padding(.leading, 12)
     }
@@ -336,7 +336,7 @@ private final class AtlasDeskFileAccess {
         panel.title = "Export retained source and notes"
         panel.prompt = "Export"
         panel.nameFieldStringValue = "Reading-desk-source.json"
-        panel.message = "Includes all labels and full personal notes from \(state.bookmarks.count) bookmarks and \(state.observedPassages.count) observed passages, plus up to \(sourceBytes) original bytes from \(target.selectionCount) saved selections, unredacted and unencrypted. Readable text accompanies exact original-byte hex when decoding and space permit; each entry explains any unavailable text. Observed passages retain original byte locations and observation evidence; only their selected bytes are exported. Whole selections that exceed the shared budget are listed as omitted with their notes intact. JSON is limited to 16 MiB. Provenance may contain private paths. Review your notes before sharing. Choose a new filename; existing files are preserved."
+        panel.message = "Includes all labels and full personal notes from \(state.bookmarks.count) bookmarks and \(state.observedPassages.count) observed passages, plus up to \(sourceBytes) original bytes from \(target.selectionCount) saved selections, unredacted and unencrypted. Readable text accompanies saved text selections when decoding and space permit. Hex byte selections preserve exact original-byte hex without text decoding; each entry names its selection kind. Observed passages retain original byte locations and observation evidence; only their selected bytes are exported. Whole selections that exceed the shared budget are listed as omitted with their notes intact. JSON is limited to 16 MiB. Provenance may contain private paths. Review your notes before sharing. Choose a new filename; existing files are preserved."
         panel.canCreateDirectories = true
         guard model.withAutomaticRecoveryDeferred({ panel.runModal() }) == .OK, let url = panel.url else { return }
         guard let access = AtlasDeskFileAccess(selectedURL: url) else { panelNotice = "The selected destination did not grant current write access."; return }

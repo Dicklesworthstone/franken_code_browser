@@ -7,7 +7,7 @@ out=$(mktemp -d "${TMPDIR:-/tmp}/fcb-reading-desk.XXXXXX")
 set --
 if [ "$(uname -s)" = Linux ]; then set -- -static-stdlib; fi
 swiftc "$@" -swift-version 6 -warnings-as-errors \
-    "$src/AtlasReadingDesk.swift" "$src/AtlasDeskRecovery.swift" "$src/AtlasReadingDeskModel.swift" \
+    "$src/AtlasByteWindow.swift" "$src/AtlasReadingDesk.swift" "$src/AtlasDeskRecovery.swift" "$src/AtlasReadingDeskModel.swift" \
     "$src/tests/AtlasReadingDeskTests.swift" -o "$out/reading-desk-tests"
 "$out/reading-desk-tests"
 swiftc "$@" -swift-version 6 -warnings-as-errors \
@@ -19,7 +19,7 @@ swiftc "$@" -swift-version 6 -warnings-as-errors \
 "$out/observed-passages"
 clang -std=gnu11 -Wall -Wextra -Werror -c "$src/tests/AtlasDeskObservedBridgeFixtures.c" -o "$out/observed-fixture.o"
 swiftc "$@" -swift-version 6 -warnings-as-errors \
-    "$src/AtlasReadingDesk.swift" "$src/AtlasDeskRecovery.swift" "$src/AtlasReadingDeskModel.swift" \
+    "$src/AtlasByteWindow.swift" "$src/AtlasReadingDesk.swift" "$src/AtlasDeskRecovery.swift" "$src/AtlasReadingDeskModel.swift" \
     "$src/AtlasReadingDeskBridge.swift" "$src/tests/AtlasDeskObservedBridgeTests.swift" \
     "$out/observed-fixture.o" -o "$out/observed-bridge"
 "$out/observed-bridge"

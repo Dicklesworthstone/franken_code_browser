@@ -6,8 +6,7 @@ import AppKit
     @Bindable var draft: AtlasDeskObservedNoteDraft
     @Environment(\.dismiss) private var dismiss
     @State private var page: AtlasDeskObservedPage?
-    @State private var byteWindow: AtlasByteWindow?
-    @State private var selectedBytes: Range<UInt64>?
+    @State private var byteSelection: Range<UInt64>?
     @State private var command: Task<Void, Never>?
     @State private var notice = ""
     @State private var confirmDiscard = false
@@ -21,7 +20,8 @@ import AppKit
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("Saved observed passage").font(.title2.weight(.semibold))
+                Text(draft.target.passage.kind == .bytes ? "Saved original bytes" : "Saved observed passage")
+                    .font(.title2.weight(.semibold))
                 Spacer()
                 Button("Done") {
                     if draft.hasUnsavedChanges { confirmDiscard = true } else { dismiss() }
@@ -29,7 +29,27 @@ import AppKit
             }
             provenance
             if let page = currentPage {
-                if let text = page.text {
+                if let window = page.byteWindow {
+                    AtlasHexReaderView(window: window, selection: byteSelection,
+                        isEnabled: model.canOperate && command == nil,
+                        onSelect: { start, end in
+                            guard page.target.isCurrent(in: model.state),
+                                  currentPage?.target.passage.matches(page.target.passage) == true,
+                                  window.start <= start, start < end, end <= window.end else { return }
+                            byteSelection = start..<end
+                        }, onCopy: { start, end in
+                            guard model.canOperate, command == nil,
+                                  page.target.isCurrent(in: model.state),
+                                  currentPage?.target.passage.matches(page.target.passage) == true,
+                                  byteSelection == (start..<end),
+                                  let hex = window.sliceHex(start: start, end: end) else { return }
+                            publish(hex, message: "Copied \(end - start) saved original bytes as hexadecimal.")
+                        })
+                        .id("\(page.target.owner):\(page.target.id):\(page.target.passage.updateSequence)")
+                        .frame(minHeight: 180, idealHeight: 260, maxHeight: 360)
+                    Text("This passage preserves original bytes. No text decoding was applied, including at partial characters or malformed bytes.")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else if let text = page.text {
                     ScrollView([.horizontal, .vertical]) {
                         Text(verbatim: text).font(.system(size: 12, design: .monospaced))
                             .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
@@ -38,22 +58,10 @@ import AppKit
                     .frame(minHeight: 150, idealHeight: 240, maxHeight: 360)
                     .background(Color(nsColor: .textBackgroundColor))
                     .accessibilityLabel("Saved observed source text")
-                    if page.containsReplacements == true {
-                        Text("Decoded text contains replacement characters. Copy original hex to preserve the exact selected bytes.")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                } else if let byteWindow {
-                    AtlasHexReaderView(window: byteWindow, selection: selectedBytes, isEnabled: model.canOperate,
-                        onSelect: { start, end in
-                            guard page.target.isCurrent(in: model.state), byteWindow.start <= start,
-                                  start < end, end <= byteWindow.end else { return }
-                            selectedBytes = start..<end
-                        }, onCopy: { start, end in
-                            guard page.target.isCurrent(in: model.state), selectedBytes == (start..<end),
-                                  let hex = byteWindow.sliceHex(start: start, end: end) else { return }
-                            publish(hex, message: "Copied selected original bytes as hex.")
-                        })
-                        .frame(minHeight: 180, idealHeight: 270, maxHeight: 360)
+                }
+                if page.containsReplacements == true {
+                    Text("Decoded text contains replacement characters. Copy original hex to preserve the exact selected bytes.")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
             } else {
                 HStack {
@@ -66,7 +74,9 @@ import AppKit
             HStack {
                 Menu("Copy passage") {
                     if currentPage?.text != nil { Button("Copy exact text") { copy(.text) } }
-                    Button(currentPage?.text == nil ? "Copy hex with location" : "Copy text with location") { copy(.location) }
+                    Button(currentPage?.isOriginalBytes == true ? "Copy original hex with location" : "Copy text with location") {
+                        copy(.location)
+                    }
                     Button("Copy original hex") { copy(.hex) }
                 }.disabled(currentPage == nil || command != nil || !model.canOperate)
                 Text("Other file ranges remain unknown. This saved passage never reopens its source path.")
@@ -93,7 +103,7 @@ import AppKit
                 Text(problem).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
             }
             if !notice.isEmpty { Text(notice).font(.caption).foregroundStyle(.secondary).textSelection(.enabled) }
-            Text("Checkpoints and automatic recovery include this passage, its retained decoding context and accepted note. Source packs include the selected original bytes, readable text when available, and the full note.")
+            Text("Checkpoints and automatic recovery include this passage, its retained context and accepted note. Source packs include the selected original bytes and full note; saved text selections also include readable text when available.")
                 .font(.caption).foregroundStyle(.secondary)
             HStack {
                 Button("Forget passage…", role: .destructive) { confirmForget = true }
@@ -147,7 +157,7 @@ import AppKit
         return VStack(alignment: .leading, spacing: 3) {
             Text(verbatim: observation.path).font(.headline).lineLimit(2)
             Text("Original bytes \(selected.start)..<\(selected.end) · \(selected.count) selected bytes")
-            Text("Retained context \(observation.capturedRange.start)..<\(observation.capturedRange.end) · \(observation.encoding) · \(consistency(observation.consistency))")
+            Text("Retained context \(observation.capturedRange.start)..<\(observation.capturedRange.end) · \(draft.target.passage.kind == .bytes ? "original bytes; encoding not applied" : observation.encoding) · \(consistency(observation.consistency))")
             Text("Observed file length \(observation.observedLength) bytes\(observation.finalObservedLength.map { " · final observed length \($0)" } ?? "")")
             Text("Extent SHA-256: \(observation.extentSHA256)").font(.system(.caption2, design: .monospaced))
         }.font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
@@ -165,16 +175,12 @@ import AppKit
         guard command == nil, model.canOperate else { return }
         command = Task {
             do {
-                let accepted = try await model.readObservedPassage(draft.target)
-                let range = accepted.target.passage.selection
-                let window = try await Task.detached(priority: .userInitiated) { () -> AtlasByteWindow? in
-                    guard accepted.text == nil else { return nil }
-                    return try AtlasByteWindow(start: range.start, end: range.end, originalHex: accepted.originalHex, nextOffset: nil)
-                }.value
-                byteWindow = window; selectedBytes = nil; page = accepted; notice = ""
+                page = try await model.readObservedPassage(draft.target)
+                byteSelection = nil
+                notice = ""
             }
             catch {
-                page = nil
+                page = nil; byteSelection = nil
                 notice = (error as? AtlasReadingDeskError)?.message ?? "The saved passage could not be read. Its note and original bytes remain in the desk."
             }
             command = nil
@@ -195,13 +201,16 @@ import AppKit
         guard let page = currentPage, model.canOperate else { return }
         let value: String
         switch kind {
-        case .text: guard let text = page.text else { return }; value = text
+        case .text:
+            guard let text = page.text else { return }
+            value = text
         case .location: value = page.withLocationText
         case .hex: value = page.originalHex
         }
         guard page.target.isCurrent(in: model.state) else { return }
-        publish(value, message: kind == .hex ? "Copied exact selected original bytes as hex."
-            : kind == .location ? "Copied the saved passage and its original byte location." : "Copied saved text with its original line endings.")
+        publish(value, message: page.isOriginalBytes || kind == .hex
+            ? "Copied exact saved original bytes as hexadecimal\(kind == .location ? " with location and provenance" : "")."
+            : "Copied the saved passage with its original line endings.")
     }
     private func publish(_ value: String, message: String) {
         let board = NSPasteboard.general, version = NSPasteboard.general.changeCount

@@ -7,7 +7,7 @@ out=$(mktemp -d "${TMPDIR:-/tmp}/fcb-desk-recovery-store.XXXXXX")
 set --
 if [ "$(uname -s)" = Linux ]; then set -- -static-stdlib; fi
 swiftc "$@" -swift-version 6 -warnings-as-errors \
-    "$src/AtlasReadingDesk.swift" "$src/AtlasDeskRecovery.swift" \
+    "$src/AtlasByteWindow.swift" "$src/AtlasReadingDesk.swift" "$src/AtlasDeskRecovery.swift" \
     "$src/tests/AtlasDeskRecoveryStoreTests.swift" -o "$out/desk-recovery-store-tests"
 "$out/desk-recovery-store-tests"
 printf 'Retained test artifacts: %s\n' "$out"

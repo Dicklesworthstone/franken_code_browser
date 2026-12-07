@@ -46,6 +46,8 @@ extension AtlasDeskRecoveryService {
     _ reader: UInt64, _ start: UInt64, _ end: UInt64) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("fcb_desk_import_reader_passage") private func fcb_desk_import_reader_passage(_ h: UInt64,
     _ revision: UInt64, _ attempt: UInt64, _ reader: UInt64, _ start: UInt64, _ end: UInt64) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("fcb_desk_import_reader_byte_passage") private func fcb_desk_import_reader_byte_passage(_ h: UInt64,
+    _ revision: UInt64, _ attempt: UInt64, _ reader: UInt64, _ start: UInt64, _ end: UInt64) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("fcb_desk_import_observation") private func fcb_desk_import_observation(_ h: UInt64, _ revision: UInt64,
     _ attempt: UInt64, _ reader: UInt64, _ observation: UInt64, _ start: UInt64, _ end: UInt64) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("fcb_desk_import_observation_bytes") private func fcb_desk_import_observation_bytes(_ h: UInt64, _ revision: UInt64,
@@ -135,7 +137,8 @@ extension AtlasReadingDeskTransport {
     }, readerDomain: AtlasReaderTransport.native.comparison?.domain,
        observed: AtlasDeskObservedTransport(domain: AtlasObservedReaderTransport.nativeDomain,
         keep: { handle, revision, attempt, reader, observation, start, end in
-            guard start < end, end - start <= AtlasDeskObservation.maximumSelectionBytes else { return nil }
+            guard reader > 0, observation > 0, start < end,
+                  end - start <= AtlasDeskObservation.maximumSelectionBytes else { return nil }
             return take(fcb_desk_import_observation(handle, revision, attempt, reader, observation, start, end))
         }, read: { handle, revision, passage in
             take(fcb_desk_observed_passage(handle, revision, passage))
@@ -150,7 +153,8 @@ extension AtlasReadingDeskTransport {
         }, forget: { handle, revision, attempt, passage, sequence in
             take(fcb_desk_forget_observed_passage(handle, revision, attempt, passage, sequence))
         }, keepBytes: { handle, revision, attempt, reader, observation, start, end in
-            guard reader > 0, observation > 0, start < end, end - start <= AtlasDeskObservation.maximumSelectionBytes else { return nil }
+            guard reader > 0, observation > 0, start < end,
+                  end - start <= AtlasDeskObservation.maximumSelectionBytes else { return nil }
             return take(fcb_desk_import_observation_bytes(handle, revision, attempt, reader, observation, start, end))
         }), stream: AtlasDeskStreamTransport(domain: AtlasWorkspaceStreamTransport.nativeDomain,
         keep: { handle, revision, attempt, owner, family, generation, queryRevision, index in
@@ -164,6 +168,10 @@ extension AtlasReadingDeskTransport {
                     guard reader > 0, start < end, end <= AtlasDeskRetainedPassageImport.maximumCaptureBytes,
                           end - start <= AtlasDeskObservation.maximumSelectionBytes else { return nil }
                     return take(fcb_desk_import_reader_passage(handle, revision, attempt, reader, start, end))
+                }, keepBytes: { handle, revision, attempt, reader, start, end in
+                    guard reader > 0, start < end, end <= AtlasDeskRetainedPassageImport.maximumCaptureBytes,
+                          end - start <= AtlasDeskObservation.maximumSelectionBytes else { return nil }
+                    return take(fcb_desk_import_reader_byte_passage(handle, revision, attempt, reader, start, end))
                 })
         })
 

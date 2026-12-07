@@ -2618,7 +2618,11 @@ private struct AtlasPreparedProjectRefresh: Sendable {
             },
             canKeep: workspaceReader === capture && readingDesk.canOperate,
             keep: { reader in
-                guard workspaceReader === capture, capture.reader === reader else { return }
+                // Comparison and local-navigation readers own independent
+                // sessions in this capture's admitted registry.
+                guard workspaceReader === capture,
+                      let domain = capture.reader.retainedRegistryDomain,
+                      reader.retainedRegistryDomain == domain else { return }
                 keepSource(reader)
             }, project: projectBrowser, searchProject: workspaceSourceProjectSearch(for: capture),
             findDeclarations: workspaceDeclarationSearch,

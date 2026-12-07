@@ -125,11 +125,13 @@ private final class DeskReaderFixture: @unchecked Sendable {
                     guard expected == revision, offset <= UInt64(bytes.count) else { return nil }
                     var out = header("window")
                     out.merge(location()) { _, new in new }; out["pane"] = "1"
-                    out["original_range"] = ["start": String(offset), "end": String(bytes.count)]
-                    out["text"] = String(decoding: bytes.dropFirst(Int(offset)), as: UTF8.self)
+                    let end = min(UInt64(bytes.count), offset + 64 * 1024)
+                    out["original_range"] = ["start": String(offset), "end": String(end)]
+                    out["text"] = String(decoding: bytes[Int(offset)..<Int(end)], as: UTF8.self)
                     out["text_kind"] = "logical-captured-text-not-shaped"; out["line_semantics"] = "editor-rows"
-                    out["has_replacements"] = false; out["reaches_eof"] = true
-                    out["next_offset"] = NSNull(); out["rows"] = [["line": "1"]]
+                    out["has_replacements"] = false; out["reaches_eof"] = end == UInt64(bytes.count)
+                    out["next_offset"] = end < UInt64(bytes.count) ? String(end) as Any : NSNull()
+                    out["rows"] = [["line": "1"]]
                     return encode(out)
                 case .keep(let expected, let attempt, let reader, let start, let end):
                     guard expected == revision, attempt > revision, readers.contains(reader),
@@ -203,18 +205,21 @@ private final class RetainedPassageDeskFixture: @unchecked Sendable {
     private let lock = NSLock()
     private var revision: UInt64 = 0
     private var accepted = false, lostReply = false, failingReads = 0
-    private var keeps = 0, wholeTransfers = 0
+    private var keeps = 0, byteKeeps = 0, wholeTransfers = 0
     private let corruption: String?
+    private let selectionHex: String
 
-    init(identity: AtlasReaderIdentity, domain: UUID, start: UInt64, corruption: String? = nil) {
+    init(identity: AtlasReaderIdentity, domain: UUID, start: UInt64, corruption: String? = nil,
+         kind: AtlasDeskPassageKind = .text, selectionHex: String = "6578616374") {
         self.identity = identity; self.domain = domain; self.corruption = corruption
+        self.selectionHex = selectionHex
         target = AtlasDeskRetainedPassageImport(originOwner: identity.owner, originFile: identity.file,
             originRevision: identity.revision, capturedBytes: identity.capturedBytes,
             pathHex: identity.pathBytes.map { String(format: "%02x", $0) }.joined(), encoding: identity.encoding,
-            selection: try! AtlasDeskObservedRange(start: start, end: start + 5))
+            selection: try! AtlasDeskObservedRange(start: start, end: start + 5), kind: kind)
     }
     private func locked<T>(_ body: () -> T) -> T { lock.lock(); defer { lock.unlock() }; return body() }
-    var counts: (keeps: Int, wholeTransfers: Int) { locked { (keeps, wholeTransfers) } }
+    var counts: (keeps: Int, byteKeeps: Int, wholeTransfers: Int) { locked { (keeps, byteKeeps, wholeTransfers) } }
     func loseReply(stateFailures: Int = 0) { locked { lostReply = true; failingReads = stateFailures } }
     private func encode(_ value: [String: Any]) -> String {
         String(decoding: try! JSONSerialization.data(withJSONObject: value, options: [.sortedKeys]), as: UTF8.self)
@@ -251,8 +256,11 @@ private final class RetainedPassageDeskFixture: @unchecked Sendable {
         return out
     }
     private func passage() -> [String: Any] {
-        ["passage": "1", "observation": "1", "update_sequence": "1", "label": "Retained passage", "body": "",
-         "selection": range(target.selection.start + (corruption == "selection" ? 1 : 0), target.selection.end)]
+        let kind: AtlasDeskPassageKind = corruption == "kind"
+            ? (target.kind == .bytes ? .text : .bytes) : target.kind
+        return ["passage": "1", "observation": "1", "passage_kind": kind.rawValue,
+            "update_sequence": "1", "label": "Retained passage", "body": "",
+            "selection": range(target.selection.start + (corruption == "selection" ? 1 : 0), target.selection.end)]
     }
     private func state() -> String {
         var out = header("state")
@@ -265,7 +273,26 @@ private final class RetainedPassageDeskFixture: @unchecked Sendable {
         out["observed_passages"] = accepted ? [passage()] : []
         return encode(out)
     }
-    func transport(retainedEnabled: Bool = true, registryDomain: UUID? = nil) -> AtlasReadingDeskTransport {
+    private func importPassage(_ h: UInt64, _ expected: UInt64, _ attempt: UInt64, _ reader: UInt64,
+        _ start: UInt64, _ end: UInt64, kind: AtlasDeskPassageKind) -> String? {
+        precondition(!Thread.isMainThread)
+        return locked {
+            guard h == owner, expected == revision, attempt > revision, kind == target.kind,
+                  reader == target.originOwner, start == target.selection.start,
+                  end == target.selection.end else { return nil }
+            keeps += 1
+            if kind == .bytes { byteKeeps += 1 }
+            accepted = true; revision = attempt
+            if lostReply { lostReply = false; return nil }
+            return state()
+        }
+    }
+    func transport(retainedEnabled: Bool = true, registryDomain: UUID? = nil,
+        bytesEnabled: Bool = true) -> AtlasReadingDeskTransport {
+        let byteKeep: (@Sendable (UInt64, UInt64, UInt64, UInt64, UInt64, UInt64) -> String?)? = bytesEnabled
+            ? { [self] h, expected, attempt, reader, start, end in
+                importPassage(h, expected, attempt, reader, start, end, kind: .bytes)
+            } : nil
         let admittedDomain = registryDomain ?? domain
         return AtlasReadingDeskTransport(create: { [self] in owner }, run: { [self] h, request in
             precondition(!Thread.isMainThread)
@@ -286,22 +313,22 @@ private final class RetainedPassageDeskFixture: @unchecked Sendable {
                 guard h == owner, expected == revision, id == 1, accepted else { return nil }
                 var out = header("observed-passage")
                 out["observation"] = observation(); out["passage"] = passage()
-                out["text"] = "exact"; out["original_hex"] = "6578616374"; out["contains_replacements"] = false
+                out["passage_kind"] = target.kind.rawValue
+                out["original_hex"] = selectionHex
+                if target.kind == .bytes {
+                    out["text"] = NSNull(); out["contains_replacements"] = NSNull()
+                    out["text_unavailable_reason"] = "original-bytes"
+                } else {
+                    out["text"] = "exact"; out["contains_replacements"] = false
+                    out["text_unavailable_reason"] = NSNull()
+                }
                 out["capture_kind"] = "observed-extent"; out["whole_file_immutable"] = false; out["source_reopened"] = false
                 return encode(out)
             } }, edit: { _, _, _, _, _, _, _ in nil }, forget: { _, _, _, _, _ in nil }),
         retainedPassage: retainedEnabled ? AtlasDeskRetainedPassageTransport(domain: admittedDomain,
             keep: { [self] h, expected, attempt, reader, start, end in
-                precondition(!Thread.isMainThread)
-                return locked {
-                    guard h == owner, expected == revision, attempt > revision,
-                          reader == target.originOwner, start == target.selection.start,
-                          end == target.selection.end else { return nil }
-                    keeps += 1; accepted = true; revision = attempt
-                    if lostReply { lostReply = false; return nil }
-                    return state()
-                }
-            }) : nil)
+                importPassage(h, expected, attempt, reader, start, end, kind: .text)
+            }, keepBytes: byteKeep) : nil)
     }
 }
 
@@ -415,7 +442,9 @@ private final class RetainedPassageDeskFixture: @unchecked Sendable {
         try await firstKeepUsesSelectedRangeAndRejectsChangedIntent()
         try await largeRetainedCapturePassages()
         try await originalByteRangesRestoreAndPin()
-        print("Desk reader transfer, exact native selections, source authority, navigation, stale update and cancellation regressions passed.")
+        try await retainedBytePassagesAtEveryCaptureSize()
+        try await savedPaneLocationUpdatesKeepWideAndPointRanges()
+        print("Desk reader transfer, byte passages, exact native selections, source authority, navigation, stale update and cancellation regressions passed.")
     }
 
     @MainActor private static func originalByteRangesRestoreAndPin() async throws {
@@ -639,6 +668,126 @@ private final class RetainedPassageDeskFixture: @unchecked Sendable {
         let saved = try await desk.readObservedPassage(target)
         precondition(saved.text == "exact" && saved.originalHex == "6578616374")
         precondition(saved.target.passage.selection.start == start && !source.calls.contains("LIVE-OPEN"))
+    }
+
+    @MainActor private static func retainedBytePassagesAtEveryCaptureSize() async throws {
+        for large in [false, true] {
+            let start: UInt64 = large ? 5 * 1024 * 1024 : 1
+            let bytes = large
+                ? Array(repeating: UInt8(120), count: Int(start)) + Array("exact retained evidence".utf8)
+                : Array("\u{feff}éexact retained evidence".utf8)
+            let selectedHex = bytes[Int(start)..<Int(start + 5)].map { String(format: "%02x", $0) }.joined()
+            let source = DeskReaderFixture(bytes: bytes, offset: large ? start : 0)
+            let reader = AtlasPagedReaderModel(transport: source.readerTransport())
+            try await reader.openRetained(label: source.label, offset: large ? start : 0,
+                registryDomain: source.domain) { source.initializeRetained($0) }
+            defer { reader.close() }
+            precondition(reader.selectOriginalBytes(start: start, end: start + 5) && reader.canKeep)
+            if !large {
+                precondition(selectedHex == "bbbfc3a965", "small-source fixture no longer splits the encoding BOM")
+            }
+            let identity = reader.page!.identity
+            let fixture = RetainedPassageDeskFixture(identity: identity, domain: source.domain,
+                start: start, kind: .bytes, selectionHex: selectedHex)
+            let model = AtlasReadingDeskModel(transport: fixture.transport())
+            defer { model.close() }
+            precondition(model.supportsRetainedBytePassages)
+            fixture.loseReply()
+            model.keep(reader: reader)
+            await wait("byte Keep did not reconcile") { !model.busy && model.state != nil }
+            precondition(fixture.counts.keeps == 1 && fixture.counts.byteKeeps == 1
+                && fixture.counts.wholeTransfers == 0, "byte Keep used a text or full-capture route")
+            precondition(model.lastKeptObservedPassage == 1 && !model.hasUnverifiedChanges)
+            precondition(model.state!.panes.isEmpty && model.state!.observedPassages[0].kind == .bytes)
+            precondition(model.state!.retainedBytes == fixture.target.capturedRange!.count
+                && model.state!.observedPassages[0].selection == fixture.target.selection)
+
+            // An optional byte endpoint is required even when legacy text and
+            // complete-reader imports are present in the same registry.
+            let missing = RetainedPassageDeskFixture(identity: identity, domain: source.domain,
+                start: start, kind: .bytes, selectionHex: selectedHex)
+            let missingDesk = AtlasReadingDeskModel(transport: missing.transport(bytesEnabled: false))
+            precondition(!missingDesk.supportsRetainedBytePassages)
+            missingDesk.keep(reader: reader)
+            precondition(!missingDesk.busy && missing.counts.keeps == 0 && missing.counts.wholeTransfers == 0
+                && missingDesk.notice.contains("cannot save original-byte passages"),
+                "missing byte capability silently fell back to another Keep route")
+            missingDesk.close()
+
+            let wrongKind = RetainedPassageDeskFixture(identity: identity, domain: source.domain,
+                start: start, corruption: "kind", kind: .bytes, selectionHex: selectedHex)
+            let wrongKindDesk = AtlasReadingDeskModel(transport: wrongKind.transport())
+            wrongKindDesk.keep(reader: reader)
+            await wait("wrong passage kind did not reconcile") { !wrongKindDesk.busy }
+            precondition(wrongKind.counts.byteKeeps == 1 && wrongKindDesk.lastKeptObservedPassage == nil
+                && wrongKindDesk.hasUnverifiedChanges, "decoded text was accepted as an original-byte receipt")
+            wrongKindDesk.close()
+
+            let stale = RetainedPassageDeskFixture(identity: identity, domain: source.domain,
+                start: start, kind: .bytes, selectionHex: selectedHex)
+            let staleDesk = AtlasReadingDeskModel(transport: stale.transport())
+            let selectedID = reader.currentByteSelection!.id
+            staleDesk.keep(reader: reader)
+            precondition(reader.selectOriginalBytes(start: start, end: start + 5)
+                && reader.currentByteSelection!.id != selectedID)
+            await wait("replaced byte intent did not retire") { !staleDesk.busy }
+            precondition(stale.counts.keeps == 0 && stale.counts.wholeTransfers == 0,
+                "equal byte offsets authorized a replacement selection UUID")
+            staleDesk.close()
+
+            // Navigation preserves a byte selection, but revokes an action
+            // that was authorized against the previous page presentation.
+            let moved = RetainedPassageDeskFixture(identity: identity, domain: source.domain,
+                start: start, kind: .bytes, selectionHex: selectedHex)
+            let movedDesk = AtlasReadingDeskModel(transport: moved.transport())
+            movedDesk.keep(reader: reader)
+            reader.offsetInput = String(large ? start + 1 : 6); reader.goToByte()
+            await wait("pending navigation Keep did not drain") { !movedDesk.busy && !reader.busy }
+            precondition(moved.counts.keeps == 0 && moved.counts.wholeTransfers == 0,
+                "navigation borrowed a different page for the pending byte Keep")
+            movedDesk.close()
+
+            let closed = RetainedPassageDeskFixture(identity: identity, domain: source.domain,
+                start: start, kind: .bytes, selectionHex: selectedHex)
+            let closedDesk = AtlasReadingDeskModel(transport: closed.transport())
+            closedDesk.keep(reader: reader); reader.close()
+            await wait("closed source Keep did not retire") { !closedDesk.busy }
+            precondition(closed.counts.keeps == 0 && closed.counts.wholeTransfers == 0,
+                "closed source was retained by a pending byte action")
+            closedDesk.close()
+
+            let state = model.state!
+            let target = AtlasDeskObservedTarget(state: state, passage: state.observedPassages[0])!
+            let saved = try await model.readObservedPassage(target)
+            precondition(saved.text == nil && saved.originalHex == selectedHex
+                && saved.target.passage.kind == .bytes, "saved byte evidence acquired text or required its source")
+            precondition(!source.calls.contains("LIVE-OPEN"))
+        }
+    }
+
+    @MainActor private static func savedPaneLocationUpdatesKeepWideAndPointRanges() async throws {
+        let count = AtlasReaderLimits.maximumPageBytes + 33
+        let fixture = DeskReaderFixture(bytes: Array(repeating: 120, count: Int(count)),
+            offset: 17, selectionEnd: count - 9)
+        let model = await started(fixture)
+        let capture = try await model.openReader(pane: 1, transport: fixture.readerTransport())
+        defer { capture.reader.close(); model.close() }
+        let reader = capture.reader
+        precondition(reader.currentByteSelection!.end - reader.currentByteSelection!.start
+            > AtlasReaderLimits.maximumPageBytes)
+        precondition(!reader.canKeep && capture.canUpdate(model),
+            "bounded passage gating disabled an existing retained-pane location")
+        precondition(capture.keepCurrentPage(in: model))
+        await wait("wide saved location update did not finish") { !model.busy }
+        precondition(model.state?.active?.location.selection?.start == 17
+            && model.state?.active?.location.selection?.end == count - 9)
+        precondition(reader.selectOriginalBytes(start: count, end: count))
+        precondition(!reader.canKeep && capture.canUpdate(model) && capture.keepCurrentPage(in: model))
+        await wait("point saved location update did not finish") { !model.busy }
+        precondition(model.state?.active?.location.selection?.start == count
+            && model.state?.active?.location.selection?.end == count,
+            "point location was widened to fit the byte-passage contract")
+        precondition(fixture.calls.filter { $0 == "update" }.count == 2)
     }
 
 }

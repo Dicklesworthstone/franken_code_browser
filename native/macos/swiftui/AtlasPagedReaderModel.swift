@@ -225,6 +225,13 @@ enum AtlasReaderCurrentComparisonScope: Equatable, Sendable {
     }
     var canKeep: Bool {
         guard canPin, let page, !hasTextSelectionIntent || textSelection != nil else { return false }
+        // Explicit original-byte selections retain their byte interpretation at
+        // every source size. Point and wider ranges can still update a saved
+        // pane's location, but do not create bounded original-byte passages.
+        if let selected = currentByteSelection {
+            return selected.start < selected.end && selected.end <= page.identity.capturedBytes
+                && selected.end - selected.start <= AtlasReaderLimits.maximumPageBytes
+        }
         if page.identity.capturedBytes <= AtlasReaderLimits.transferBytes { return true }
         guard let selected = rangeForReadingDesk else { return false }
         return selected.start < selected.end && selected.end <= page.identity.capturedBytes
