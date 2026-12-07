@@ -3624,13 +3624,18 @@ exact Unicode spelling, and includes overlapping occurrences. The response
 counts every match in the accepted document; **Previous match** and **Next
 match** navigate across bounded pages of results.
 
-Opening a match temporarily shows **Text** and its logical flow context, with
-the selected occurrence highlighted and underlined. A phrase spanning wrapped
-rows or pages highlights each visible matching segment. Exact UTF-8 spelling
-is preserved when translating those segments into native text attributes;
-combining marks and non-BMP characters keep their correct positions. This
-temporary Text presentation preserves a chosen Styled preference for a later
-explicit reflow. Choosing Text explicitly still keeps that preference.
+Finding text in **Styled** opens the enclosing Markdown block when the rendered
+match and the retained shaped layout both identify the same original source
+range. Margin marks identify that block. **Exact match in Text** shows the
+selected occurrence highlighted and underlined, including its individual
+segments on wrapped rows. **Read block in Styled** returns to the qualified
+block. Styled **Back** returns to the location preceding the Find jump.
+
+Matches spanning different blocks, synthetic separators, or the edge of the
+accepted logical window open in **Text**. A failed shaped lookup also leaves
+the exact Text result available. Text matching preserves UTF-8 spelling,
+combining marks and non-BMP characters. Starting Find in Text keeps its exact
+presentation.
 
 Separators between displayed rows lead to the next available row;
 trailing separators lead to the last row. A document that renders only

@@ -12,6 +12,7 @@ import CoreText
     var canPrevious = false
     var canNext = false
     var arrival: AtlasDocumentPageTurn?
+    var findBlock: AtlasDocumentByteRange?
     var turnPage: ((AtlasDocumentPageTurn) -> Bool)?
     let openSource: (AtlasDocumentDisplayItem) -> Void
     @AtlasAppearance private var appearance
@@ -19,7 +20,8 @@ import CoreText
     var body: some View {
         VStack(spacing: 0) {
             HStack {
-                Text("Click an element to show its captured Markdown block.")
+                Text(findBlock == nil ? "Click an element to show its captured Markdown block."
+                    : "Marked elements belong to the Markdown block containing this match.")
                     .font(.caption).foregroundStyle(.secondary)
                 Spacer()
                 Menu("Show source") {
@@ -32,7 +34,7 @@ import CoreText
             }.padding(8)
             DisplayScrollCanvas(page: page, fonts: fonts, palette: appearance,
                 enabled: enabled, canPrevious: canPrevious, canNext: canNext,
-                arrival: arrival, turnPage: turnPage, openSource: openSource)
+                arrival: arrival, findBlock: findBlock, turnPage: turnPage, openSource: openSource)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .accessibilityRepresentation {
                     VStack(alignment: .leading) {
@@ -41,7 +43,9 @@ import CoreText
                                 if item.original != nil {
                                     Button(text) { openSource(item) }
                                         .disabled(!enabled)
-                                        .accessibilityHint("Shows the enclosing captured Markdown")
+                                        .accessibilityHint(item.original == findBlock
+                                            ? "In the block containing the selected Find match. Shows the enclosing Markdown."
+                                            : "Shows the enclosing captured Markdown")
                                 } else { Text(verbatim: text) }
                             }
                         }
@@ -58,6 +62,7 @@ import CoreText
     let enabled: Bool
     let canPrevious, canNext: Bool
     let arrival: AtlasDocumentPageTurn?
+    let findBlock: AtlasDocumentByteRange?
     let turnPage: ((AtlasDocumentPageTurn) -> Bool)?
     let openSource: (AtlasDocumentDisplayItem) -> Void
 
@@ -75,7 +80,8 @@ import CoreText
         scroll.canPrevious = canPrevious && enabled
         scroll.canNext = canNext && enabled
         scroll.turnPage = turnPage
-        scroll.canvas.install(page, fonts: fonts, palette: palette, enabled: enabled, openSource: openSource)
+        scroll.canvas.install(page, fonts: fonts, palette: palette, enabled: enabled,
+            findBlock: findBlock, openSource: openSource)
         scroll.installGeometry(page, arrival: arrival)
     }
 }
@@ -151,13 +157,15 @@ import CoreText
     private var palette = AtlasAppearancePalette.light
     private var enabled = false
     private var selection: UInt64?
+    private var findBlock: AtlasDocumentByteRange?
     private var openSource: ((AtlasDocumentDisplayItem) -> Void)?
     override var isFlipped: Bool { true }
     override var isOpaque: Bool { true }
 
     func install(_ page: AtlasDocumentDisplayPage, fonts: [AtlasDocumentDisplayFont],
-                 palette: AtlasAppearancePalette, enabled: Bool,
+                 palette: AtlasAppearancePalette, enabled: Bool, findBlock: AtlasDocumentByteRange?,
                  openSource: @escaping (AtlasDocumentDisplayItem) -> Void) {
+        self.findBlock = findBlock
         let changed = self.page?.id != page.id || self.page?.imageRevision != page.imageRevision
         self.page = page; self.palette = palette; self.enabled = enabled; self.openSource = openSource
         if changed {
@@ -253,6 +261,15 @@ import CoreText
                 context.textPosition = .zero
                 CTLineDraw(label, context)
                 context.restoreGState()
+            }
+        }
+        if let findBlock {
+            // A margin mark labels block-level evidence without painting a
+            // guessed glyph range. Image pixels and text remain unobscured.
+            context.setFillColor(palette.search.cgColor)
+            for item in page.items where item.original == findBlock && item.bounds.width > 0 && item.bounds.height > 0 {
+                context.fill(CGRect(x: page.inventory.bounds.x - 8, y: item.bounds.y,
+                    width: palette.increasedContrast ? 4 : 2, height: max(2, item.bounds.height)))
             }
         }
         if let selection, let item = page.items.first(where: { $0.id == selection }) {

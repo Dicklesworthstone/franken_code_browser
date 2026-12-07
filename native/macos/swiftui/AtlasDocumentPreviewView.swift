@@ -154,7 +154,14 @@ import AppKit
                         .buttonStyle(.borderless).accessibilityLabel("Clear rendered Find")
                 }
             }
-            Text(model.findStatus).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+            HStack {
+                Text(model.findStatus).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                if model.canShowExactFindMatch {
+                    Button("Exact match in Text", action: model.showExactFindMatch)
+                } else if model.canShowStyledFindBlock {
+                    Button("Read block in Styled", action: model.showStyledFindBlock)
+                }
+            }
         }
         .controlSize(.small).padding(.horizontal, 8).padding(.bottom, 8)
     }
@@ -163,7 +170,7 @@ import AppKit
         if model.showsStyled, let page = model.displayPage {
             AtlasDocumentDisplayView(page: page, fonts: model.displayFonts, enabled: model.canNavigate,
                 canPrevious: model.canDisplayBack, canNext: model.canDisplayNext,
-                arrival: model.wheelArrival(for: page.id),
+                arrival: model.wheelArrival(for: page.id), findBlock: model.styledFindBlock(on: page),
                 turnPage: { model.turnDisplayPage($0, from: page.id) }) { item in
                 model.showDisplaySource(item, pageID: page.id, navigate: embedded ? openSource : nil)
             }

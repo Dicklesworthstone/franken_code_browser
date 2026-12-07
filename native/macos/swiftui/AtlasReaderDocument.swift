@@ -295,6 +295,30 @@ struct AtlasReaderDocumentMatches: Sendable {
 /// trailing whitespace removed. Intersect that prefix with one selected match;
 /// never paint an adjacent row for a separator or infer original/glyph ranges.
 enum AtlasRenderedFindHighlight {
+    /// Identify a single original Markdown block only when both ends of the
+    /// match are visible and every intersecting flow row names the same block.
+    /// A separator-only, truncated or cross-block match remains exact in Text.
+    static func enclosingBlock(in page: AtlasReaderDocumentPage,
+                               target: AtlasReaderDocumentMatchTarget) -> AtlasDocumentByteRange? {
+        let match = target.match.rendered
+        guard page.inventory.matches(target.inventory), page.first == target.match.firstLine,
+              page.lines.count <= Int(AtlasReaderDocumentLimits.pageLines),
+              match.valid(upTo: page.inventory.renderedBytes, nonempty: true) else { return nil }
+        var block: AtlasDocumentByteRange?
+        var hasStart = false, hasEnd = false
+        for line in page.lines where line.rendered.start < match.end && match.start < line.rendered.end {
+            guard let original = line.enclosingOriginal, page.inventory.admitsOriginal(original),
+                  block == nil || block == original,
+                  range(in: line, page: page, target: target) != nil else { return nil }
+            block = original
+            // range() proved the visible UTF-8 prefix fits the logical row.
+            let visibleEnd = line.rendered.start + UInt64(line.text.utf8.count)
+            hasStart = hasStart || (line.rendered.start <= match.start && match.start < visibleEnd)
+            hasEnd = hasEnd || (line.rendered.start < match.end && match.end <= visibleEnd)
+        }
+        return hasStart && hasEnd ? block : nil
+    }
+
     static func range(in line: AtlasReaderDocumentLine, page: AtlasReaderDocumentPage,
                       target: AtlasReaderDocumentMatchTarget) -> NSRange? {
         let match = target.match.rendered, count = UInt64(line.text.utf8.count)

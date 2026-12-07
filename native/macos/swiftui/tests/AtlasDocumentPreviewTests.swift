@@ -483,6 +483,7 @@ import Foundation
         await styledLocationHistory()
         await documentFind()
         await documentFindHighlights()
+        await styledDocumentFind()
         for encoding in ["utf16le", "utf16be"] {
             let f = Fixture(); f.identity = Fixture.identity(encoding: encoding)
             let m = f.model()
@@ -1647,8 +1648,9 @@ import Foundation
     }
 
     @MainActor private static func documentFindHighlights() async {
-        func line(_ id: UInt64, _ text: String, _ start: UInt64, _ end: UInt64) -> AtlasReaderDocumentLine {
-            .init(id: id, text: text, rendered: .init(start: start, end: end), enclosingOriginal: nil)
+        func line(_ id: UInt64, _ text: String, _ start: UInt64, _ end: UInt64,
+                  block: AtlasDocumentByteRange? = nil) -> AtlasReaderDocumentLine {
+            .init(id: id, text: text, rendered: .init(start: start, end: end), enclosingOriginal: block)
         }
         func page(_ lines: [AtlasReaderDocumentLine], generation: UInt64 = 1) -> AtlasReaderDocumentPage {
             let inventory = AtlasReaderDocumentInventory(identity: Fixture.identity(), generation: generation,
@@ -1665,6 +1667,19 @@ import Foundation
         func highlight(_ page: AtlasReaderDocumentPage, _ target: AtlasReaderDocumentMatchTarget,
                        _ row: Int = 0) -> NSRange? {
             AtlasRenderedFindHighlight.range(in: page.lines[row], page: page, target: target)
+        }
+        do {
+            let block = AtlasDocumentByteRange(start: 3, end: 31)
+            let first = line(0, "bold", 0, 5, block: block)
+            let p = page([first, line(1, "phrase", 5, 11, block: block)])
+            check(AtlasRenderedFindHighlight.enclosingBlock(in: p, target: target(p, "bold phrase", 0, 11)) == block,
+                  "A wrapped match can reveal one verified enclosing block")
+            let other = page([first, line(1, "phrase", 5, 11, block: .init(start: 31, end: 52))])
+            check(AtlasRenderedFindHighlight.enclosingBlock(in: other, target: target(other, "bold phrase", 0, 11)) == nil,
+                  "A cross-block match never selects an approximate styled block")
+            check(AtlasRenderedFindHighlight.enclosingBlock(in: p, target: target(p, " ", 4, 5)) == nil
+                  && AtlasRenderedFindHighlight.enclosingBlock(in: p, target: target(p, "bold phrase!", 0, 12)) == nil,
+                  "Trimmed-only matches and matches continuing outside the page remain in Text")
         }
         do {
             let p = page([line(0, "hit then hit", 0, 12)])
@@ -1807,6 +1822,52 @@ import Foundation
             m.close()
             check(m.page == nil && m.findResults == nil, "Closing releases the Find presentation state")
         }
+    }
+
+    @MainActor private static func styledDocumentFind() async {
+        let f = Fixture(), m = f.model(richSupported: true)
+        f.findStartLine = 18; f.findOffsets = [295, 311]
+        f.rowText = [18: "Row 18 needle", 19: "Row 19 needle"]
+        await ready(f, m)
+        let departure = m.displayPage!, initialCount = f.requests.count
+        m.findInput = "needle"; m.find(); await wait { !m.busy }
+        let text = m.page!, styled = m.displayPage!, block = text.lines[0].enclosingOriginal
+        check(m.showsStyled && styled.first == 9 && block != nil
+              && m.styledFindBlock(on: styled) == block && m.styledFindBlock(on: departure) == nil,
+              "Find from Styled opens the shared source block and retires the old view token")
+        check(f.requests.count == initialCount + 3 && m.canGoBackInStyled
+              && m.findHighlight(for: text.lines[0], pageID: text.id) == nil,
+              "The retained layout is remapped with one request and keeps the previous reading location")
+        let requests = f.requests.count
+        m.showExactFindMatch()
+        check(!m.showsStyled && m.page?.id == text.id && m.selectedFindID == 1
+              && m.findHighlight(for: text.lines[0], pageID: text.id) == NSRange(location: 7, length: 6)
+              && f.requests.count == requests, "Exact Text reuses the same selected occurrence and accepted logical page")
+        m.showStyledFindBlock(); await wait { !m.busy }
+        m.backInStyled(); await wait { !m.busy }
+        check(m.displayPage?.first == departure.first && m.canShowExactFindMatch,
+              "Styled Back returns to the location before the Find jump")
+        m.showExactFindMatch(); await wait { !m.busy }
+        check(!m.showsStyled && m.page?.first == 18 && m.selectedFindID == 1,
+              "Returning from a different logical page reopens the selected occurrence")
+        m.showStyledFindBlock(); await wait { !m.busy }
+        m.nextFind(); await wait { !m.busy }
+        let fallback = m.page!
+        check(!m.showsStyled && m.selectedFindID == 2 && fallback.first == 19
+              && m.findHighlight(for: fallback.lines[0], pageID: fallback.id) == NSRange(location: 7, length: 6),
+              "A shaped response naming a different original block preserves the exact Text result")
+
+        m.selectStyled(true); await wait { !m.busy }
+        f.holdDisplay = true
+        m.find(); await wait { f.pending.count == 1 }
+        check(!m.showsStyled && m.selectedFindID == 1, "The exact context is available before typography returns")
+        f.reject(.unavailable); await wait { !m.busy }
+        check(!m.showsStyled && m.canShowStyledFindBlock && m.notice.contains("exact match in Text"),
+              "A worker failure keeps the exact context and allows a deliberate retry")
+        m.showStyledFindBlock(); await wait { f.pending.count == 1 }
+        m.findInput = "different"; f.release(); await settle()
+        check(m.findResults == nil && !m.showsStyled && !m.busy && !m.canShowStyledFindBlock,
+              "Editing the query cancels an in-flight styled reveal and revokes its marker")
     }
 
     @MainActor private static func documentFind() async {

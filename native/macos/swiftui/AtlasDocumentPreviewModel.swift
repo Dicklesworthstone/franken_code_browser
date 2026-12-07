@@ -124,12 +124,14 @@ struct AtlasDocumentWheelPaging {
     private(set) var links: AtlasReaderDocumentLinks?
     private(set) var findResults: AtlasReaderDocumentMatches?
     private(set) var selectedFindID: UInt64?
+    private var findBlock: (page: UUID, target: AtlasReaderDocumentMatchTarget, original: AtlasDocumentByteRange)?
+    private var preparedDisplayInventory: AtlasDocumentDisplayInventory?
     var findInput = "" {
         didSet {
             guard !oldValue.utf8.elementsEqual(findInput.utf8) else { return }
             // Revoke synchronously with the edit, before a delayed button or
             // worker completion can apply the previous query's match token.
-            findResults = nil; selectedFindID = nil
+            findResults = nil; selectedFindID = nil; findBlock = nil
             if finding { cancel(silent: true); notice = "" }
         }
     }
@@ -253,6 +255,66 @@ struct AtlasDocumentWheelPaging {
               let results = currentFindResults, let selectedFindID,
               let target = results.target(id: selectedFindID) else { return nil }
         return AtlasRenderedFindHighlight.range(in: line, page: page, target: target)
+    }
+    private var selectedMatch: AtlasReaderDocumentMatchTarget? {
+        selectedFindID.flatMap { currentFindResults?.target(id: $0) }
+    }
+    private var currentFindBlock: AtlasDocumentByteRange? {
+        guard let findBlock, findBlock.page == page?.id, selectedMatch == findBlock.target else { return nil }
+        return findBlock.original
+    }
+    var canShowStyledFindBlock: Bool {
+        canNavigate && !showsStyled && currentFindBlock != nil
+            && preparedDisplayInventory?.qualifiedSources == true
+    }
+    var canShowExactFindMatch: Bool { canNavigate && showsStyled && selectedMatch != nil }
+
+    func styledFindBlock(on display: AtlasDocumentDisplayPage) -> AtlasDocumentByteRange? {
+        guard authorized, showsStyled, display.id == displayPage?.id, let block = currentFindBlock,
+              display.inventory.qualifiedSources, display.items.contains(where: {
+                  $0.original == block && $0.bounds.width > 0 && $0.bounds.height > 0
+              }) else { return nil }
+        return block
+    }
+    func showExactFindMatch() {
+        guard canShowExactFindMatch, let target = selectedMatch else { return }
+        if findBlock?.page == page?.id && findBlock?.target == target {
+            // The exact logical page stayed installed during styled navigation.
+            // No rescan, source read or new logical token is needed.
+            showsStyled = false
+        } else {
+            openFindMatch(target, keepStyled: false)
+        }
+    }
+    func showStyledFindBlock() { showStyledFindBlock(restoring: nil) }
+    private func showStyledFindBlock(restoring history: AtlasNavigationHistory<StyledLocation>?) {
+        guard canShowStyledFindBlock, let logical = page, let block = currentFindBlock,
+              let target = selectedMatch, let layout = preparedDisplayInventory,
+              layout.document.matches(logical.inventory) else { return }
+        perform(.displayFromSource(offset: block.start), notice: "Locating the matched Markdown block…",
+            findPresentation: true) { model, result in
+            guard model.page?.id == logical.id, model.selectedMatch == target,
+                  model.currentFindBlock == block, case .display(let display, nil) = result,
+                  display.inventory.matches(layout) else { throw AtlasReaderError.invalidResponse }
+            guard display.items.first?.original == block,
+                  display.items.contains(where: { $0.original == block && $0.bounds.height > 0 && $0.bounds.width > 0 }) else {
+                model.findBlock = nil
+                model.notice = "The styled layout could not identify the same Markdown block. Showing the exact match in Text."
+                return
+            }
+            try display.validateFonts(model.displayFonts)
+            if let history { model.styledLocations = history }
+            let location = StyledLocation(row: logical.first, element: display.first)
+            _ = model.styledLocations.commit(model.styledLocations.visit(location), resolved: location)
+            model.displayPage = display; model.displayHistory = []; model.showsStyled = true
+            model.prefersStyled = true
+        }
+    }
+    private func selectFindTarget(_ target: AtlasReaderDocumentMatchTarget, on page: AtlasReaderDocumentPage) {
+        selectedFindID = target.match.id
+        findBlock = AtlasRenderedFindHighlight.enclosingBlock(in: page, target: target).map {
+            (page: page.id, target: target, original: $0)
+        }
     }
     var findStatus: String {
         if let results = currentFindResults {
@@ -407,7 +469,7 @@ struct AtlasDocumentWheelPaging {
         authorized = false
         canRestoreNavigation = false
         source = nil
-        findResults = nil; selectedFindID = nil
+        findResults = nil; selectedFindID = nil; findBlock = nil; preparedDisplayInventory = nil
         links = nil; linkHistory = []
         displayPage = nil; displayFonts = []; displayHistory = []; styledLocations.reset(); showsStyled = false
         revoke()
@@ -539,6 +601,7 @@ struct AtlasDocumentWheelPaging {
                 throw AtlasReaderError.invalidResponse
             }
             try display.validateFonts(fonts)
+            model.preparedDisplayInventory = display.inventory
             model.displayPage = display; model.displayFonts = fonts; model.displayHistory = []
             model.styledLocations.reset(to: StyledLocation(row: page.first, element: display.first))
             model.showsStyled = model.prefersStyled
@@ -709,28 +772,30 @@ struct AtlasDocumentWheelPaging {
     func allowsFind(_ target: AtlasReaderDocumentMatchTarget) -> Bool {
         canNavigate && currentFindResults?.target(id: target.match.id) == target
     }
-    func openFindMatch(_ target: AtlasReaderDocumentMatchTarget) {
+    func openFindMatch(_ target: AtlasReaderDocumentMatchTarget, keepStyled: Bool = true) {
         guard allowsFind(target), let previous = page else { return }
         let move = history.visit(previous.first)
         // Logical navigation can be accepted by the worker before a canceled
         // delivery. Keep the old page visible, with its old row actions retired.
         authorized = false; canRestoreNavigation = true; source = nil
-        perform(.findMatch(target), notice: "Opening rendered match…") { model, result in
+        let styledHistory = keepStyled && showsStyled ? styledLocations : nil
+        perform(.findMatch(target), notice: "Opening rendered match…", then: { model in
+            if let styledHistory { model.showStyledFindBlock(restoring: styledHistory) }
+        }) { model, result in
             guard case .page(let page) = result, page.inventory.matches(previous.inventory),
                   page.first == target.match.firstLine,
                   model.currentFindResults?.target(id: target.match.id) == target,
                   model.page?.id == previous.id,
                   model.history.commit(move, resolved: page.first) else { throw AtlasReaderError.invalidResponse }
             model.installNavigationPage(page, display: nil)
-            // Find presents exact logical text without changing the user's
-            // preferred presentation for a later explicit reflow or toggle.
-            model.selectedFindID = target.match.id
+            model.selectFindTarget(target, on: page)
             model.authorized = true; model.canRestoreNavigation = false
         }
     }
     private func loadFind(first: UInt64, selected: UInt64) {
         guard canFind, let previous = page else { return }
         let needle = findInput, previousResults = currentFindResults
+        let styledHistory = showsStyled ? styledLocations : nil
         let move = history.visit(previous.first)
         var restored: AtlasReaderDocumentPage?
         var selectedTarget: AtlasReaderDocumentMatchTarget?
@@ -758,6 +823,8 @@ struct AtlasDocumentWheelPaging {
                       page.first == target.match.firstLine else { throw AtlasReaderError.invalidResponse }
                 restored = page
                 return result
+            }, then: { model in
+                if let styledHistory { model.showStyledFindBlock(restoring: styledHistory) }
             }) { model, result in
                 guard case .matches(let matches) = result,
                       matches.inventory.matches(previous.inventory), matches.first == first,
@@ -767,7 +834,7 @@ struct AtlasDocumentWheelPaging {
                     guard matches.target(id: selectedTarget.match.id) == selectedTarget,
                           model.history.commit(move, resolved: restored.first) else { throw AtlasReaderError.invalidResponse }
                     model.installNavigationPage(restored, display: nil)
-                    model.selectedFindID = selectedTarget.match.id
+                    model.selectFindTarget(selectedTarget, on: restored)
                     model.authorized = true; model.canRestoreNavigation = false
                 } else {
                     guard matches.total == 0 else { throw AtlasReaderError.invalidResponse }
@@ -963,7 +1030,7 @@ struct AtlasDocumentWheelPaging {
         cancel(silent: true)
         revoke()
         identity = nil; page = nil; headings = nil; links = nil; source = nil
-        findResults = nil; selectedFindID = nil; findInput = ""
+        findResults = nil; selectedFindID = nil; findBlock = nil; preparedDisplayInventory = nil; findInput = ""
         preferredPresentation = nil
         followsSource = false; pendingSourceFollow = nil; sourceNavigationEcho = nil
         canRestoreNavigation = false
@@ -1053,6 +1120,7 @@ struct AtlasDocumentWheelPaging {
     private func perform(_ request: AtlasReaderDocumentRequest, notice: String,
                          automaticSourceFollow: Bool = false,
                          preservingSourceFollow: Bool = false,
+                         findPresentation: Bool = false,
                          resolve: (@MainActor (AtlasReaderDocumentResult, Execute) async throws -> AtlasReaderDocumentResult)? = nil,
                          then: (@MainActor (AtlasDocumentPreviewModel) -> Void)? = nil,
                          accept: @escaping @MainActor (AtlasDocumentPreviewModel, AtlasReaderDocumentResult) throws -> Void) {
@@ -1069,7 +1137,7 @@ struct AtlasDocumentWheelPaging {
         followingSource = automaticSourceFollow
         switch request {
         case .find, .findMatch: finding = true
-        default: finding = false
+        default: finding = findPresentation
         }
         self.notice = notice
         let execute = self.execute
@@ -1100,6 +1168,9 @@ struct AtlasDocumentWheelPaging {
             } catch {
                 guard let self, self.operation == ticket, !Task.isCancelled else { return }
                 self.notice = (error as? AtlasReaderError)?.message ?? AtlasReaderError.unavailable.message
+                if findPresentation {
+                    self.notice += " Showing the exact match in Text."
+                }
                 if case .prepareDisplay = request {
                     self.showsStyled = false
                     if let readerError = error as? AtlasReaderError, case .engine(let code) = readerError {
