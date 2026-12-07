@@ -312,7 +312,12 @@ import Foundation
             let before = m.page!.id
             m.next(); await wait { f.pending.count == 1 }
             m.cancel(silent: true); f.release(); await settle()
-            check(m.page?.id == before && !m.busy, "Canceled page cannot replace current flow")
+            check(m.page?.id == before && !m.busy && !m.authorized && m.canLocateSource,
+                  "Canceled page cannot replace current flow or retain its old action token")
+            m.fromSource(); await wait { f.pending.count == 1 }
+            f.release(); await wait { !m.busy }
+            check(m.authorized && m.page?.id != before && m.page?.first == 0 && f.generation == 1,
+                  "Explicit source recovery renews the canceled page before retrying navigation")
             m.next(); await wait { f.pending.count == 1 }
             f.release(); await wait { !m.busy }
             check(m.page?.first == 64, "Canceled navigation can be retried")
@@ -448,6 +453,8 @@ import Foundation
         await styledDeliveries()
         await sourceFollowing()
         await styledNavigationTransactions()
+        await logicalNavigationAuthority()
+        await styledSourceAuthority()
         await styledLocationHistory()
         await documentFind()
         await documentFindHighlights()
@@ -847,6 +854,167 @@ import Foundation
               "Reflow retires the earlier layout's styled positions")
     }
 
+    @MainActor private static func logicalNavigationAuthority() async {
+        for action in ["next", "heading", "source", "link"] {
+            for interruption in ["cancel", "invalid"] {
+                let f = Fixture(), m = f.model()
+                f.exactSourceRows = true
+                await ready(f, m)
+                m.prepareLinks(); await wait { !m.busy }
+                let previous = m.page!, row = previous.target(at: previous.first)!
+                let heading = m.headings!.target(slug: "section-17")!
+                let link = m.links!.target(id: 1)!, generation = f.generation
+                m.showSource(row); await wait { !m.busy }
+                check(m.source != nil, "The old logical page begins with a verified source receipt")
+                f.held = true
+                switch action {
+                case "next": m.next()
+                case "heading": m.openHeading(heading)
+                case "source":
+                    m.bind(identity: f.identity, sourceOffset: 1027); m.fromSource()
+                case "link": m.openLink(link)
+                default: preconditionFailure("Unknown navigation fixture")
+                }
+                await wait { f.pending.count == 1 }
+                // The fixture computes the replacement before holding delivery,
+                // exposing the interval in which the worker may retire its old
+                // logical page while the view still displays the accepted page.
+                let replacement: AtlasReaderDocumentPage
+                switch f.pending[0].1 {
+                case .page(let page): replacement = page
+                case .link(let activation):
+                    guard let page = activation.page else { preconditionFailure("Missing link page") }
+                    replacement = page
+                default: preconditionFailure("Navigation did not produce a logical page")
+                }
+                check(replacement.id != previous.id && replacement.inventory.matches(previous.inventory),
+                      "Delayed navigation has a replacement token in the same retained layout")
+                check(m.page?.id == previous.id && !m.authorized && m.source == nil && !m.allows(row),
+                      "Text navigation retires source actions before replacement delivery")
+                if interruption == "cancel" {
+                    m.cancel(silent: true); f.release(); await settle()
+                } else {
+                    let foreign = Fixture()
+                    foreign.identity = Fixture.identity(owner: 99)
+                    _ = try! foreign.response(.prepare(width: 96))
+                    let foreignPage = foreign.page(first: replacement.first)
+                    f.release(replacement: action == "link"
+                        ? .link(.init(target: link, page: foreignPage)) : .page(foreignPage))
+                    await wait { !m.busy }
+                    check(m.notice == AtlasReaderError.invalidResponse.message,
+                          "A foreign navigation response reports its identity mismatch")
+                }
+                check(!m.busy && !m.authorized && m.canLocateSource && m.page?.id == previous.id
+                      && m.source == nil && m.coverage.contains("read-only"),
+                      "Interrupted Text navigation retains readable pixels and an explicit recovery route")
+                let calls = f.requests.count
+                m.copy(row, mode: .renderedText) { _ in preconditionFailure("A retired row copied") }
+                m.showSource(row) { _ in preconditionFailure("A retired row navigated to source") }
+                m.openHeading(heading); m.openLink(link); m.next(); m.back(); m.forward()
+                check(f.requests.count == calls && !m.allows(row) && !m.allows(link)
+                      && m.sourceOffset(for: row, reader: f.identity) == nil,
+                      "Canceled or rejected logical navigation cannot submit stale row or link actions")
+
+                f.held = false
+                m.bind(identity: f.identity, sourceOffset: 0); m.fromSource(); await wait { !m.busy }
+                let recovered = m.page!, current = recovered.target(at: recovered.first)!
+                check(m.authorized && recovered.first == previous.first && recovered.id != previous.id
+                      && f.generation == generation && !m.canBack && !m.canForward && !m.allows(row),
+                      "Source recovery issues a fresh page without reflow or committing the interrupted destination")
+                var copies = 0
+                m.copy(current, mode: .renderedText) { value in
+                    check(value == current.line.text, "Fresh copy uses the recovered row")
+                    copies += 1
+                    return true
+                }
+                await wait { !m.busy }
+                var navigations = 0
+                m.showSource(current) { target in
+                    check(target == current && !m.busy && m.sourceOffset(for: target, reader: f.identity) == 3,
+                          "Fresh source navigation runs after the recovered page and receipt validate")
+                    navigations += 1
+                }
+                await wait { !m.busy }
+                check(copies == 1 && navigations == 1,
+                      "A recovered Text page restores working copy and source navigation exactly once")
+            }
+        }
+    }
+
+    @MainActor private static func styledSourceAuthority() async {
+        for interruption in ["cancel", "invalid", "success", "cancel-source"] {
+            let f = Fixture(), m = f.model(richSupported: true)
+            f.exactSourceRows = true
+            await ready(f, m)
+            let previous = m.page!, row = previous.target(at: previous.first)!
+            let display = m.displayPage!, item = display.items[0], generation = f.generation
+            m.showSource(row); await wait { !m.busy }
+            f.held = true
+            var navigations: [AtlasReaderDocumentTarget] = []
+            m.showDisplaySource(item, pageID: display.id) { target in
+                check(!m.busy && m.authorized && m.page?.target(at: target.line.id) == target
+                      && target.pageID != row.pageID && target.line.enclosingOriginal == item.original,
+                      "Styled source callback uses the newly validated logical page after worker release")
+                navigations.append(target)
+            }
+            await wait { f.pending.count == 1 }
+            guard case .page(let replacement) = f.pending[0].1 else {
+                preconditionFailure("Styled source lookup did not produce a logical page")
+            }
+            check(replacement.id != previous.id && m.page?.id == previous.id
+                  && m.displayPage?.id == display.id && !m.authorized && m.source == nil,
+                  "Styled source lookup preserves display pixels while retiring its prior logical source token")
+            if interruption == "cancel" || interruption == "invalid" {
+                if interruption == "cancel" {
+                    m.cancel(silent: true); f.release(); await settle()
+                } else {
+                    let foreign = Fixture()
+                    foreign.identity = Fixture.identity(owner: 99)
+                    _ = try! foreign.response(.prepare(width: 96))
+                    f.release(replacement: .page(foreign.page(first: 0))); await wait { !m.busy }
+                }
+                let calls = f.requests.count
+                m.showDisplaySource(item, pageID: display.id) { _ in
+                    preconditionFailure("A retired styled source action delivered")
+                }
+                m.copy(row, mode: .renderedText) { _ in preconditionFailure("A retired styled row copied") }
+                check(navigations.isEmpty && m.page?.id == previous.id && m.displayPage?.id == display.id
+                      && !m.authorized && m.canLocateSource && f.requests.count == calls,
+                      "A canceled or rejected styled lookup cannot start its source stage or reuse the old logical page")
+                f.held = false
+                m.fromSource(); await wait { !m.busy }
+                let recoveredDisplay = m.displayPage!, recoveredItem = recoveredDisplay.items[0]
+                check(m.authorized && m.page?.id != previous.id && f.generation == generation && m.showsStyled,
+                      "Styled source recovery restores both page domains without reparsing")
+                m.showDisplaySource(recoveredItem, pageID: recoveredDisplay.id) { target in
+                    check(!m.busy && m.sourceOffset(for: target, reader: f.identity) == 3,
+                          "Recovered styled source navigation has a verified source receipt")
+                    navigations.append(target)
+                }
+                await wait { !m.busy }
+                check(navigations.count == 1, "Recovered styled source navigation delivers exactly once")
+            } else {
+                f.release(); await wait { f.pending.count == 1 }
+                guard case .source(let current) = f.requests.last! else {
+                    preconditionFailure("Validated styled lookup did not request source context")
+                }
+                check(m.authorized && m.page?.id == replacement.id && m.displayPage?.id == display.id
+                      && current.pageID == replacement.id && navigations.isEmpty,
+                      "Only the newly accepted logical page may begin styled source context")
+                if interruption == "cancel-source" {
+                    m.cancel(silent: true); f.release(); await settle()
+                    check(m.authorized && m.canNavigate && m.page?.id == replacement.id
+                          && m.source == nil && navigations.isEmpty && !m.allows(row),
+                          "Canceling source context suppresses its callback without revoking the fresh logical page")
+                } else {
+                    f.release(); await wait { !m.busy }
+                    check(navigations == [current] && m.source?.target == current && !m.allows(row),
+                          "Styled source navigation publishes exactly one fresh qualified callback")
+                }
+            }
+        }
+    }
+
     @MainActor private static func styledNavigationTransactions() async {
         do {
             let f = Fixture(), m = f.model(richSupported: true)
@@ -1207,20 +1375,35 @@ import Foundation
         }
         do {
             let f = Fixture(), m = f.model()
+            f.exactSourceRows = true
             await ready(f, m)
             m.next(); await wait { !m.busy }
             m.next(); await wait { !m.busy }
             m.back(); await wait { !m.busy }
-            let previous = m.page!
+            let previous = m.page!, generation = f.generation
+            m.bind(identity: f.identity, sourceOffset: previous.lines[0].enclosingOriginal!.start)
             f.failure = .engine("DOCUMENT_INVALID_RANGE")
             m.forward(); await wait { !m.busy }
-            check(m.page?.id == previous.id && m.canBack && m.canForward,
-                  "A failed navigation leaves both directions of accepted history intact")
+            check(m.page?.id == previous.id && !m.authorized && !m.canBack && !m.canForward && m.canLocateSource,
+                  "A failed navigation retains history while withdrawing its uncertain logical page token")
+            m.fromSource(); await wait { !m.busy }
+            let recovered = m.page!
+            check(recovered.first == previous.first && recovered.id != previous.id && m.canBack && m.canForward,
+                  "Source recovery at the accepted location preserves both history directions")
             f.held = true
             m.back(); await wait { f.pending.count == 1 }
             m.cancel(); f.release(); await settle()
-            check(m.page?.id == previous.id && m.canBack && m.canForward,
-                  "A canceled navigation leaves both directions of accepted history intact")
+            check(m.page?.id == recovered.id && !m.authorized && !m.canBack && !m.canForward && m.canLocateSource,
+                  "A canceled navigation leaves accepted pixels readable with source-based recovery")
+            f.held = false; m.fromSource(); await wait { !m.busy }
+            check(m.page?.first == previous.first && m.canBack && m.canForward && f.generation == generation,
+                  "Recovering a canceled history move preserves both destinations without reflow")
+            m.forward(); await wait { !m.busy }
+            check(m.page?.first == 128, "Recovery preserves the original Forward destination")
+            m.back(); await wait { !m.busy }
+            m.back(); await wait { !m.busy }
+            check(m.page?.first == 0 && !m.canBack && m.canForward,
+                  "Failure and cancellation neither consume nor duplicate Back history")
         }
     }
 
@@ -1714,12 +1897,19 @@ import Foundation
             let before = m.page!, target = m.links!.target(id: 1)!
             f.failure = .engine("DOCUMENT_HEADING_MISSING")
             m.openLink(target); await wait { !m.busy }
-            check(m.page?.id == before.id && !m.canBack && m.notice.contains("DOCUMENT_HEADING_MISSING"),
-                  "A missing heading preserves the current page and history")
+            check(m.page?.id == before.id && !m.authorized && m.canLocateSource
+                  && !m.canBack && m.notice.contains("DOCUMENT_HEADING_MISSING"),
+                  "A missing heading preserves readable pixels and recovery without reusing uncertain row authority")
+            m.fromSource(); await wait { !m.busy }
+            let recovered = m.page!
+            check(m.authorized && recovered.first == before.first && recovered.id != before.id && f.generation == 1,
+                  "A rejected same-document link recovers with a fresh page token without reflow")
             for id: UInt64 in [3, 4, 5] {
+                let calls = f.requests.count
                 m.openLink(m.links!.target(id: id)!); await wait { !m.busy }
-                check(m.page?.id == before.id && !m.canBack && !m.notice.isEmpty,
-                      "Local/external/unsupported outcomes cannot open or replace source")
+                check(m.page?.id == recovered.id && m.authorized && !m.canBack
+                      && f.requests.count == calls + 1 && !m.notice.isEmpty,
+                      "Local/external/unsupported verification executes without retiring the unchanged logical page")
             }
         }
         do {
@@ -1755,8 +1945,13 @@ import Foundation
             _ = try! foreign.response(.prepare(width: 96))
             f.release(replacement: .link(.init(target: target, page: foreign.page(first: 256))))
             await wait { !m.busy }
-            check(m.page?.id == previous.id && !m.canBack && m.notice == AtlasReaderError.invalidResponse.message,
-                  "A foreign capture replaced source through link activation")
+            check(m.page?.id == previous.id && !m.authorized && m.canLocateSource
+                  && !m.canBack && m.notice == AtlasReaderError.invalidResponse.message,
+                  "A foreign capture cannot replace source or retain old row authority through link activation")
+            f.held = false; m.fromSource(); await wait { !m.busy }
+            check(m.authorized && m.page?.first == previous.first && m.page?.id != previous.id && f.generation == 1,
+                  "Source recovery renews logical authority before another same-document link")
+            f.held = true
             m.openLink(target); await wait { f.pending.count == 1 }
             m.bind(identity: Fixture.identity(owner: 2), sourceOffset: 0)
             f.release(); await settle()

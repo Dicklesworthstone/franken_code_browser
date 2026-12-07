@@ -588,6 +588,10 @@ struct AtlasMarkdownPreviewPreference {
         guard allowsDisplayItem(item, pageID: pageID), let original = item.original,
               let previous = page else { return }
         let move = history.visit(previous.first)
+        // The worker can accept its replacement logical page before this
+        // task delivers it. Keep the styled page visible, but retire old
+        // source/copy actions even when delivery is canceled or rejected.
+        authorized = false; canRestoreNavigation = true; source = nil
         perform(.fromSource(offset: original.start), notice: "Locating the captured Markdown block…",
             then: { model in
                 guard let page = model.page, let target = page.target(at: page.first),
@@ -604,6 +608,7 @@ struct AtlasMarkdownPreviewPreference {
                     model.styledLocations.replaceCurrent(StyledLocation(row: page.first, element: display.first))
                 }
                 model.source = nil
+                model.authorized = true; model.canRestoreNavigation = false
             }
     }
 
@@ -791,10 +796,10 @@ struct AtlasMarkdownPreviewPreference {
         let fonts = displayFonts
         var restored: AtlasDocumentDisplayPage?
         let move = history.visit(previous.first)
-        if target.link.kind.navigatesWithinCapture, styled != nil {
+        if target.link.kind.navigatesWithinCapture {
             // Submission can replace the coordinator's logical page before
             // this task resumes. Keep old pixels but withdraw their actions
-            // until both coordinate domains are accepted together.
+            // until the replacement page and any styled location validate.
             authorized = false; canRestoreNavigation = true; source = nil
         }
         perform(.link(target), notice: "Resolving retained document link…", resolve: { result, execute in
@@ -950,9 +955,10 @@ struct AtlasMarkdownPreviewPreference {
         // Heading/source requests resolve their flow row in the shared engine;
         // only that accepted row, never the transient target, enters history.
         let move = historyMove ?? history.visit(previous.first)
-        if styled != nil || automaticSourceFollow {
-            authorized = false; canRestoreNavigation = true; source = nil
-        }
+        // Every logical navigation may replace the worker's page token,
+        // including Text-mode paging and headings. Preserve accepted pixels
+        // while requiring a fresh page before any old row action can resume.
+        authorized = false; canRestoreNavigation = true; source = nil
         perform(request, notice: automaticSourceFollow ? "Following the retained source location…" : "Reading retained Markdown…",
             automaticSourceFollow: automaticSourceFollow, resolve: { result, execute in
                 guard case .page(let page) = result, page.inventory.matches(previous.inventory) else {
