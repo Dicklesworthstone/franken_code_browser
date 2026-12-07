@@ -1048,6 +1048,102 @@ original-byte export. JSON contains actual logical text and separate original
 source-byte hex. Malformed input is labelled with replacements; exact text
 search refuses replacement windows while `--raw-hex` remains available.
 
+## Bounded regular expressions over retained source
+
+`--regex PATTERN` searches a named file's retained text window, an explicitly
+supplied stdin observation, or complete captures from an explicit workspace.
+It is separate from `--text` literal search and `--query` document expressions;
+those modes retain their existing syntax. For example:
+
+```sh
+fcb search source.rs --regex 'fn[ \t]+[A-Za-z_][A-Za-z_0-9]*' --json
+printf 'foo12\nbar7\n' | fcb search --stdin --regex '(foo|bar)[0-9]+' --json
+fcb search repo --workspace --respect-ignores --regex 'TODO[^\n]*' --limit 50 --json
+fcb search repo --workspace --regex '(foo|bar)[0-9]+' --count-all --limit 0 --json
+fcb search huge.rs --offset 1048576 --bytes 32768 --encoding utf16le \
+  --regex 'error[ \t]+[0-9]+' --json
+```
+
+The bounded engine matches Unicode scalars case-sensitively, with exact
+normalization. It supports literals, dot, positive and negated character
+classes, character ranges, grouping, alternation, and `*`, `+`, `?` repetition.
+The `\d`, `\w`, `\s` classes and their uppercase complements use ASCII
+semantics. Dot excludes LF; `\s` includes LF, so expressions can cross lines.
+Escaped punctuation and `\n`, `\r`, `\t`, `\f`, `\v`, `\0` are supported.
+Lookaround, backreferences, inline flags, counted or lazy repetitions, unknown
+escapes, nullable whole patterns and repetitions of nullable operands are
+refused before stdin consumption or source discovery. This prevents an
+unsupported expression from silently becoming a different query.
+
+Matches use **leftmost-longest, nonoverlapping** semantics: `(a|aa)+` over
+`aaa aa` yields `aaa` and `aa`, regardless of alternative order. `^`/`$` and
+`\A`/`\z` anchor the entire supplied text domain, including a strict final
+boundary after all content. They do not implicitly anchor every line, accept
+a position before a final newline, or restart at decoder chunks.
+
+For a file window, the supplied domain is exactly its admitted decoded text.
+`anchor_scope: "retained-text-window"` and `regex_input_range` name this domain.
+An anchored match at a partial window edge establishes a window match only;
+`whole_file_complete` and `match_count_complete` stay false when unseen source
+remains. The existing `--offset`, `--bytes`, explicit far-offset encoding and
+scalar-boundary rules apply. Decoder read-ahead context is not searched, and
+a leading U+FEFF inside a far window remains content. Stdin requires EOF within
+its admitted byte cap.
+
+Workspace regex uses **direct exact scans of complete captures**. It does not
+reuse a substring index or infer a required literal from the pattern.
+`strategy: "exact-captured-regex-scan"` and `index_skipped_files: "0"` make that
+choice explicit. `anchor_scope: "whole-captured-member"` applies separately to
+each admitted member. Workspace discovery and repository-ignore permissions
+remain the same as other captured-workspace searches. Captures withheld by
+source quotas remain listed as unavailable; no retained prefix is relabelled
+as a complete file.
+
+Every completed regex scan counts the complete admitted input even after
+`--limit` result rows fill. `--count-all` is accepted for consistency;
+`count_all_matches` is always true, while `count_all_matches_requested` records
+whether it was supplied. `--limit 0` counts without retaining hits. Source
+coverage and count completeness are independent of `truncated` result rows:
+a complete count with omitted rows still returns exit status 3. An incomplete
+individual scan publishes no tentative hits or count from that member; earlier
+completely scanned workspace members remain available.
+
+JSON uses `mode: "decoded-text-regex"`, `match_semantics:
+"leftmost-longest-nonoverlapping"`, and the ordinary `fcb.cli/1` decimal-string
+counter schema. Window results expose `coverage`, `scope_complete`,
+`scope_match_count_complete`, `whole_file_complete` and `match_count_complete`.
+Workspace results expose `workspace_complete`, `match_count_complete`,
+`unavailable_files` and `incomplete_files`. An incomplete file carries its
+`coverage` reason, such as `byte-limit`, `decoded-limit`, `work-limit` or
+`unsupported-text`. Such a response cannot be mistaken for a complete
+zero-match result. Cancellation returns the normal canceled error receipt.
+
+Each hit carries its exact **original-byte range**, including BOM-adjusted
+UTF-16 offsets. Window decoded ranges are local UTF-8 coordinates;
+workspace decoded ranges are member-local UTF-8 coordinates. Workspace hits
+include the capture revision, complete capture length and SHA-256 digest.
+Window results include `capture_sha256` with `capture_digest_scope:
+"captured-range"`; that digest covers `captured_range`, including retained
+decoder context, rather than claiming to hash unseen bytes. Malformed text
+is never matched through replacement characters. Exact raw-byte search
+remains a separate mode.
+
+Limits are 1,024 UTF-8 pattern bytes, 256 compiled states, 1 MiB original and
+decoded bytes per complete capture, 4,096 retained hits, and 67,108,864 engine
+work transitions across one invocation. File-window limits remain stricter:
+262,144 visible original bytes, plus bounded decoder context, and the existing
+decoded-window admission. Workspace `--max-scan-bytes` separately limits the
+original bytes admitted for regex verification; `--max-file-bytes` and
+`--max-total-bytes` bound capture I/O. Retained match storage is bounded by one
+global row limit, including across files that produce no matches. The engine
+does not backtrack and bounds work independently of source bytes.
+
+`--ignore-case`, `--whole-file`, `--progressive`, `--stream`, and
+`--skip-matches` are incompatible with this CLI route. Window/stdin
+`--max-scan-bytes` is rejected; use `--bytes` for the retained domain.
+The capability is **implemented-unqualified**. Regression coverage lives in
+`tests/regex_search_cli.rs`; this does not close native qualification gates.
+
 ## Machine schema and delivery
 
 `--json` emits exactly one document with `schema: "fcb.cli/1"`, not NDJSON. All
@@ -1382,7 +1478,9 @@ excluded terms prefixed with `-`, and `path:`/`lang:` filters. For example,
 `"pub fn" Result -unsafe lang:rust path:src/` finds occurrences of
 `pub fn` in selected Rust captures containing `Result` and no `unsafe`.
 Only expression commands interpret these operators. Literal commands preserve
-the whole input as literal text. Regex remains unqualified and is rejected.
+the whole input as literal text. Regex terms in this expression grammar remain
+unqualified and are rejected; the separate `search --regex` route is described
+above under bounded regular expressions.
 
 Scopes use the same encoding as structural queries:
 

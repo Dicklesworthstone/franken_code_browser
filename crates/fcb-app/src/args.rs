@@ -19,7 +19,7 @@ pub enum Command { Help, Capabilities, Doctor, Inspect, Open, Read, Search, Laun
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Encoding { Auto, Utf8, Utf16Le, Utf16Be }
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum Needle { Text(String), Raw(Vec<u8>), Path(String), Query(ParsedQuery), Identifier(String) }
+pub enum Needle { Text(String), Raw(Vec<u8>), Path(String), Query(ParsedQuery), Identifier(String), Regex(String) }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Arguments {
     pub command: Command, pub json: bool, pub file: Option<PathBuf>, pub stdin: bool,
@@ -86,7 +86,7 @@ fn output_flag_requested(args: &[OsString], flag: &str) -> bool {
         if argument == "--" { break; }
         if argument == flag { return true; }
         if matches!(argument.to_str(), Some("--offset" | "--bytes" | "--limit" | "--encoding" | "--text" | "--raw-hex"
-            | "--query" | "--identifier" | "--directory" | "--file" | "--directory-hex" | "--file-hex" | "--skip-matches" | "--path" | "--max-files" | "--max-file-bytes" | "--max-total-bytes" | "--max-scan-bytes")) { cursor += 1; }
+            | "--query" | "--identifier" | "--regex" | "--directory" | "--file" | "--directory-hex" | "--file-hex" | "--skip-matches" | "--path" | "--max-files" | "--max-file-bytes" | "--max-total-bytes" | "--max-scan-bytes")) { cursor += 1; }
     }
     false
 }
@@ -137,6 +137,7 @@ pub fn parse(args: &[OsString]) -> Result<Arguments, ArgumentError> {
                 "--identifier" => 1048576, "--stream" => 2097152, "--skip-matches" => 4194304,
                 "--progressive" => 8388608,
                 "--directory" | "--file" | "--directory-hex" | "--file-hex" => 16777216,
+                "--regex" => 33554432,
                 _ => return Err(ArgumentError::UnknownOption),
             };
             if seen & bit != 0 { return Err(ArgumentError::DuplicateOption); }
@@ -211,6 +212,12 @@ pub fn parse(args: &[OsString]) -> Result<Arguments, ArgumentError> {
                     if parsed.needle.is_some() { return Err(ArgumentError::InvalidNeedle); }
                     parsed.needle = Some(Needle::Query(ParsedQuery::parse(value).map_err(ArgumentError::Query)?));
                 }
+                "--regex" => {
+                    if value.is_empty() || value.len() > 1024 || parsed.needle.is_some() {
+                        return Err(ArgumentError::InvalidNeedle);
+                    }
+                    parsed.needle = Some(Needle::Regex(value.to_owned()));
+                }
                 "--identifier" => {
                     if parsed.needle.is_some() { return Err(ArgumentError::InvalidNeedle); }
                     fcb::search::identifier::validate_identifier(value).map_err(|_| ArgumentError::InvalidNeedle)?;
@@ -229,6 +236,13 @@ pub fn parse(args: &[OsString]) -> Result<Arguments, ArgumentError> {
         }
     }
     if parsed.stdin && parsed.file.is_some() { return Err(ArgumentError::MultipleSources); }
+    // Regex has its own bounded, retained-input semantics. It never falls
+    // through to literal indexing or the fixed-witness streaming matcher.
+    if matches!(parsed.needle.as_ref(), Some(Needle::Regex(_)))
+        && (parsed.command != Command::Search || parsed.whole_file || parsed.progressive
+            || parsed.stream || parsed.ignore_case) {
+        return Err(ArgumentError::IncompatibleOptions);
+    }
     if parsed.stream && (parsed.json || parsed.command != Command::Search || !parsed.whole_file) {
         return Err(ArgumentError::IncompatibleOptions);
     }
@@ -241,7 +255,7 @@ pub fn parse(args: &[OsString]) -> Result<Arguments, ArgumentError> {
         return Err(ArgumentError::IncompatibleOptions);
     }
     if parsed.count_all && (parsed.command != Command::Search
-        || (!parsed.whole_file && !(matches!(parsed.needle.as_ref(), Some(Needle::Text(_) | Needle::Raw(_)))
+        || (!parsed.whole_file && !(matches!(parsed.needle.as_ref(), Some(Needle::Text(_) | Needle::Raw(_) | Needle::Regex(_)))
             || (parsed.workspace && matches!(parsed.needle.as_ref(), Some(Needle::Query(_))))))) {
         return Err(ArgumentError::IncompatibleOptions);
     }
@@ -284,7 +298,7 @@ pub fn parse(args: &[OsString]) -> Result<Arguments, ArgumentError> {
         if !parsed.workspace && seen & (512 | 1024) != 0 { return Err(ArgumentError::IncompatibleOptions); }
         return Ok(parsed);
     }
-    if seen & 32768 != 0 && !(parsed.workspace && matches!(parsed.needle, Some(Needle::Text(_) | Needle::Query(_)))) {
+    if seen & 32768 != 0 && !(parsed.workspace && matches!(parsed.needle, Some(Needle::Text(_) | Needle::Query(_) | Needle::Regex(_)))) {
         return Err(ArgumentError::IncompatibleOptions);
     }
     if parsed.workspace {
@@ -296,6 +310,7 @@ pub fn parse(args: &[OsString]) -> Result<Arguments, ArgumentError> {
             (Command::Search, Some(Needle::Text(text))) if text.len() <= 1024 => {},
             (Command::Search, Some(Needle::Path(path))) if path.len() <= 256 => {},
             (Command::Search, Some(Needle::Query(_))) => {},
+            (Command::Search, Some(Needle::Regex(_))) => {},
             _ => return Err(ArgumentError::InvalidNeedle),
         }
         return Ok(parsed);
@@ -364,6 +379,32 @@ fn hex_bytes(text: &str, invalid: ArgumentError) -> Result<Vec<u8>, ArgumentErro
 mod tests {
     use super::*;
     fn args(values: &[&str]) -> Vec<OsString> { values.iter().map(OsString::from).collect() }
+    #[test]
+    fn regex_is_an_explicit_retained_query_mode_with_unambiguous_values() {
+        for source in [vec!["search", "file", "--regex", "a(b|c)+", "--json"],
+            vec!["search", "--stdin", "--regex", "a+", "--count-all", "--limit", "0"],
+            vec!["search", "root", "--workspace", "--regex", "a+", "--max-scan-bytes", "16"]] {
+            assert!(matches!(parse(&args(&source)).unwrap().needle, Some(Needle::Regex(_))));
+        }
+        for suffix in [vec!["--ignore-case"], vec!["--whole-file"], vec!["--progressive"],
+            vec!["--stream"], vec!["--skip-matches", "0"], vec!["--text", "x"],
+            vec!["--query", "x"], vec!["--identifier", "x"], vec!["--raw-hex", "78"]] {
+            let mut input = args(&["search", "file", "--regex", "a+"]);
+            input.extend(args(&suffix));
+            assert!(parse(&input).is_err(), "{suffix:?}");
+        }
+        for command in ["read", "open", "inspect", "capabilities", "doctor", "help"] {
+            assert!(parse(&args(&[command, "file", "--regex", "a+"])).is_err(), "{command}");
+        }
+        assert!(parse(&args(&["search", "file", "--regex", ""])).is_err());
+        for flag in ["--json", "--stream", "--progressive"] {
+            let input = args(&["search", "file", "--regex", flag]);
+            assert!(!json_requested(&input));
+            assert!(!stream_requested(&input));
+            assert!(!progressive_requested(&input));
+            assert_eq!(parse(&input).unwrap().needle, Some(Needle::Regex(flag.to_owned())));
+        }
+    }
     #[test]
     fn progressive_output_is_explicit_and_only_for_continuous_file_search() {
         for source in [vec!["search", "file.rs", "--whole-file", "--text", "x", "--stream"],
@@ -497,7 +538,7 @@ mod tests {
         assert_eq!(query.needle, Some(Needle::Raw(vec![0, 255]))); assert_eq!(query.offset, (1u64 << 53) + 1);
         let text = parse(&args(&["search", "--stdin", "--text", "héllo world", "--encoding", "utf16le"])).unwrap();
         assert_eq!(text.needle, Some(Needle::Text("héllo world".to_owned())));
-        for invalid in ["f", "gg", ""] { assert!(hex_bytes(invalid).is_err()); }
+        for invalid in ["f", "gg", ""] { assert!(hex_bytes(invalid, ArgumentError::InvalidNeedle).is_err()); }
     }
     #[test]
     fn literal_query_switches_cannot_change_output_mode() {

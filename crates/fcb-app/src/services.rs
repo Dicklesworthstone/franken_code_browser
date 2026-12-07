@@ -21,6 +21,7 @@ const HELP: &str = "FrankenCodeBrowser — bounded headless source tools\n\n\
   fcb open FILE --json                Same headless reading operation\n\
   fcb search FILE --text TEXT [--ignore-case] [--count-all] [--json]\n\
   fcb search FILE --raw-hex HEX [--count-all] [--json]\n\
+  fcb search FILE --regex PATTERN [--count-all] [--json]\n\
   fcb read --stdin [--json]           Bounded input; EOF required\n\
   fcb search --stdin --text TEXT [--ignore-case] [--count-all] [--json]\n\n\
 Explicit workspace scope:\n\
@@ -28,6 +29,7 @@ Explicit workspace scope:\n\
   fcb search ROOT --workspace --text TEXT [--ignore-case] [--json]\n\
   fcb search ROOT --workspace --query EXPRESSION [--ignore-case] [--json]\n\
   fcb search ROOT --workspace --path QUERY [--json]\n\
+  fcb search ROOT --workspace --regex PATTERN [--count-all] [--json]\n\
   --max-files N --max-file-bytes N --max-total-bytes N\n\
   --respect-ignores OR --include-excluded (explicit, incompatible scopes)\n\
 Indexed-capture defaults: 4096 files, 1 MiB/file, 32 MiB captured source.\n\
@@ -43,6 +45,22 @@ reads. Unknown/unsupported policies withhold affected source and report partial\
 coverage. Configuration bytes/calls are counted separately from source payload.\n\
 Path search and inspection read no source payload. Files refused by capture\n\
 quotas stay unavailable, not false no-match results. No atomic-repository claim.\n\n\
+Bounded regular expressions over retained text:\n\
+  fcb search --stdin --regex 'fn[ \\t]+[A-Za-z_][A-Za-z_0-9]*' --json\n\
+--regex is separate from literal --text and --query expressions. It supports\n\
+case-sensitive literals, ., classes/ranges, grouping, alternation and *, +, ?.\n\
+^ and $ anchor the whole supplied text domain, not lines or individual chunks.\n\
+Matches are leftmost-longest and nonoverlapping; empty matches, backreferences,\n\
+lookaround, flags and unsupported syntax are refused before source I/O.\n\
+Regex always counts the admitted input, including with --limit 0; --count-all\n\
+is accepted for consistency. Source coverage and omitted rows stay separate.\n\
+File/stdin uses the bounded decoded window; workspace uses complete captures\n\
+without a substring prefilter. UTF-8/UTF-16 hits keep original byte ranges.\n\
+Limits: 1024 pattern bytes, 256 states, 1 MiB original/decoded bytes per capture,\n\
+67,108,864 transitions per invocation, 4096 retained hits. Incomplete scans\n\
+never become complete no-match results. A partial window's ^/$ applies only\n\
+to that retained window; it does not establish whole-file match coverage.\n\
+--ignore-case, --whole-file, --progressive and --stream are incompatible.\n\n\
 Continuous whole-file search, without retaining full source:\n\
   fcb search FILE --whole-file --text TEXT [--ignore-case] [--json]\n\
   fcb search ROOT --workspace --whole-file --text TEXT [--ignore-case] [--json]\n\
@@ -155,7 +173,7 @@ pub(crate) fn capabilities(args: &Arguments, out: &mut Output) -> Result<u8, App
         ("progressive-workspace-content-search", file_state, "Explicit --progressive with --respect-ignores or --include-excluded interleaves bounded discovery and whole-file search without an aggregate catalog cap; separate JSON/NDJSON schemas and truthful omissions."),
         ("persistent-cli-index", "unavailable", "No store is opened or implicitly created."),
         ("markdown-preview", "unavailable", "No integrated upstream document renderer in this lane."),
-        ("regex-search", "unavailable", "No qualified regex engine selected."),
+        ("regex-search", implemented, "Explicit --regex over retained UTF-8/UTF-16 windows or captured workspaces; bounded case-sensitive NFA, original-byte ranges, no literal prefilter or streaming support."),
         ("trail-export", "unavailable", "No source packs or destinations are written."),
     ];
     if args.json {
@@ -211,23 +229,7 @@ pub(crate) fn source(args: &Arguments, loaded: &Loaded, out: &mut Output,
             args.count_all, budget, allocation(21))?;
         return search_result(args, loaded, &mut query, 0, "original-bytes", out, canceled);
     }
-    let encoding = match args.encoding {
-        Encoding::Auto => fcb::source::detect_encoding(loaded.extent.bytes()),
-        Encoding::Utf8 => DetectedEncoding::Utf8 { has_bom: loaded.extent.range().start().get() == 0
-            && loaded.extent.bytes().starts_with(&[0xef, 0xbb, 0xbf]) },
-        Encoding::Utf16Le => DetectedEncoding::Utf16Le,
-        Encoding::Utf16Be => DetectedEncoding::Utf16Be,
-    };
-    let header = if loaded.extent.range().start().get() == 0 {
-        let bytes = loaded.extent.bytes();
-        match encoding {
-            DetectedEncoding::Utf8 { has_bom: true } if bytes.starts_with(&[0xef, 0xbb, 0xbf]) => 3,
-            DetectedEncoding::Utf16Le if bytes.starts_with(&[0xff, 0xfe]) => 2,
-            DetectedEncoding::Utf16Be if bytes.starts_with(&[0xfe, 0xff]) => 2,
-            _ => 0,
-        }
-    } else { 0 };
-    let text = view.decode(loaded.visible, encoding, generation(), budget, allocation(20), &mut *canceled)?;
+    let (text, header, encoding) = decode_source(args, loaded, &view, budget, canceled)?;
     if let Some(Needle::Text(needle)) = args.needle.as_ref() {
         let matching = ExtentTextOptions { case_sensitive: !args.ignore_case, count_all_matches: args.count_all };
         let mut query = ExtentQuery::text_with_options(&text, needle, options, matching, budget, allocation(21))?;
@@ -257,6 +259,33 @@ pub(crate) fn source(args: &Arguments, loaded: &Loaded, out: &mut Output,
         if text.has_replacements() { out.literal("[malformed input displayed with replacements; original bytes preserved]\n")?; }
     }
     Ok(if complete { EXIT_OK } else { EXIT_PARTIAL })
+}
+
+/// All retained-window query modes share the same decoder and original-byte
+/// boundaries. In particular, an explicit far-offset UTF-16 window does not
+/// become UTF-8 merely because that window no longer contains its file's BOM.
+pub(crate) fn decode_source(args: &Arguments, loaded: &Loaded,
+    view: &fcb::search::ExtentView, budget: &ResourceBudget,
+    canceled: &mut impl FnMut() -> bool)
+    -> Result<(fcb::search::ExtentText, u64, DetectedEncoding), AppError> {
+    let encoding = match args.encoding {
+        Encoding::Auto => fcb::source::detect_encoding(loaded.extent.bytes()),
+        Encoding::Utf8 => DetectedEncoding::Utf8 { has_bom: loaded.extent.range().start().get() == 0
+            && loaded.extent.bytes().starts_with(&[0xef, 0xbb, 0xbf]) },
+        Encoding::Utf16Le => DetectedEncoding::Utf16Le,
+        Encoding::Utf16Be => DetectedEncoding::Utf16Be,
+    };
+    let header = if loaded.extent.range().start().get() == 0 {
+        let bytes = loaded.extent.bytes();
+        match encoding {
+            DetectedEncoding::Utf8 { has_bom: true } if bytes.starts_with(&[0xef, 0xbb, 0xbf]) => 3,
+            DetectedEncoding::Utf16Le if bytes.starts_with(&[0xff, 0xfe]) => 2,
+            DetectedEncoding::Utf16Be if bytes.starts_with(&[0xfe, 0xff]) => 2,
+            _ => 0,
+        }
+    } else { 0 };
+    let text = view.decode(loaded.visible, encoding, generation(), budget, allocation(20), &mut *canceled)?;
+    Ok((text, header, encoding))
 }
 
 fn search_result(args: &Arguments, loaded: &Loaded, query: &mut ExtentQuery<'_, '_>,
@@ -318,23 +347,23 @@ fn search_result(args: &Arguments, loaded: &Loaded, query: &mut ExtentQuery<'_, 
     Ok(if !whole || truncated { EXIT_PARTIAL } else if query.matches_seen() == 0 { EXIT_NO_MATCH } else { EXIT_OK })
 }
 
-fn whole_scope(loaded: &Loaded, scope: ByteRange, header: u64) -> bool {
+pub(crate) fn whole_scope(loaded: &Loaded, scope: ByteRange, header: u64) -> bool {
     loaded.extent.request_filled() && scope.start().get() == header
         && scope.end().get() == loaded.extent.observed_length().get()
         && matches!(loaded.extent.consistency(), ExtentConsistency::HostSupplied | ExtentConsistency::UnchangedMetadata)
 }
-fn encoding_name(encoding: DetectedEncoding) -> &'static str {
+pub(crate) fn encoding_name(encoding: DetectedEncoding) -> &'static str {
     match encoding {
         DetectedEncoding::Utf8 { .. } => "utf8", DetectedEncoding::Utf16Le => "utf16le",
         DetectedEncoding::Utf16Be => "utf16be", _ => "unsupported",
     }
 }
-fn begin(out: &mut Output, command: &str) -> Result<(), AppError> {
+pub(crate) fn begin(out: &mut Output, command: &str) -> Result<(), AppError> {
     out.literal("{\"schema\":")?; out.quoted(SCHEMA)?;
     out.literal(",\"status\":\"ok\",\"command\":")?; out.quoted(command)?;
     Ok(())
 }
-fn describe_source(loaded: &Loaded, out: &mut Output) -> Result<(), AppError> {
+pub(crate) fn describe_source(loaded: &Loaded, out: &mut Output) -> Result<(), AppError> {
     out.literal(",\"identity_scope\":\"response-local\",\"owner\":\"1\",\"file_id\":\"1\",\"observation\":\"1\",\"query_generation\":\"1\",\"path\":")?;
     if let Some(path) = &loaded.path { out.path(path)?; } else { out.literal("null")?; }
     out.literal(",\"selected_parent\":")?;

@@ -12,6 +12,7 @@ pub mod budget;
 pub use budget::{MAX_MANAGED_RESOURCE_BYTES, managed_budget, managed_resource_accounting};
 mod input;
 mod services;
+mod regex_search;
 mod workspace;
 mod whole_file;
 mod stream_context;
@@ -30,6 +31,7 @@ use fcb::{ArenaOwnerId, ByteLength, FileId, SourceRevision};
 use fcb::search::{ExtentError, ExtentViewError, ExtentQueryError, QueryGeneration,
     ResourceAllocationId, ResourceBudget, IndexError, PathSearchError, StreamReadError, FileSearchError};
 use fcb::search::workspace::WorkspaceError;
+use fcb::search::regex::RegexError;
 use args::{Arguments, ArgumentError, Command};
 use output::{Output, OutputError, MAX_RESPONSE_BYTES};
 
@@ -56,7 +58,7 @@ pub enum AppError {
     Symlink, Special, Directory, InputLimit, IoCallLimit, Canceled,
     GuiUnavailable, InvalidRange, Admission, SourceChanged,
     Workspace(WorkspaceError), Index(IndexError), Path(PathSearchError),
-    Stream(StreamReadError), FileSearch(FileSearchError),
+    Stream(StreamReadError), FileSearch(FileSearchError), Regex(RegexError),
 }
 impl AppError {
     pub fn code(self) -> String {
@@ -68,6 +70,7 @@ impl AppError {
             Self::Workspace(error) => return error.to_string(), Self::Index(error) => return error.to_string(),
             Self::Path(error) => return error.to_string(),
             Self::Stream(error) => return error.to_string(), Self::FileSearch(error) => return error.to_string(),
+            Self::Regex(error) => return error.to_string(),
             Self::Io => "CLI_SOURCE_IO", Self::UnsupportedPlatform => "CLI_NATIVE_FILE_UNSUPPORTED",
             Self::Symlink => "CLI_SYMLINK_REFUSED", Self::Special => "CLI_SPECIAL_OBJECT_REFUSED",
             Self::Directory => "CLI_DIRECTORY_SCOPE_UNAVAILABLE", Self::InputLimit => "CLI_INPUT_LIMIT",
@@ -81,7 +84,7 @@ impl AppError {
         match self {
             Self::Argument(_) => "arguments", Self::Output(_) => "output",
             Self::View(_) => "decoder", Self::Query(_) | Self::Index(_) | Self::Path(_)
-                | Self::Stream(_) | Self::FileSearch(_) => "search",
+                | Self::Stream(_) | Self::FileSearch(_) | Self::Regex(_) => "search",
             Self::Workspace(_) => "workspace", Self::GuiUnavailable => "native", _ => "source",
         }
     }
@@ -99,6 +102,7 @@ impl AppError {
             Self::SourceChanged => "The source identity changed during admission.",
             Self::Output(_) => "The complete response did not fit its output admission budget.",
             Self::View(_) => "The requested text could not be decoded with the available exact source context.",
+            Self::Regex(_) => "The regular expression is invalid or exceeds its declared syntax or resource limits.",
             Self::Query(_) | Self::Index(_) | Self::Path(_) | Self::Stream(_) | Self::FileSearch(_) =>
                 "The exact query could not complete under its declared source semantics.",
             Self::Workspace(_) => "The workspace operation could not publish its bounded observation.",
@@ -113,6 +117,7 @@ impl AppError {
             Self::View(_) | Self::Query(_) => "Check the declared encoding or select original bytes with search --raw-hex.",
             Self::Directory => "Use fcb inspect ROOT --workspace or fcb search ROOT --workspace --text TEXT.",
             Self::Argument(_) => "Run fcb --help for supported commands and limits.",
+            Self::Regex(_) => "Use the bounded --regex syntax described by fcb --help; lookaround, backreferences, flags and empty matches are unsupported.",
             _ => "Check the selected source and limits, then retry explicitly.",
         }
     }
@@ -142,6 +147,7 @@ impl From<IndexError> for AppError { fn from(error: IndexError) -> Self { Self::
 impl From<PathSearchError> for AppError { fn from(error: PathSearchError) -> Self { Self::Path(error) } }
 impl From<StreamReadError> for AppError { fn from(error: StreamReadError) -> Self { Self::Stream(error) } }
 impl From<FileSearchError> for AppError { fn from(error: FileSearchError) -> Self { Self::FileSearch(error) } }
+impl From<RegexError> for AppError { fn from(error: RegexError) -> Self { Self::Regex(error) } }
 
 /// Ordinary --json writes ONE complete bounded document or one error document.
 /// Service failures discard the private partial encoder before writing errors.
@@ -235,6 +241,9 @@ pub fn run(arguments: &[OsString], stdin: &mut impl Read, stdout: &mut impl Writ
 fn execute(args: &Arguments, stdin: &mut impl Read, output: &mut Output,
     budget: &ResourceBudget, canceled: &mut impl FnMut() -> bool) -> Result<u8, AppError> {
     if canceled() { return Err(AppError::Canceled); }
+    if matches!(args.needle.as_ref(), Some(args::Needle::Regex(_))) {
+        return regex_search::execute(args, stdin, output, budget, canceled);
+    }
     if args.workspace { return workspace::execute(args, output, budget, canceled); }
     if args.whole_file { return whole_file::single(args, output, budget, canceled); }
     match args.command {
