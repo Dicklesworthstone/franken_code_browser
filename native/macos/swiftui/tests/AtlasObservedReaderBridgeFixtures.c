@@ -9,7 +9,7 @@
 enum { CREATE, OPEN, INFO, WINDOW, RETAINED, COPY, CANCEL, CLOSE, POLLS, FIND, HIT, OBSERVE_HIT, LINES, COUNTED_FIND,
     MATCHING_FIND, MATCHING_COUNTED, OCCURRENCES_FIND, OCCURRENCES_COUNTED, RESOLVE_SELECTION, OPEN_FILE,
     PAGED_FIND, PAGED_COUNTED, PAGED_LOWERCASE, PAGED_OCCURRENCES,
-    EXPRESSION_FIND, EXPRESSION_COUNTED, EXPRESSION_LOWERCASE, PAGED_EXPRESSION, SEARCH_EXCERPT, POSITION, OCCURRENCES_LOWERCASE, COUNTERS };
+    EXPRESSION_FIND, EXPRESSION_COUNTED, EXPRESSION_LOWERCASE, PAGED_EXPRESSION, SEARCH_EXCERPT, POSITION, OCCURRENCES_LOWERCASE, TAIL, COUNTERS };
 static uint32_t counts[COUNTERS], allocations, frees, encoding_bits, position_kind_bits;
 static int32_t mode;
 static char *owned;
@@ -84,6 +84,11 @@ char *fcb_observed_reader_window(uint64_t handle, uint64_t offset, uint64_t byte
     assert(encoding >= 1 && encoding <= 3);
     encoding_bits |= 1u << (unsigned)encoding;
     ++counts[WINDOW]; poll_context(poll, context); return response();
+}
+char *fcb_observed_reader_tail(uint64_t handle, uint64_t bytes, uint64_t encoding,
+    fcb_observed_reader_poll poll, void *context) {
+    assert(handle == handle_value && bytes == 65536 && encoding >= 1 && encoding <= 3);
+    ++counts[TAIL]; poll_context(poll, context); return response();
 }
 char *fcb_observed_reader_lines(uint64_t handle, uint64_t first_line, uint64_t lines,
     uint64_t max_bytes, uint64_t max_scan_bytes, uint64_t encoding,

@@ -31,6 +31,7 @@ import Foundation
         try lineInputAndWire()
         try positionInputAndWire()
         try await retainedNavigation()
+        try await tailNavigation()
         try await lineNavigation()
         try await lineEditsAndCancellation()
         try await quickOpenLocation()
@@ -751,6 +752,79 @@ import Foundation
         closing.release()
         await wait("Position grant did not drain") { probe.closedCount == 1 && probe.hasReleased("position-drain") }
         check(model.closed && model.page == nil, "A late position receipt cannot reopen a closed presentation")
+    }
+
+    @MainActor private static func tailNavigation() async throws {
+        let input = try AtlasObservedReaderInput(root: "/repo", relativePath: Array("build.log".utf8))
+        let budget = try AtlasObservedReaderTailRequest(bytes: 7, encoding: .utf8)
+        let length = UInt64(1) << 33
+        let suffix = try AtlasObservedReaderRequest(offset: length - 4, bytes: 7)
+        var receipt = ObservedReaderFixture.page(41, input, 2, suffix, length: length, text: "last")
+        receipt["command"] = "tail"
+        let tail = try AtlasObservedReaderPage.decode(ObservedReaderFixture.encode(receipt),
+            handle: 41, input: input, tail: budget)
+        check(tail.isTail && tail.visibleRange.end == length && tail.nextOffset == nil,
+            "Tail response reaches full-width observed EOF")
+        for (key, value) in [("command", "window"), ("encoding", "utf16le"),
+            ("requested_offset", String(length - 5)), ("requested_bytes", "8"),
+            ("consistency", "changed-during-read")] {
+            var bad = receipt; bad[key] = value
+            rejectWire { _ = try AtlasObservedReaderPage.decode(ObservedReaderFixture.encode(bad),
+                handle: 41, input: input, tail: budget) }
+        }
+        let small = try AtlasObservedReaderRequest(offset: 0, bytes: 7)
+        var bom = ObservedReaderFixture.page(41, input, 3, small, length: 4, text: "a")
+        bom["command"] = "tail"; bom["boundaries_adjusted"] = true
+        bom["visible_range"] = ObservedReaderFixture.range(3, 4)
+        let bomPage = try AtlasObservedReaderPage.decode(ObservedReaderFixture.encode(bom),
+            handle: 41, input: input, tail: budget)
+        check(bomPage.visibleRange.start == 3 && bomPage.isTail, "A leading UTF-8 BOM may shift a short tail")
+        bom["visible_range"] = ObservedReaderFixture.range(2, 4)
+        bom["original_hex"] = "6161"; bom["text"] = "aa"
+        rejectWire { _ = try AtlasObservedReaderPage.decode(ObservedReaderFixture.encode(bom),
+            handle: 41, input: input, tail: budget) }
+        let wrongOffset = try AtlasObservedReaderRequest(offset: length - 7, bytes: 7)
+        var wrong = ObservedReaderFixture.page(41, input, 2, wrongOffset, length: length, text: "123last")
+        wrong["command"] = "tail"
+        rejectWire { _ = try AtlasObservedReaderPage.decode(ObservedReaderFixture.encode(wrong),
+            handle: 41, input: input, tail: budget) }
+        for bytes: UInt64 in [3, AtlasObservedReaderLimits.maximumPageBytes + 1] {
+            rejectInput { _ = try AtlasObservedReaderTailRequest(bytes: bytes, encoding: .utf8) }
+        }
+
+        let probe = ObservedReaderProbe()
+        probe.setTailLength(length)
+        let model = AtlasObservedReaderModel(transport: probe.transport)
+        model.pageBytes = 4; model.open(source(input))
+        await wait("Tail reader never opened") { !model.busy && model.page != nil }
+        let initial = model.page!
+        model.pageBytes = 7; probe.setContent("last"); model.observeTail()
+        await wait("Tail was not accepted") { !model.busy && model.page?.isTail == true }
+        let accepted = model.page!
+        model.back()
+        await wait("Back lost the initial page") { !model.busy && model.page?.matches(initial) == true }
+        model.forward()
+        await wait("Forward lost the retained tail") { !model.busy && model.page?.matches(accepted) == true }
+        check(probe.windowOffsets == [0, length - 4], "History never re-reads the current file end")
+
+        probe.setTailLength(length + 4); probe.setContent("more")
+        model.observeAgain()
+        await wait("Repeated tail did not follow growth") { !model.busy && model.page?.visibleRange.end == length + 4 }
+        check(model.page?.text == "more" && model.page?.isTail == true, "Observe again requests a new current suffix")
+        let page = model.page!
+        probe.failWindow("OBSERVED_READER_LENGTH_CHANGED_DURING_ADMISSION")
+        model.observeTail()
+        await wait("Refused tail did not settle") { !model.busy }
+        check(model.page?.matches(page) == true && model.canReadTail, "Refusal preserves the readable tail and retry action")
+
+        let gate = ObservedReaderGate()
+        probe.block(length, on: gate); model.observeTail()
+        await wait("Tail read never entered") { gate.entered }
+        model.cancel(); gate.release()
+        await wait("Canceled tail did not drain") { probe.activeReads == 0 }
+        check(model.page?.matches(page) == true, "A late valid tail cannot replace a canceled reader page")
+        model.close()
+        await wait("Tail reader did not retire") { probe.closedCount == probe.createCount }
     }
 
     @MainActor private static func retainedNavigation() async throws {

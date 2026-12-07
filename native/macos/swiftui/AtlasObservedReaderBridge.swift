@@ -12,6 +12,9 @@ private typealias ObservedReaderPoll = @convention(c) (UnsafeMutableRawPointer?)
 @_silgen_name("fcb_observed_reader_window") private func observedReaderWindow(
     _ handle: UInt64, _ offset: UInt64, _ bytes: UInt64, _ encoding: UInt64,
     _ poll: ObservedReaderPoll?, _ context: UnsafeMutableRawPointer?) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("fcb_observed_reader_tail") private func observedReaderTail(
+    _ handle: UInt64, _ bytes: UInt64, _ encoding: UInt64,
+    _ poll: ObservedReaderPoll?, _ context: UnsafeMutableRawPointer?) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("fcb_observed_reader_retained") private func observedReaderRetained(
     _ handle: UInt64, _ observation: UInt64) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("fcb_observed_reader_lines") private func observedReaderLines(
@@ -164,7 +167,11 @@ extension AtlasObservedReaderTransport {
                     request.maximumSelectedBytes, request.maximumScanBytes, request.encoding.abi, poll, context)
             }
         }, resolveSelection: { try observedReaderTake(observedReaderResolveSelection($0, $1, $2, $3)) },
-        domain: nativeDomain)
+        tail: { handle, request, cancellation in
+            try observedReaderPolling(cancellation) { poll, context in
+                observedReaderTail(handle, request.bytes, request.encoding.abi, poll, context)
+            }
+        }, domain: nativeDomain)
 }
 
 private func observedReaderPolling(_ cancellation: AtlasSearchCancellation,

@@ -238,8 +238,10 @@ extension AtlasObservedReaderModel {
                     .help("Read a new observation before this byte range")
                 Button("Next bytes", action: model.nextRange).disabled(!model.canNext)
                     .help("Read a new observation after this byte range")
+                Button("Read file end", action: model.observeTail).disabled(!model.canReadTail)
+                    .help("Read the last range of the opened file at its current length, including newly appended bytes")
                 Button("Observe again", action: model.observeAgain).disabled(model.page == nil || model.busy)
-                    .help("Repeat this page's byte, physical-line or typed-column request against the same opened file object")
+                    .help("Repeat this page’s byte, file-end, line or column request on the same open file")
                 Spacer()
                 Menu("Display") {
                     Toggle("Line numbers", isOn: $showsLineNumbers)

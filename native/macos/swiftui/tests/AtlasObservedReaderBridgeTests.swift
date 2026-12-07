@@ -411,6 +411,13 @@ import Foundation
                 "Position polls retain their context and free any late response before reporting cancellation")
         }
         mode(0)
+        guard let readTail = transport.tail else { preconditionFailure("Native file-end transport is missing") }
+        for encoding in AtlasObservedReaderEncoding.allCases {
+            let request = try AtlasObservedReaderTailRequest(bytes: 65536, encoding: encoding)
+            let result = try readTail(handle, request, AtlasSearchCancellation())
+            precondition(result == expected && allocations() == frees())
+        }
+        precondition(count(31) == 3)
         precondition(transport.cancel(handle) && transport.close(handle))
         mode(6)
         precondition(transport.create() == 0 && !transport.cancel(handle) && !transport.close(handle))

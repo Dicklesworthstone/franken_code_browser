@@ -108,6 +108,34 @@ struct AtlasObservedReaderRequest: Equatable, Sendable {
     }
 }
 
+/// The worker resolves EOF on the already opened descriptor. The UI supplies
+/// a byte budget and encoding, never the length of a previous observation.
+struct AtlasObservedReaderTailRequest: Sendable {
+    let bytes: UInt64
+    let encoding: AtlasObservedReaderEncoding
+
+    init(bytes: UInt64, encoding: AtlasObservedReaderEncoding) throws {
+        guard (4...AtlasObservedReaderLimits.maximumPageBytes).contains(bytes) else {
+            throw AtlasObservedReaderError.invalidInput
+        }
+        self.bytes = bytes; self.encoding = encoding
+    }
+
+    func admits(_ observation: AtlasObservedReaderObservation, visible: AtlasObservedByteRange) -> Bool {
+        let length = observation.observedLength
+        // The engine leaves three budget bytes for scalar/surrogate/CRLF
+        // alignment at the beginning when the requested budget cannot fit all.
+        let offset = length <= bytes ? 0 : length - (bytes - 3)
+        let bomBytes: UInt64 = encoding == .utf8 ? 3 : 2
+        return observation.request.offset == offset && observation.request.bytes == bytes
+            && observation.request.encoding == encoding && observation.captureFilled
+            && observation.consistency == "unchanged-metadata-not-atomic"
+            && observation.finalObservedLength == length && visible.end == length
+            && visible.start >= (offset > 3 ? offset - 3 : 0)
+            && (visible.start <= offset || (observation.capturedRange.start == 0 && visible.start == bomBytes))
+    }
+}
+
 /// A physical-line request scans the same opened descriptor from byte zero.
 /// Its independent scan and retained-byte limits must both resolve before the
 /// host may publish a page. A budget stop is not evidence of a missing line.
@@ -359,6 +387,7 @@ struct AtlasObservedReaderPage: Sendable {
     let lineNavigation: AtlasObservedReaderLineNavigation?
     var positionNavigation: AtlasObservedReaderPositionNavigation? = nil
     var positionSelection: NSRange? = nil
+    var isTail = false
 
     var verifiedSearchSelection: NSRange? {
         guard let findHit else { return nil }
@@ -372,7 +401,7 @@ struct AtlasObservedReaderPage: Sendable {
             && text.utf8.elementsEqual(other.text.utf8) && originalHex == other.originalHex
             && hasReplacements == other.hasReplacements && nextOffset == other.nextOffset
             && findHit == other.findHit && lineNavigation == other.lineNavigation
-            && positionNavigation == other.positionNavigation && positionSelection == other.positionSelection
+            && isTail == other.isTail && positionNavigation == other.positionNavigation && positionSelection == other.positionSelection
     }
 
     static func decode(_ json: String?, handle: UInt64, input: AtlasObservedReaderInput,
@@ -380,17 +409,24 @@ struct AtlasObservedReaderPage: Sendable {
                        hit: AtlasObservedReaderSearchWitness? = nil,
                        lines: AtlasObservedReaderLineRequest? = nil,
                        capturedHit: AtlasObservedReaderSearchWitness? = nil,
-                       position: AtlasObservedReaderPositionRequest? = nil) throws -> Self {
-        guard [request != nil, retained != nil, lines != nil, capturedHit != nil, position != nil].filter({ $0 }).count == 1,
+                       position: AtlasObservedReaderPositionRequest? = nil,
+                       tail: AtlasObservedReaderTailRequest? = nil) throws -> Self {
+        guard [request != nil, retained != nil, lines != nil, capturedHit != nil, position != nil, tail != nil].filter({ $0 }).count == 1,
               hit == nil || request != nil else {
             throw AtlasObservedReaderError.invalidInput
         }
         let data = try AtlasObservedReaderWire.admit(json, handle: handle)
         do {
             let header = try JSONDecoder().decode(AtlasObservedReaderWire.Header.self, from: data)
-            let identity = try header.identity(handle: handle, input: input,
-                command: retained != nil ? "retained-window" : (capturedHit != nil ? "search-excerpt"
-                    : (position != nil ? "position" : (lines != nil ? "lines" : (hit != nil ? "observe-hit" : "window")))))
+            let command: String
+            if retained != nil { command = "retained-window" }
+            else if capturedHit != nil { command = "search-excerpt" }
+            else if position != nil { command = "position" }
+            else if lines != nil { command = "lines" }
+            else if hit != nil { command = "observe-hit" }
+            else if tail != nil { command = "tail" }
+            else { command = "window" }
+            let identity = try header.identity(handle: handle, input: input, command: command)
             let w = try JSONDecoder().decode(Wire.self, from: data)
             guard retained != nil || (w.line_navigation != nil) == (lines != nil),
                   retained != nil || (w.position_navigation != nil) == (position != nil),
@@ -408,6 +444,9 @@ struct AtlasObservedReaderPage: Sendable {
                     throw AtlasObservedReaderError.invalidResponse
                 }
             } else if w.find_hit?.isCapturedExcerpt == true { throw AtlasObservedReaderError.invalidResponse }
+            if let tail, !tail.admits(observation, visible: w.visible_range) {
+                throw AtlasObservedReaderError.invalidResponse
+            }
             if let lines {
                 guard let navigation = w.line_navigation,
                       try navigation.request(encoding: observation.request.encoding) == lines else {
@@ -461,7 +500,8 @@ struct AtlasObservedReaderPage: Sendable {
                 text: w.text, originalHex: w.original_hex, hasReplacements: w.has_replacements, nextOffset: next,
                 findHit: w.find_hit, lineNavigation: w.line_navigation, positionNavigation: w.position_navigation,
                 positionSelection: try w.position_navigation?.nativeSelection(text: w.text, originalHex: w.original_hex,
-                    visible: w.visible_range, encoding: observation.request.encoding, hasReplacements: w.has_replacements))
+                    visible: w.visible_range, encoding: observation.request.encoding, hasReplacements: w.has_replacements),
+                isTail: tail != nil || retained?.isTail == true)
             if let hit = hit ?? capturedHit { try hit.validateVerifiedContext(page) }
             else if retained == nil, w.find_hit != nil { throw AtlasObservedReaderError.invalidResponse }
             guard retained == nil || page.matches(retained!) else { throw AtlasObservedReaderError.invalidResponse }
@@ -659,6 +699,7 @@ struct AtlasObservedReaderTransport: Sendable {
     var lines: (@Sendable (UInt64, AtlasObservedReaderLineRequest, AtlasSearchCancellation) throws -> String?)? = nil
     var position: (@Sendable (UInt64, AtlasObservedReaderPositionRequest, AtlasSearchCancellation) throws -> String?)? = nil
     var resolveSelection: (@Sendable (UInt64, UInt64, UInt64, UInt64) throws -> String?)? = nil
+    var tail: (@Sendable (UInt64, AtlasObservedReaderTailRequest, AtlasSearchCancellation) throws -> String?)? = nil
     var domain: UUID? = nil
 }
 

@@ -291,6 +291,7 @@ private final class AtlasObservedReaderSession: @unchecked Sendable {
         return next > page.observation.request.offset
     }
     var canObserve: Bool { !closed && session != nil }
+    var canReadTail: Bool { canObserve && !busy && transport.tail != nil }
     var canReadLines: Bool { canObserve && transport.lines != nil && (try? lineRequest()) != nil }
     var supportsPosition: Bool { transport.position != nil }
     var canReadPosition: Bool { canObserve && supportsPosition && (try? positionRequest()) != nil }
@@ -687,7 +688,10 @@ private final class AtlasObservedReaderSession: @unchecked Sendable {
     }
     func observeAgain() {
         guard let page else { return }
-        if let position = page.positionNavigation {
+        if page.isTail {
+            pageBytes = page.observation.request.bytes; encoding = page.observation.request.encoding
+            observeTail()
+        } else if let position = page.positionNavigation {
             lineInput = String(position.line); columnInput = String(position.column); columnKind = position.kind
             lineScanBytes = position.maximumScanBytes; pageBytes = position.maximumSelectedBytes
             encoding = page.observation.request.encoding
@@ -781,16 +785,34 @@ private final class AtlasObservedReaderSession: @unchecked Sendable {
     /// request are bounded by AtlasProjectIO. Failed/canceled reads never clear
     /// a valid page or automatically repeat I/O under an old observation ID.
     func observe(offset: UInt64) {
-        guard canObserve, let session, let input = authority?.input else { return }
         let request: AtlasObservedReaderRequest
         do { request = try AtlasObservedReaderRequest(offset: offset, bytes: pageBytes, encoding: encoding) }
         catch { notice = AtlasObservedReaderError.invalidInput.message; return }
-        let (ticket, flag) = begin("Reading a new bounded observation at byte \(offset)…")
+        readWindow("Reading a new bounded observation at byte \(offset)…") { session, input, flag in
+            try AtlasObservedReaderPage.decode(session.transport.window(session.handle, request, flag),
+                handle: session.handle, input: input, request: request)
+        }
+    }
+
+    func observeTail() {
+        guard canReadTail, let tail = transport.tail else { return }
+        let request: AtlasObservedReaderTailRequest
+        do { request = try AtlasObservedReaderTailRequest(bytes: pageBytes, encoding: encoding) }
+        catch { notice = AtlasObservedReaderError.invalidInput.message; return }
+        readWindow("Reading the end of the opened file…") { session, input, flag in
+            try AtlasObservedReaderPage.decode(tail(session.handle, request, flag),
+                handle: session.handle, input: input, tail: request)
+        }
+    }
+
+    private func readWindow(_ progress: String, load: @escaping @Sendable
+        (AtlasObservedReaderSession, AtlasObservedReaderInput, AtlasSearchCancellation) throws -> AtlasObservedReaderPage) {
+        guard canObserve, let session, let input = authority?.input else { return }
+        let (ticket, flag) = begin(progress)
         task = Task {
             do {
                 let page = try await io.perform(cancellation: flag, keepingAlive: [session]) {
-                    try AtlasObservedReaderPage.decode(session.transport.window(session.handle, request, flag),
-                        handle: session.handle, input: input, request: request)
+                    try load(session, input, flag)
                 }
                 guard accepts(ticket, flag), self.session === session else { return }
                 // Spent/canceled IDs may leave gaps, but an accepted new read

@@ -189,6 +189,7 @@ final class ObservedReaderProbe: @unchecked Sendable {
     private var closed: Set<UInt64> = []
     private var failures = 0
     private var released: Set<String> = []
+    private var tailLength = ObservedReaderFixture.length
     private var content = "old\n"
     private let firstUTF8WindowBytes: [UInt8]?
 
@@ -206,7 +207,8 @@ final class ObservedReaderProbe: @unchecked Sendable {
             cancel: { _ in true }, close: { self.close($0) }, retirementFailed: { self.failedRetirement() },
             lines: { owner, request, _ in try self.lines(owner, request) },
             position: { owner, request, _ in try self.position(owner, request) },
-            resolveSelection: { owner, observation, start, end in try self.selection(owner, observation, start, end) })
+            resolveSelection: { owner, observation, start, end in try self.selection(owner, observation, start, end) },
+            tail: { owner, request, _ in try self.tail(owner, request) })
     }
     func block(_ offset: UInt64, on gate: ObservedReaderGate) { lock.lock(); gates[offset] = gate; lock.unlock() }
     func blockLine(_ first: UInt64, on gate: ObservedReaderGate) { lock.lock(); lineGates[first] = gate; lock.unlock() }
@@ -260,7 +262,15 @@ final class ObservedReaderProbe: @unchecked Sendable {
         guard let input = inputs[owner] else { return nil }
         return try ObservedReaderFixture.encode(ObservedReaderFixture.info(owner, input))
     }
-    private func window(_ owner: UInt64, _ request: AtlasObservedReaderRequest) throws -> String? {
+    func setTailLength(_ value: UInt64) { lock.lock(); tailLength = value; lock.unlock() }
+    private func tail(_ owner: UInt64, _ request: AtlasObservedReaderTailRequest) throws -> String? {
+        lock.lock(); let length = tailLength; lock.unlock()
+        let offset = length <= request.bytes ? 0 : length - (request.bytes - 3)
+        return try window(owner, AtlasObservedReaderRequest(offset: offset, bytes: request.bytes,
+            encoding: request.encoding), length: length, command: "tail")
+    }
+    private func window(_ owner: UInt64, _ request: AtlasObservedReaderRequest,
+                        length: UInt64 = ObservedReaderFixture.length, command: String = "window") throws -> String? {
         lock.lock()
         guard let input = inputs[owner] else { lock.unlock(); return nil }
         requests.append(request.offset); active += 1; mostActive = max(mostActive, active)
@@ -271,7 +281,8 @@ final class ObservedReaderProbe: @unchecked Sendable {
         gate?.wait() // Intentionally returns a valid late result even after cancellation.
         lock.lock(); defer { active -= 1; lock.unlock() }
         if let failure { return try ObservedReaderFixture.failure(owner, failure) }
-        var page = ObservedReaderFixture.page(owner, input, id, request, text: text)
+        var page = ObservedReaderFixture.page(owner, input, id, request, length: length, text: text)
+        page["command"] = command
         if request.offset == 0, request.encoding == .utf8, let bytes = firstUTF8WindowBytes {
             precondition(UInt64(bytes.count) == request.bytes)
             page["original_hex"] = ObservedReaderFixture.hex(bytes)
