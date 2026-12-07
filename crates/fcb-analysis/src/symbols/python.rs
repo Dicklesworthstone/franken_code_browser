@@ -3,10 +3,10 @@
 //! Python declaration navigation over the pinned FrankenMarkdown lexer.
 //!
 //! Comments and all string forms remain opaque upstream tokens. This adapter
-//! recognizes class/def/async-def headers at logical statement boundaries and
-//! follows indentation iteratively. It does not execute Python, normalize
-//! identifiers, resolve decorators, or claim compiler definitions. Assignment
-//! targets and dynamically created declarations are outside this route.
+//! recognizes class/function headers, direct class fields, annotated module
+//! variables, uppercase module bindings and explicit type aliases. Indentation
+//! and logical statements bound the lexical evidence. Initializers and
+//! decorators are never evaluated.
 //! Header/name/body evidence always maps back to the original captured bytes.
 
 use super::source_map::SourceMap;
@@ -49,9 +49,9 @@ struct Statement {
     indent: usize,
 }
 
-struct Header {
+struct Declaration {
     name: usize,
-    class: bool,
+    kind: OutlineItemKind,
     block: bool,
 }
 
@@ -60,7 +60,7 @@ struct Scope {
     start: usize,
     candidate: Option<usize>,
     class: bool,
-    body_seen: bool,
+    body_indent: Option<usize>,
 }
 
 impl<'text> Tokens<'text> {
@@ -272,8 +272,9 @@ impl<'text> Tokens<'text> {
     fn header(
         &self,
         statement: Statement,
+        in_class: bool,
         canceled: &mut impl FnMut() -> bool,
-    ) -> Result<Option<Header>, SymbolError> {
+    ) -> Result<Option<Declaration>, SymbolError> {
         let mut at = statement.start;
         if self.keyword(at, "async") {
             at = self.next(at + 1, statement.end);
@@ -318,7 +319,71 @@ impl<'text> Tokens<'text> {
             return Err(SymbolError::InvalidEvidence);
         }
         let block = self.next(at + 1, statement.end) == statement.end;
-        Ok(Some(Header { name, class, block }))
+        let kind = if class {
+            OutlineItemKind::Class
+        } else if in_class {
+            OutlineItemKind::Method
+        } else {
+            OutlineItemKind::Function
+        };
+        Ok(Some(Declaration { name, kind, block }))
+    }
+
+    /// Admit one directly written name. Groups in annotations and values
+    /// remain opaque, including defaults and keyword arguments inside calls.
+    fn binding(
+        &self,
+        statement: Statement,
+        in_class: bool,
+        canceled: &mut impl FnMut() -> bool,
+    ) -> Result<Option<Declaration>, SymbolError> {
+        let end = statement.end;
+        let first = statement.start;
+        let second = self.next(first + 1, end);
+        let alias = self.word(first) == "type" && second < end && self.name(second);
+        let name = if alias { second } else { first };
+        if !self.name(name) { return Ok(None); }
+        let mut marker = self.next(name + 1, end);
+        if alias && marker < end && self.word(marker) == "[" {
+            marker = self.next(self.after_group(marker), end);
+        }
+        if marker >= end { return Ok(None); }
+        let tail = &self.text.as_bytes()[self.spans[marker].start..];
+        let annotated = !alias && self.word(marker) == ":" && !tail.starts_with(b":=");
+        let assigned = self.word(marker) == "=" && !tail.starts_with(b"==");
+        if !annotated && !assigned { return Ok(None); }
+        let mut cursor = self.next(marker + 1, end);
+        if cursor == end || self.word(cursor) == "=" { return Ok(None); }
+        let spelling = self.word(name);
+        let upper = spelling.bytes().any(|b| b.is_ascii_uppercase())
+            && spelling.bytes().all(|b| b == b'_' || b.is_ascii_uppercase() || b.is_ascii_digit());
+        let kind = if alias {
+            OutlineItemKind::TypeAlias
+        } else if in_class {
+            OutlineItemKind::Property
+        } else if upper {
+            OutlineItemKind::Const
+        } else if annotated {
+            OutlineItemKind::Variable
+        } else {
+            return Ok(None);
+        };
+        // Multiple simple statements or chained targets do not have a single
+        // declaration range here. Ignore comparison operators split by the lexer.
+        let bytes = self.text.as_bytes();
+        let mut saw_assignment = assigned;
+        while cursor < end {
+            check(canceled)?;
+            let token = self.spans[cursor];
+            if self.word(cursor) == ";" { return Ok(None); }
+            if self.word(cursor) == "=" && bytes.get(token.end) != Some(&b'=')
+                && !matches!(bytes[..token.start].last(), Some(b'=' | b'<' | b'>' | b'!' | b':')) {
+                if saw_assignment || self.next(cursor + 1, end) == end { return Ok(None); }
+                saw_assignment = true;
+            }
+            cursor = self.next(self.after_group(cursor), end);
+        }
+        Ok(Some(Declaration { name, kind, block: false }))
     }
 }
 
@@ -328,7 +393,7 @@ fn close(
     map: &SourceMap<'_>,
     out: &mut [SymbolCandidate],
 ) -> Result<(), SymbolError> {
-    if !scope.body_seen {
+    if scope.body_indent.is_none() {
         return Err(SymbolError::InvalidEvidence);
     }
     if let Some(index) = scope.candidate {
@@ -363,36 +428,38 @@ pub(super) fn extract(
                 &mut out,
             )?;
         }
-        if let Some(scope) = scopes.last_mut() {
-            scope.body_seen = true;
-        }
-        if let Some(header) = tokens.header(statement, canceled)? {
+        let in_class = scopes.last().is_some_and(|scope| scope.class);
+        let direct_binding = if let Some(scope) = scopes.last_mut() {
+            let indent = *scope.body_indent.get_or_insert(statement.indent);
+            scope.class && statement.indent == indent
+        } else {
+            statement.indent == 0
+        };
+        let declaration = match tokens.header(statement, in_class, canceled)? {
+            None if direct_binding => tokens.binding(statement, in_class, canceled)?,
+            other => other,
+        };
+        if let Some(declaration) = declaration {
             let start = tokens.spans[statement.start].start;
             let end = tokens.spans[statement.end - 1].end;
-            let name = tokens.spans[header.name];
+            let name = tokens.spans[declaration.name];
+            let class = declaration.kind == OutlineItemKind::Class;
             let index = if out.len() == max_items {
                 limited = true;
                 None
             } else {
-                let owned = map.copy_name(tokens.word(header.name))?;
+                let owned = map.copy_name(tokens.word(declaration.name))?;
                 let parent = scopes
                     .last()
                     .and_then(|scope| scope.candidate)
                     .map(|index| out[index].id);
-                let kind = if header.class {
-                    OutlineItemKind::Class
-                } else if scopes.last().is_some_and(|scope| scope.class) {
-                    OutlineItemKind::Method
-                } else {
-                    OutlineItemKind::Function
-                };
                 let index = out.len();
                 out.push(SymbolCandidate {
                     id: index as u64 + 1,
                     parent,
                     depth: scopes.len(),
                     name: owned,
-                    kind,
+                    kind: declaration.kind,
                     range: mapped(map, start as u64, end as u64)?,
                     name_range: Some(mapped(map, name.start as u64, name.end as u64)?),
                     scope_name: None,
@@ -400,7 +467,7 @@ pub(super) fn extract(
                 });
                 Some(index)
             };
-            if header.block {
+            if declaration.block {
                 if scopes.len() == MAX_RECURSIVE_SCOPES {
                     return Err(SymbolError::ComplexityLimit);
                 }
@@ -408,8 +475,8 @@ pub(super) fn extract(
                     indent: statement.indent,
                     start,
                     candidate: index,
-                    class: header.class,
-                    body_seen: false,
+                    class,
+                    body_indent: None,
                 });
             }
         }

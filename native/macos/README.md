@@ -1133,9 +1133,16 @@ range; copying a declaration includes its recognized indented body. Both UTF-8
 and BOM-marked UTF-16 copies retain the original captured bytes after live files
 change. Live projects, saved repositories and retained readers share the route.
 
-These are **heuristic outline candidates**. Decorators are not resolved,
-assignments and dynamically created definitions are not indexed, and no Python
-code is executed. LF/CRLF input, space/tab indentation, 1 MiB each of original
+Search also finds direct class fields such as `Record.path`, including dataclass
+annotations and fields initialized with `field(...)`. At module scope it finds
+annotated names and ASCII uppercase bindings such as `MAX_SIZE`. Explicit
+`type Pair[T] = tuple[T, T]` aliases are searchable at module or class scope.
+Selecting a field opens its original name, and its declaration range includes
+a multiline annotation or initializer. Method locals, destructuring, chained
+targets and assignments inside conditional suites are outside this subset.
+
+These are **heuristic outline candidates**. Decorators and initializers stay
+unevaluated. LF/CRLF input, space/tab indentation, 1 MiB each of original
 and decoded source, 65,536 physical lines, bounded scopes and bounded output
 define the supported subset.
 Incomplete strings, mismatched delimiters, unsupported whitespace and incomplete

@@ -266,3 +266,50 @@ ret::Type plain(); } net::Client::Client() {} net::Client::~Client() {}";
         }
     }
 }
+
+#[test]
+fn python_data_model_fields_and_aliases_keep_qualified_original_evidence() {
+    let source = concat!(
+        "# 😀\r\n",
+        "type Pair[T] = tuple[T, T]\r\n",
+        "LIMIT = 42\r\n",
+        "config: dict[str, Pair[int]] = {}\r\n",
+        "@dataclass\r\n",
+        "class Record:\r\n",
+        "    café: str = field(\r\n",
+        "        default='label: hidden'\r\n",
+        "    )\r\n",
+        "    enabled = LIMIT == 42\r\n",
+        "    type Row[T] = list[T]\r\n",
+        "    if enabled:\r\n",
+        "        conditional: int = 0\r\n",
+        "    def load(self):\r\n",
+        "        local: int = 1\r\n",
+        "        self.computed = 2\r\n",
+        "class Other:\r\n",
+        "    café: str\r\n",
+        "left, right = 1, 2\r\n",
+        "CHAIN = OTHER = 123\r\n",
+        "LIMIT == 43\r\n",
+        "obj.field = 0\r\n",
+        "data = {'not_a_field': 1}\r\n",
+    );
+    for little in [None, Some(true), Some(false)] {
+        let encoded = |text: &str| little.map_or_else(|| text.as_bytes().to_vec(), |le| utf16(text, le));
+        let bytes = encoded(source);
+        let budget = budget();
+        let symbols = build(&bytes, SymbolLanguage::Python, &budget);
+        let entries = symbols.candidates().iter().map(|entry| (entry.name(), entry.kind().label()))
+            .collect::<Vec<_>>();
+        assert_eq!(entries, [("Pair", "type"), ("LIMIT", "const"), ("config", "variable"),
+            ("Record", "class"), ("café", "property"), ("enabled", "property"), ("Row", "type"),
+            ("load", "method"), ("Other", "class"), ("café", "property")]);
+        let id = matches(&symbols, "Record.café", SymbolNameMode::Exact, true);
+        assert_eq!(id.len(), 1);
+        let bom = if little.is_some() { 2 } else { 0 };
+        assert_eq!(symbols.name_bytes(id[0]).unwrap().unwrap(), &encoded("café")[bom..]);
+        assert_eq!(symbols.source_bytes(id[0]).unwrap(),
+            &encoded("café: str = field(\r\n        default='label: hidden'\r\n    )")[bom..]);
+        assert_eq!(matches(&symbols, "Record.Row", SymbolNameMode::Exact, true), [7]);
+    }
+}
