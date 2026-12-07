@@ -384,7 +384,7 @@ struct AtlasStartupFileRequest {
 
     private static func parse(_ arguments: [String]) -> Pending {
         // Never read UserDefaults: a saved filename cannot authorize startup.
-        guard arguments.dropFirst().contains(where: { $0 == "-fcb.file-hex" || $0 == "-fcb.line" || $0 == "-fcb.file-bytes" }) else { return .none }
+        guard arguments.dropFirst().contains(where: { $0 == "-fcb.file-hex" || $0 == "-fcb.relative-file-hex" || $0 == "-fcb.line" || $0 == "-fcb.file-bytes" }) else { return .none }
         guard arguments.count <= 64 else { return .invalid }
         var total = 0
         for argument in arguments.dropFirst() {
@@ -393,16 +393,19 @@ struct AtlasStartupFileRequest {
             total += count
         }
         var root: String?, hex: String?, line: UInt64?, observedBytes: UInt64?
+        var relative = false
         var i = 1
         while i < arguments.count {
             let key = arguments[i]; i += 1
-            if key != "-fcb.root" && key != "-fcb.file-hex" && key != "-fcb.line" && key != "-fcb.file-bytes" { continue }
+            if key != "-fcb.root" && key != "-fcb.file-hex" && key != "-fcb.relative-file-hex" && key != "-fcb.line" && key != "-fcb.file-bytes" { continue }
             guard i < arguments.count else { return .invalid }
             let value = arguments[i]; i += 1
             if key == "-fcb.root" {
                 guard root == nil else { return .invalid }; root = value
-            } else if key == "-fcb.file-hex" {
-                guard hex == nil else { return .invalid }; hex = value
+            } else if key == "-fcb.file-hex" || key == "-fcb.relative-file-hex" {
+                guard hex == nil else { return .invalid }
+                hex = value
+                relative = key == "-fcb.relative-file-hex"
             } else if key == "-fcb.file-bytes" {
                 guard observedBytes == nil, let number = UInt64(value), String(number) == value else { return .invalid }
                 observedBytes = number
@@ -423,10 +426,14 @@ struct AtlasStartupFileRequest {
             guard let low = digits.next(), let h = nibble(high), let l = nibble(low) else { return .invalid }
             raw.append(h * 16 + l)
         }
-        // The CLI selects a file's immediate parent as its project. Accept only
-        // one native component, never traversal, absolute paths or lossy UTF-8.
-        guard !raw.contains(0), !raw.contains(47), raw != [46], raw != [46, 46],
+        // Older launchers supply one component. An explicit project can carry
+        // a nested member, with the same raw-path rules as the catalog.
+        guard AtlasDirectoryFocus.isRelativePath(raw), relative || !raw.contains(47),
               let path = String(bytes: raw, encoding: .utf8) else { return .invalid }
+        if relative {
+            guard root.utf8.count + (root.hasSuffix("/") ? 0 : 1) + raw.count <= 16_384,
+                  raw.split(separator: 47).count <= 256 else { return .invalid }
+        }
         return .file(root: root, path: path, line: line, observedBytes: observedBytes)
     }
 }

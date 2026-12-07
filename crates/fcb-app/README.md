@@ -225,7 +225,13 @@ uses the existing headless line reader and does not launch a window. Native
 `--line` applies to a regular file; other reader options require `read` or
 `open --json`.
 
-In the direct-download app, the file's immediate parent becomes the project.
+In the direct-download app, the file's immediate parent is the default project.
+Use `fcb open crates/parser/src/lib.rs --root . --line 120` to open that file
+while keeping the repository available in the atlas, search and Quick Open.
+Both paths are relative to the invoking directory. The launcher checks that
+the resolved file belongs to the chosen directory. Nested startup requires a
+bundle with the `fcb-launch-relative-file-v1` marker. The sandboxed app
+requires its native folder picker for a project grant.
 Reading the selected file starts alongside directory discovery, including when
 a listing is slow or inaccessible. Files observed at 32 MiB or smaller use
 the retained reader. It resolves the line against its immutable capture and

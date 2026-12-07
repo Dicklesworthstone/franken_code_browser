@@ -124,8 +124,8 @@ Exit: 0 complete, 1 complete no-match, 2 error, 3 partial/truncated, 130 cancele
 Native macOS executable: fcb [PATH] or fcb open PATH launches a compatible app.\n\
 Direct app builds include Contents/MacOS/fcb; FCB_APP_BUNDLE selects an app path.\n\
 ROOT authorizes native discovery; reader options require read or open --json.\n\
-A regular FILE opens its parent project and selects its catalog entry once.\n\
-Discovery, exclusion and reader limits still apply; no ancestor/VCS-root scan.\n\
+Direct app: fcb open FILE [--root DIR] [--line N] opens FILE under DIR or its parent.\n\
+Relative file and root paths use the invoking directory; DIR must contain FILE.\n\
 Launch success means submitted, not project-ready. In-process services and other\n\
 platforms remain headless; sandboxed apps require their native folder picker.\n\
 All new CLI routes are implemented-unqualified; native product gates remain open.\n";

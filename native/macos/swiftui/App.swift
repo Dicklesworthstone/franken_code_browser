@@ -2665,9 +2665,11 @@ private struct AtlasPreparedProjectRefresh: Sendable {
             selectedPath = captured == nil ? path : captured?.livePath
         }
         if captured == nil { selectedHit = nil }
+        let readerTransport: AtlasReaderTransport = startup != nil && path.utf8.contains(47)
+            ? .scopedProjectFile(root: root, relativePath: path) : .native
         readerHistory.open(root: root, path: path, accessLease: accessLease, initialLine: initialLine,
             captured: captured) {
-            AtlasPagedReaderModel(transport: .native, search: .native, outline: .native,
+            AtlasPagedReaderModel(transport: readerTransport, search: .native, outline: .native,
                 document: .native, captured: captured, supplied: supplied)
         }
         showsReader = true
@@ -3124,7 +3126,7 @@ private struct AtlasPreparedProjectRefresh: Sendable {
         guard projectOpening.accepts(ticket), projectOpening.isDiscovering,
               browserProject == ticket.project else { return }
         // App Store builds reject argv grants in consume(). The direct app
-        // admits one exact component beneath its command-line project root.
+        // admits the exact relative filename beneath its command-line project root.
         let outcome = AtlasFileStartup.consume(root: root, captureLimit: AtlasReaderLimits.captureBytes)
         switch outcome {
         case .open(let path, let line):

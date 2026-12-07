@@ -121,6 +121,24 @@ import Foundation
         require(outcome(launch + ["-fcb.file-bytes", "1", "-fcb.file-bytes", "2"]) == .invalid,
             "duplicate size hints are rejected")
     }
+    static func scopedLaunchPreservesNestedSelection() {
+        let path = "sources/e\u{301}/-fcb.root"
+        let flags = ["app", "-fcb.relative-file-hex", hex(path), "-fcb.root", "/project",
+                     "-fcb.line", "48", "-fcb.file-bytes", "33"]
+        guard case .open(let selected, 48) = outcome(flags, captureLimit: 33) else {
+            fatalError("a nested file must open at the requested line")
+        }
+        require(selected.utf8.elementsEqual(path.utf8), "preserve nested path bytes")
+        require(outcome(flags, captureLimit: 32) == .observe(path: path, line: 48), "large nested file")
+        require(outcome(flags, root: "/project2") == .differentRoot, "project identity")
+        require(outcome(flags, permitted: false) == .grantRequired, "argv cannot grant access")
+        require(outcome(flags + ["-fcb.file-hex", hex("other")]) == .invalid, "conflicting files")
+        for value in ["", "/src/a", "src/../a", "src/./a", "src//a", "src/a/", "src/\0a",
+                      Array(repeating: "x", count: 257).joined(separator: "/")] {
+            require(outcome(["app", "-fcb.root", "/project", "-fcb.relative-file-hex", hex(value)]) == .invalid,
+                    "only bounded, normal relative components may select a nested file")
+        }
+    }
     static func rootProvenanceIsHostSupplied() throws {
         let wire: [String: Any] = [
             "schema": "fcb.project-catalog/1", "status": "ok", "command": "catalog",
@@ -151,7 +169,8 @@ import Foundation
         requestedLinesPreserveFullWidthIdentity()
         invalidLineRequestsCannotSilentlyOpenLineOne()
         observedSizeRoutesTheSameExplicitFileAndLine()
+        scopedLaunchPreservesNestedSelection()
         try rootProvenanceIsHostSupplied()
-        print("13 startup file regression cases passed")
+        print("14 startup file regression cases passed")
     }
 }
