@@ -3774,23 +3774,18 @@ private struct AtlasPreparedProjectRefresh: Sendable {
                     expectedSHA256: digest, expectedByteCount: count)
             for (hit, match) in zip(valid, resolved) { if let match { matches[hit.id] = match } }
         }
-        var rows: [CGRect] = []
-        var seen: Set<String> = []
-        var limited = matches.count != report.hits.count
-        for hit in report.hits {
-            for rect in matches[hit.id]?.rowRects ?? [] {
-                let key = "\(rect.minX),\(rect.minY),\(rect.width),\(rect.height)"
-                if seen.contains(key) { continue }
-                if rows.count < 256 { seen.insert(key); rows.append(rect) } else { limited = true }
-            }
+        let verified = report.hits.compactMap { hit -> (path: [UInt8], match: AtlasMatch)? in
+            guard let match = matches[hit.id], let path = hit.pathBytes else { return nil }
+            return (path, match)
         }
-        resolvedMatches = matches; searchRows = rows
+        let overlay = AtlasMatch.overlayRows(verified)
+        resolvedMatches = matches; searchRows = overlay.rows
         overlayContentRevision = atlasResidency.contentRevision
         searchPresentation = AtlasSearchPresentation(context: context, hits: report.hits,
             verifiedHitIDs: Set(matches.keys), id: report.streamID ?? retainingReportID ?? UUID(),
             allowsRawPaths: report.capture != nil)
         searchPaths = Set(report.hits.compactMap(\.sourcePath))
-        overlayLimited = limited
+        overlayLimited = overlay.limited || verified.count != report.hits.count
     }
 
     /// A reader supplies only a verified spelling. This closure captures the

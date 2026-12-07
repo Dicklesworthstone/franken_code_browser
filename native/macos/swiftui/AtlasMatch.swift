@@ -11,6 +11,62 @@ struct AtlasMatch {
     let rowRects: [CGRect]
     let focusRect: CGRect
     var mapsEnclosingBlocks = false
+    /// The entire original range was proved even when only part of its
+    /// geometry fits the renderer. The first row remains the navigation target.
+    var bandsComplete = true
+
+    private static let bandLimit = 256
+    private struct BandKey: Hashable {
+        let x, y, width, height: CGFloat
+        init(_ rect: CGRect) {
+            x = rect.minX; y = rect.minY; width = rect.width; height = rect.height
+        }
+    }
+
+    /// Keep report order when all bands fit. When they exceed the renderer
+    /// budget, first represent the verified files, then spend spare slots in
+    /// report order. Use native path bytes so canonical Unicode equivalents
+    /// remain different files.
+    static func overlayRows(_ results: [(path: [UInt8], match: AtlasMatch)]) -> (rows: [CGRect], limited: Bool) {
+        var rows: [CGRect] = []
+        var seen: Set<BandKey> = []
+        func append(_ rect: CGRect) {
+            if rows.count < bandLimit, seen.insert(BandKey(rect)).inserted { rows.append(rect) }
+        }
+        var overflow = false
+        scan: for result in results {
+            for rect in result.match.rowRects {
+                if rows.count == bandLimit, !seen.contains(BandKey(rect)) {
+                    overflow = true
+                    break scan
+                }
+                append(rect)
+            }
+        }
+        guard overflow else { return (rows, results.contains { !$0.match.bandsComplete }) }
+
+        var files: Set<[UInt8]> = []
+        var representatives: [CGRect] = []
+        for result in results {
+            if let first = result.match.rowRects.first, files.insert(result.path).inserted {
+                representatives.append(first)
+            }
+        }
+        rows.removeAll(keepingCapacity: true)
+        seen.removeAll(keepingCapacity: true)
+        if representatives.count > bandLimit {
+            // Include the first and last file and space the others across the
+            // same stable report order, independent of a file's hit density.
+            for i in 0..<bandLimit { append(representatives[i * (representatives.count - 1) / (bandLimit - 1)]) }
+        } else { for rect in representatives { append(rect) } }
+        fill: for result in results {
+            for rect in result.match.rowRects {
+                if rows.count == bandLimit { break fill }
+                append(rect)
+            }
+        }
+        return (rows, true)
+    }
 
     /// Keep the accepted reader's exact bands visible even when earlier hits
     /// already fill the shared renderer budget. The input rows stay in report order.
@@ -76,7 +132,13 @@ struct AtlasMatch {
             return documentGeometry(document: document, match: match, sourceLength: sourceLength)
         }
         let start = match.location, end = match.location + match.length
-        var bands: [CGRect] = []
+        var rows: [CGRect] = []
+        var runs: [CGRect] = []
+        var allRowsFit = true, allRunsFit = true
+        func finishRun(_ run: CGRect?) {
+            guard let run else { return }
+            if runs.count < bandLimit { runs.append(run) } else { allRunsFit = false }
+        }
         var focus: CGRect?
         var coveredUntil = start
         for tile in document.renderTiles {
@@ -89,6 +151,10 @@ struct AtlasMatch {
             guard scale.isFinite, scale > 0,
                   [tile.rect.minX, tile.rect.minY, tile.rect.maxX, tile.rect.maxY].allSatisfy(\.isFinite),
                   tile.rect.height > 0 else { return nil }
+            // Only consecutive verified rows in the same tile form a band.
+            // File headers, column gaps and separate tiles are never bridged.
+            var run: CGRect?
+            var previousRow: Int?
             for row in 0..<tile.lineCount {
                 let range: NSRange
                 if let prepared = tile.preparedLines { range = prepared[row].sourceRange }
@@ -103,20 +169,28 @@ struct AtlasMatch {
                 guard overlap.length > 0 else { continue }
                 guard overlap.location == coveredUntil else { return nil }
                 coveredUntil += overlap.length
-                guard bands.count < 256 else { return nil }
                 let rect = CGRect(x: tile.rect.minX + 4 * scale,
                     y: tile.rect.minY + (22 + Double(row) * AtlasTextTile.lineHeight) * scale,
                     width: (AtlasTextTile.width - 8) * scale, height: AtlasTextTile.lineHeight * scale)
                 let clipped = rect.intersection(tile.rect)
                 guard !clipped.isNull, !clipped.isEmpty else { return nil }
-                bands.append(clipped)
+                if rows.count < bandLimit { rows.append(clipped) } else { allRowsFit = false }
+                if let prior = run, previousRow == row - 1 {
+                    run = prior.union(clipped)
+                } else {
+                    finishRun(run)
+                    run = clipped
+                }
+                previousRow = row
                 if focus == nil {
                     focus = clipped.insetBy(dx: -4 * scale, dy: -3 * AtlasTextTile.lineHeight * scale).intersection(tile.rect)
                 }
             }
+            finishRun(run)
         }
-        guard let focus, !bands.isEmpty, coveredUntil == end else { return nil }
-        return AtlasMatch(sourceRange: match, rowRects: bands, focusRect: focus)
+        guard let focus, !rows.isEmpty, coveredUntil == end else { return nil }
+        return AtlasMatch(sourceRange: match, rowRects: allRowsFit ? rows : runs,
+                          focusRect: focus, bandsComplete: allRowsFit || allRunsFit)
     }
 
     /// Upstream block evidence can overlap and repeat across display items.
@@ -125,6 +199,7 @@ struct AtlasMatch {
     private static func documentGeometry(document: AtlasDocument, match: NSRange,
                                          sourceLength: Int) -> AtlasMatch? {
         var ranges: [NSRange] = [], bands: [CGRect] = []
+        var bandsComplete = true
         for tile in document.renderTiles {
             guard let display = tile.display, tile.contentScale.isFinite, tile.contentScale > 0,
                   [tile.rect.minX, tile.rect.minY, tile.rect.maxX, tile.rect.maxY].allSatisfy(\.isFinite),
@@ -143,8 +218,7 @@ struct AtlasMatch {
                 guard [rect.minX, rect.minY, rect.maxX, rect.maxY].allSatisfy(\.isFinite),
                       !rect.isNull, !rect.isEmpty else { return nil }
                 if !bands.contains(rect) {
-                    guard bands.count < 256 else { return nil }
-                    bands.append(rect)
+                    if bands.count < bandLimit { bands.append(rect) } else { bandsComplete = false }
                 }
             }
         }
@@ -154,7 +228,8 @@ struct AtlasMatch {
             covered = max(covered, range.location + range.length)
         }
         guard covered == match.location + match.length, let first = bands.first else { return nil }
-        return AtlasMatch(sourceRange: match, rowRects: bands, focusRect: first, mapsEnclosingBlocks: true)
+        return AtlasMatch(sourceRange: match, rowRects: bands, focusRect: first, mapsEnclosingBlocks: true,
+                          bandsComplete: bandsComplete)
     }
 
 }

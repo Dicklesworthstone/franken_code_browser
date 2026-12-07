@@ -105,7 +105,40 @@ import CryptoKit
             expectedSHA256: hash(decomposed.source.text), expectedByteCount: UInt64(decomposed.source.text.utf8.count)) == nil,
             "canonically equivalent text is not an identical searched capture")
         let long = document(String(repeating: "x\n", count: 300))
-        precondition(resolve(long, long.source.text) == nil, "oversized match refuses instead of silently truncating highlights")
+        let wholeMatch = resolve(long, long.source.text)!
+        precondition(wholeMatch.sourceRange == NSRange(location: 0, length: 600))
+        precondition(wholeMatch.bandsComplete && wholeMatch.rowRects.count <= 256)
+        precondition(wholeMatch.rowRects.first!.intersects(wholeMatch.focusRect))
+        precondition(wholeMatch.focusRect.height < wholeMatch.rowRects.first!.height,
+                     "zoom to the first row, independent of the matched source length")
+        for tile in long.tiles {
+            precondition(wholeMatch.rowRects.contains(where: { tile.rect.contains($0) }))
+        }
+        precondition(wholeMatch.rowRects.allSatisfy { rect in long.tiles.contains { $0.rect.contains(rect) } },
+                     "compressed bands stay within a single verified column")
+        let tail = long.tiles.last!
+        tail.rect = .zero
+        precondition(resolve(long, long.source.text) == nil, "validate geometry beyond the 256th row")
+
+        let manyRows = AtlasMatch(sourceRange: NSRange(location: 0, length: 256), rowRects: fullOverlay,
+                                  focusRect: fullOverlay[0])
+        let lateRect = CGRect(x: 5, y: 2, width: 1, height: 1)
+        let late = AtlasMatch(sourceRange: NSRange(location: 0, length: 1), rowRects: [lateRect], focusRect: lateRect)
+        let summary = AtlasMatch.overlayRows([(Array("é".utf8), manyRows), (Array("e\u{301}".utf8), late)])
+        precondition(summary.rows.count == 256 && summary.limited && summary.rows.contains(lateRect),
+                     "a hot early file cannot starve a distinct later file")
+        let spacious = AtlasMatch.overlayRows([([1], late), ([1], late)])
+        precondition(spacious.rows == [lateRect] && !spacious.limited)
+        var partial = late; partial.bandsComplete = false
+        precondition(AtlasMatch.overlayRows([([1], partial)]).limited)
+        let crowded = (0..<320).map { n -> (path: [UInt8], match: AtlasMatch) in
+            let rect = CGRect(x: Double(n) * 2, y: 0, width: 1, height: 1)
+            return (Array(String(n).utf8), AtlasMatch(sourceRange: NSRange(location: 0, length: 1),
+                rowRects: [rect], focusRect: rect))
+        }
+        let sampled = AtlasMatch.overlayRows(crowded)
+        precondition(sampled.limited && sampled.rows.count == 256)
+        precondition(sampled.rows.first == crowded.first!.match.focusRect && sampled.rows.last == crowded.last!.match.focusRect)
         // Compare batched results with the established scalar resolver for all
         // byte boundaries, including invalid UTF8 interiors and overlapping hits.
         let batchDoc = document("a😀e\u{301}日本語\nlast\n")
