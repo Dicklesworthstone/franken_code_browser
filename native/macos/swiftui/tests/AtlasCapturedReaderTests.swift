@@ -902,6 +902,7 @@ private final class Calls: @unchecked Sendable {
     }
 
     @MainActor static func main() async throws {
+        try await AtlasCapturedRegexTests.run()
         try await rawPathActivation()
         try await countedOccurrenceActivation()
         try await occurrenceActivation()

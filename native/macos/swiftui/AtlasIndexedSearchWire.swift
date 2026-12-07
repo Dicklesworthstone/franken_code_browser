@@ -280,7 +280,7 @@ enum AtlasIndexedStructure {
         case .symbols:
             return value.headingSlug == nil
                 && ["rust", "python", "javascript", "typescript", "jsx", "tsx", "go", "cpp", "swift", "java", "csharp"].contains(value.language)
-        case .text, .expression: return false
+        case .text, .expression, .regex: return false
         }
     }
 

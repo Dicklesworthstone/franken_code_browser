@@ -837,11 +837,12 @@ private final class AtlasReaderSession: @unchecked Sendable {
     /// Search the retained source, not the current disk file or only the visible
     /// page. Attempts consume generations even when canceled or refused later.
     func find(_ needle: String, options: AtlasReaderFindOptions = .init(),
-              startAfter: UInt64 = 0) async throws -> AtlasReaderFindReport {
+              startAfter: UInt64 = 0, maxMatches: UInt64 = AtlasReaderFindReport.maxHits) async throws -> AtlasReaderFindReport {
         guard let session, let info, let search = searchTransport else { throw AtlasReaderError.unavailable }
         let options = options.effective
         let needle = try AtlasReaderFindReport.canonicalNeedle(needle, mode: options.mode)
-        guard startAfter <= info.identity.capturedBytes else { throw AtlasReaderError.invalidInput }
+        guard startAfter <= info.identity.capturedBytes,
+              maxMatches > 0, maxMatches <= AtlasReaderFindReport.maxHits else { throw AtlasReaderError.invalidInput }
         if options.mode == .regex {
             guard supportsFindRegex else { throw AtlasReaderError.unavailable }
             guard info.identity.capturedBytes <= AtlasReaderFindReport.maximumRegexSourceBytes else {
@@ -867,12 +868,13 @@ private final class AtlasReaderSession: @unchecked Sendable {
         do {
             let report = try await io.perform(cancellation: flag, keepingAlive: [session]) {
                 try AtlasReaderFindReport.decode(
-                    search.performFind(session.handle, generation, needle, AtlasReaderFindReport.maxHits,
+                    search.performFind(session.handle, generation, needle, maxMatches,
                         info.identity.capturedBytes, options: options, startAfter: startAfter),
                     info: info, generation: generation, needle: needle, options: options,
                     startAfter: search.supportsPages(for: options.mode) ? startAfter : nil)
             }
             guard self.session === session, operation == ticket, !flag.isCanceled else { throw AtlasReaderError.canceled }
+            guard report.retainedLimit <= maxMatches else { throw AtlasReaderError.invalidResponse }
             acceptedFind = report
             cancellation = nil
             return report

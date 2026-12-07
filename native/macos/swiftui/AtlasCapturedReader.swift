@@ -48,6 +48,50 @@ struct AtlasCapturedReferenceResult<Page: Sendable>: Sendable {
 /// source I/O or a second matcher. The hit decoder maps UTF-8/UTF-16/BOM/NUL coordinates;
 /// a workspace offset is never cast into a native text offset or a reader ID.
 enum AtlasCapturedReader {
+    /// Replay the original pattern once in the independently owned reader,
+    /// beginning at this file's exact occurrence ordinal. Result-window hit IDs
+    /// and variable witness lengths never become occurrence offsets. Rust then
+    /// proves the same text and original bytes at the selected source range.
+    @MainActor static func activateRegex<Page: Sendable>(
+        _ selected: AtlasSearchCapturedHit, identity: AtlasReaderIdentity,
+        findPage: @MainActor (String, UInt64) async throws -> AtlasReaderFindReport,
+        read: @MainActor (AtlasReaderHitTarget) async throws -> Page,
+        isCurrent: @MainActor () -> Bool = { true }
+    ) async throws -> AtlasCapturedReaderResult<Page> {
+        @MainActor func checkCurrent() throws {
+            try Task.checkCancellation()
+            guard isCurrent() else { throw AtlasReaderError.canceled }
+        }
+        try checkCurrent()
+        guard selected.mode == .regex, selected.caseSensitive,
+              identity.capturedBytes == selected.capturedBytes, identity.pathBytes == selected.pathBytes,
+              let pattern = selected.regexQuery, AtlasSearchRegex.validPattern(pattern), let witness = selected.regex,
+              witness.admits(text: selected.needle, start: selected.start, end: selected.end,
+                capturedBytes: selected.capturedBytes) else { throw AtlasReaderError.invalidResponse }
+        let cursor = witness.sourceOccurrence - 1
+        let report = try await findPage(pattern, cursor)
+        try checkCurrent()
+        guard report.identity.matches(identity), report.generation > 0,
+              report.needle.utf8.elementsEqual(pattern.utf8),
+              report.options == AtlasReaderFindOptions(mode: .regex).effective,
+              report.expression == nil, report.originalHex == nil, report.complete,
+              report.pageStartAfter == cursor, report.skippedMatches == cursor,
+              report.matchesSeen >= witness.sourceOccurrence, report.matchesSeen <= selected.capturedBytes,
+              report.retainedLimit > 0, report.retainedLimit <= AtlasReaderFindReport.maxHits,
+              !report.hits.isEmpty, report.hits.count <= Int(report.retainedLimit),
+              UInt64(report.hits.count) <= report.matchesSeen - cursor,
+              report.hasMoreMatches == (report.matchesSeen - cursor > UInt64(report.hits.count)),
+              let first = report.hits.first, first.index == 0, first.occurrence == witness.sourceOccurrence,
+              first.start == selected.start, first.end == selected.end,
+              first.matchedText.utf8.elementsEqual(selected.needle.utf8),
+              first.originalHex == witness.originalHex, let target = report.target(at: 0) else {
+            throw AtlasReaderError.engine("CAPTURED_SEARCH_HIT_UNAVAILABLE")
+        }
+        let page = try await read(target)
+        try checkCurrent()
+        return AtlasCapturedReaderResult(page: page, report: report, index: 0, target: target)
+    }
+
     /// Structural names may be prefixes or parsed heading text, so they do not
     /// authorize a literal Find. Open the retained evidence's original range.
     static func structuralRequest(_ selected: AtlasSearchCapturedHit,
@@ -80,7 +124,9 @@ enum AtlasCapturedReader {
             guard isCurrent() else { throw AtlasReaderError.canceled }
         }
         try checkCurrent()
-        guard selected.mode.isTextual, identity.capturedBytes == selected.capturedBytes,
+        guard selected.mode.isTextual, selected.mode != .regex,
+              selected.regex == nil, selected.regexQuery == nil,
+              identity.capturedBytes == selected.capturedBytes,
               identity.pathBytes == selected.pathBytes,
               selected.start < selected.end, selected.end <= selected.capturedBytes else {
             throw AtlasReaderError.invalidResponse

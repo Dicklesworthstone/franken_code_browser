@@ -1176,6 +1176,60 @@ incompatible with this CLI route. Window/stdin
 The capability is **implemented-unqualified**. Regression coverage lives in
 `tests/regex_search_cli.rs`; this does not close native qualification gates.
 
+### Project Regex search and captured result windows
+
+The native project sidebar offers an explicit **Regex** mode over the frozen
+project, folder, file or visible-file scope. File-type selection and the
+project's discovery policy still apply. The query uses the same first-party
+`fcb-bounded-regex/1` engine as the CLI and retained-reader Find, with
+case-sensitive, leftmost-longest, nonoverlapping matching. The pattern remains
+separate from each result's actual matched text and original bytes.
+
+Rust hosts call `RetainedAtlasSearch::begin_regex_scoped`; C consumers use
+`fcb_atlas_search_begin_regex` from `fcb_atlas_regex.h`, followed by the ordinary
+search step, page, overlay, focus and captured-reader calls. Admission compiles
+the pattern and freezes membership without reading source. Each worker step
+verifies at most one complete file, capped at 1 MiB of original and decoded
+bytes, with cancellation checks during matching. This whole-capture step is
+different from the literal verifier's 64 KiB continuation boundary.
+
+The host accepts at most 4,096 files, 32 MiB of source and 4,096 retained rows.
+`max_transitions` separately bounds aggregate matching work across the query,
+up to 1,073,741,824 instruction/class-comparison operations. Each file is also
+limited to 67,108,864 transitions, matching the captured reader's replay
+allowance. A file exhausting that allowance is unavailable while other files
+can continue within the remaining aggregate budget. Zero aggregate work
+requests an explicit partial result. Counts continue when the row table fills. A complete
+count can coexist with omitted rows, while a work limit, unavailable member,
+missing visible-file member or incomplete discovery prevents complete coverage.
+An incomplete member contributes no speculative prefix count or match.
+
+A query with a nonzero row limit retains every matching capture within its
+source budget. `begin_live_result_window` / `fcb_atlas_search_begin_live_window`
+then recover later occurrence windows from those captures and the same compiled
+pattern, with no live-source reads. Scope, capture identity and original coverage
+stay fixed. A canceled or failed replacement preserves accepted results and
+independently opened readers. Count-only queries retain no navigable captures.
+
+Regex rows carry `source_occurrence_id` within the complete file, actual
+`matched_text` and exact `original_hex`. Opening or pinning a result verifies
+that occurrence in the captured reader, including UTF-16 and embedded NUL;
+it does not search the pattern as literal text. Each retained witness is
+limited to 16 KiB of original bytes and decoded UTF-8. A larger retained match
+returns an explicit error without silently omitting it or replacing accepted
+results. JSON pages may return fewer rows than requested to fit the byte budget;
+consumers advance using the returned page range.
+
+This route uses direct capture scans. Prepared literal indexes and live
+large-file streaming do not currently implement Regex and are unavailable for
+this mode. Selecting Regex does not reinterpret it as a literal query.
+The shared `RegexAccumulator` provides cumulative limits and occurrence windows;
+`RegexQueryPlan` and `ManifestRegexQuery` provide leased, owner-checked queries
+over existing `SearchManifest` captures for reusable library and CLI consumers.
+Regression sources cover the library, project host, Desk protocol, C boundary
+and native state/activation path. Independent execution and native qualification
+remain pending.
+
 ## Machine schema and delivery
 
 `--json` emits exactly one document with `schema: "fcb.cli/1"`, not NDJSON. All
@@ -1479,7 +1533,7 @@ offline restoration and protocol framing; independent execution is pending.
 
 ## Search and count text in a live Reading Desk
 
-A repository attached with `repo-open` supports scoped literal and expression
+A repository attached with `repo-open` supports scoped literal, expression and regex
 queries through the same incremental Desk workflow as structural search.
 Queries can capture current sources or reuse an explicitly prepared in-memory
 index. Hit activation imports the exact searched capture into the Desk.
@@ -1488,16 +1542,18 @@ index. Hit activation imports the exact searched capture into the Desk.
 | --- | --- |
 | `repo-begin-matching TOKEN QUERY_GEN CASE COUNT LIMIT SOURCE_BYTES SCOPE SCOPE_VALUE TEXT` | Live literal search with explicit case, scope and counting options. |
 | `repo-begin-expression TOKEN QUERY_GEN CASE COUNT LIMIT SOURCE_BYTES VERIFY_BYTES SCOPE SCOPE_VALUE EXPRESSION` | Live bounded expression with separate capture and verification budgets. |
+| `repo-begin-regex TOKEN QUERY_GEN LIMIT SOURCE_BYTES WORK_LIMIT SCOPE SCOPE_VALUE PATTERN` | Live case-sensitive regex with complete counts, a bounded row window and one aggregate transition budget. |
 | `repo-begin-indexed-matching TOKEN INDEX_GEN QUERY_GEN CASE COUNT LIMIT VERIFY_BYTES SCOPE SCOPE_VALUE TEXT` | Literal verification over the named index's retained captures. |
 | `repo-begin-indexed-expression TOKEN INDEX_GEN QUERY_GEN CASE COUNT LIMIT VERIFY_BYTES SCOPE SCOPE_VALUE EXPRESSION` | Expression verification over those same immutable captures. |
 
 Every command accepts a `-text-hex` suffix for UTF-8 hex query framing.
-`CASE` is `sensitive` or `unicode-lowercase`. Lowercase matching applies
+For the literal and expression commands, `CASE` is `sensitive` or
+`unicode-lowercase`. Lowercase matching applies
 to primary, required and excluded content terms, preserves original source
 byte ranges, and is not full Unicode case folding. It does not alter path
 identity or make directory names case-insensitive.
 
-`COUNT` is `bounded` or `count-all`. Both retain at most `LIMIT`
+For literal and expression commands, `COUNT` is `bounded` or `count-all`. Both retain at most `LIMIT`
 navigable hits; `count-all` continues scanning after that limit to determine
 the total. `LIMIT=0` is valid only with `count-all` and requests counts
 without retaining navigable rows. Overlapping occurrences are counted.
@@ -1511,8 +1567,11 @@ excluded terms prefixed with `-`, and `path:`/`lang:` filters. For example,
 `pub fn` in selected Rust captures containing `Result` and no `unsafe`.
 Only expression commands interpret these operators. Literal commands preserve
 the whole input as literal text. Regex terms in this expression grammar remain
-unqualified and are rejected; the separate `search --regex` route is described
-above under bounded regular expressions.
+unqualified and are rejected; use the separate `repo-begin-regex` command for
+regex syntax. Regex always counts all admitted complete-source matches, accepts
+`LIMIT=0` for count-only, and uses nonoverlapping leftmost-longest occurrences.
+Its `WORK_LIMIT` is 0–1,073,741,824 aggregate engine transitions. There is no
+implicit case-insensitive or prepared-index Regex mode.
 
 Scopes use the same encoding as structural queries:
 
@@ -1556,8 +1615,16 @@ lowercase expansions. Indexed queries perform no live-source reads, and an
 activated source survives index clearing and repository detachment. Search
 itself does not change the Desk revision; successful hit activation does.
 
+For a counted live query with retained captures, request later occurrence
+windows with `repo-begin-live-window TOKEN QUERY_GEN SOURCE_QUERY_GEN
+ACCEPTED_QUERY_GEN OFFSET LIMIT`, then use the same `repo-step`, `repo-page`
+and `repo-hit` lifecycle. `SOURCE_QUERY_GEN` pins the initial query,
+`ACCEPTED_QUERY_GEN` pins the displayed result window and `OFFSET` counts
+qualified occurrences across sources. Regex replay uses the original compiled
+pattern and captured bytes; changed live files do not alter later results.
+
 Rust hosts have the corresponding `DeskRepository::begin_query_scoped`,
-`begin_expression_scoped`, indexed variants and counted variants. The
+`begin_expression_scoped`, `begin_regex_scoped`, indexed variants and counted variants. The
 `desk_repository_text_queries` and `desk_repository_text_queries_cli` suites
 cover the public and stdio paths. These are code-first regression sources;
 independent strict-RCH execution remains pending.

@@ -979,13 +979,19 @@ enum AtlasReaderCurrentComparisonScope: Equatable, Sendable {
         if let target = capturedTarget {
             guard target.root.utf8.elementsEqual(root.utf8), target.path.utf8.elementsEqual(path.utf8),
                   !target.mode.isTextual || coordinator.supportsFind,
+                  target.mode != .regex || coordinator.supportsFindRegex,
                   target.mode != .occurrences || (coordinator.supportsReferences
                       && (target.caseSensitive || coordinator.supportsReferenceMatching)) else {
                 throw AtlasReaderError.invalidInput
             }
             input = try AtlasReaderInput(captured: target)
-            findOptions = .init()
-            fileQuery = target.mode.isTextual ? target.needle : ""
+            findOptions = .init(mode: target.mode == .regex ? .regex : .literal)
+            if target.mode == .regex {
+                guard let pattern = target.regexQuery, AtlasSearchRegex.validPattern(pattern), target.regex != nil else {
+                    throw AtlasReaderError.invalidInput
+                }
+                fileQuery = pattern
+            } else { fileQuery = target.mode.isTextual ? target.needle : "" }
             referenceName = target.mode == .occurrences ? (target.occurrenceQuery ?? target.needle) : ""
             referenceCaseSensitive = target.mode != .occurrences || target.caseSensitive
         } else if let supplied = suppliedSource {
@@ -1019,7 +1025,25 @@ enum AtlasReaderCurrentComparisonScope: Equatable, Sendable {
             let opened = try await coordinator.open(input: input, accessLease: accessLease, imageSource: imageSource)
             guard operation == ticket, !Task.isCancelled else { throw AtlasReaderError.canceled }
             if let target = capturedTarget {
-                if target.mode.isTextual {
+                if target.mode == .regex {
+                    let selected = try await AtlasCapturedReader.activateRegex(target, identity: opened.identity,
+                        findPage: { pattern, cursor in
+                            // Only this selected witness is required. Asking
+                            // for unrelated later hits could encounter a large
+                            // match outside the project window's admission.
+                            try await self.coordinator.find(pattern, options: .init(mode: .regex),
+                                startAfter: cursor, maxMatches: 1)
+                        }, read: { try await coordinator.read(.hit($0)) },
+                        isCurrent: {
+                            operation == ticket && target.regexQuery?.utf8.elementsEqual(fileQuery.utf8) == true
+                                && findOptions.effective == AtlasReaderFindOptions(mode: .regex).effective
+                        })
+                    guard operation == ticket, !Task.isCancelled else { throw AtlasReaderError.canceled }
+                    findReport = selected.report
+                    knownFindMatchCount = selected.report.matchesSeen
+                    selectedHitIndex = selected.index
+                    install(selected.page, request: .hit(selected.target))
+                } else if target.mode.isTextual {
                     // Literal hits and expression anchor terms receive
                     // this reader's own exact-spelling query IDs.
                     let selected = try await AtlasCapturedReader.activate(target, identity: opened.identity,

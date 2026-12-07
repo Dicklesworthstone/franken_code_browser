@@ -22,4 +22,9 @@ swiftc -swift-version 6 -warnings-as-errors \
     "$src/AtlasSearchCoordinator.swift" "$src/AtlasSearchWorker.swift" \
     "$src/tests/AtlasLiveSearchWindowTests.swift" "$tmp/fixture.o" -o "$tmp/live-windows"
 "$tmp/live-windows"
+swiftc -swift-version 6 -warnings-as-errors \
+    "$src/AtlasSearch.swift" "$src/AtlasSearchExpression.swift" "$src/AtlasSearchCapture.swift" \
+    "$src/AtlasSearchCoordinator.swift" "$src/AtlasSearchWorker.swift" \
+    "$src/tests/AtlasProjectRegexTests.swift" "$tmp/fixture.o" -o "$tmp/project-regex"
+"$tmp/project-regex"
 printf 'Retained test artifacts: %s\n' "$tmp"

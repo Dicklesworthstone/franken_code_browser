@@ -87,16 +87,28 @@ private final class RegexTransport: @unchecked Sendable {
     private var paused = false
     private var error: String?
     private let variablePages: Bool
+    private let captured: Bool
     let entered = DispatchSemaphore(value: 0), gate = DispatchSemaphore(value: 0)
-    init(variablePages: Bool = false) { self.variablePages = variablePages }
+    init(variablePages: Bool = false, captured: Bool = false) {
+        self.variablePages = variablePages; self.captured = captured
+    }
     var log: [String] { lock.lock(); defer { lock.unlock() }; return calls }
     func pause() { lock.lock(); paused = true; lock.unlock() }
     func fail(_ code: String) { lock.lock(); error = code; lock.unlock() }
     private func record(_ value: String) { lock.lock(); calls.append(value); lock.unlock() }
+    private func packet(_ value: [String: Any]) -> String {
+        guard captured else { return regexJSON(value) }
+        var value = value
+        value["path"] = ["encoding": "unix-bytes", "hex": regexHex("regex".utf8), "display": "regex"]
+        value["capture_origin"] = "host-supplied"
+        value["initial_source_bytes_read"] = "0"; value["initial_read_calls"] = "0"
+        return regexJSON(value)
+    }
+    func importInfo() -> String { record("import"); return packet(regexHeader("info")) }
     var source: AtlasReaderTransport {
         .init(create: { 7 }, open: { [self] _, _, _ in
-            record("open"); return regexJSON(regexHeader("info"))
-        }, window: { _, _, _ in regexJSON(regexPage()) }, lines: { _, _, _, _ in nil },
+            record("open"); return packet(regexHeader("info"))
+        }, window: { [self] _, _, _ in packet(regexPage()) }, lines: { _, _, _, _ in nil },
         cancel: { [self] _ in record("cancel"); return true },
         close: { [self] _ in precondition(!Thread.isMainThread); record("close"); return true },
         retirementFailed: { preconditionFailure("unexpected reader retirement failure") })
@@ -108,15 +120,15 @@ private final class RegexTransport: @unchecked Sendable {
             precondition(!Thread.isMainThread && context == AtlasReaderHitTarget.contextBytes)
             lock.lock(); let value = pattern, ordinal = pageStart + index
             calls.append("hit:\(generation):\(index)"); lock.unlock()
-            return regexJSON(regexPage(generation: generation, pattern: value, ordinal: ordinal))
+            return packet(regexPage(generation: generation, pattern: value, ordinal: ordinal))
         })
         if supportsRegex {
             transport.findRegexPage = { [self] _, generation, query, start, count, bytes, flags in
                 precondition(!Thread.isMainThread && flags == 0
-                    && count == AtlasReaderFindReport.maxHits && bytes == UInt64(regexBytes.count))
+                    && count == (captured ? 1 : AtlasReaderFindReport.maxHits) && bytes == UInt64(regexBytes.count))
                 lock.lock(); pattern = query; pageStart = start
                 let block = paused, failure = error; paused = false; error = nil
-                calls.append("regex:\(generation):\(start)"); lock.unlock()
+                calls.append("regex:\(generation):\(start)"); calls.append("regex-limit:\(count)"); lock.unlock()
                 if block { entered.signal(); precondition(gate.wait(timeout: .now() + .seconds(5)) == .success) }
                 if let failure {
                     return regexJSON(["schema": "fcb.reader-session/1", "status": "error",
@@ -125,7 +137,7 @@ private final class RegexTransport: @unchecked Sendable {
                 // A host may reduce each result page to its witness budget;
                 // the admitted row count need not match the preceding page.
                 let limit: UInt64 = variablePages ? (start == 0 ? 2 : (start == 1 ? 3 : 1)) : 1
-                return regexJSON(regexPacket(generation: generation, pattern: query, startAfter: start, limit: limit))
+                return packet(regexPacket(generation: generation, pattern: query, startAfter: start, limit: limit))
             }
         }
         return transport
@@ -264,7 +276,28 @@ private final class RegexTransport: @unchecked Sendable {
         check(legacy.log.isEmpty, "unsupported regex called a literal matcher")
         navigation()
         variablePageNavigation()
+        capturedActivation()
         return checks
+    }
+
+    private static func capturedActivation() {
+        let driver = RegexTransport(captured: true)
+        let selected = AtlasSearchCapturedHit(root: "/project", path: "regex", needle: "b222",
+            start: 14, end: 22, capturedBytes: UInt64(regexBytes.count),
+            openReader: { _ in driver.importInfo() }, mode: .regex,
+            regexQuery: regexPattern, regex: .init(sourceOccurrence: 2, originalHex: "6200320032003200"))
+        let model = AtlasPagedReaderModel(transport: driver.source, search: driver.search(), captured: selected)
+        model.open(root: "/project", path: "regex", accessLease: nil)
+        wait("captured project Regex activated") { !model.busy && model.page != nil }
+        check(model.fileQuery == regexPattern && model.findOptions.mode == .regex
+            && model.findPositionLabel == "Match 2 of 2" && model.findReport?.retainedLimit == 1
+            && model.nativeSelectionRange == NSRange(location: 6, length: 4)
+            && model.matchHex == "6200320032003200", "Project Regex did not select its exact captured occurrence")
+        check(driver.log.contains("regex:1:1") && driver.log.contains("regex-limit:1")
+            && driver.log.contains("import") && !driver.log.contains("open") && !driver.log.contains("literal"),
+            "Captured activation requested unrelated witnesses or reopened the source")
+        model.close()
+        wait("captured Regex reader retired") { driver.log.contains("close") }
     }
 
     private static func variablePageNavigation() {

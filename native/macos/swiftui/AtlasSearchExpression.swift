@@ -60,9 +60,12 @@ struct AtlasSearchExpression: Equatable, Sendable {
         func admit(mode: AtlasSearchMode, query: String, needle: String, eligibleFiles: Int,
                    maximumScanBytes: UInt64 = AtlasSearchExpression.scanLimit) throws -> AtlasSearchExpression? {
             guard mode == .expression else {
-                guard [expression, primary_needle, query_syntax, predicate_scope, path_filter_domain,
-                       max_scan_bytes, scanned_input_bytes, expression_excluded_files, expression_scope_files]
-                    .allSatisfy({ $0 == nil }) else { throw AtlasSearchError.invalidResponse }
+                guard [expression, primary_needle, predicate_scope, path_filter_domain,
+                       max_scan_bytes, expression_excluded_files, expression_scope_files]
+                    .allSatisfy({ $0 == nil }),
+                      mode == .regex || (query_syntax == nil && scanned_input_bytes == nil) else {
+                    throw AtlasSearchError.invalidResponse
+                }
                 return nil
             }
             guard eligibleFiles >= 0, maximumScanBytes <= AtlasSearchExpression.scanLimit,

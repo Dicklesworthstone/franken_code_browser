@@ -41,6 +41,12 @@ private func beginExpressionSearch(_ handle: UInt64, _ generation: UInt64, _ que
     _ pathKind: UInt64, _ path: UnsafePointer<CChar>?, _ caseSensitive: UInt64,
     _ maxMatches: UInt64, _ maxFiles: UInt64, _ maxFileBytes: UInt64,
     _ maxSourceBytes: UInt64, _ maxScanBytes: UInt64) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("fcb_atlas_search_begin_regex")
+private func beginRegexSearch(_ handle: UInt64, _ generation: UInt64, _ pattern: UnsafePointer<CChar>?,
+    _ extensions: UnsafePointer<CChar>?, _ filenames: UnsafePointer<CChar>?,
+    _ pathKind: UInt64, _ path: UnsafePointer<CChar>?,
+    _ maxMatches: UInt64, _ maxFiles: UInt64, _ maxFileBytes: UInt64,
+    _ maxSourceBytes: UInt64, _ maxTransitions: UInt64, _ flags: UInt64) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("fcb_atlas_search_begin_counted_expression")
 private func beginCountedExpressionSearch(_ handle: UInt64, _ generation: UInt64, _ query: UnsafePointer<CChar>?,
     _ extensions: UnsafePointer<CChar>?, _ filenames: UnsafePointer<CChar>?,
@@ -153,6 +159,12 @@ enum AtlasNativeSearch {
                 queryPointer in scope.withCStrings { extensions, filenames in
                     pathScope.withCString { kind, path in
                         owner.call { handle in
+                            if input.mode == .regex {
+                                return beginRegexSearch(handle, 1, queryPointer, extensions, filenames,
+                                    kind, path, AtlasSearchRegex.windowCapacity, 4096,
+                                    AtlasSearchRegex.sourceByteLimit, 32 * 1024 * 1024,
+                                    AtlasSearchRegex.transitionLimit, 0)
+                            }
                             if input.mode == .expression {
                                 if input.countsLiveMatches {
                                     return beginCountedExpressionSearch(handle, 1, queryPointer, extensions, filenames,
@@ -248,7 +260,8 @@ enum AtlasNativeSearch {
         do {
             let data = Data(bytes: pointer, count: length)
             if let failure = AtlasSearchExpression.queryFailure(in: data)
-                ?? AtlasSearchOccurrencePolicy.queryFailure(in: data) { throw failure }
+                ?? AtlasSearchOccurrencePolicy.queryFailure(in: data)
+                ?? AtlasSearchRegex.queryFailure(in: data) { throw failure }
             try AtlasSearchCatalogReceipt.validateFieldPresence(in: data)
             let result = try JSONDecoder().decode(T.self, from: data)
             if cancellation.isCanceled { throw AtlasSearchError.canceled }
@@ -305,7 +318,7 @@ private final class AtlasNativeLiveWindow: AtlasSearchLiveWindowSource, @uncheck
             let context = Unmanaged.passUnretained(cancellation).toOpaque()
             var page: SearchPage = try AtlasNativeSearch.read(owner.call {
                 beginLiveResultWindow($0, generation, original.sourceGeneration, acceptedGeneration,
-                    request.offset, AtlasSearchResultWindow.capacity)
+                    request.offset, input.mode.resultWindowCapacity)
             }, cancellation)
             var stream = SearchStream(query: input.query, scope: input.fileScope, pathScope: input.pathScope,
                 mode: input.mode, nameMode: input.nameMode, caseSensitive: input.caseSensitive,
@@ -390,6 +403,19 @@ private struct SearchPageBody: Decodable {
     let next_offset: String?
     let expression, primary_needle, query_syntax, predicate_scope, path_filter_domain: String?
     let max_scan_bytes, scanned_input_bytes, expression_excluded_files, expression_scope_files: String?
+    let match_policy, transition_limit, transitions, max_regex_source_bytes, max_match_witness_bytes: String?
+    let worker_step_policy, max_verification_step_bytes: String?
+    let max_member_transitions: String?
+    let work_limited: Bool?
+
+    var regexWire: AtlasSearchRegex.Wire {
+        .init(requestedMode: requested_mode, realizedMode: realized_mode, syntax: query_syntax,
+            matchPolicy: match_policy, transitionLimit: transition_limit, transitions: transitions,
+            scannedInputBytes: scanned_input_bytes, sourceByteLimit: max_regex_source_bytes,
+            witnessByteLimit: max_match_witness_bytes, stepPolicy: worker_step_policy,
+            stepByteLimit: max_verification_step_bytes, memberTransitionLimit: max_member_transitions,
+            workLimited: work_limited)
+    }
 
     var expressionWire: AtlasSearchExpression.Wire {
         .init(expression: expression, primary_needle: primary_needle, query_syntax: query_syntax,
@@ -404,12 +430,14 @@ private struct SearchWireHit: Decodable, Equatable {
     let path: SearchWirePath
     let structure: SearchWireStructure?
     let matched_text: String?
+    let original_hex, source_occurrence_id: String?
     var excerpt: AtlasSearchExcerptWire?
     func repeats(_ old: Self) -> Bool {
         hit_id == old.hit_id && file_id == old.file_id && source_revision == old.source_revision
             && capture_sha256 == old.capture_sha256 && capture_byte_length == old.capture_byte_length
             && original_range == old.original_range && path == old.path && structure == old.structure
             && AtlasSearchText.sameActualText(matched_text, old.matched_text)
+            && original_hex == old.original_hex && source_occurrence_id == old.source_occurrence_id
             && (excerpt == nil || old.excerpt == nil || excerpt == old.excerpt)
     }
 }
@@ -506,6 +534,7 @@ private struct SearchStream {
     var retained: Int { state?.retained ?? 0 }
     private var beginCommand: String {
         if windowBaseline != nil { return "begin-live-window" }
+        if mode == .regex { return "begin-regex" }
         return mode == .expression ? "begin-expression" : (mode.isTextual ? "begin" : "begin-structure")
     }
 
@@ -533,6 +562,9 @@ private struct SearchStream {
             if let expression = next.expression, let old = previous.expression {
                 guard expression.advances(old) else { throw invalid() }
             } else if next.expression != nil || previous.expression != nil { throw invalid() }
+            if let regex = next.regex, let old = previous.regex {
+                guard regex.advances(old) else { throw invalid() }
+            } else if next.regex != nil || previous.regex != nil { throw invalid() }
         } else {
             guard page.command == beginCommand, next.steps == 0,
                   next.retained == 0, next.running else { throw invalid() }
@@ -551,6 +583,10 @@ private struct SearchStream {
                 guard coverage.unsupportedFiles == 0, coverage.extractionLimitedFiles == 0,
                       coverage.metadataOmitted == 0, coverage.metadataBytes == 0 else { throw invalid() }
             }
+            if let regex = next.regex {
+                guard regex.transitions == 0, regex.scannedInputBytes == 0,
+                      windowBaseline != nil || !regex.workLimited else { throw invalid() }
+            }
         }
         identity = [page.owner, page.source_manifest, page.layout_revision, page.query_generation]
         state = next
@@ -560,8 +596,10 @@ private struct SearchStream {
         guard let state, try validated(page) == state,
               start == 0 || page.command == "page",
               start <= hits.count, start <= state.retained, page.hits.count <= limit else { throw invalid() }
-        let end = min(start + limit, state.retained)
-        guard page.hits.count == end - start else { throw invalid() }
+        // A large Regex witness can shorten a metadata page. The cursor is
+        // defined by the actual admitted prefix, never the requested capacity.
+        let end = start + page.hits.count
+        guard end <= state.retained, start == state.retained || !page.hits.isEmpty else { throw invalid() }
         if end < state.retained {
             guard let offset = page.next_offset, try number(offset) == UInt64(end) else { throw invalid() }
         } else if page.next_offset != nil { throw invalid() }
@@ -574,17 +612,23 @@ private struct SearchStream {
                 guard wire.repeats(wireHits[position]) else { throw invalid() }
                 continue
             }
-            guard position == hits.count, hits.count < 1000 else { throw invalid() }
+            guard position == hits.count, hits.count < Int(mode.resultWindowCapacity) else { throw invalid() }
             var hit = try decode(wire, position: position)
             var retainedWire = wire
             if let previous = files[wire.file_id] {
                 guard wire.source_revision == previous.source_revision, wire.path.hex == previous.path.hex,
                       wire.capture_sha256 == previous.capture_sha256,
                       wire.capture_byte_length == previous.capture_byte_length else { throw invalid() }
+                if mode == .regex {
+                    guard let current = wire.source_occurrence_id, let old = previous.source_occurrence_id,
+                          try number(current) > number(old),
+                          try number(wire.original_range.start) >= number(previous.original_range.end) else { throw invalid() }
+                }
             }
             let charge = wire.path.hex.utf8.count + 2 * wire.path.display.utf8.count
                 + (hit.sourcePath?.utf8.count ?? 0) + (hit.rawPath?.count ?? 0)
                 + 2 * (hit.actualText?.utf8.count ?? 0) + 2 * (hit.structure?.metadataBytes ?? 0) + 512
+                + 2 * (hit.regex?.originalHex.utf8.count ?? 0)
             guard charge <= AtlasSearchRetention.witnessBytes - retainedTextBytes else { throw invalid() }
             retainedTextBytes += charge
             if let structure = hit.structure {
@@ -646,7 +690,7 @@ private struct SearchStream {
             mode: mode, nameMode: nameMode, structureCoverage: state.structureCoverage,
             caseSensitive: caseSensitive, visibleMissingFiles: state.visibleMissing, expression: state.expression,
             discoveryPolicy: discoveryPolicy, catalogScope: catalogReceipt.scope,
-            discoveryCoverage: catalogReceipt.discoveryCoverage, resultWindow: resultWindow)
+            discoveryCoverage: catalogReceipt.discoveryCoverage, resultWindow: resultWindow, regex: state.regex)
     }
 
     private func validated(_ page: SearchPage) throws -> SearchState {
@@ -682,6 +726,8 @@ private struct SearchStream {
             catalogued: catalogued, pathScoped: !pathScope.isWorkspace)
         let expression = try page.expressionWire.admit(mode: mode, query: query,
             needle: page.needle, eligibleFiles: eligible)
+        let regex = try page.regexWire.admit(mode: mode, query: query,
+            caseSensitive: page.case_sensitive, countAllMatches: page.count_all_matches)
         let expressionExcluded = expression?.excludedFiles ?? 0
         let visibleMissing = try pathScope.validateRegionCoverage(catalogued: page.scope_region_catalogued_files,
             missing: page.scope_region_missing_files, eligible: eligible, searchCatalogFiles: catalogued,
@@ -691,7 +737,7 @@ private struct SearchStream {
         let scanned = try count(page.scanned_files, max: examined - expressionExcluded)
         let unavailable = try count(page.unavailable_files, max: examined - expressionExcluded)
         let pending = try count(page.pending_files, max: eligible)
-        let retained = try count(page.retained_hits, max: 1000)
+        let retained = try count(page.retained_hits, max: Int(mode.resultWindowCapacity))
         let matches = try number(page.matches_seen)
         let steps = try count(page.step_count, max: Self.maximumSteps)
         guard (page.count_all_matches ?? false) == countAllMatches,
@@ -713,7 +759,7 @@ private struct SearchStream {
                   page.unicode_normalization == nil else { throw invalid() }
         }
         if mode.isTextual {
-            guard page.requested_mode == nil, page.realized_mode == nil, page.name_mode == nil,
+            guard mode == .regex || (page.requested_mode == nil && page.realized_mode == nil), page.name_mode == nil,
                   page.name_case == nil, page.evidence_level == nil, page.semantic_complete == nil,
                   page.completeness_basis == nil, page.structure_file_byte_limit == nil,
                   page.unsupported_structure_files == nil, page.extraction_limited_files == nil,
@@ -745,8 +791,11 @@ private struct SearchStream {
             structureCoverage = coverage
         }
         if let stop = page.stop_reason {
-            guard ["all-files-examined", "file-limit", "source-byte-limit", "match-limit", "verification-byte-limit"].contains(stop) else { throw invalid() }
+            let admitted = ["all-files-examined", "file-limit", "source-byte-limit", "match-limit", "verification-byte-limit"]
+            guard admitted.contains(stop) || (mode == .regex && stop == "verification-work-limit") else { throw invalid() }
+            if stop == "verification-work-limit" { guard regex?.workLimited == true else { throw invalid() } }
         }
+        if regex?.workLimited == true { guard !page.search_complete else { throw invalid() } }
         if countAllMatches {
             guard page.stop_reason != "match-limit",
                   page.truncated == (matches > UInt64(retained)) else { throw invalid() }
@@ -780,13 +829,17 @@ private struct SearchStream {
                   page.discovery_complete == baseline.discovery, expression == baseline.expression,
                   page.search_in_progress || (page.search_complete == baseline.complete
                     && page.stop_reason == baseline.stop) else { throw invalid() }
+            if let regex, let originalRegex = baseline.regex {
+                guard regex.query.utf8.elementsEqual(originalRegex.query.utf8),
+                      regex.workLimited == originalRegex.workLimited else { throw invalid() }
+            } else if regex != nil || baseline.regex != nil { throw invalid() }
         }
         return SearchState(catalogued: catalogued, eligible: eligible, visibleMissing: visibleMissing,
             examined: examined, scanned: scanned,
             unavailable: unavailable, retained: retained, matches: matches, steps: steps,
             running: page.search_in_progress, complete: page.search_complete,
             discovery: page.discovery_complete, truncated: page.truncated, stop: page.stop_reason,
-            structureCoverage: structureCoverage, expression: expression, liveWindow: liveWindow)
+            structureCoverage: structureCoverage, expression: expression, regex: regex, liveWindow: liveWindow)
     }
 
     private func validatedWindow(_ page: SearchPage, retained: Int, matches: UInt64,
@@ -795,7 +848,7 @@ private struct SearchStream {
             page.result_captured_matches, page.result_capture_bytes, page.result_offset,
             page.skipped_matches, page.window_verification_bytes]
         if fields.allSatisfy({ $0 == nil }) && page.has_more_matches == nil && page.next_match_offset == nil {
-            guard windowBaseline == nil else { throw invalid() }
+            guard windowBaseline == nil, mode != .regex else { throw invalid() }
             return nil
         }
         guard mode.isTextual, countAllMatches,
@@ -819,6 +872,9 @@ private struct SearchStream {
               windowBaseline != nil || verification == 0 else { throw invalid() }
         let nextOffset = try page.next_match_offset.map(number)
         guard nextOffset == (hasMore && retained > 0 ? end : nil) else { throw invalid() }
+        if mode == .regex, !page.search_in_progress, offset < matches {
+            guard retained > 0 else { throw invalid() }
+        }
         return SearchLiveWindowState(sourceGeneration: sourceGeneration,
             capturedMatches: capturedMatches, captureBytes: captureBytes,
             offset: offset, skipped: skipped, verificationBytes: verification,
@@ -850,9 +906,19 @@ private struct SearchStream {
               }), scope.admitsRawPath(raw), pathScope.admitsRawPath(raw),
               catalogReceipt.scope.containsFile(raw) else { throw invalid() }
         let structure: AtlasSearchStructure?
+        let regex: AtlasSearchRegexMatch?
+        if mode == .regex {
+            guard let ordinal = wire.source_occurrence_id, let originalHex = wire.original_hex else { throw invalid() }
+            let witness = try AtlasSearchRegexMatch(sourceOccurrence: number(ordinal), originalHex: originalHex)
+            guard witness.admits(text: wire.matched_text, start: start, end: end, capturedBytes: length) else { throw invalid() }
+            regex = witness
+        } else {
+            guard wire.source_occurrence_id == nil, wire.original_hex == nil else { throw invalid() }
+            regex = nil
+        }
         if mode.isTextual {
             guard wire.structure == nil, mode != .expression || wire.matched_text != nil,
-                  AtlasSearchText.accepts(actualText: wire.matched_text,
+                  mode == .regex || AtlasSearchText.accepts(actualText: wire.matched_text,
                     needle: state?.expression?.primaryNeedle ?? query,
                     caseSensitive: caseSensitive) else { throw invalid() }
             structure = nil
@@ -897,7 +963,7 @@ private struct SearchStream {
             excerpt: try wire.excerpt?.validated(hitStart: start, hitEnd: end,
                 capturedBytes: length, actualText: mode.isTextual
                     ? (wire.matched_text ?? state?.expression?.primaryNeedle ?? query)
-                    : (mode == .occurrences ? structure?.name : nil)), rawPath: raw)
+                    : (mode == .occurrences ? structure?.name : nil)), rawPath: raw, regex: regex)
     }
     private func invalid() -> AtlasSearchError { .invalidResponse }
     private func number(_ text: String) throws -> UInt64 {
@@ -918,6 +984,7 @@ private struct SearchState: Equatable {
     let stop: String?
     let structureCoverage: AtlasSearchStructureCoverage?
     let expression: AtlasSearchExpression?
+    let regex: AtlasSearchRegex?
     let liveWindow: SearchLiveWindowState?
 }
 private struct SearchLiveWindowState: Equatable {

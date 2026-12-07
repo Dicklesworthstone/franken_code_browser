@@ -52,7 +52,10 @@ import Foundation
         if indexed {
             let worker = index ?? makeIndex()
             index = worker
-            scopedWork = worker.runScoped
+            scopedWork = { input, flag, access, publish in
+                guard input.mode != .regex else { throw AtlasSearchError.unsupportedRegexRoute }
+                return try worker.runScoped(input: input, cancellation: flag, access: access, progress: publish)
+            }
         } else {
             let live = self.live
             scopedWork = { input, flag, access, publish in

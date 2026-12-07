@@ -511,6 +511,7 @@ private struct AtlasPreparedProjectRefresh: Sendable {
     }
 
     private func openWorkspaceStreamSearch() {
+        guard searchMode != .regex else { status = AtlasSearchError.unsupportedRegexRoute.message; return }
         guard let authority = snapshotExportSource else { return }
         let pathScope: AtlasSearchPathScope
         let streamTransport: AtlasWorkspaceStreamTransport
@@ -694,9 +695,11 @@ private struct AtlasPreparedProjectRefresh: Sendable {
             && searchPresentation?.isCurrent(in: searchContext) == true
     }
 
-    private var wantsCapturedIndex: Bool { useCapturedIndex }
+    private var wantsCapturedIndex: Bool { useCapturedIndex && searchMode != .regex }
     private var effectiveSearchCaseSensitive: Bool { !searchMode.supportsCaseMatching || searchCaseSensitive }
-    private var effectiveSearchCountAllMatches: Bool { (searchMode.isTextual || wantsCapturedIndex) && searchCountAllMatches }
+    private var effectiveSearchCountAllMatches: Bool {
+        searchMode == .regex || ((searchMode.isTextual || wantsCapturedIndex) && searchCountAllMatches)
+    }
     private var currentAtlasSearchRow: AtlasSearchRowID? {
         guard let row = acceptedAtlasSearchRow, row == selectedHit, searchIsCurrent else { return nil }
         if usesPagedReader {
@@ -1318,7 +1321,7 @@ private struct AtlasPreparedProjectRefresh: Sendable {
             }
             .pickerStyle(.menu).padding(.horizontal, 10)
             .accessibilityLabel("Search mode")
-            .help("Search literal text, expressions, declaration candidates, Markdown headings, or whole-token identifier occurrences across the selected scope")
+            .help("Search literal text, expressions, bounded Regex patterns, declaration candidates, Markdown headings, or whole-token identifier occurrences across the selected scope")
             HStack {
                 TextField(searchMode.placeholder, text: $query)
                     .textFieldStyle(.roundedBorder)
@@ -1335,20 +1338,22 @@ private struct AtlasPreparedProjectRefresh: Sendable {
             }
             .padding(.horizontal, 10)
             .padding(.top, 10)
-            if searchMode.supportsCaseMatching {
-                Toggle("Match case", isOn: $searchCaseSensitive)
+            if searchMode.supportsCaseMatching || searchMode == .regex {
+                Toggle("Match case", isOn: Binding(get: { effectiveSearchCaseSensitive }, set: { searchCaseSensitive = $0 }))
                     .toggleStyle(.checkbox)
                     .font(.caption)
-                    .disabled(loadingProject || root.isEmpty)
-                    .help("When off, compare using Unicode lowercase. Results retain the original source spelling and byte ranges.")
+                    .disabled(loadingProject || root.isEmpty || searchMode == .regex)
+                    .help(searchMode == .regex ? "Regex is case sensitive. Your text-search preference is preserved when you switch modes."
+                        : "When off, compare using Unicode lowercase. Results retain the original source spelling and byte ranges.")
                     .padding(.horizontal, 10).padding(.top, 6)
             }
             if searchMode.isTextual || wantsCapturedIndex {
-                Toggle("Count all matches", isOn: $searchCountAllMatches)
+                Toggle("Count all matches", isOn: Binding(get: { effectiveSearchCountAllMatches }, set: { searchCountAllMatches = $0 }))
                     .toggleStyle(.checkbox)
                     .font(.caption)
-                    .disabled(loadingProject || root.isEmpty)
-                    .help("Continue counting after the first 1,000 results and retain matching files for later result windows. Source and scan limits still apply; incomplete totals are labeled partial.")
+                    .disabled(loadingProject || root.isEmpty || searchMode == .regex)
+                    .help(searchMode == .regex ? "Regex counts every match in each completely verified file and shows 64 results per window. Source and work limits still apply; incomplete totals stay partial. Your other search preferences are preserved."
+                        : "Continue counting after the first 1,000 results and retain matching files for later result windows. Source and scan limits still apply; incomplete totals are labeled partial.")
                     .padding(.horizontal, 10).padding(.top, 4)
             }
             if searchMode.supportsNameMatching {
@@ -1368,7 +1373,16 @@ private struct AtlasPreparedProjectRefresh: Sendable {
                     Text(searchMode.explanation)
                     Text("Example: \"pub fn\" Result -unsafe path:src/ lang:rust")
                         .font(.system(.caption2, design: .monospaced)).textSelection(.enabled)
-                    Text("Path and language filters narrow the selected location and file types. Regex is unavailable.")
+                    Text("Path and language filters narrow the selected location and file types. Choose Regex mode for regular expressions.")
+                }
+                .font(.caption2).foregroundStyle(.secondary)
+                .padding(.horizontal, 10).padding(.top, 6)
+            }
+            if searchMode == .regex {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(searchMode.explanation)
+                    Text("\\d \\w \\s use ASCII classes; ^ and $ anchor the whole input. Dot excludes line feed. Empty matches, flags, lookaround, backreferences and counted or lazy repeats are unavailable.")
+                    Text("Results retain the original pattern and each match’s exact captured text and bytes. Up to 16 KiB per match; 64 results per window.")
                 }
                 .font(.caption2).foregroundStyle(.secondary)
                 .padding(.horizontal, 10).padding(.top, 6)
@@ -1378,15 +1392,16 @@ private struct AtlasPreparedProjectRefresh: Sendable {
                 Toggle("Captured index", isOn: Binding(
                     get: { wantsCapturedIndex }, set: { useCapturedIndex = $0 }))
                     .toggleStyle(.checkbox)
-                    .disabled(loadingProject)
-                    .help("Capture the current file and location scope once, then search those retained bytes until Refresh.")
+                    .disabled(loadingProject || searchMode == .regex)
+                    .help(searchMode == .regex ? "Captured-index search does not support Regex. Project Regex captures its selected files for this query and later result windows."
+                        : "Capture the current file and location scope once, then search those retained bytes until Refresh.")
                 Spacer()
                 Button("Refresh", action: refreshCapturedSearch)
                     .disabled(!wantsCapturedIndex || loadingProject || root.isEmpty)
                     .help("Capture the current file and location scope into a new index. Opened readers keep their original bytes.")
             }
             .font(.caption).padding(.horizontal, 10).padding(.top, 6)
-            if !wantsCapturedIndex && searchMode.isTextual && searchCountAllMatches {
+            if !wantsCapturedIndex && searchMode.isTextual && effectiveSearchCountAllMatches {
                 Text("Later results use this search’s captured files. Search again to include file edits.")
                     .font(.caption2).foregroundStyle(.secondary)
                     .padding(.horizontal, 10).padding(.top, 4)
@@ -1395,8 +1410,9 @@ private struct AtlasPreparedProjectRefresh: Sendable {
                 Label(searchMode == .symbols || searchMode == .headings
                     ? "Search project structure…" : "Search large project files…", systemImage: "doc.text.magnifyingglass")
             }
-            .disabled(snapshotExportSource == nil)
-            .help(searchMode == .symbols || searchMode == .headings
+            .disabled(snapshotExportSource == nil || searchMode == .regex)
+            .help(searchMode == .regex ? "Large-file streaming does not support Regex. Project Regex requires complete original and decoded captures of at most 1 MiB each."
+                : searchMode == .symbols || searchMode == .headings
                 ? "Discover symbols or Markdown headings beyond the atlas file-count limit. The sheet keeps the selected location, file types and discovery policy fixed and reports sources it cannot analyze."
                 : "Search text with optional Unicode lowercase matching in the selected location and file types, including sources beyond capture limits. The sheet keeps this scope fixed and offers a total I/O budget.")
             .padding(.horizontal, 10).padding(.top, 8)
@@ -3897,7 +3913,7 @@ private struct AtlasPreparedProjectRefresh: Sendable {
                 : (input.pathScope.isWorkspace
                     ? "Searching selected file types. Excluded files do not consume the query's scan or result limits."
                     : "Searching \(input.pathScope.kind.label.lowercased()) \(String(reflecting: input.pathScope.path))\(input.fileScope.isAll ? "." : " within selected file types.") Excluded files do not consume the query's scan or result limits.")
-            if input.mode == .expression {
+            if input.mode == .expression || input.mode == .regex {
                 searchSummary += " " + input.mode.explanation
             } else if !input.mode.isTextual {
                 searchSummary = "Searching \(input.mode.resultLabel). \(input.mode.explanation)"
@@ -4016,7 +4032,10 @@ private struct AtlasPreparedProjectRefresh: Sendable {
                                       context: searchContext, window: window) {
         case .row(let selected): row = selected
         case .window(let request):
-            runSearch(debounce: false, window: request, landingBackwards: backwards)
+            // Regex requests the exact predecessor ordinal because witness
+            // sizes can change how many rows fit in a response.
+            runSearch(debounce: false, window: request,
+                landingBackwards: backwards && request.source.mode != .regex)
             return
         case .boundary:
             status = backwards ? "No earlier match in these results." : "No later match in these results."
@@ -4102,6 +4121,8 @@ private struct AtlasPreparedProjectRefresh: Sendable {
                   target.needle.utf8.elementsEqual((searchMode == .occurrences
                     ? (hit.structure?.name ?? query) : (hit.actualText ?? searchReport?.expression?.primaryNeedle ?? query)).utf8),
                   searchMode != .expression || searchReport?.expression?.query.utf8.elementsEqual(query.utf8) == true,
+                  searchMode != .regex || (target.regexQuery?.utf8.elementsEqual(query.utf8) == true
+                    && target.regex == hit.regex && searchReport?.regex?.query.utf8.elementsEqual(query.utf8) == true),
                   target.mode == searchMode, target.caseSensitive == effectiveSearchCaseSensitive else {
                 status = "The retained search capture could not authorize this match. Your current reader is unchanged. Search again, or explicitly open the current file."
                 return
@@ -4126,6 +4147,10 @@ private struct AtlasPreparedProjectRefresh: Sendable {
                 return
             }
             openWorkspaceReader(path, supplied: supplied, initialLine: initialLine)
+            return
+        }
+        guard searchMode != .regex else {
+            status = "This Regex match has no retained capture authority. Search again to activate its exact source."
             return
         }
 

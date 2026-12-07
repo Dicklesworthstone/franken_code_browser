@@ -50,6 +50,9 @@ struct SearchHit: Identifiable, Hashable, Sendable {
     /// Exact Unix identity from the engine, retained even when UTF-8 decoding
     /// fails. The escaped display path never becomes a live-open destination.
     var rawPath: [UInt8]? = nil
+    /// Variable-length Regex matches carry their own original-byte witness and
+    /// one-based ordinal in this file, independently of a result window's IDs.
+    var regex: AtlasSearchRegexMatch? = nil
     var pathBytes: [UInt8]? {
         guard let bytes = rawPath ?? sourcePath.map({ Array($0.utf8) }),
               Self.validPath(bytes),
@@ -189,13 +192,110 @@ enum AtlasSearchText {
     }
 }
 
+/// The shared engine owns Regex parsing and matching. Native code admits its
+/// bounded policy receipt and keeps the submitted pattern separate from the
+/// source spelling used to activate one exact captured occurrence.
+struct AtlasSearchRegex: Equatable, Sendable {
+    static let transitionLimit: UInt64 = 1_073_741_824
+    static let sourceByteLimit: UInt64 = 1024 * 1024
+    static let witnessByteLimit = 16 * 1024
+    static let windowCapacity: UInt64 = 64
+    let query: String
+    let transitions, scannedInputBytes: UInt64
+    let workLimited: Bool
+
+    static func validPattern(_ pattern: String) -> Bool {
+        !pattern.isEmpty && pattern.utf8.count <= 1024 && !pattern.utf8.contains(0)
+    }
+    static func == (a: Self, b: Self) -> Bool {
+        a.query.utf8.elementsEqual(b.query.utf8) && a.transitions == b.transitions
+            && a.scannedInputBytes == b.scannedInputBytes && a.workLimited == b.workLimited
+    }
+    func advances(_ previous: Self) -> Bool {
+        query.utf8.elementsEqual(previous.query.utf8) && transitions >= previous.transitions
+            && scannedInputBytes >= previous.scannedInputBytes
+            && (!previous.workLimited || workLimited)
+    }
+
+    static func queryFailure(in data: Data) -> AtlasSearchError? {
+        struct Envelope: Decodable {
+            struct Failure: Decodable { let code: String }
+            let schema, status: String
+            let error: Failure
+        }
+        guard let envelope = try? JSONDecoder().decode(Envelope.self, from: data),
+              ["fcb.atlas-search/1", "fcb.atlas-session/1"].contains(envelope.schema),
+              envelope.status == "error",
+              ["REGEX_EMPTY", "REGEX_PATTERN_TOO_LONG", "REGEX_SYNTAX", "REGEX_UNSUPPORTED_SYNTAX",
+               "REGEX_STATE_LIMIT", "REGEX_NESTING_LIMIT", "REGEX_NULLABLE_PATTERN",
+               "REGEX_NULLABLE_REPETITION", "REGEX_INVALID_OPTIONS", "REGEX_ALLOCATION_FAILED",
+               "REGEX_INVALID_RANGE", "ATLAS_REGEX_MATCH_WITNESS_LIMIT", "ATLAS_REGEX_REPLAY_INCOMPLETE",
+               "ATLAS_REGEX_CASE_UNSUPPORTED"].contains(envelope.error.code) else { return nil }
+        return .query(envelope.error.code)
+    }
+
+    struct Wire: Sendable {
+        let requestedMode, realizedMode, syntax, matchPolicy: String?
+        let transitionLimit, transitions, scannedInputBytes: String?
+        let sourceByteLimit, witnessByteLimit, stepPolicy, stepByteLimit, memberTransitionLimit: String?
+        let workLimited: Bool?
+
+        func admit(mode: AtlasSearchMode, query: String, caseSensitive: Bool?,
+                   countAllMatches: Bool?) throws -> AtlasSearchRegex? {
+            guard mode == .regex else {
+                guard [matchPolicy, transitionLimit, transitions, sourceByteLimit, witnessByteLimit,
+                       stepPolicy, stepByteLimit, memberTransitionLimit].allSatisfy({ $0 == nil }), workLimited == nil else {
+                    throw AtlasSearchError.invalidResponse
+                }
+                return nil
+            }
+            func number(_ value: String?) -> UInt64? {
+                guard let value, let number = UInt64(value), String(number) == value else { return nil }
+                return number
+            }
+            guard AtlasSearchRegex.validPattern(query), requestedMode == "regex",
+                  realizedMode == "decoded-text-regex", syntax == "fcb-bounded-regex/1",
+                  matchPolicy == "leftmost-longest-nonoverlapping",
+                  caseSensitive == true, countAllMatches == true,
+                  number(transitionLimit) == AtlasSearchRegex.transitionLimit,
+                  number(sourceByteLimit) == AtlasSearchRegex.sourceByteLimit,
+                  number(witnessByteLimit) == UInt64(AtlasSearchRegex.witnessByteLimit),
+                  number(memberTransitionLimit) == 67_108_864,
+                  stepPolicy == "one-complete-capture", number(stepByteLimit) == AtlasSearchRegex.sourceByteLimit,
+                  let transitions = number(transitions), transitions <= AtlasSearchRegex.transitionLimit,
+                  let scanned = number(scannedInputBytes), scanned <= 32 * 1024 * 1024,
+                  let workLimited else { throw AtlasSearchError.invalidResponse }
+            return AtlasSearchRegex(query: query, transitions: transitions,
+                scannedInputBytes: scanned, workLimited: workLimited)
+        }
+    }
+}
+
+struct AtlasSearchRegexMatch: Hashable, Sendable {
+    let sourceOccurrence: UInt64
+    let originalHex: String
+
+    func admits(text: String?, start: UInt64, end: UInt64, capturedBytes: UInt64) -> Bool {
+        guard let text, !text.isEmpty, text.utf8.count <= AtlasSearchRegex.witnessByteLimit,
+              start < end, end <= capturedBytes, capturedBytes <= AtlasSearchRegex.sourceByteLimit,
+              end - start <= UInt64(AtlasSearchRegex.witnessByteLimit),
+              sourceOccurrence > 0, sourceOccurrence <= start + 1,
+              originalHex.utf8.count == Int(end - start) * 2,
+              originalHex.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
+            return false
+        }
+        return true
+    }
+}
+
 /// Each mode is a distinct shared-engine request. Whole-token occurrences
 /// include comments and literals; declarations remain heuristic candidates.
 enum AtlasSearchMode: String, CaseIterable, Identifiable, Sendable {
-    case text, expression, symbols, headings, occurrences
+    case text, expression, regex, symbols, headings, occurrences
     var id: String { rawValue }
-    var isTextual: Bool { self == .text || self == .expression }
-    var supportsCaseMatching: Bool { true }
+    var isTextual: Bool { self == .text || self == .expression || self == .regex }
+    var supportsCaseMatching: Bool { self != .regex }
+    var resultWindowCapacity: UInt64 { self == .regex ? AtlasSearchRegex.windowCapacity : AtlasSearchResultWindow.capacity }
     var supportsNameMatching: Bool { self == .symbols || self == .headings }
     func effectiveNameMode(_ supplied: AtlasSearchNameMode) -> AtlasSearchNameMode {
         self == .occurrences ? .exact : (isTextual ? .contains : supplied)
@@ -204,18 +304,20 @@ enum AtlasSearchMode: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .text: return "Text"
         case .expression: return "Expression"
+        case .regex: return "Regex"
         case .symbols: return "Symbols"
         case .headings: return "Headings"
         case .occurrences: return "Occurrences"
         }
     }
     var code: UInt64 {
-        switch self { case .text: return 0; case .symbols: return 1; case .headings: return 2; case .expression: return 3; case .occurrences: return 4 }
+        switch self { case .text: return 0; case .symbols: return 1; case .headings: return 2; case .expression: return 3; case .occurrences: return 4; case .regex: return 5 }
     }
     var wireMode: String {
         switch self {
         case .text: return "exact-decoded-literal"
         case .expression: return "decoded-text-expression"
+        case .regex: return "decoded-text-regex"
         case .symbols: return "symbol-name"
         case .headings: return "markdown-heading"
         case .occurrences: return "identifier-occurrence"
@@ -225,6 +327,7 @@ enum AtlasSearchMode: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .text: return "exact-decoded-literal"
         case .expression: return "decoded-text-expression"
+        case .regex: return "decoded-text-regex"
         case .symbols: return "heuristic-outline-candidate"
         case .headings: return "fmd-heading"
         case .occurrences: return "whole-token-text-candidate"
@@ -235,7 +338,7 @@ enum AtlasSearchMode: String, CaseIterable, Identifiable, Sendable {
         case .symbols: return 1024 * 1024
         case .headings: return 262_144
         case .occurrences: return 32 * 1024 * 1024
-        case .text, .expression: return 0
+        case .text, .expression, .regex: return 0
         }
     }
     /// The atlas captures at most 1 MiB per file even when the shared extractor
@@ -247,6 +350,7 @@ enum AtlasSearchMode: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .text: return "exact matches"
         case .expression: return "expression matches"
+        case .regex: return "Regex matches"
         case .symbols: return "symbol candidates"
         case .headings: return "Markdown headings"
         case .occurrences: return "whole-token occurrences"
@@ -256,6 +360,7 @@ enum AtlasSearchMode: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .text: return "Exact, case-sensitive decoded text in the admitted files."
         case .expression: return "Quoted phrases, required terms, -excluded terms, path: and lang: filters. All terms apply to the same captured file; results select the first positive term."
+        case .regex: return "Case-sensitive Unicode scalar patterns with groups, alternation, classes and * + ?. Matches are leftmost-longest and nonoverlapping. Complete captures admit at most 1 MiB of original and decoded text; all matches in completed files are counted within the work limit."
         case .symbols: return "Heuristic declaration candidates with optional Unicode lowercase matching. Use lexical named ancestors, such as Service.run or api::module::run, to narrow a name; compiler resolution and references are not claimed."
         case .headings: return "Markdown heading names with optional Unicode lowercase matching, canonical slugs and original source ranges."
         case .occurrences: return "Whole-token names with optional Unicode lowercase matching, including comments and literals. Shared token rules preserve original spelling and byte ranges without normalization; results do not establish compiler-resolved references. Atlas captures admit up to 1 MiB per file; Reader and saved-repository captures admit up to 32 MiB. Unsupported text encoding remains outside coverage."
@@ -265,6 +370,7 @@ enum AtlasSearchMode: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .text: return "Text in project…"
         case .expression: return "\"pub fn\" Result -unsafe lang:rust"
+        case .regex: return "TODO|FIXME|issue-[0-9]+"
         case .symbols: return "Declaration or qualified name…"
         case .headings: return "Markdown heading…"
         case .occurrences: return "Identifier token…"
@@ -449,7 +555,7 @@ struct AtlasSearchStructureCoverage: Equatable, Sendable {
 
 enum AtlasSearchError: Error, Sendable {
     case unavailable, invalidResponse, canceled, invalidRequest, invalidScope, invalidPathScope, invalidVisibleScope, identityExhausted, unsupportedMatching, unsupportedCounting, unsupportedDiscoveryPolicy, invalidCatalogScope, unsupportedCatalogScope
-    case query(String)
+    case query(String), unsupportedRegexRoute
     var message: String {
         switch self {
         case .canceled: return "Search canceled. In-flight reads may finish, but their results will not be shown."
@@ -463,6 +569,7 @@ enum AtlasSearchError: Error, Sendable {
         case .unsupportedDiscoveryPolicy: return "This search connection cannot include ignored and generated files. Reconnect to search the selected discovery scope."
         case .invalidCatalogScope: return "Choose a project-relative file or folder of at most 2,048 original path bytes, with no empty or dot components and at most 32 file or 31 folder components."
         case .unsupportedCatalogScope: return "This search connection cannot discover the selected file or folder independently. Reconnect before searching this scope."
+        case .unsupportedRegexRoute: return "Regex searches complete captured project files. Captured-index and large-file streaming search do not support this mode. Choose the project Regex search to keep the submitted pattern intact."
         case .unavailable: return "Search unavailable. The project could not be read or the search exceeded its limits."
         case .invalidResponse: return "Search response could not be read. Results are unavailable, not an empty match set."
         case .query(let code):
@@ -470,10 +577,17 @@ enum AtlasSearchError: Error, Sendable {
             case "REFERENCE_INVALID_NAME": return "Enter one identifier token of at most 1,024 UTF-8 bytes, without whitespace. ASCII token characters are letters, digits, _ and $; a name cannot begin with an ASCII digit. The shared token rules preserve non-ASCII spelling."
             case "QUERY_EMPTY": return "Include a positive search term or quoted phrase in the expression."
             case "QUERY_SYNTAX_ERROR": return "The expression has invalid syntax. Check quoted phrases, escapes, and nonempty path: or lang: filters."
-            case "QUERY_REGEX_UNQUALIFIED": return "Regular expressions are not supported. Use literal terms, quoted phrases, exclusions, and path: or lang: filters."
+            case "QUERY_REGEX_UNQUALIFIED": return "Choose Regex mode for a regular expression. Expression mode accepts literal terms, quoted phrases, exclusions, and path: or lang: filters."
             case "QUERY_NEEDLE_TOO_LONG": return "Keep the expression within 1,024 UTF-8 bytes."
             case "QUERY_LIMIT_EXCEEDED": return "The expression exceeds its supported limits, including at most 64 terms and filters."
-            default: return "The search expression was refused (\(code))."
+            case "REGEX_EMPTY", "REGEX_PATTERN_TOO_LONG": return "Enter a Regex pattern of 1–1,024 UTF-8 bytes."
+            case "REGEX_SYNTAX": return "The Regex pattern has invalid syntax. Check groups, character classes, ranges and escapes."
+            case "REGEX_UNSUPPORTED_SYNTAX": return "This Regex supports groups, alternation, classes, ranges, * + ?, ASCII \\d \\w \\s escapes, and whole-input anchors. Flags, lookaround, backreferences, lazy or counted repetitions are unavailable."
+            case "REGEX_NULLABLE_PATTERN", "REGEX_NULLABLE_REPETITION": return "This Regex can match empty text or repeats an empty-match expression. Require at least one character in every match and repeated operand."
+            case "REGEX_STATE_LIMIT", "REGEX_NESTING_LIMIT": return "The Regex exceeds its bounded complexity limit. Simplify its groups, alternatives or character classes."
+            case "ATLAS_REGEX_MATCH_WITNESS_LIMIT": return "A retained Regex match exceeds 16 KiB of original or decoded text. Narrow the pattern so each selectable match fits the exact-witness limit."
+            case "ATLAS_REGEX_REPLAY_INCOMPLETE": return "The requested Regex result window could not be verified within its work limits. The previous captured result window remains available."
+            default: return "The search query was refused (\(code))."
             }
         }
     }
@@ -518,6 +632,7 @@ struct AtlasSearchReport: Sendable {
     var discoveryCoverage: AtlasSearchDiscoveryCoverage? = nil
     /// One bounded result window over the same explicitly retained sources.
     var resultWindow: AtlasSearchResultWindow? = nil
+    var regex: AtlasSearchRegex? = nil
     var isInProgress: Bool { progress?.isRunning == true }
     var isWorkspaceScope: Bool { fileScope.isAll && pathScope.isWorkspace }
     var resultLabel: String { mode == .text && !caseSensitive ? "case-insensitive matches" : mode.resultLabel }
@@ -533,6 +648,7 @@ struct AtlasSearchReport: Sendable {
             + (isWorkspaceScope ? "" : " \(excludedFiles) catalogued files outside this scope.")
             + (visibleMissingFiles == 0 ? "" : " \(visibleMissingFiles) requested files are outside this search catalog.")
             + ((expression?.excludedFiles ?? 0) == 0 ? "" : " \(expression?.excludedFiles ?? 0) files excluded by expression path/language filters.")
+            + (regex?.workLimited == true ? " Regex verification reached its transition limit; unfinished files contribute no tentative matches." : "")
             + (discoveryPolicy.includesExcluded ? " Ignored and generated files included." : "")
             + (indexStatus == nil ? "" : " Captured index; Refresh to include file edits.")
             + ((indexStatus?.uncapturedFiles ?? 0) == 0 ? "" : " \(indexStatus?.uncapturedFiles ?? 0) eligible files were not captured. Refresh to capture the current scope within its limits.")
@@ -549,6 +665,7 @@ struct AtlasSearchReport: Sendable {
             noun = caseSensitive ? (nounCount == 1 ? "exact match" : "exact matches")
                 : (nounCount == 1 ? "case-insensitive match" : "case-insensitive matches")
         case .expression: noun = nounCount == 1 ? "expression match" : "expression matches"
+        case .regex: noun = nounCount == 1 ? "Regex match" : "Regex matches"
         case .symbols: noun = nounCount == 1 ? "symbol candidate" : "symbol candidates"
         case .headings: noun = nounCount == 1 ? "heading" : "headings"
         case .occurrences: noun = nounCount == 1 ? "whole-token occurrence" : "whole-token occurrences"
@@ -958,6 +1075,12 @@ struct AtlasSearchResultWindow: Sendable {
 
     var previous: AtlasSearchResultWindowRequest? {
         guard offset > 0 else { return nil }
+        // Regex witnesses have variable lengths. Request the exact predecessor
+        // ordinal; a response's row count cannot establish an earlier width.
+        if source.mode == .regex {
+            return AtlasSearchResultWindowRequest(source: source, offset: offset - 1,
+                acceptedGeneration: acceptedGeneration)
+        }
         return AtlasSearchResultWindowRequest(source: source,
             offset: offset > Self.capacity ? offset - Self.capacity : 0,
             acceptedGeneration: acceptedGeneration)
@@ -1017,7 +1140,7 @@ struct AtlasSearchInput: Sendable {
         self.mode = mode
         self.nameMode = mode.effectiveNameMode(nameMode)
         self.caseSensitive = mode.supportsCaseMatching ? caseSensitive : true
-        self.countAllMatches = countAllMatches
+        self.countAllMatches = mode == .regex ? true : countAllMatches
         self.discoveryPolicy = discoveryPolicy
         self.catalogScope = catalogScope
         self.resultWindow = resultWindow
@@ -1526,6 +1649,10 @@ struct AtlasSearchCapturedHit: Sendable {
     var occurrenceQuery: String? = nil
     /// Independent of the display label. Nil preserves legacy UTF-8 callers.
     var rawPath: [UInt8]? = nil
+    /// Pattern and actual source spelling are separate. Only a Regex result
+    /// with its original ordinal and byte witness authorizes Regex activation.
+    var regexQuery: String? = nil
+    var regex: AtlasSearchRegexMatch? = nil
     var pathBytes: [UInt8] { rawPath ?? Array(path.utf8) }
     /// Only this exact UTF-8 spelling may authorize a later explicit disk read.
     var livePath: String? { String(bytes: pathBytes, encoding: .utf8) }

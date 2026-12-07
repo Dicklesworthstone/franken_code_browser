@@ -1961,7 +1961,7 @@ bytes; the retained reader accepts up to 4096 bytes so that a short lowercase
 query can activate a longer original Unicode spelling.
 
 Sidebar results from live and captured-index search also preserve filenames
-containing non-UTF-8 bytes. Text, Expression, Symbols, Headings and Occurrences
+containing non-UTF-8 bytes. Text, Expression, Regex, Symbols, Headings and Occurrences
 carry the original filename bytes through retained-source transfer and exact
 activation; the escaped row label is only presentation. Source Back/Forward
 retain the accepted reader. Current-file Open and Refresh from disk remain
@@ -1985,6 +1985,78 @@ The host, actual C-boundary, and native transport regression suites cover both
 case choices, retained-index reuse, stale responses, spelling validation,
 capture replacement, and Unicode source navigation. These are code-first
 additions; executable Rust/Swift and physical-Mac qualification remain pending.
+
+## Workspace Regex search
+
+Choose **Regex** in the project sidebar to search patterns such as
+`TODO|FIXME`, `issue-[0-9]+` or `fn\s+[A-Za-z_][A-Za-z_0-9]*`. The selected
+file types, **Workspace**, **Folder**, **File**, frozen **Visible atlas files**,
+and discovery-policy controls retain their normal meaning. Every request uses
+the shared bounded Regex engine against complete captures; results arrive as
+individual files finish verification.
+
+The pattern language and occurrence policy match retained-reader Regex Find:
+case-sensitive Unicode scalars, groups, alternation, character classes and
+ranges, `*`, `+`, `?`, ASCII `\d`, `\w`, `\s` classes and their negations.
+Dot excludes LF. `^`, `$`, `\A` and `\z` anchor the entire decoded input.
+`\0` can match a decoded NUL. Matching chooses the earliest start and the longest
+match at that position, then resumes after it. Empty matches, nullable repeated
+operands, lookaround, backreferences, flags, lazy and counted repetitions are
+explicitly refused. Native code does not reinterpret or execute the pattern.
+
+**Match case** and **Count all matches** stay checked in Regex mode. The other
+modes' stored preferences return when switching back. A completed file counts
+all its nonoverlapping occurrences while the sidebar retains at most **64 exact
+matches per result window**. Each match carries its actual decoded spelling,
+original bytes and one-based occurrence ordinal within its file; the submitted
+pattern stays separate. A result's local row number is never treated as its
+source occurrence number.
+
+The project profile admits **4,096 files**, **1 MiB of original and decoded
+text per capture**, **32 MiB of aggregate source work**, **1,024 pattern bytes**
+and **256 engine states**. Verifier work has a **67,108,864-transition limit per
+capture** and **1,073,741,824 transitions across the query**. A file that cannot
+finish contributes no tentative matches or count; earlier completed files remain
+available with explicitly partial coverage. A member work limit can leave that
+file unavailable while other admitted files continue. Aggregate exhaustion stops
+the remaining query. Oversized or unsupported captures remain outside coverage.
+Stored matches admit at most **16 KiB of decoded text and 16 KiB of original
+bytes** each; an oversized selected witness is an explicit refusal, never a
+truncated or silently omitted match. Mandatory native witnesses retain their
+separate 8 MiB allowance and optional excerpts retain their 2 MiB allowance.
+
+Completed result windows retain the matching source captures. **Next results**
+uses the actual returned continuation; **Previous results** starts at the exact
+predecessor ordinal so variable witness sizes cannot skip backward or select a
+later match. Keyboard previous navigation selects that first predecessor row.
+Later windows perform no source I/O, and their counts and coverage remain those
+of the original query. Cancellation or refusal leaves the accepted window and
+reader available. Search again to include changed files.
+
+Opening a match transfers the full retained source to an independent reader and
+replays the original pattern at that file's exact occurrence ordinal. The
+reader verifies the actual text, original bytes and range before selection,
+including UTF-16, NUL and non-UTF-8 filenames. Reader Back/Forward, pinning,
+keeping the source on the Reading Desk, and the Hex presentation use the same
+accepted capture. The per-file transition limit matches Reader Regex admission
+so a published match can be verified by the reader's bounded engine.
+Activation requests just the selected witness, so a later oversized match
+outside the project result window cannot block opening an already admitted hit.
+
+**Captured index** and **Search large project files** are unavailable while
+Regex is selected. The project Regex query captures its selected sources for
+that query and its continuation windows; it does not use the literal index or
+silently hand the pattern to streaming Text search. Existing captured-index,
+observed-file and large-file-sheet modes keep their own explicit capabilities.
+
+The additive `fcb_atlas_search_begin_regex` ABI carries the complete selected
+scope and work budgets; its flags are reserved and zero. Native fixed-boundary
+regression sources cover scoped dispatch, shortened metadata pages, UTF-16/NUL
+witnesses, exact ordinal activation, retained continuation, invalid receipts,
+unsupported routes and cancellation. They are registered in
+`swiftui/tests/test-progressive-search.sh`, `test-captured-search.sh` and
+`test-indexed-search.sh`. These Swift sources have not been compiled or executed
+in this session; independent native and physical-Mac qualification remain pending.
 
 ## Workspace expression search
 
@@ -2015,7 +2087,8 @@ they do not create additional result rows.
 An expression must contain a positive text term, fit within 1,024 UTF-8 bytes,
 and contain at most 64 terms and filters. A filters-only or exclusions-only
 request is refused. Regex directives are refused; OR and parentheses are not
-Boolean operators in this language. Choose **Text** when the entire input
+Boolean operators in this language. Choose **Regex** for a regular expression,
+or **Text** when the entire input
 should be one literal. **Match case** applies to all content terms; when off,
 comparison uses Unicode lowercase with the same exact-source-spelling rules as
 ordinary text search. Path and language filters retain their own metadata

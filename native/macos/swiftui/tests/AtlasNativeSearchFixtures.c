@@ -7,7 +7,7 @@
 
 static char *responses[5][24]; // open, begin, step, page, captured reader import
 static unsigned cursors[5];
-static _Atomic unsigned counts[20]; // create/open/begin/step/page/close/alloc/free/import/scoped-begin/path-begin/structure-begin/matching-begin/expression-begin/counted-begin/counted-expression/directory-open/file-open/matching-structure-begin/live-window-begin
+static _Atomic unsigned counts[21]; // create/open/begin/step/page/close/alloc/free/import/scoped-begin/path-begin/structure-begin/matching-begin/expression-begin/counted-begin/counted-expression/directory-open/file-open/matching-structure-begin/live-window-begin/regex-begin
 static int cancel_step, refuse_create;
 static uint64_t active_generation = 1;
 static uint64_t expected_window_generation, expected_window_source, expected_window_accepted, expected_window_offset;
@@ -18,6 +18,8 @@ static uint64_t expected_path_kind;
 static char expected_path[4097];
 static uint64_t expected_mode, expected_name_mode;
 static char expected_expression[1025];
+static char expected_regex[1025];
+static uint64_t expected_matches = 1000;
 static uint64_t expected_expression_case, expected_counted_case, expected_policy;
 static uint8_t expected_directory[2048], expected_file[2048];
 static uint64_t expected_directory_length, expected_file_length;
@@ -28,7 +30,7 @@ void fixture_reset(void) {
         for (unsigned j = 0; j < 24; ++j) { free(responses[i][j]); responses[i][j] = NULL; }
         cursors[i] = 0;
     }
-    for (unsigned i = 0; i < 20; ++i) atomic_store(&counts[i], 0);
+    for (unsigned i = 0; i < 21; ++i) atomic_store(&counts[i], 0);
     expected_extensions[0] = expected_filenames[0] = 0;
     expected_all = 1; expected_path_kind = 0; expected_path[0] = 0; expected_directory_length = expected_file_length = 0;
     cancel_step = refuse_create = 0;
@@ -37,12 +39,17 @@ void fixture_reset(void) {
     expected_import_generation = 0; expected_import_hit = 1;
     expected_mode = expected_name_mode = 0;
     expected_expression[0] = 0; expected_expression_case = expected_counted_case = 1; expected_policy = 0;
+    expected_regex[0] = 0; expected_matches = 1000;
 }
 void fixture_set(unsigned kind, unsigned index, const char *text) {
     assert(kind < 5 && index < 24);
     free(responses[kind][index]); responses[kind][index] = strdup(text);
 }
-unsigned fixture_count(unsigned key) { assert(key < 20); return atomic_load(&counts[key]); }
+unsigned fixture_count(unsigned key) { assert(key < 21); return atomic_load(&counts[key]); }
+void fixture_expect_regex(const char *pattern) {
+    assert(pattern && strlen(pattern) > 0 && strlen(pattern) <= 1024);
+    strcpy(expected_regex, pattern); expected_matches = 64;
+}
 void fixture_expect_policy(uint64_t policy) { assert(policy <= 1); expected_policy = policy; }
 void fixture_expect_directory(const uint8_t *directory, uint64_t length) {
     assert(directory && length > 0 && length <= sizeof(expected_directory));
@@ -221,13 +228,26 @@ char *fcb_atlas_search_begin_counted_expression(uint64_t handle, uint64_t genera
     return fcb_atlas_search_begin_expression(handle, generation, expression, extensions, filenames,
         path_kind, path, case_sensitive, matches, files, file_bytes, source_bytes, scan_bytes);
 }
+char *fcb_atlas_search_begin_regex(uint64_t handle, uint64_t generation, const char *pattern,
+                                 const char *extensions, const char *filenames,
+                                 uint64_t path_kind, const char *path, uint64_t matches, uint64_t files,
+                                 uint64_t file_bytes, uint64_t source_bytes, uint64_t transitions, uint64_t flags) {
+    assert(handle == 11 && generation == 1 && pattern && !strcmp(pattern, expected_regex));
+    assert(matches == 64 && files == 4096 && file_bytes == 1024 * 1024
+        && source_bytes == 32 * 1024 * 1024 && transitions == 1073741824 && flags == 0);
+    check_scope(extensions, filenames);
+    assert(path_kind == expected_path_kind);
+    if (path_kind == 0) { assert(!path); }
+    else { assert(path && !strcmp(path, expected_path)); }
+    ++counts[2]; ++counts[20]; return next(1);
+}
 char *fcb_atlas_search_begin_live_window(uint64_t handle, uint64_t generation,
                                        uint64_t source_generation, uint64_t accepted_generation,
                                        uint64_t offset, uint64_t matches) {
     assert(handle == 11 && generation == expected_window_generation
         && source_generation == expected_window_source && accepted_generation == expected_window_accepted
         && offset == expected_window_offset
-        && matches == 1000);
+        && matches == expected_matches);
     active_generation = generation;
     ++counts[19]; return next(1);
 }
@@ -240,7 +260,8 @@ char *fcb_atlas_search_step_cancelable(uint64_t handle, uint64_t generation,
     return next(2);
 }
 char *fcb_atlas_search_page(uint64_t handle, uint64_t generation, uint64_t start, uint64_t limit) {
-    assert(handle == 11 && generation == active_generation && start >= 64 && start <= 1000 && limit == 128);
+    assert(handle == 11 && generation == active_generation && start >= (expected_regex[0] ? 1 : 64)
+        && start <= expected_matches && limit == 128);
     ++counts[4]; return next(3);
 }
 char *fcb_atlas_search_open_reader(uint64_t handle, uint64_t reader, uint64_t generation, uint64_t hit) {

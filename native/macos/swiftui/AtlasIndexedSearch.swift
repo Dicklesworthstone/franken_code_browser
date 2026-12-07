@@ -172,6 +172,7 @@ final class AtlasIndexedSearch: @unchecked Sendable {
 
     func runScoped(input: AtlasSearchInput, cancellation: AtlasSearchCancellation,
                    access: AtlasSearchAccessLease, progress: @Sendable (AtlasSearchReport) -> Void) throws -> AtlasSearchReport {
+        guard input.mode != .regex else { throw AtlasSearchError.unsupportedRegexRoute }
         let root = input.root, query = input.query, scope = input.fileScope, pathScope = input.pathScope
         guard input.catalogScope.isWorkspace || transport.hasPolicyOpener(for: input.catalogScope) else {
             throw AtlasSearchError.unsupportedCatalogScope

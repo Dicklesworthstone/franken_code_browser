@@ -27,6 +27,26 @@ private final class LiveCalls: @unchecked Sendable {
     }
     @MainActor static func main() throws {
         do {
+            let fixture = IndexedFixture(), live = LiveCalls()
+            let service = AtlasWorkspaceSearch(live: live.work,
+                makeIndex: { AtlasIndexedSearch(transport: fixture.transport) })
+            let choice = service.selection(indexed: true)
+            let input = try AtlasSearchInput(root: "/repo", query: "a[0-9]+", mode: .regex,
+                caseSensitive: false, countAllMatches: false)
+            do {
+                _ = try choice.scopedWork(input, AtlasSearchCancellation(), AtlasSearchAccessLease(nil), { _ in })
+                preconditionFailure("Captured index reinterpreted Regex")
+            } catch AtlasSearchError.unsupportedRegexRoute { checks += 1 }
+            let worker = AtlasIndexedSearch(transport: fixture.transport)
+            do {
+                _ = try worker.runScoped(input: input, cancellation: AtlasSearchCancellation(),
+                    access: AtlasSearchAccessLease(nil), progress: { _ in })
+                preconditionFailure("Direct index caller reinterpreted Regex")
+            } catch AtlasSearchError.unsupportedRegexRoute { checks += 1 }
+            check(fixture.count("create:") == 0 && live.calls == 0,
+                "Unavailable indexed Regex does not capture, scan or silently fall back")
+        }
+        do {
             let f = IndexedFixture(), live = LiveCalls()
             var made = 0
             let service = AtlasWorkspaceSearch(live: live.work, makeIndex: {

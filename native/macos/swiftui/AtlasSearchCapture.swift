@@ -161,13 +161,19 @@ enum AtlasSearchCaptureFactory {
                   witness.hit.captureByteLength == hit.captureByteLength,
                   witness.hit.structure == hit.structure,
                   AtlasSearchText.sameActualText(witness.hit.actualText, hit.actualText),
+                  witness.hit.regex == hit.regex,
                   hit.start < hit.end else { return nil }
             let path = hit.sourcePath ?? hit.path
             let mode = requestedMode ?? witness.hit.structure?.mode ?? .text
             guard (mode.isTextual ? witness.hit.structure == nil : witness.hit.structure?.mode == mode),
                   mode != .expression || hit.actualText != nil,
-                  !mode.isTextual || AtlasSearchText.accepts(actualText: hit.actualText,
+                  !mode.isTextual || mode == .regex || AtlasSearchText.accepts(actualText: hit.actualText,
                 needle: needle, caseSensitive: caseSensitive) else { return nil }
+            if mode == .regex {
+                guard caseSensitive, AtlasSearchRegex.validPattern(needle), let regex = hit.regex,
+                      let bytes = hit.captureByteLength,
+                      regex.admits(text: hit.actualText, start: hit.start, end: hit.end, capturedBytes: bytes) else { return nil }
+            } else if hit.regex != nil { return nil }
             if mode == .occurrences {
                 guard let structure = witness.hit.structure,
                       AtlasSearchOccurrencePolicy.matches(source: structure.name, query: needle, caseSensitive: caseSensitive),
@@ -189,7 +195,8 @@ enum AtlasSearchCaptureFactory {
                         return try validatedReader(json, receiver: reader, identity: identity, witness: witness)
                     }
                 }, mode: mode, caseSensitive: caseSensitive,
-                occurrenceQuery: mode == .occurrences ? needle : nil, rawPath: rawPath)
+                occurrenceQuery: mode == .occurrences ? needle : nil, rawPath: rawPath,
+                regexQuery: mode == .regex ? needle : nil, regex: hit.regex)
         })
     }
 
