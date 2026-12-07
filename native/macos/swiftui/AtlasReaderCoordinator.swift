@@ -269,6 +269,7 @@ private final class AtlasReaderSession: @unchecked Sendable {
     var supportsFindPages: Bool { searchTransport?.findPage != nil }
     var supportsFindExpression: Bool { searchTransport?.findExpressionPage != nil }
     var supportsFindBytes: Bool { searchTransport?.findBytesPage != nil }
+    var supportsFindRegex: Bool { searchTransport?.findRegexPage != nil }
     func supportsFindPages(for mode: AtlasReaderFindMode) -> Bool {
         searchTransport?.supportsPages(for: mode) == true
     }
@@ -841,7 +842,12 @@ private final class AtlasReaderSession: @unchecked Sendable {
         let options = options.effective
         let needle = try AtlasReaderFindReport.canonicalNeedle(needle, mode: options.mode)
         guard startAfter <= info.identity.capturedBytes else { throw AtlasReaderError.invalidInput }
-        if options.mode == .expression {
+        if options.mode == .regex {
+            guard supportsFindRegex else { throw AtlasReaderError.unavailable }
+            guard info.identity.capturedBytes <= AtlasReaderFindReport.maximumRegexSourceBytes else {
+                throw AtlasReaderError.engine("READER_REGEX_SOURCE_LIMIT")
+            }
+        } else if options.mode == .expression {
             guard supportsFindExpression else { throw AtlasReaderError.unavailable }
         } else if options.mode == .hexBytes {
             guard supportsFindBytes else { throw AtlasReaderError.unavailable }

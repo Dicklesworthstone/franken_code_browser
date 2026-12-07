@@ -201,6 +201,25 @@ pub unsafe extern "C" fn fcb_reader_find_expression_page(handle: u64, generation
     }))
 }
 
+/// Bounded, case-sensitive regex Find over one complete immutable capture.
+/// Flags are reserved and must be zero. Successful searches count all matches;
+/// page limits bound retained rows independently. Syntax, source/work limits,
+/// cancellation and failed wire publication preserve the accepted hit table.
+/// # Safety
+/// pattern is null or readable NUL-terminated UTF-8, stable until return. No
+/// foreign pointer survives the call. Release JSON with fcb_free_string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fcb_reader_find_regex_page(handle: u64, generation: u64,
+    pattern: *const c_char, start_after: u64, max_matches: u64, max_scan_bytes: u64,
+    flags: u64) -> *mut c_char {
+    reply(|| answer(handle, |readers| {
+        if flags != 0 { return Err(AccessError::InvalidArgument); }
+        let pattern = unsafe { cstr(pattern) }.ok_or(AccessError::InvalidArgument)?;
+        readers.execute(handle, Command::FindRegexPage { generation, pattern, start_after,
+            limit: number(max_matches)?, scan_bytes: max_scan_bytes }, || false)
+    }))
+}
+
 /// Exact selection plus bounded source context for a retained query occurrence.
 #[unsafe(no_mangle)]
 pub extern "C" fn fcb_reader_hit(handle: u64, generation: u64, index: u64, context_bytes: u64) -> *mut c_char {
@@ -305,3 +324,7 @@ mod expression_tests;
 #[cfg(test)]
 #[path = "reader_raw_search_ffi_tests.rs"]
 mod raw_search_tests;
+
+#[cfg(test)]
+#[path = "reader_regex_ffi_tests.rs"]
+mod regex_tests;

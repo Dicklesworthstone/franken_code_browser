@@ -40,9 +40,29 @@ enum AtlasReaderError: Error, Sendable {
             case "QUERY_NEEDLE_TOO_LONG", "QUERY_LIMIT_EXCEEDED":
                 return "This expression exceeds the bounded query limits. Use up to 1024 UTF-8 bytes and fewer terms."
             case "QUERY_REGEX_UNQUALIFIED":
-                return "Regular expressions are unavailable. Use literal terms, quoted phrases and -excluded terms."
+                return "Choose Regex Find for a regular expression. Expression mode supports literal terms, quoted phrases and -excluded terms."
             case "QUERY_SYNTAX_ERROR":
                 return "The expression could not be parsed. Check quotes and provide a required term before exclusions."
+            case "REGEX_EMPTY", "REGEX_PATTERN_TOO_LONG":
+                return "Enter a regular expression of 1–1024 UTF-8 bytes, without literal NUL characters. Use \\0 to match NUL."
+            case "REGEX_SYNTAX":
+                return "Check the regular expression's groups, character classes, escapes and repetition operators."
+            case "REGEX_UNSUPPORTED_SYNTAX", "REGEX_INVALID_OPTIONS":
+                return "Regex Find supports case-sensitive groups, alternatives, character classes, * + ?, and ASCII \\d \\w \\s classes. Flags, lookaround, backreferences, lazy matching and counted repeats are unavailable."
+            case "REGEX_NULLABLE_PATTERN", "REGEX_NULLABLE_REPETITION":
+                return "The regular expression can match empty text, or repeats an expression that can. Require at least one character in every alternative and repeated group."
+            case "REGEX_STATE_LIMIT", "REGEX_NESTING_LIMIT":
+                return "The regular expression exceeds the bounded engine's state or nesting limit. Simplify its groups or alternatives."
+            case "READER_REGEX_SOURCE_LIMIT":
+                return "Regex Find currently supports complete retained captures up to 1 MiB in both original bytes and decoded text. Text, Expression and Hex bytes Find keep their existing limits."
+            case "READER_REGEX_BYTE_LIMIT":
+                return "Regex Find requires the complete retained capture. The scan byte allowance ended before the entire source was admitted."
+            case "READER_REGEX_UNSUPPORTED_TEXT":
+                return "Regex Find requires source text that can be decoded exactly. Use Hex bytes Find to search malformed or unsupported source bytes."
+            case "READER_REGEX_WORK_LIMIT":
+                return "Regex Find reached its finite matching-work limit. Simplify the pattern or open a smaller source capture. No partial regex result was substituted."
+            case "READER_REGEX_MATCH_LIMIT":
+                return "A regex match exceeds the 16 KiB text or original-byte witness limit for navigation. Narrow the pattern; its source range has not been truncated."
             case "DELIMITER_SOURCE_LIMIT":
                 return "Matching brackets currently supports complete retained sources up to 1 MiB in both original and decoded text."
             case "DELIMITER_UNSUPPORTED_LANGUAGE":
@@ -145,7 +165,7 @@ enum AtlasReaderRequest: Equatable, Sendable {
                       target.end - target.start <= UInt64(AtlasReaderFindReport.maximumNeedleBytes) else {
                     throw AtlasReaderError.invalidInput
                 }
-            } else { try AtlasReaderFindReport.validateMatchedText(target.needle) }
+            } else { try AtlasReaderFindReport.validateMatchedText(target.needle, allowsNUL: target.mode == .regex) }
             guard target.generation > 0, target.index < AtlasReaderFindReport.maxHits,
                   target.start < target.end, target.end <= capturedBytes,
                   target.end - target.start <= AtlasReaderFindReport.maximumWitnessBytes,

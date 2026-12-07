@@ -786,6 +786,7 @@ import AppKit
                     ForEach(AtlasReaderFindMode.allCases) { mode in
                         Text(mode.rawValue).tag(mode)
                             .disabled((mode == .expression && !model.canFindExpression)
+                                || (mode == .regex && !model.canFindRegex)
                                 || (mode == .hexBytes && !model.canFindBytes))
                     }
                 }
@@ -803,13 +804,17 @@ import AppKit
                 Toggle("Match case", isOn: Binding(
                     get: { model.findOptions.effective.caseSensitive },
                     set: { model.findOptions.caseSensitive = $0 }))
-                    .disabled(!model.canConfigureFind || model.findOptions.mode == .hexBytes)
-                    .help("When off, compare Unicode lowercase spellings. Original source characters and bytes remain unchanged.")
+                    .disabled(!model.canConfigureFind || model.findOptions.mode == .hexBytes || model.findOptions.mode == .regex)
+                    .help(model.findOptions.mode == .regex
+                        ? "Regex Find is case sensitive. Your Text and Expression preference is preserved when switching modes."
+                        : "When off, compare Unicode lowercase spellings. Original source characters and bytes remain unchanged.")
                 Toggle("Count all matches", isOn: Binding(
-                    get: { model.findOptions.mode == .expression || model.findOptions.countAllMatches },
+                    get: { model.findOptions.mode == .expression || model.findOptions.effective.countAllMatches },
                     set: { model.findOptions.countAllMatches = $0 }))
-                    .disabled(!model.canConfigureFind || model.findOptions.mode == .expression)
-                    .help(model.findOptions.mode == .expression
+                    .disabled(!model.canConfigureFind || model.findOptions.mode == .expression || model.findOptions.mode == .regex)
+                    .help(model.findOptions.mode == .regex
+                        ? "Regex Find counts every nonoverlapping match in the complete admitted capture, retaining a bounded navigation page. Sources or work beyond its limits are reported explicitly."
+                        : model.findOptions.mode == .expression
                         ? "Expressions always scan the entire admitted capture to check required and excluded terms; all primary-term matches are counted."
                         : "Continue scanning the retained file after navigation rows fill; completeness and retained rows are reported separately.")
                 Button("Outline") { showsOutline = true }
@@ -1018,9 +1023,8 @@ import AppKit
     }
 
     private var selectedHexRange: Range<UInt64>? {
-        if let selected = model.currentByteSelection { return selected.start..<selected.end }
-        if let selected = model.textSelection { return selected.originalStart..<selected.originalEnd }
-        return nil
+        guard let selected = model.selectedOriginalRange else { return nil }
+        return selected.start..<selected.end
     }
 
     private func copyHex() {

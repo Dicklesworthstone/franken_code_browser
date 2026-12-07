@@ -160,7 +160,7 @@ char *fcb_reader_find_bytes_page(uint64_t handle, uint64_t generation,
 
 /* Expression Find is explicitly selected, never guessed from literal text.
  * The shared bounded parser accepts phrases, conjunctions and exclusions in
- * at most MAX_EXPRESSION_BYTES UTF-8 bytes / 64 terms. Regex is unavailable.
+ * at most MAX_EXPRESSION_BYTES UTF-8 bytes / 64 terms. Regex requires its separate API.
  * Path/lang/type filters fail with READER_SESSION_EXPRESSION_SCOPE_UNSUPPORTED.
  * Flags and page/generation bounds are identical to find_page (including
  * max_matches=0 requiring COUNT_ALL). Qualification scans the entire retained
@@ -178,6 +178,33 @@ char *fcb_reader_find_bytes_page(uint64_t handle, uint64_t generation,
  * Failed/canceled requests preserve the previous accepted page. */
 char *fcb_reader_find_expression_page(uint64_t handle, uint64_t generation,
     const char *expression, uint64_t start_after, uint64_t max_matches,
+    uint64_t max_scan_bytes, uint64_t flags);
+
+/* Explicit case-sensitive Unicode-scalar Regex Find. Syntax version
+ * "fcb-bounded-regex/1" supports literals, dot (except LF), groups, alternation,
+ * classes/ranges, * + ?, strict capture-boundary ^/$ and ASCII \d/\w/\s.
+ * Lookaround, backreferences, flags, lazy/counted repetition and empty-match
+ * patterns are refused with a REGEX_* diagnostic. No literal prefilter applies.
+ *
+ * The first-party matcher admits at most 1024 UTF-8 pattern bytes, 256 compiled
+ * states, 1 MiB of original AND decoded source and 64 Mi transition work units.
+ * max_scan_bytes must cover the entire original capture; an incomplete scan
+ * returns an error, preserving the previous accepted search. The matcher never
+ * treats a byte-limited prefix as EOF. flags must be 0 (reserved).
+ *
+ * Success always counts all leftmost-longest, nonoverlapping nonempty matches.
+ * start_after/max_matches select a bounded row page, including zero-row counts.
+ * Each attempted page requires a fresh generation, as for find_page.
+ * mode/realized_mode are "decoded-text-regex"; requested_mode is "regex";
+ * match_policy is "leftmost-longest-nonoverlapping"; needle is the pattern.
+ * Every hit carries its own matched_text and original_hex; literal_original_hex
+ * is null. Source NULs are JSON-escaped, never interpreted as C terminators.
+ * A retained hit admits at most 16 KiB of original AND decoded witness; larger
+ * matches fail explicitly with READER_REGEX_MATCH_LIMIT. Wire admission may
+ * lower retained_limit; counts/has_more_matches expose the omitted later rows.
+ * Existing hit/copy calls select exact bytes in this same retained capture. */
+char *fcb_reader_find_regex_page(uint64_t handle, uint64_t generation,
+    const char *pattern, uint64_t start_after, uint64_t max_matches,
     uint64_t max_scan_bytes, uint64_t flags);
 char *fcb_reader_hit(uint64_t handle, uint64_t generation, uint64_t index, uint64_t context_bytes);
 

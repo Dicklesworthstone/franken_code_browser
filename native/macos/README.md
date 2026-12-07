@@ -3705,7 +3705,7 @@ physical-Mac execution remains pending.
 
 ## Finding text in a retained file
 
-Choose **Text**, **Hex bytes** or **Expression** in the retained reader's Find controls. Text
+Choose **Text**, **Hex bytes**, **Expression** or **Regex** in the retained reader's Find controls. Text
 uses a literal spelling. Expression uses the shared query language: for example,
 `"request failed" timeout -deprecated` finds the quoted primary phrase only
 when the same captured file also contains `timeout` and contains no
@@ -3787,6 +3787,65 @@ boundaries, UTF-16, overlapping matches, lowercase expansion witnesses, and
 stale/canceled requests. The native suites are available through
 `swiftui/tests/test-reader-search.sh` and `swiftui/tests/test-reader-commands.sh`;
 independent strict-RCH execution and physical-Mac qualification remain pending.
+
+### Regular expressions in retained readers
+
+Choose **Regex** to search a complete retained source with patterns such as
+`error[0-9]+`, `(send|receive)_request` or `fn\s+[A-Za-z_][A-Za-z_0-9]*`.
+The same Find controls work in pinned readers and retained readers opened from
+saved sources. Search, later result pages and exact selection use the original
+immutable capture after the live file changes; they do not reread its path.
+
+Regex v1 matches Unicode scalar values case sensitively. It selects the
+**earliest starting match, then the longest match at that position**, and
+continues after that match. Results do not overlap. This differs from the
+overlapping occurrence policy of literal Text Find. Both **Match case** and
+**Count all matches** stay checked in Regex mode; switching back restores the
+previous Text or Expression preferences. A successful regex request counts all
+matches while retaining only a bounded navigation page. **Next hit** and
+**Previous hit** reach later pages and wrap only using that exact total.
+
+| Pattern form | Meaning |
+|---|---|
+| Literal Unicode text | Exact scalar spelling; no normalization or case folding |
+| `.` | Any one scalar except LF; CR and NUL remain ordinary source characters |
+| `[abc]`, `[a-z]`, `[^0-9]` | Character classes, inclusive scalar ranges and negation |
+| `(first\|second)` | Grouping and alternatives |
+| `*`, `+`, `?` | Repetition of the preceding atom or group |
+| `\d`, `\w`, `\s` | ASCII digit, word and whitespace classes; uppercase forms negate them |
+| `^`, `$`, `\A`, `\z` | The beginning or end of the complete decoded capture, never a visible page or individual line |
+| `\0` | A NUL scalar in the decoded source |
+
+Grouping does not expose submatch captures. Patterns that can match empty text,
+including `a*`, a bare anchor or an empty alternative, are refused. Repetition
+of a nullable group is also refused. Lookaround, backreferences, inline flags,
+lazy repetition and counted repeats such as `{2,4}` receive an explicit syntax
+error rather than another interpretation. The existing Expression mode keeps
+its literal-term grammar; choose Regex explicitly.
+
+The first native profile admits **1 MiB of original source and 1 MiB of decoded
+UTF-8**, patterns up to **1,024 UTF-8 bytes**, and at most **256 engine states**.
+Matching has a finite transition budget. An admitted result row retains at most
+**16 KiB of decoded text and 16 KiB of original bytes**. Each selected match
+uses its own exact text and original-byte witness, including UTF-16 surrogate
+pairs and NUL. Larger input, work exhaustion, malformed decoding or an oversized
+retained match produces a clear error; no shortened match or tentative count
+is presented. The current source page remains readable through failure or
+cancellation. Existing Text, Expression and Hex bytes searches retain their
+separate source limits.
+
+The additive `fcb_reader_find_regex_page` ABI carries a pattern and an occurrence
+offset. Its flags are reserved and must be zero; the receipt identifies
+`fcb-bounded-regex/1` and `leftmost-longest-nonoverlapping`. Older native hosts
+without that transport keep their supported Find modes and cannot silently
+interpret a regex as literal text. Observed Range Reader and progressive
+large-file search do not acquire regex support from this retained-reader mode.
+
+Native regression sources exercise variable match lengths, UTF-16 and NUL
+witnesses, exact selection, later pages, compatibility refusals and canceled
+delivery through the production decoder and reader model. They are included in
+`swiftui/tests/test-reader-search.sh`; executable and physical-Mac qualification
+remain pending.
 
 ## Selected passages, copying, and notes
 

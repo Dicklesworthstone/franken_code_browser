@@ -12,6 +12,9 @@ private func fcb_reader_find_page(_ handle: UInt64, _ generation: UInt64, _ need
 @_silgen_name("fcb_reader_find_expression_page")
 private func fcb_reader_find_expression_page(_ handle: UInt64, _ generation: UInt64, _ expression: UnsafePointer<CChar>?,
     _ startAfter: UInt64, _ matches: UInt64, _ scanBytes: UInt64, _ flags: UInt64) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("fcb_reader_find_regex_page")
+private func fcb_reader_find_regex_page(_ handle: UInt64, _ generation: UInt64, _ pattern: UnsafePointer<CChar>?,
+    _ startAfter: UInt64, _ matches: UInt64, _ scanBytes: UInt64, _ flags: UInt64) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("fcb_reader_find_bytes_page")
 private func fcb_reader_find_bytes_page(_ handle: UInt64, _ generation: UInt64, _ needle: UnsafePointer<UInt8>?,
     _ needleBytes: UInt64, _ startAfter: UInt64, _ matches: UInt64, _ scanBytes: UInt64,
@@ -34,11 +37,16 @@ extension AtlasReaderSearchTransport {
             take(fcb_reader_find_bytes_page(handle, generation, $0.baseAddress, UInt64($0.count),
                 startAfter, matches, bytes, countAll ? 1 : 0))
         }
+    }, findRegexPage: { handle, generation, pattern, startAfter, matches, bytes, flags in
+        pattern.withCString { take(fcb_reader_find_regex_page(handle, generation, $0, startAfter, matches, bytes, flags)) }
     })
 
     private static func take(_ pointer: UnsafeMutablePointer<CChar>?) -> String? {
         guard let pointer else { return nil }
         defer { fcb_free_string(pointer) }
-        return String(cString: pointer)
+        var length = 0
+        while length <= AtlasReaderLimits.responseBytes && pointer[length] != 0 { length += 1 }
+        guard length > 0, length <= AtlasReaderLimits.responseBytes else { return nil }
+        return String(data: Data(bytes: pointer, count: length), encoding: .utf8)
     }
 }

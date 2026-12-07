@@ -346,15 +346,18 @@ enum AtlasReaderCurrentComparisonScope: Equatable, Sendable {
         case .literal: return true
         case .expression: return coordinator.supportsFindExpression
         case .hexBytes: return coordinator.supportsFindBytes
+        case .regex: return coordinator.supportsFindRegex
         }
     }
     var canFindExpression: Bool { coordinator.supportsFindExpression }
     var canFindBytes: Bool { coordinator.supportsFindBytes }
+    var canFindRegex: Bool { coordinator.supportsFindRegex }
     var canConfigureFind: Bool {
         switch findOptions.mode {
         case .literal: coordinator.supportsFindOptions
         case .expression: coordinator.supportsFindExpression
         case .hexBytes: coordinator.supportsFindBytes
+        case .regex: coordinator.supportsFindRegex
         }
     }
     var canGoToPosition: Bool { page != nil && coordinator.supportsPosition }
@@ -1419,6 +1422,7 @@ enum AtlasReaderCurrentComparisonScope: Equatable, Sendable {
             switch options.mode {
             case .expression: notice = "Enter an expression of up to 1024 UTF-8 bytes, without NUL characters."
             case .hexBytes: notice = "Enter complete hexadecimal byte pairs, for example FF 00 7A; up to 4096 bytes. Spaces between pairs are optional."
+            case .regex: notice = "Enter a regular expression of up to 1024 UTF-8 bytes, without literal NUL characters. Use \\0 to match NUL."
             case .literal: notice = AtlasReaderError.invalidInput.message
             }
             return
@@ -1426,7 +1430,9 @@ enum AtlasReaderCurrentComparisonScope: Equatable, Sendable {
         clearFileSearch()
         let ticket = begin(query: true)
         notice = options.mode == .expression
-            ? "Checking expression terms across the retained file…" : "Searching the retained file…"
+            ? "Checking expression terms across the retained file…"
+            : (options.mode == .regex ? "Finding and counting regex matches in the retained file…"
+                : "Searching the retained file…")
         task = Task {
             do {
                 let report = try await coordinator.find(needle, options: options)
@@ -1460,7 +1466,10 @@ enum AtlasReaderCurrentComparisonScope: Equatable, Sendable {
         if let index = report.hits.firstIndex(where: { $0.occurrence == number }) { return .hit(index) }
         guard let current = report.pageStartAfter, report.retainedLimit > 0,
               coordinator.supportsFindPages(for: report.options.mode) else { return nil }
-        let start = ((number - 1) / report.retainedLimit) * report.retainedLimit
+        // Regex pages vary with their per-match witness sizes. Ask for the
+        // occurrence itself instead of inferring a stable page width.
+        let start = report.options.mode == .regex ? number - 1
+            : ((number - 1) / report.retainedLimit) * report.retainedLimit
         guard start != current else { return nil }
         return .page(startAfter: start, occurrence: number)
     }
@@ -1485,13 +1494,21 @@ enum AtlasReaderCurrentComparisonScope: Equatable, Sendable {
             if let start = report.pageStartAfter, coordinator.supportsFindPages(for: report.options.mode) {
                 if backwards && selected == 0 {
                     if start > 0 {
-                        loadFindPage(startAfter: start > report.retainedLimit ? start - report.retainedLimit : 0,
-                                     select: .last)
+                        if report.options.mode == .regex {
+                            loadFindPage(startAfter: start - 1, select: .first)
+                        } else {
+                            loadFindPage(startAfter: start > report.retainedLimit ? start - report.retainedLimit : 0,
+                                         select: .last)
+                        }
                         return
                     }
                     if let total = knownFindMatchCount, total > UInt64(count) {
-                        let lastPage = ((total - 1) / report.retainedLimit) * report.retainedLimit
-                        loadFindPage(startAfter: lastPage, select: .last)
+                        if report.options.mode == .regex {
+                            loadFindPage(startAfter: total - 1, select: .first)
+                        } else {
+                            let lastPage = ((total - 1) / report.retainedLimit) * report.retainedLimit
+                            loadFindPage(startAfter: lastPage, select: .last)
+                        }
                         return
                     }
                     // Until EOF establishes the total, wrapping would silently

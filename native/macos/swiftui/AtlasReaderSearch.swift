@@ -13,18 +13,27 @@ struct AtlasReaderSearchTransport: Sendable {
 
     /// Raw needles cross the ABI as bytes, including NUL and invalid UTF-8.
     var findBytesPage: (@Sendable (UInt64, UInt64, [UInt8], UInt64, UInt64, UInt64, Bool) -> String?)? = nil
+    /// An explicit bounded engine; older hosts retain literal query semantics.
+    var findRegexPage: (@Sendable (UInt64, UInt64, String, UInt64, UInt64, UInt64, UInt64) -> String?)? = nil
 
     func supportsPages(for mode: AtlasReaderFindMode) -> Bool {
         switch mode {
         case .literal: findPage != nil
         case .expression: findExpressionPage != nil
         case .hexBytes: findBytesPage != nil
+        case .regex: findRegexPage != nil
         }
     }
 
     func performFind(_ handle: UInt64, _ generation: UInt64, _ needle: String,
                      _ matches: UInt64, _ bytes: UInt64, options: AtlasReaderFindOptions,
                      startAfter: UInt64 = 0) throws -> String? {
+        if options.mode == .regex {
+            guard let findRegexPage else { throw AtlasReaderError.unavailable }
+            // Regex v1 is case sensitive and always counts its complete
+            // admitted capture. Literal option bits are not regex flags.
+            return findRegexPage(handle, generation, needle, startAfter, matches, bytes, 0)
+        }
         if options.mode == .hexBytes {
             guard let findBytesPage else { throw AtlasReaderError.unavailable }
             return try findBytesPage(handle, generation, AtlasReaderFindReport.rawNeedle(needle),
@@ -43,19 +52,21 @@ struct AtlasReaderSearchTransport: Sendable {
 }
 
 enum AtlasReaderFindMode: String, CaseIterable, Identifiable, Sendable {
-    case literal = "Text", expression = "Expression", hexBytes = "Hex bytes"
+    case literal = "Text", expression = "Expression", regex = "Regex", hexBytes = "Hex bytes"
     var id: Self { self }
     var help: String {
         switch self {
         case .literal: "Find literal text in this retained file (⌘F); move between matches with ⌘G and ⇧⌘G."
         case .hexBytes: "Find exact original bytes, including NUL, BOMs and malformed text. Enter hexadecimal byte pairs, for example FF 00 7A. Spaces between pairs are optional; up to 4096 bytes."
         case .expression: "Required terms, quoted phrases and -excluded terms across this retained file. For example: \"request failed\" timeout -deprecated. Up to 1024 UTF-8 bytes; use project search for path or language filters."
+        case .regex: "Case-sensitive Unicode patterns in retained sources up to 1 MiB: groups, alternatives, character classes and * + ?. Finds the longest match at the earliest position, then continues after it. Empty matches, flags, lookaround and backreferences are unavailable."
         }
     }
     var placeholder: String {
         switch self {
         case .literal: "Find in retained file…"
         case .expression: "Expression in retained file…"
+        case .regex: "Regex, e.g. error[0-9]+…"
         case .hexBytes: "Hex bytes, e.g. FF 00 7A…"
         }
     }
@@ -65,11 +76,13 @@ struct AtlasReaderFindOptions: Equatable, Sendable {
     var caseSensitive = true
     var countAllMatches = false
     var mode = AtlasReaderFindMode.literal
-    /// Byte matching has no case-folding option. Keep a user's text setting
-    /// when switching modes, but bind receipts to the effective raw semantics.
+    /// Preserve the user's text preferences when switching modes. Byte search
+    /// has no case folding; regex v1 is case sensitive and always counts all
+    /// matches within its separately bounded complete-source admission.
     var effective: Self {
         var result = self
         if mode == .hexBytes { result.caseSensitive = true }
+        if mode == .regex { result.caseSensitive = true; result.countAllMatches = true }
         return result
     }
     /// Mode uses its own ABI entry point, never a reinterpretation of these bits.
@@ -117,6 +130,8 @@ struct AtlasReaderFindReport: Sendable {
     /// lowercase comparison. Find still verifies that spelling exactly.
     static let maximumNeedleBytes = 4096
     static let maximumExpressionBytes = 1024
+    static let maximumRegexBytes = 1024
+    static let maximumRegexSourceBytes: UInt64 = 1024 * 1024
     static let maximumWitnessBytes: UInt64 = 16_384
     static let maximumMatchedTextBytes = 16_384
     let identity: AtlasReaderIdentity
@@ -145,7 +160,8 @@ struct AtlasReaderFindReport: Sendable {
 
     static func validateNeedle(_ needle: String, mode: AtlasReaderFindMode = .literal) throws {
         if mode == .hexBytes { _ = try rawNeedle(needle); return }
-        let limit = mode == .expression ? maximumExpressionBytes : maximumNeedleBytes
+        let limit = mode == .regex ? maximumRegexBytes
+            : (mode == .expression ? maximumExpressionBytes : maximumNeedleBytes)
         guard !needle.isEmpty, needle.utf8.count <= limit, !needle.utf8.contains(0) else {
             throw AtlasReaderError.invalidInput
         }
@@ -181,8 +197,9 @@ struct AtlasReaderFindReport: Sendable {
         guard mode == .hexBytes else { try validateNeedle(draft, mode: mode); return draft }
         return try rawNeedle(draft).map { String(format: "%02x", $0) }.joined()
     }
-    static func validateMatchedText(_ text: String) throws {
-        guard !text.isEmpty, text.utf8.count <= maximumMatchedTextBytes, !text.utf8.contains(0) else {
+    static func validateMatchedText(_ text: String, allowsNUL: Bool = false) throws {
+        guard !text.isEmpty, text.utf8.count <= maximumMatchedTextBytes,
+              allowsNUL || !text.utf8.contains(0) else {
             throw AtlasReaderError.invalidInput
         }
     }
@@ -201,7 +218,8 @@ struct AtlasReaderFindReport: Sendable {
                 return "No matches satisfy this expression in the retained file."
             }
         }
-        let comparison = (options.mode == .hexBytes ? "exact byte" : (options.caseSensitive ? "exact" : "case-insensitive"))
+        let comparison = (options.mode == .regex ? "case-sensitive regex"
+            : (options.mode == .hexBytes ? "exact byte" : (options.caseSensitive ? "exact" : "case-insensitive")))
             + (expression == nil ? "" : " primary-term")
         if pageStartAfter != nil, let first = hits.first, let last = hits.last {
             let count = complete ? "\(matchesSeen)" : "at least \(matchesSeen)"
@@ -241,12 +259,14 @@ struct AtlasReaderFindReport: Sendable {
             let wire = try JSONDecoder().decode(Wire.self, from: data)
             let identity = try wire.header.identity(handle: info.identity.owner)
             let expression = try wire.expression.admit(mode: options.mode, query: expectedNeedle)
+            try wire.regex.validate(mode: options.mode)
             let primaryNeedle = expression?.primaryNeedle ?? expectedNeedle
             let expectedMode: String
             switch options.mode {
             case .literal: expectedMode = options.caseSensitive ? "exact-decoded-literal" : "unicode-lowercase-literal"
             case .expression: expectedMode = "decoded-text-expression"
             case .hexBytes: expectedMode = "raw-bytes"
+            case .regex: expectedMode = "decoded-text-regex"
             }
             guard identity.matches(info.identity), wire.header.command == "find", generation > 0,
                   AtlasReaderWire.integer(wire.query_generation) == generation,
@@ -274,6 +294,11 @@ struct AtlasReaderFindReport: Sendable {
                     throw AtlasReaderError.invalidResponse
                 }
             } else if wire.needle_hex != nil { throw AtlasReaderError.invalidResponse }
+            if options.mode == .regex {
+                guard startAfter != nil, identity.capturedBytes <= maximumRegexSourceBytes,
+                      wire.search_complete, wire.literal_original_hex == nil,
+                      wire.unsupported_at == nil else { throw AtlasReaderError.invalidResponse }
+            }
             if let expression {
                 guard startAfter != nil, wire.state != "match-limit",
                       wire.search_complete == (expression.qualified != nil),
@@ -315,28 +340,30 @@ struct AtlasReaderFindReport: Sendable {
                       offset <= identity.capturedBytes else { throw AtlasReaderError.invalidResponse }
             }
             let witnessBytes: UInt64
-            if options.caseSensitive, let hex = wire.literal_original_hex {
+            let sharedWitness = options.caseSensitive && options.mode != .regex
+            if sharedWitness, let hex = wire.literal_original_hex {
                 // Exact UTF-16 can use twice the UTF-8 query byte count. This is
                 // a marshaling bound, not a second source-encoding algorithm.
                 witnessBytes = UInt64(hex.utf8.count / 2)
                 guard retained > 0, witnessBytes > 0, witnessBytes <= maximumWitnessBytes,
                       AtlasReaderWire.validHex(hex, bytes: witnessBytes) else { throw AtlasReaderError.invalidResponse }
             } else {
-                guard !options.caseSensitive || retained == 0,
+                guard !sharedWitness || retained == 0,
                       wire.literal_original_hex == nil else { throw AtlasReaderError.invalidResponse }
                 witnessBytes = 0
             }
             var occurrences: Set<UInt64> = []
+            var previousEnd: UInt64 = 0
             let hits = try wire.hits.enumerated().map { index, hit in
                 let range = try hit.original_range.values()
-                let text = options.caseSensitive ? primaryNeedle : hit.matched_text
-                let hex = options.caseSensitive ? wire.literal_original_hex : hit.original_hex
+                let text = sharedWitness ? primaryNeedle : hit.matched_text
+                let hex = sharedWitness ? wire.literal_original_hex : hit.original_hex
                 guard let text, let hex else { throw AtlasReaderError.invalidResponse }
                 if options.mode != .hexBytes {
-                    do { try validateMatchedText(text) }
+                    do { try validateMatchedText(text, allowsNUL: options.mode == .regex) }
                     catch { throw AtlasReaderError.invalidResponse }
                 }
-                let bytes = options.caseSensitive ? witnessBytes : UInt64(hex.utf8.count / 2)
+                let bytes = sharedWitness ? witnessBytes : UInt64(hex.utf8.count / 2)
                 guard AtlasReaderWire.integer(hit.hit_index) == UInt64(index),
                       let occurrence = AtlasReaderWire.integer(hit.occurrence_id),
                       occurrence > 0, occurrence <= seen,
@@ -345,6 +372,10 @@ struct AtlasReaderFindReport: Sendable {
                       bytes > 0, bytes <= maximumWitnessBytes,
                       AtlasReaderWire.validHex(hex, bytes: bytes),
                       range.end - range.start == bytes else { throw AtlasReaderError.invalidResponse }
+                if options.mode == .regex {
+                    guard range.start >= previousEnd else { throw AtlasReaderError.invalidResponse }
+                    previousEnd = range.end
+                }
                 if let startAfter {
                     let (expected, overflow) = startAfter.addingReportingOverflow(UInt64(index) + 1)
                     guard !overflow, occurrence == expected else { throw AtlasReaderError.invalidResponse }
@@ -364,6 +395,7 @@ struct AtlasReaderFindReport: Sendable {
     private struct Wire: Decodable {
         let header: AtlasReaderWire.Header
         let expression: ExpressionWire
+        let regex: RegexWire
         let query_generation, mode, needle, state, scanned_bytes, matches_seen, retained_hits: String
         let search_complete: Bool
         let case_sensitive, count_all_matches, match_count_complete, rows_truncated: Bool?
@@ -386,6 +418,7 @@ struct AtlasReaderFindReport: Sendable {
         init(from decoder: Decoder) throws {
             header = try .init(from: decoder)
             expression = try .init(from: decoder)
+            regex = try .init(from: decoder)
             let c = try decoder.container(keyedBy: CodingKeys.self)
             query_generation = try c.decode(String.self, forKey: .query_generation)
             mode = try c.decode(String.self, forKey: .mode)
@@ -420,7 +453,7 @@ struct AtlasReaderFindReport: Sendable {
     /// Null qualification means the bounded scan could not decide the complete
     /// conjunction/exclusion predicate. An omitted key is a malformed receipt.
     private struct ExpressionWire: Decodable {
-        let anyPresent, allPresent, revalidationPresent: Bool
+        let anyPresent, allPresent, revalidationPresent, expressionPresent: Bool
         let requested_mode, realized_mode, expression, primary_needle, query_syntax, predicate_scope: String?
         let expression_qualified: Bool?
         init(from decoder: Decoder) throws {
@@ -428,6 +461,8 @@ struct AtlasReaderFindReport: Sendable {
             let required: [CodingKeys] = [.requested_mode, .realized_mode, .expression, .primary_needle,
                 .query_syntax, .predicate_scope, .expression_qualified]
             revalidationPresent = c.contains(.expression_revalidated)
+            let expressionKeys: [CodingKeys] = [.expression, .primary_needle, .predicate_scope, .expression_qualified]
+            expressionPresent = expressionKeys.contains { c.contains($0) } || revalidationPresent
             anyPresent = required.contains { c.contains($0) } || revalidationPresent
             allPresent = required.allSatisfy { c.contains($0) }
             requested_mode = try c.decodeIfPresent(String.self, forKey: .requested_mode)
@@ -440,7 +475,9 @@ struct AtlasReaderFindReport: Sendable {
         }
         func admit(mode: AtlasReaderFindMode, query: String) throws -> AtlasReaderFindExpression? {
             guard mode == .expression else {
-                guard !anyPresent else { throw AtlasReaderError.invalidResponse }
+                guard (mode == .regex ? !expressionPresent : !anyPresent) else {
+                    throw AtlasReaderError.invalidResponse
+                }
                 return nil
             }
             guard allPresent, !revalidationPresent, requested_mode == "expression",
@@ -455,6 +492,37 @@ struct AtlasReaderFindReport: Sendable {
         private enum CodingKeys: CodingKey {
             case requested_mode, realized_mode, expression, primary_needle, query_syntax, predicate_scope,
                  expression_qualified, expression_revalidated
+        }
+    }
+
+    /// Regex compatibility is separate from the expression parser. A receipt
+    /// must name the exact engine policy before variable-length witnesses gain
+    /// navigation authority; the native shell never reparses the pattern.
+    private struct RegexWire: Decodable {
+        let policyPresent, allPresent: Bool
+        let requestedMode, realizedMode, syntax, policy: String?
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            policyPresent = c.contains(.match_policy)
+            let required: [CodingKeys] = [.requested_mode, .realized_mode, .query_syntax, .match_policy]
+            allPresent = required.allSatisfy { c.contains($0) }
+            requestedMode = try c.decodeIfPresent(String.self, forKey: .requested_mode)
+            realizedMode = try c.decodeIfPresent(String.self, forKey: .realized_mode)
+            syntax = try c.decodeIfPresent(String.self, forKey: .query_syntax)
+            policy = try c.decodeIfPresent(String.self, forKey: .match_policy)
+        }
+        func validate(mode: AtlasReaderFindMode) throws {
+            guard mode == .regex else {
+                guard !policyPresent else { throw AtlasReaderError.invalidResponse }
+                return
+            }
+            guard allPresent, requestedMode == "regex", realizedMode == "decoded-text-regex",
+                  syntax == "fcb-bounded-regex/1", policy == "leftmost-longest-nonoverlapping" else {
+                throw AtlasReaderError.invalidResponse
+            }
+        }
+        private enum CodingKeys: CodingKey {
+            case requested_mode, realized_mode, query_syntax, match_policy
         }
     }
 }

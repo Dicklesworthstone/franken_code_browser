@@ -5,6 +5,7 @@
 //! the reader; source spellings and wire witnesses are encoded from its capture.
 
 mod page;
+mod regex;
 
 use super::*;
 use fcb::search::{DirectSourceScanner, QueryOptions, SearchCoverage, SearchMatch,

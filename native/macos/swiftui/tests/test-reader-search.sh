@@ -17,6 +17,7 @@ swiftc "$@" -swift-version 6 -warnings-as-errors \
     "$src/AtlasNavigationHistory.swift" "$src/AtlasSource.swift" \
     "$src/AtlasDocumentPreviewModel.swift" "$src/AtlasPagedReaderModel.swift" \
     "$src/tests/AtlasReaderSearchTests.swift" "$src/tests/AtlasReaderExpressionTests.swift" \
-    "$src/tests/AtlasReaderRawSearchTests.swift" "$src/tests/AtlasByteWindowTests.swift" -o "$out/reader-search-tests"
+    "$src/tests/AtlasReaderRawSearchTests.swift" "$src/tests/AtlasByteWindowTests.swift" \
+    "$src/tests/AtlasReaderRegexTests.swift" -o "$out/reader-search-tests"
 "$out/reader-search-tests"
 printf 'Retained test artifacts: %s\n' "$out"

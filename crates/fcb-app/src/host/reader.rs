@@ -95,6 +95,8 @@ pub enum ReaderSessionError {
     Comparison(fcb::analysis::comparison::ComparisonError),
     Delimiter(fcb::analysis::delimiters::DelimiterError),
     Query(fcb::search::QueryError), ExpressionScopeUnsupported,
+    Regex(fcb::search::regex::RegexError), RegexSourceLimit, RegexByteLimit,
+    RegexWorkLimit, RegexUnsupportedText, RegexMatchLimit,
 }
 impl std::fmt::Display for ReaderSessionError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -110,6 +112,12 @@ impl std::fmt::Display for ReaderSessionError {
             Self::Comparison(e) => write!(f, "{e}"),
             Self::Delimiter(e) => write!(f, "{e}"),
             Self::Query(e) => write!(f, "{e}"),
+            Self::Regex(e) => write!(f, "{e}"),
+            Self::RegexSourceLimit => f.write_str("READER_REGEX_SOURCE_LIMIT"),
+            Self::RegexByteLimit => f.write_str("READER_REGEX_BYTE_LIMIT"),
+            Self::RegexWorkLimit => f.write_str("READER_REGEX_WORK_LIMIT"),
+            Self::RegexUnsupportedText => f.write_str("READER_REGEX_UNSUPPORTED_TEXT"),
+            Self::RegexMatchLimit => f.write_str("READER_REGEX_MATCH_LIMIT"),
             Self::ExpressionScopeUnsupported => f.write_str("READER_SESSION_EXPRESSION_SCOPE_UNSUPPORTED"),
             Self::MissingDocument => f.write_str("READER_SESSION_NO_DOCUMENT"),
             Self::MissingDocumentLinks => f.write_str("READER_SESSION_NO_DOCUMENT_LINKS"),
@@ -140,6 +148,9 @@ impl From<fcb::search::QueryError> for ReaderSessionError {
     fn from(e: fcb::search::QueryError) -> Self {
         if e == fcb::search::QueryError::Canceled { Self::Canceled } else { Self::Query(e) }
     }
+}
+impl From<fcb::search::regex::RegexError> for ReaderSessionError {
+    fn from(e: fcb::search::regex::RegexError) -> Self { Self::Regex(e) }
 }
 impl From<fcb::search::symbols::ReferenceError> for ReaderSessionError {
     fn from(e: fcb::search::symbols::ReferenceError) -> Self { Self::Reference(e) }
