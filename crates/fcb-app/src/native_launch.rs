@@ -228,31 +228,24 @@ fn open_arguments(bundle: &Path, mode: BundleMode, root: Option<&Path>)
     if let Some(root) = root {
         if mode == BundleMode::NativeDocuments { return document_arguments(bundle, root); }
         if mode == BundleMode::NativePicker { return Err(Failure::RootGrant); }
-        if !root.is_absolute() || !bounded_path(root) || root.to_str().is_none() { return Err(Failure::Path); }
         // Existing instances do not receive argv again. Each explicit project
         // gets its own native process rather than silently opening the old root.
         arguments.push("-n".into());
     }
     arguments.push("-a".into()); arguments.push(bundle.as_os_str().to_owned());
     if let Some(root) = root {
-        // ContentView reads fcb.root from UserDefaults. NSArgumentDomain supplies
-        // this per-launch override without writing the persistent defaults DB.
+        // All native readers must receive the same component-normal root,
+        // including for a directory launch from the current working directory.
         arguments.push("--args".into()); arguments.push("-fcb.root".into());
-        arguments.push(root.as_os_str().to_owned());
+        arguments.push(reader_root(root)?.into_os_string());
     }
     Ok(arguments)
 }
 
-/// A filename request opens only its immediate parent as the metadata project.
-/// The native range reader requires a component-normal root. Dot/slash cleanup
-/// preserves native bytes. Parent traversal needs filesystem resolution because
-/// an earlier symlink can change which directory ".." names.
-fn file_target(path: &Path) -> Result<(PathBuf, OsString), Failure> {
-    if !path.is_absolute() || !bounded_path(path) || path.to_str().is_none() {
-        return Err(Failure::Path);
-    }
-    let root = path.parent().ok_or(Failure::Path)?;
-    let name = path.file_name().ok_or(Failure::Path)?;
+/// The native range reader requires a component-normal root. Keep native
+/// spelling when removing "." and redundant slashes. A ".." after a symlink
+/// must use the filesystem's parent, not the lexical parent of the link.
+fn reader_root(root: &Path) -> Result<PathBuf, Failure> {
     if !root.is_absolute() || !bounded_path(root) { return Err(Failure::Path); }
     let root = if root.components().any(|part| part == std::path::Component::ParentDir) {
         std::fs::canonicalize(root).map_err(|_| Failure::Source)?
@@ -260,6 +253,16 @@ fn file_target(path: &Path) -> Result<(PathBuf, OsString), Failure> {
         root.components().collect::<PathBuf>()
     };
     if !bounded_path(&root) || root.to_str().is_none() { return Err(Failure::Path); }
+    Ok(root)
+}
+
+/// A filename request opens only its immediate parent as the metadata project.
+fn file_target(path: &Path) -> Result<(PathBuf, OsString), Failure> {
+    if !path.is_absolute() || !bounded_path(path) || path.to_str().is_none() {
+        return Err(Failure::Path);
+    }
+    let root = reader_root(path.parent().ok_or(Failure::Path)?)?;
+    let name = path.file_name().ok_or(Failure::Path)?;
     Ok((root, name.to_owned()))
 }
 
@@ -555,6 +558,11 @@ mod tests {
         symlink(&adjacent, project.join("link")).unwrap();
         fs::write(nested.join("é.rs"), b"selected").unwrap();
         fs::write(adjacent.join("elsewhere.rs"), b"sibling").unwrap();
+        // Reaching ".." through a symlink must resolve the link target's
+        // parent. Popping "link" lexically would select the project instead.
+        let via_link = project.join("link/..");
+        let arguments = open_arguments(Path::new("/Browser.app"), BundleMode::ProjectArgument, Some(&via_link)).unwrap();
+        assert_eq!(arguments.last().unwrap(), fs::canonicalize(&scratch).unwrap().as_os_str());
         let target = scoped_file_target(&nested.join("../nested/é.rs"), &project).unwrap();
         assert_eq!(target, (fs::canonicalize(&project).unwrap(), "sources/nested/é.rs".into()));
         assert_eq!(scoped_file_target(&adjacent.join("elsewhere.rs"), &project), Err(Failure::OutsideRoot));
@@ -657,6 +665,19 @@ mod tests {
             args(&["-a", "/My App.app"]));
         assert_eq!(open_arguments(Path::new("relative.app"), BundleMode::ProjectArgument, None), Err(Failure::Path));
     }
+    #[test]
+    fn directory_launches_use_the_same_component_normal_root_as_file_readers() {
+        let app = Path::new("/Browser.app");
+        for (input, expected) in [
+            ("/work/project/.", "/work/project"),
+            ("/work//./資料///", "/work/資料"),
+            ("/./", "/"),
+        ] {
+            let arguments = open_arguments(app, BundleMode::ProjectRelativeFileArgument, Some(Path::new(input))).unwrap();
+            assert_eq!(arguments, args(&["-n", "-a", "/Browser.app", "--args", "-fcb.root", expected]));
+        }
+    }
+
     #[test]
     fn accepted_and_rejected_helper_statuses_are_not_readiness_claims() {
         assert_eq!(await_handoff(|| Ok(Some(true)), || true, || true, || panic!("no pause")), Handoff::Accepted);
