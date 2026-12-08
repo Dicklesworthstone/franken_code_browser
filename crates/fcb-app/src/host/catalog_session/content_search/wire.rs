@@ -86,8 +86,8 @@ impl CatalogContentSearchSession {
         integer(out, "revision", self.revision)?;
         integer(out, "progress_sequence", self.revision)?;
         out.literal(",\"root_path\":")?; out.path(&self.grant().root_path().to_path_buf())?;
-        out.literal(",\"scope\":\"progressively-discovered-whole-files\",\"strategy\":\"streaming-whole-file\",
-            \"capture_kind\":\"literal-witnesses-with-context\",\"source_observation\":\"per-file-streams-not-atomic-workspace\",
+        out.literal(",\"scope\":\"progressively-discovered-whole-files\",\"strategy\":\"streaming-whole-file\",\
+            \"capture_kind\":\"literal-witnesses-with-context\",\"source_observation\":\"per-file-streams-not-atomic-workspace\",\
             \"ordering\":\"provisional-discovery-order\",\"membership\":\"progressive-observation\",\"discovery_policy\":")?;
         out.quoted(self.catalog.discovery_policy().name())?;
         self.catalog.encode_discovery_scope(out)?;
@@ -109,13 +109,13 @@ impl CatalogContentSearchSession {
         if let Some(expression) = &self.expression {
             out.literal(",\"expression\":")?; out.quoted(&expression.raw_query)?;
             out.literal(",\"primary_needle\":")?; out.quoted(&expression.primary_needle)?;
-            out.literal(",\"query_syntax\":\"fcb-bounded-expression/1\",\"predicate_scope\":\"same-observed-stream\",
+            out.literal(",\"query_syntax\":\"fcb-bounded-expression/1\",\"predicate_scope\":\"same-observed-stream\",\
                 \"path_filter_domain\":\"root-relative-utf8-or-escaped-search-key\"")?;
             integer(out, "expression_scope_files", self.expression_scope_files)?;
             integer(out, "expression_excluded_files", self.eligible - self.expression_scope_files)?;
         }
         if self.options.mode == CatalogContentSearchMode::Occurrences {
-            out.literal(",\"evidence_level\":\"whole-token-text-candidate\",\"includes_comments_and_literals\":true,
+            out.literal(",\"evidence_level\":\"whole-token-text-candidate\",\"includes_comments_and_literals\":true,\
                 \"compiler_resolved\":false,\"semantic_complete\":false")?;
         }
         if let Some(files) = self.options.scope.region_files() {
