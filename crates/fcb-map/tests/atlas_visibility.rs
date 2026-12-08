@@ -87,6 +87,37 @@ fn sufficient_budget_resolves_the_real_layout_files_without_duplicate_leaves() {
     }
 }
 
+
+#[test]
+fn selected_label_stays_on_the_drawn_part_of_a_zoomed_parcel() {
+    use fcb_map::{candidates_from_visible_parcels, place_labels, LabelLimits, LabelMeasureCache};
+    let layout = fixture();
+    let budget = budget();
+    let index = AtlasIndex::build(&layout, AtlasBuildLimits::default(), &budget, allocation(1), || false).unwrap();
+    let file = index.find_path(b"d1/file-012.rs").unwrap();
+    let bounds = index.bounds_in(file, index.root_node()).unwrap();
+    let origin = Point2D::new(bounds.min_x() + bounds.size().width() * 0.1,
+        bounds.min_y() + bounds.size().height() * 0.1).unwrap();
+    let scale = (800.0 / bounds.size().width()).max(600.0 / bounds.size().height()) * 8.0;
+    let camera = Camera2D::new(CameraGeneration::new(owner(), 1).unwrap(), display(2.0, 1), origin, scale).unwrap();
+    let plan = plan(&index, index.root_node(), camera, exact(), VisibleLimits::default(), None, &budget, 2);
+    assert_eq!(plan.parcels().len(), 1);
+    assert_eq!(plan.parcels()[0].node(), file);
+
+    let mut cache = LabelMeasureCache::new();
+    let candidates = candidates_from_visible_parcels(plan.parcels(),
+        |key| String::from_utf8(index.node(key).ok()?.path().to_vec()).ok(), Some(file), &mut cache);
+    let labels = place_labels(&candidates, &camera, LabelLimits::default(), None).unwrap();
+    assert_eq!(labels.labels().len(), 1);
+    let label = &labels.labels()[0];
+    assert_eq!(label.node, file);
+    assert_eq!(label.text, "file-012.rs");
+    assert!(label.is_selected);
+    let rect = label.screen_rect;
+    assert!((rect.min_x() + rect.size().width() / 2.0 - 400.0).abs() < 1e-8);
+    assert!((rect.min_y() + rect.size().height() / 2.0 - 300.0).abs() < 1e-8);
+}
+
 #[test]
 fn hidden_directory_leaf_growth_does_not_add_interaction_work() {
     let mut visits = Vec::new();

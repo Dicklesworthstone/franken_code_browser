@@ -60,6 +60,7 @@ pub enum AggregateReason { Leaf, Distance, ItemLimit, WorkLimit, Precision }
 pub struct VisibleParcel {
     node: AtlasNodeId,
     detail: AtlasDetail,
+    pub(crate) local_bounds: Rect2D,
     logical_rect: Rect2D,
     represented_leaves: usize,
     pub(crate) first_leaf: usize,
@@ -276,7 +277,7 @@ impl<'index, 'layout, 'previous> VisibleQuery<'index, 'layout, 'previous> {
                 (branch.parent, AtlasDetail::SiblingGroup, branch.first_leaf, branch.leaves)
             }
         };
-        self.items.push(VisibleParcel { node: self.index.key(node), detail, logical_rect: screen,
+        self.items.push(VisibleParcel { node: self.index.key(node), detail, local_bounds: visit.bounds, logical_rect: screen,
             first_leaf, represented_leaves: leaves, reason });
         self.stats.emitted_items += 1;
         match reason {

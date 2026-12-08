@@ -83,6 +83,7 @@ pub struct LabelContext {
 pub struct LabelCandidate {
     pub node: AtlasNodeId,
     pub text: String,
+    /// Parcel bounds in the camera's local atlas coordinate system.
     pub logical_bounds: Rect2D,
     pub importance: u32,
     pub context: LabelContext,
@@ -396,7 +397,7 @@ pub fn place_labels(
     // to guarantee that label budget/collision pressure cannot cull the selected item.
     if let Some(sel_idx) = selected_idx {
         let sel_cand = &candidates[sel_idx];
-        if let Some(screen_rect) = compute_label_rect(sel_cand, camera, padding) {
+        if let Some(screen_rect) = compute_label_rect(sel_cand, camera) {
             let padded_rect = expand_rect(screen_rect, padding)?;
             grid.insert(padded_rect);
             placed_labels.push(PlacedLabel {
@@ -427,7 +428,7 @@ pub fn place_labels(
         }
 
         let cand = &candidates[idx];
-        let Some(screen_rect) = compute_label_rect(cand, camera, padding) else {
+        let Some(screen_rect) = compute_label_rect(cand, camera) else {
             continue;
         };
 
@@ -467,16 +468,14 @@ pub fn place_labels(
 fn compute_label_rect(
     candidate: &LabelCandidate,
     camera: &Camera2D,
-    _padding: f64,
 ) -> Option<Rect2D> {
-    // Project parcel center to screen coordinates
-    let center = Point2D::new(
-        candidate.logical_bounds.min_x() + candidate.logical_bounds.size().width() / 2.0,
-        candidate.logical_bounds.min_y() + candidate.logical_bounds.size().height() / 2.0,
-    )
-    .ok()?;
-
-    let screen_center = camera.local_to_logical(center).ok()?;
+    // Center the label within the part actually drawn. A deep zoom can
+    // leave the parcel's geometric center many screens outside the view.
+    let visible = camera.project_clipped(candidate.logical_bounds).ok()??;
+    let screen_center = Point2D::new(
+        visible.min_x() + visible.size().width() / 2.0,
+        visible.min_y() + visible.size().height() / 2.0,
+    ).ok()?;
 
     let label_w = candidate.estimated_size.width();
     let label_h = candidate.estimated_size.height();
@@ -526,7 +525,7 @@ pub fn candidates_from_visible_parcels(
         candidates.push(LabelCandidate::new(
             parcel.node(),
             filename,
-            parcel.logical_rect(),
+            parcel.local_bounds,
             parcel.represented_leaves() as u32,
             LabelContext {
                 is_selected,
