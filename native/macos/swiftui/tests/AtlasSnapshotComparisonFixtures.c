@@ -3,10 +3,10 @@
 #include <stdlib.h>
 #include <string.h>
 
-static uint64_t calls[10];
+static uint64_t calls[11];
 static int result_mode;
 void fixture_snapshot_comparison_mode(int mode) { result_mode = mode; }
-uint64_t fixture_snapshot_comparison_count(uint64_t index) { assert(index < 10); return calls[index]; }
+uint64_t fixture_snapshot_comparison_count(uint64_t index) { assert(index < 11); return calls[index]; }
 static char *reply(void) {
     if (result_mode == 1) return NULL;
     if (result_mode == 2) { char *p = malloc(3); assert(p); p[0] = (char)0xff; p[1] = 'x'; p[2] = 0; return p; }
@@ -40,6 +40,13 @@ char *fcb_snapshot_comparison_step_cancelable(uint64_t handle, uint64_t generati
 char *fcb_snapshot_comparison_page(uint64_t handle, uint64_t generation, uint64_t filter, uint64_t start, uint64_t limit) {
     assert(handle == UINT64_MAX - 10 && generation == UINT64_MAX - 9);
     assert(filter < 9 && start == UINT64_MAX - 7 && limit == 64); calls[5]++; return reply();
+}
+char *fcb_snapshot_comparison_locate_path(uint64_t handle, uint64_t generation,
+    const uint8_t *path, size_t path_length, uint64_t limit) {
+    static const uint8_t expected[] = {'s', 'r', 'c', '/', 0xff, '.', 'r', 's'};
+    assert(handle == UINT64_MAX - 10 && generation == UINT64_MAX - 9 && limit == 128);
+    assert(path && path_length == sizeof expected && memcmp(path, expected, sizeof expected) == 0);
+    calls[10]++; return reply();
 }
 char *fcb_snapshot_comparison_open_reader(uint64_t handle, uint64_t reader, uint64_t generation, uint64_t entry, uint64_t side) {
     assert(handle == UINT64_MAX - 10 && reader == UINT64_MAX - 6 && generation == UINT64_MAX - 9);

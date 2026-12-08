@@ -112,6 +112,16 @@ fn filters_keep_global_entry_ids_and_metadata_work_never_reads_member_payloads()
         (SnapshotChangeFilter::Unavailable, vec![5])] {
         assert_eq!(numbers(&page(&table, handle, 7, filter), "entry_id"), expected);
     }
+    let lookup = || Command::LocatePath { generation: 7, path: b"same.rs", limit: 2 };
+    let result = table.execute(handle, lookup(), || false).unwrap();
+    assert_eq!(numbers(result.as_str(), "entry_id"), vec![4, 5]);
+    let mut interrupted = false;
+    let result = table.execute(handle, lookup(), || {
+        if !interrupted { table.cancel(handle).unwrap(); interrupted = true; }
+        false
+    });
+    assert!(matches!(result, Err(AccessError::Canceled)));
+    assert_eq!(numbers(table.execute(handle, lookup(), || false).unwrap().as_str(), "entry_id"), vec![4, 5]);
     let info = table.execute(handle, Command::Info, || false).unwrap();
     assert_eq!(numbers(info.as_str(), "member_bytes_read"), vec![0, 0]);
     assert_eq!(numbers(info.as_str(), "member_read_calls"), vec![0, 0]);

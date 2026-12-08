@@ -1,5 +1,6 @@
 #ifndef FCB_SNAPSHOT_COMPARISON_H
 #define FCB_SNAPSHOT_COMPARISON_H
+#include <stddef.h>
 #include <stdint.h>
 #include "fcb_reader_sessions.h"
 #ifdef __cplusplus
@@ -61,6 +62,13 @@ char *fcb_snapshot_comparison_step_cancelable(uint64_t handle, uint64_t generati
  * instead of claiming an addition/removal from an unobserved opposite side. */
 char *fcb_snapshot_comparison_page(uint64_t handle, uint64_t generation, uint64_t filter,
                                   uint64_t start, uint64_t limit);
+
+/* Locate a member by its exact relative path in the accepted generation.
+ * path borrows 1..2048 readable bytes through return. It is length-delimited,
+ * accepts non-UTF-8 names, and must contain no NUL or empty, "." or ".."
+ * component. limit is 1..128. Lookup uses archived comparison metadata. */
+char *fcb_snapshot_comparison_locate_path(uint64_t handle, uint64_t generation,
+                                         const uint8_t *path, size_t path_length, uint64_t limit);
 
 /* reader is an existing EMPTY handle from fcb_reader_create() in this library
  * instance. Side: 0 before, 1 after. Entry and archive identities are rechecked;

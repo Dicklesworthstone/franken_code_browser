@@ -25,12 +25,13 @@ fn header_and_export_types_agree_for_every_comparison_entrypoint() {
     let _: unsafe extern "C" fn(u64, u64, u64, Option<SearchCancellationCallback>, *mut c_void)
         -> *mut c_char = fcb_snapshot_comparison_step_cancelable;
     let _: extern "C" fn(u64, u64, u64, u64, u64) -> *mut c_char = fcb_snapshot_comparison_page;
+    let _: unsafe extern "C" fn(u64, u64, *const u8, usize, u64) -> *mut c_char = fcb_snapshot_comparison_locate_path;
     let _: extern "C" fn(u64, u64, u64, u64, u64) -> *mut c_char = fcb_snapshot_comparison_open_reader;
     let _: extern "C" fn(u64) -> u8 = fcb_snapshot_comparison_cancel;
     let _: extern "C" fn(u64) -> u8 = fcb_snapshot_comparison_close;
     let header = include_str!("../include/fcb_snapshot_comparison.h");
     for name in ["create", "open", "open_cancelable", "info", "begin", "begin_cancelable", "step",
-        "step_cancelable", "page", "open_reader", "cancel", "close"] {
+        "step_cancelable", "page", "locate_path", "open_reader", "cancel", "close"] {
         assert_eq!(header.matches(&format!("fcb_snapshot_comparison_{name}(")).count(), 1, "{name}");
     }
 }
@@ -100,7 +101,7 @@ fn archives() -> (std::path::PathBuf, CString, CString) {
     for (index, name, source) in [(1, "before.fcbs", b"old captured text".as_slice()),
         (2, "after.fcbs", b"new captured text".as_slice())] {
         let bytes = SnapshotBytes::encode(owner, true, "comparison-c", &[SnapshotEntry {
-            path: b"source.rs", observed_bytes: source.len() as u64, data: SnapshotData::Captured(source) }],
+            path: b"src/\xff.rs", observed_bytes: source.len() as u64, data: SnapshotData::Captured(source) }],
             SnapshotLimits::default(), &budget, ResourceAllocationId::new(index).unwrap(), || false).unwrap();
         let path = root.join(name); std::fs::write(&path, bytes.bytes()).unwrap();
         paths.push(CString::new(path.to_str().unwrap()).unwrap());
@@ -127,6 +128,21 @@ fn actual_c_workflow_retains_full_width_generation_and_independent_exact_readers
     let rows = take(fcb_snapshot_comparison_page(handle, generation, 3, 0, 64));
     assert_eq!(number(&rows, "comparison_generation"), generation);
     assert_eq!(number(&rows, "matching_entries"), 1);
+    let path = b"src/\xff.rs";
+    let locate = |path: &[u8], generation: u64, limit: u64| take(unsafe {
+        fcb_snapshot_comparison_locate_path(handle, generation, path.as_ptr(), path.len(), limit)
+    });
+    let found = locate(path, generation, 64);
+    assert_eq!(number(&found, "comparison_generation"), generation);
+    assert_eq!(number(&found, "entry_id"), number(&rows, "entry_id"));
+    assert!(found.contains("7372632fff2e7273"));
+    assert!(locate(b"src/\\xff.rs", generation, 64).contains("SNAPSHOT_COMPARISON_PATH_NOT_FOUND"));
+    assert!(locate(path, generation - 1, 64).contains("STALE_GENERATION"));
+    assert!(locate(path, generation, 0).contains("\"status\":\"error\""));
+    for (ptr, len) in [(std::ptr::null(), 1), (path.as_ptr(), 0), (path.as_ptr(), usize::MAX)] {
+        assert!(take(unsafe { fcb_snapshot_comparison_locate_path(handle, generation, ptr, len, 1) })
+            .contains("HANDLE_INVALID_ARGUMENT"));
+    }
     let reader = crate::reader_ffi::fcb_reader_create(); assert_ne!(reader, 0);
     let opened = take(fcb_snapshot_comparison_open_reader(handle, reader, generation, 1, 1));
     assert_eq!(number(&opened, "reader_owner"), reader);

@@ -1783,6 +1783,17 @@ previous/next navigation follows the returned page boundaries.
 **Compare file** opens both retained versions in the existing byte-comparison
 reader, with paired range selection and Previous/Next change navigation as
 described above.
+
+For a file that changed names or directories, choose **Pair files → Use as
+before member** on its earlier path. On the later path choose **Pair files →
+Compare with marked before member**. The mark survives filter and page
+changes. The two reader panes identify their respective archive and path.
+
+Use **Go to path** to jump straight to a project-relative path anywhere in
+the accepted comparison. **Hex bytes** accepts the exact native path in
+hexadecimal, including names that cannot be represented as UTF-8. A match
+opens the All files list at that row. Looking up a path reads only metadata.
+
 An unavailable member stays visible with its recorded reason. A captured empty
 file remains readable. **Keep in Reading Desk** retains a source for notes,
 bookmarks and checkpoints after the comparison closes.

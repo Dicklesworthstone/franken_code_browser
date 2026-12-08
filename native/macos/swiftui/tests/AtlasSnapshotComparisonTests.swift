@@ -58,7 +58,41 @@ import Foundation
         precondition(model.page?.identity.owner != before.owner && model.markedBefore == nil)
     }
 
+    @MainActor private static func locateMembersAcrossFilters() async throws {
+        precondition(AtlasSnapshotComparisonPath.memberInput("FF2E7273", hexadecimal: true) == [255, 46, 114, 115])
+        precondition(AtlasSnapshotComparisonPath.memberInput("2e2e2f78", hexadecimal: true) == nil)
+        precondition(AtlasSnapshotComparisonPath.memberInput("x/../y", hexadecimal: false) == nil)
+        precondition(AtlasSnapshotComparisonPath.memberInput("FFA", hexadecimal: true) == nil)
+        precondition(AtlasSnapshotComparisonPath.memberInput("e\u{301}", hexadecimal: false) == [101, 204, 129])
+        let fixture = SnapshotComparisonFixture(), model = AtlasSnapshotComparisonModel(transport: fixture.transport)
+        defer { model.close() }
+        model.open(before: "/before.fcbs", after: "/after.fcbs", beforeAccess: nil, afterAccess: nil)
+        await waitFor { !model.busy }
+        model.setFilter(.removed); await waitFor { !model.busy }
+        let removed = model.page!, mark = removed.rows[0]
+        model.markBefore(mark, from: removed)
+        model.locatePath("file-0170.rs", hexadecimal: false); await waitFor { !model.busy }
+        let found = model.page!
+        precondition(found.filter == .all && found.rows.first?.id == 170 && found.start == 169)
+        precondition(found.next == 233 && model.markedBefore == mark)
+        precondition(found.info.io == removed.info.io && fixture.log.allSatisfy { $0 != "open-reader" })
+        model.locatePath("no-such-file", hexadecimal: false); await waitFor { !model.busy }
+        precondition(model.page?.id == found.id && model.notice.contains("Neither saved manifest"))
+        fixture.patch { phase, value in
+            var value = value
+            if phase == "locate" { value["offset"] = "0" }
+            return value
+        }
+        model.locatePath("file-0170.rs", hexadecimal: false); await waitFor { !model.busy }
+        precondition(model.page?.id == found.id && model.notice == AtlasSnapshotComparisonError.invalidResponse.message)
+        fixture.patch { _, value in value }
+        model.locatePath(SnapshotComparisonFixture.hex("only-after.rs".utf8), hexadecimal: true)
+        await waitFor { !model.busy }
+        precondition(model.page?.rows.first?.path.bytes == Array("only-after.rs".utf8) && model.markedBefore == mark)
+    }
+
     @MainActor static func main() async throws {
+        try await locateMembersAcrossFilters()
         try await compareDifferentMembers()
         let identity = try info().identity
         let valid = SnapshotComparisonFixture.page(owner: owner)

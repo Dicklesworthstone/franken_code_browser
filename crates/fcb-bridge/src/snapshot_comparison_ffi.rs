@@ -135,6 +135,22 @@ pub extern "C" fn fcb_snapshot_comparison_page(handle: u64, generation: u64,
     reply(|| answer(handle, |sessions| sessions.execute(handle, Command::Page {
         generation, filter: filter(filter_code)?, start: number(start)?, limit: number(limit)? }, || false)))
 }
+/// Locate one exact archive member in the accepted comparison generation.
+/// # Safety
+/// For admitted lengths, path must address path_length readable bytes stable
+/// through return. It need not be UTF-8 or NUL-terminated. Release every
+/// non-null result once with fcb_free_string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fcb_snapshot_comparison_locate_path(handle: u64, generation: u64,
+    path: *const u8, path_length: usize, limit: u64) -> *mut c_char {
+    reply(|| answer(handle, |sessions| {
+        if path.is_null() || !(1..=SnapshotLimits::paged().max_path_bytes).contains(&path_length) {
+            return Err(AccessError::InvalidArgument);
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(path, path_length) };
+        sessions.execute(handle, Command::LocatePath { generation, path: bytes, limit: number(limit)? }, || false)
+    }))
+}
 /// Reverify one selected archived member and install it into an existing EMPTY
 /// reader. Side 0 is before, 1 is after. No live source path is reopened, and
 /// already opened readers remain independent when this comparison closes.

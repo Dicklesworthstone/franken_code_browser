@@ -16,6 +16,7 @@ enum AtlasSnapshotComparisonError: Error, Sendable {
         case .invalidInput: return "Choose two saved FCBS archives and a current captured comparison entry."
         case .invalidResponse: return "The saved comparison response could not be verified. The previous accepted comparison remains available."
         case .canceled: return "Saved comparison work was canceled."
+        case .engine("SNAPSHOT_COMPARISON_PATH_NOT_FOUND"): return "Neither saved manifest contains that exact member path."
         case .engine(let code): return "The saved comparison operation was refused (\(code))."
         }
     }
@@ -79,6 +80,7 @@ struct AtlasSnapshotComparisonTransport: Sendable {
     let close: @Sendable (UInt64) -> Bool
     let retirementFailed: @Sendable () -> Void
     let readerDomain: UUID?
+    var locatePath: (@Sendable (UInt64, UInt64, [UInt8], UInt64) throws -> String?)? = nil
 }
 
 struct AtlasSnapshotComparisonPath: Sendable, Equatable {
@@ -104,6 +106,18 @@ struct AtlasSnapshotComparisonPath: Sendable, Equatable {
             && !bytes.split(separator: 47, omittingEmptySubsequences: false).contains {
                 $0.isEmpty || $0.elementsEqual([46]) || $0.elementsEqual([46, 46])
             }
+    }
+    static func memberInput(_ input: String, hexadecimal: Bool) -> [UInt8]? {
+        guard input.utf8.count <= (hexadecimal ? 4096 : 2048) else { return nil }
+        let bytes: [UInt8]
+        if hexadecimal {
+            guard input.utf8.allSatisfy({ $0 < 128 }),
+                  let decoded = try? AtlasReaderWire.pathBytes(input.lowercased()) else { return nil }
+            bytes = decoded
+        } else {
+            bytes = Array(input.utf8)
+        }
+        return validMember(bytes) ? bytes : nil
     }
     static func validArchive(_ path: String) -> Bool {
         path.hasPrefix("/") && path.utf8.count <= 4096 && !path.utf8.contains(0)
@@ -435,21 +449,23 @@ struct AtlasSnapshotComparisonPage: Identifiable, Sendable {
     var building: Bool { progress.building }
 
     static func decode(_ json: String?, identity: AtlasSnapshotComparisonIdentity, generation: UInt64,
-        command: String, filter: AtlasSnapshotComparisonFilter = .differences, start: UInt64 = 0,
-        limit: UInt64 = 64) throws -> Self {
+        command: String, filter: AtlasSnapshotComparisonFilter = .differences, start expectedStart: UInt64 = 0,
+        limit: UInt64 = 64, locating path: [UInt8]? = nil) throws -> Self {
         do {
-            guard ["begin", "step", "page"].contains(command), (1...128).contains(limit) else {
+            guard ["begin", "step", "page"].contains(command), (1...128).contains(limit),
+                  path == nil || (command == "page" && filter == .all) else {
                 throw AtlasSnapshotComparisonError.invalidInput
             }
             let w = try AtlasSnapshotComparisonWire.admit(json, owner: identity.owner, command: command)
             let info = try w.info()
             guard info.identity == identity else { throw AtlasSnapshotComparisonError.invalidResponse }
             let progress = try AtlasSnapshotComparisonProgress(w, info: info, generation: generation)
-            let total = try w.number("matching_entries")
-            guard try w.text("filter") == filter.rawValue, try w.number("offset") == start,
+            let total = try w.number("matching_entries"), start = try w.number("offset")
+            guard try w.text("filter") == filter.rawValue, path != nil || start == expectedStart,
                   try w.number("limit") == limit, total == progress.count(for: filter), start <= total,
                   command != "page" || !progress.building else { throw AtlasSnapshotComparisonError.invalidResponse }
             let rows = try w.array("entries").map { try AtlasSnapshotComparisonRow($0, identity: identity) }
+            if let path, rows.first?.path.bytes != path { throw AtlasSnapshotComparisonError.invalidResponse }
             let maximum = min(limit, total - start), emitted = UInt64(rows.count)
             let next = try w.optionalNumber("next_offset"), limited = try w.flag("page_limited")
             guard emitted <= maximum, maximum == 0 ? emitted == 0 : emitted > 0,

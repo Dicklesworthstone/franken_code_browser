@@ -13,6 +13,8 @@ import AppKit
     @State private var readerTask: Task<Void, Never>?
     @State private var readerTicket = UUID()
     @State private var selection: AtlasSnapshotComparisonSelection?
+    @State private var pathInput = ""
+    @State private var hexPath = false
     @State private var pageStarts: [UInt64] = []
     @State private var paginationScope: PaginationScope?
     @Environment(\.dismiss) private var dismiss
@@ -51,7 +53,7 @@ import AppKit
                     }.padding(.horizontal, 14).padding(.bottom, 8)
                 }
                 Divider()
-                changeList(page)
+                changeList(page).id(page.id)
             } else {
                 VStack(spacing: 14) {
                     Image(systemName: "doc.on.doc").font(.system(size: 42)).foregroundStyle(.secondary)
@@ -163,6 +165,15 @@ import AppKit
                  : "\(page.start + 1)–\(page.start + UInt64(page.rows.count)) of \(page.total)")
                 .font(.caption).foregroundStyle(.secondary)
             Spacer()
+            Picker("Path format", selection: $hexPath) {
+                Text("Path").tag(false)
+                Text("Hex bytes").tag(true)
+            }.labelsHidden().fixedSize()
+            TextField(hexPath ? "Member path in hex" : "Exact member path", text: $pathInput)
+                .textFieldStyle(.roundedBorder)
+                .onSubmit { if canRead { model.locatePath(pathInput, hexadecimal: hexPath) } }
+            Button("Go to path") { model.locatePath(pathInput, hexadecimal: hexPath) }
+                .disabled(!canRead || !model.canLocatePath || pathInput.isEmpty)
         }.controlSize(.small).padding(.horizontal, 14).padding(.vertical, 8)
     }
 
@@ -316,8 +327,10 @@ import AppKit
         }
     }
     private func previousStart(_ page: AtlasSnapshotComparisonPage) -> UInt64? {
-        guard paginationScope == scope(page) else { return nil }
-        return pageStarts.filter { $0 < page.start }.max()
+        guard paginationScope == scope(page), page.start > 0 else { return nil }
+        // A direct lookup may enter the middle of the manifest without traversing earlier pages.
+        let lowerBound = page.start > page.limit ? page.start - page.limit : 0
+        return pageStarts.filter { lowerBound <= $0 && $0 < page.start }.max() ?? lowerBound
     }
     private func previousPage(_ page: AtlasSnapshotComparisonPage) {
         if let start = previousStart(page) { model.loadPage(start: start) }

@@ -17,6 +17,9 @@ private func snapshotComparisonStep(_ owner: UInt64, _ generation: UInt64, _ max
 @_silgen_name("fcb_snapshot_comparison_page")
 private func snapshotComparisonPage(_ owner: UInt64, _ generation: UInt64, _ filter: UInt64,
     _ start: UInt64, _ limit: UInt64) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("fcb_snapshot_comparison_locate_path")
+private func snapshotComparisonLocatePath(_ owner: UInt64, _ generation: UInt64, _ path: UnsafePointer<UInt8>?,
+    _ length: Int, _ limit: UInt64) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("fcb_snapshot_comparison_open_reader")
 private func snapshotComparisonReader(_ owner: UInt64, _ reader: UInt64, _ generation: UInt64,
     _ entry: UInt64, _ side: UInt64) -> UnsafeMutablePointer<CChar>?
@@ -50,7 +53,14 @@ extension AtlasSnapshotComparisonTransport {
     }, cancel: { snapshotComparisonCancel($0) == 1 }, close: { snapshotComparisonClose($0) == 1 },
         retirementFailed: {
             try? FileHandle.standardError.write(contentsOf: Data("FCB_SNAPSHOT_COMPARISON_RETIREMENT_UNAVAILABLE\n".utf8))
-        }, readerDomain: AtlasReaderTransport.native.comparison?.domain)
+        }, readerDomain: AtlasReaderTransport.native.comparison?.domain, locatePath: { owner, generation, path, limit in
+            guard AtlasSnapshotComparisonPath.validMember(path), (1...128).contains(limit) else {
+                throw AtlasSnapshotComparisonError.invalidInput
+            }
+            return try path.withUnsafeBufferPointer { bytes in
+                try take(snapshotComparisonLocatePath(owner, generation, bytes.baseAddress, bytes.count, limit))
+            }
+        })
 
     private static func polling<T>(_ flag: AtlasSearchCancellation,
         _ work: (SnapshotComparisonPoll, UnsafeMutableRawPointer) throws -> T) rethrows -> T {

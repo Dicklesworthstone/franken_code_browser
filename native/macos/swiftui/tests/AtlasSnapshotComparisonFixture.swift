@@ -192,7 +192,16 @@ final class SnapshotComparisonFixture: @unchecked Sendable {
         }, cancel: { _ in self.lock.lock(); self.events.append("cancel"); self.lock.unlock(); return true },
         close: { owner in
             self.lock.lock(); self.states.removeValue(forKey: owner); self.events.append("close"); self.lock.unlock(); return true
-        }, retirementFailed: { preconditionFailure("Fixture comparison retirement failed") }, readerDomain: domain)
+        }, retirementFailed: { preconditionFailure("Fixture comparison retirement failed") }, readerDomain: domain, locatePath: { owner, generation, path, limit in
+            self.lock.lock(); let state = self.states[owner]!; self.lock.unlock()
+            precondition(state.finished && state.generation == generation)
+            guard let entry = (1...Self.total).first(where: { Array(Self.name($0).utf8) == path }) else {
+                return self.reply("locate", ["schema": "fcb.snapshot-comparison/1", "owner": String(owner),
+                    "status": "error", "error": ["code": "SNAPSHOT_COMPARISON_PATH_NOT_FOUND"]])
+            }
+            return self.reply("locate", Self.page(owner: owner, command: "page", state: state,
+                filter: .all, start: entry - 1, limit: limit))
+        })
     }
 
     var readerTransport: AtlasReaderTransport {

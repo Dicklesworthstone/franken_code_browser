@@ -142,6 +142,30 @@ private final class AtlasSnapshotComparisonSession: @unchecked Sendable {
         }
     }
 
+    var canLocatePath: Bool { canOperate && page != nil && transport.locatePath != nil }
+
+    func locatePath(_ input: String, hexadecimal: Bool) {
+        guard canLocatePath, let session, let page, let info, let locate = transport.locatePath else { return }
+        guard let bytes = AtlasSnapshotComparisonPath.memberInput(input, hexadecimal: hexadecimal) else {
+            notice = hexadecimal ? "Enter the hexadecimal bytes of a relative member path."
+                : "Enter a relative member path of at most 2048 bytes."
+            return
+        }
+        perform { model, flag in
+            let next = try await model.io.perform(cancellation: flag, keepingAlive: [session]) {
+                try AtlasSnapshotComparisonPage.decode(locate(session.handle, page.generation, bytes, 64),
+                    identity: page.identity, generation: page.generation, command: "page", filter: .all, locating: bytes)
+            }
+            try model.accept(flag)
+            guard model.session === session, model.page?.id == page.id,
+                  next.progress == page.progress, next.info.io.follows(info.io) else {
+                throw AtlasSnapshotComparisonError.invalidResponse
+            }
+            model.page = next; model.info = next.info; model.filter = .all
+            model.notice = "Found the exact member at position \(next.start + 1) of \(next.total)."
+        }
+    }
+
     func loadPage(start: UInt64) {
         guard canOperate, let page, let session, let info, start <= page.total else { return }
         perform { model, flag in

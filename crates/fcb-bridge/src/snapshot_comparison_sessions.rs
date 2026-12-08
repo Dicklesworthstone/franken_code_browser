@@ -71,8 +71,9 @@ impl AccessError {
     }
 }
 
-pub(super) enum Command {
+pub(super) enum Command<'a> {
     Info,
+    LocatePath { generation: u64, path: &'a [u8], limit: usize },
     Begin { generation: u64 },
     Step { generation: u64, max_entries: usize },
     Page { generation: u64, filter: SnapshotChangeFilter, start: usize, limit: usize },
@@ -160,7 +161,7 @@ impl SnapshotComparisonSessions {
         cell.validate(epoch)?;
         result
     }
-    pub(super) fn execute(&self, handle: u64, command: Command,
+    pub(super) fn execute(&self, handle: u64, command: Command<'_>,
         mut canceled: impl FnMut() -> bool) -> Result<HostResponse, AccessError> {
         let cell = self.get(handle)?;
         let epoch = cell.epoch.load(Ordering::Acquire);
@@ -171,6 +172,7 @@ impl SnapshotComparisonSessions {
         let mut stop = || cell.validate(epoch).is_err() || canceled();
         let result = match command {
             Command::Info => session.inner.info(&mut stop),
+            Command::LocatePath { generation, path, limit } => session.inner.locate_path(generation, path, limit, &mut stop),
             Command::Begin { generation } => session.inner.begin(generation, &mut stop),
             Command::Step { generation, max_entries } => session.inner.step(generation, max_entries, &mut stop),
             Command::Page { generation, filter, start, limit } =>
