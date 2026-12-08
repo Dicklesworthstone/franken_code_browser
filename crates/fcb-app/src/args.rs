@@ -18,6 +18,21 @@ pub const MAX_SCAN_BYTES: u64 = 1u64 << 40;
 pub enum Command { Help, Capabilities, Doctor, Inspect, Open, Read, Search, Launch }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Encoding { Auto, Utf8, Utf16Le, Utf16Be }
+impl Encoding {
+    pub(crate) fn stream_override(self) -> Option<fcb::search::DetectedEncoding> {
+        use fcb::search::DetectedEncoding;
+        match self {
+            Self::Auto => None,
+            Self::Utf8 => Some(DetectedEncoding::Utf8 { has_bom: true }),
+            Self::Utf16Le => Some(DetectedEncoding::Utf16Le),
+            Self::Utf16Be => Some(DetectedEncoding::Utf16Be),
+        }
+    }
+
+    pub(crate) fn name(self) -> &'static str {
+        self.stream_override().map_or("auto", crate::services::encoding_name)
+    }
+}
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Needle { Text(String), Raw(Vec<u8>), Path(String), Query(ParsedQuery), Identifier(String), Regex(String) }
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -276,7 +291,7 @@ pub fn parse(args: &[OsString]) -> Result<Arguments, ArgumentError> {
     }
     if parsed.progressive {
         if parsed.command != Command::Search || !parsed.workspace || !parsed.whole_file
-            || seen & (32 | 1024) != 0 {
+            || seen & 1024 != 0 {
             return Err(ArgumentError::ProgressiveOptions);
         }
         if !parsed.respect_ignores && !parsed.include_excluded { return Err(ArgumentError::ProgressivePolicy); }
@@ -463,7 +478,7 @@ mod tests {
     #[test]
     fn progressive_mode_rejects_frozen_or_unsupported_semantics_instead_of_ignoring_them() {
         let base = ["search", "root", "--workspace", "--whole-file", "--progressive", "--respect-ignores", "--text", "x"];
-        for option in [vec!["--encoding", "auto"], vec!["--encoding", "utf16le"], vec!["--max-files", "65536"],
+        for option in [vec!["--max-files", "65536"],
             vec!["--include-excluded"], vec!["--max-file-bytes", "0"], vec!["--max-total-bytes", "0"],
             vec!["--offset", "0"], vec!["--bytes", "4"]] {
             let mut input = args(&base); input.extend(args(&option));

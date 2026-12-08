@@ -583,7 +583,12 @@ partial UTF-16 code units remain searchable; no decoder or character-boundary
 restriction applies. `--ignore-case` and explicit `--encoding` stay incompatible
 with raw-byte matching.
 
-UTF-8 and BOM-marked UTF-16 text are detected automatically. Text and expressions
+UTF-8 and BOM-marked UTF-16 text are detected automatically. For a tree of
+UTF-16 files without byte-order marks, use `--encoding utf16le` or
+`--encoding utf16be`. The selected encoding applies to each scoped file.
+`--encoding utf8` and `--encoding auto` are also supported for text,
+identifier and expression searches. Hit ranges and hexadecimal witnesses use
+the original source bytes for every encoding. Text and expressions
 support `--ignore-case`; identifiers retain
 their exact whole-token policy. Expressions establish required/excluded
 predicates on each observed file before publishing primary matches. Counting
@@ -604,8 +609,7 @@ The read-call ceiling is 1,048,576. Discovery retains at most four 256-entry
 pages, with 2,048-byte relative paths, depth 32 and a 4,096-entry pending
 frontier. These are residency and traversal bounds, not a total discovered-file
 ceiling. Omitted paths, refused frontier entries, rule diagnostics, unavailable
-sources and incomplete scans remain explicit coverage metadata. Explicit encodings,
-`--max-files` and captured-window options are rejected for this mode.
+sources and incomplete scans remain explicit coverage metadata. This mode rejects `--max-files` and captured-window options.
 
 Ordinary output is human-readable; **`--json`** emits one bounded document with
 schema **`fcb.progressive-search/1`**. **`--stream`** instead emits

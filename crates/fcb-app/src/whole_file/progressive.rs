@@ -77,8 +77,8 @@ fn open(args: &Arguments, canceled: &mut impl FnMut() -> bool)
         _ => return Err(CatalogContentSearchError::InvalidLimits),
     };
     options.mode = mode;
-    CatalogContentSearchSession::open_with_policy(owner(), root, 1, query,
-        options, discovery_policy(args), canceled)
+    CatalogContentSearchSession::open_text_with_encoding(owner(), root, 1, query,
+        options, discovery_policy(args), args.encoding, canceled)
 }
 
 /// Poll cancellation before every bounded service step. An accepted file is
@@ -192,6 +192,9 @@ fn stream_response<C: FnMut() -> bool>(parsed: Result<Arguments, ArgumentError>,
             out.path(args.file.as_deref().ok_or(AppError::InvalidRange)?)?;
             out.literal(",\"membership\":\"progressive-observation\",\"ordering\":\"provisional-discovery-order\",\"respect_ignores\":")?;
             out.boolean(args.respect_ignores)?;
+            out.literal(",\"requested_encoding\":")?;
+            if matches!(args.needle, Some(Needle::Raw(_))) { out.literal("null")?; }
+            else { out.quoted(args.encoding.name())?; }
             if let Some((kind, path)) = args.progressive_target_bytes() {
                 out.literal(",\"requested_scope_kind\":")?; out.quoted(kind.name())?;
                 out.literal(",\"requested_scope_path\":")?; out.utf8_or_null(path)?;

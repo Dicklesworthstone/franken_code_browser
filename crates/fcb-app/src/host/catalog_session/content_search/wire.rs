@@ -93,6 +93,9 @@ impl CatalogContentSearchSession {
         self.catalog.encode_discovery_scope(out)?;
         self.catalog.encode_rule_policy(out)?;
         self.options.scope.encode(out)?;
+        out.literal(",\"requested_encoding\":")?;
+        if self.options.mode == CatalogContentSearchMode::RawBytes { out.literal("null")?; }
+        else { out.quoted(self.encoding.name())?; }
         out.literal(",\"mode\":")?;
         out.quoted(match self.options.mode {
             CatalogContentSearchMode::RawBytes => "exact-raw-bytes",

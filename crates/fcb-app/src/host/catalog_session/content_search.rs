@@ -15,6 +15,7 @@ mod tests;
 
 use std::{mem::size_of, path::Path, sync::Arc};
 use fcb::{ArenaOwnerId, ByteLength, ByteRange, FileId, QueryGeneration, SourceRevision};
+use crate::args::Encoding;
 use fcb::search::{DetectedEncoding, ExtentConsistency, FileSearch, FileSearchError, FileSearchReport,
     ParsedQuery, ReferenceScanOracle, ResourceAllocationId, StreamContextOptions, StreamReadError, StreamReadOptions, StreamReadState,
     StreamReadStats, StreamReadStep, StreamingNeedle};
@@ -150,6 +151,7 @@ pub struct CatalogContentSearchSession {
     generation: QueryGeneration,
     options: CatalogContentSearchOptions,
     needle: Arc<StreamingNeedle>,
+    encoding: Encoding,
     expression: Option<ParsedQuery>,
     revision: u64,
     replay_after_revision: Option<u64>,
@@ -201,12 +203,21 @@ impl CatalogContentSearchSession {
         options: CatalogContentSearchOptions, policy: CatalogDiscoveryPolicy,
         canceled: impl FnMut() -> bool)
         -> Result<Self, CatalogContentSearchError> {
+        Self::open_text_with_encoding(owner, root, generation, query, options, policy, Encoding::Auto, canceled)
+    }
+
+    /// Apply a single decoding policy to each source admitted by this live search.
+    /// An explicit byte order also covers UTF-16 files without a byte-order mark.
+    pub fn open_text_with_encoding(owner: ArenaOwnerId, root: &Path, generation: u64, query: &str,
+        options: CatalogContentSearchOptions, policy: CatalogDiscoveryPolicy, encoding: Encoding,
+        canceled: impl FnMut() -> bool)
+        -> Result<Self, CatalogContentSearchError> {
         // The text entrypoint never reinterprets its UTF-8 representation as a
         // byte query. Raw input has a distinct slice-based public operation.
         if options.mode == CatalogContentSearchMode::RawBytes {
             return Err(CatalogContentSearchError::InvalidLimits);
         }
-        Self::open_inner(owner, root, generation, query.as_bytes(), options, policy, canceled)
+        Self::open_inner(owner, root, generation, query.as_bytes(), options, policy, encoding, canceled)
     }
 
     pub fn open_raw(owner: ArenaOwnerId, root: &Path, generation: u64, needle: &[u8],
@@ -225,11 +236,11 @@ impl CatalogContentSearchSession {
         canceled: impl FnMut() -> bool)
         -> Result<Self, CatalogContentSearchError> {
         options.mode = CatalogContentSearchMode::RawBytes;
-        Self::open_inner(owner, root, generation, needle, options, policy, canceled)
+        Self::open_inner(owner, root, generation, needle, options, policy, Encoding::Auto, canceled)
     }
 
     fn open_inner(owner: ArenaOwnerId, root: &Path, generation: u64, query: &[u8],
-        mut options: CatalogContentSearchOptions, policy: CatalogDiscoveryPolicy,
+        mut options: CatalogContentSearchOptions, policy: CatalogDiscoveryPolicy, encoding: Encoding,
         mut canceled: impl FnMut() -> bool)
         -> Result<Self, CatalogContentSearchError> {
         let limits = options.limits;
@@ -278,7 +289,7 @@ impl CatalogContentSearchSession {
         let context_decode_ids = [catalog.next_id()?, catalog.next_id()?];
         let diagnostics = reserve(MAX_DIAGNOSTICS)?;
         check(&mut canceled)?; catalog.validate_active()?;
-        Ok(Self { catalog, generation, options, needle, expression, revision: 1,
+        Ok(Self { catalog, generation, options, needle, encoding, expression, revision: 1,
             replay_after_revision: None, next_entry: 0, candidate: None, active: None, finished: None,
             hits, witnesses, matched_text, contexts, context_decode_ids, diagnostics, eligible: 0, excluded: 0,
             expression_scope_files: 0, region_catalogued: 0, examined: 0, incomplete: 0,
@@ -501,7 +512,7 @@ impl CatalogContentSearchSession {
                 return Ok(());
             }
         };
-        let options = StreamReadOptions { generation: self.generation, encoding: None,
+        let options = StreamReadOptions { generation: self.generation, encoding: self.encoding.stream_override(),
             max_matches: self.options.limits.max_matches - self.hits.len(),
             max_bytes: self.options.limits.max_scan_bytes - self.io.bytes_read,
             max_read_calls: self.options.limits.max_read_calls - self.io.read_calls };

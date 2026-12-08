@@ -416,10 +416,42 @@ fn delivered_witnesses_survive_live_edit_and_poisoned_output_never_gets_a_termin
 }
 
 #[test]
+fn explicit_encoding_searches_bomless_utf16_and_preserves_the_original_bytes() {
+    for (little, encoding, hex) in [(true, "utf16le", "3dd800de"), (false, "utf16be", "d83dde00")] {
+        let tree = Tree::new(encoding);
+        let source = utf16("x😀 token", little);
+        tree.file("source.rs", &source[2..]);
+        let flags = ["--encoding", encoding, "--query", "😀 token", "--count-all"];
+        let (code, doc) = invoke(&tree.0, &flags);
+        assert_eq!(code, EXIT_OK, "{doc:?}");
+        assert_eq!(doc.get("requested_encoding").text(), encoding);
+        let hits = doc.get("hits").array();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(bounds(&hits[0]), (2, 6));
+        assert_eq!(hits[0].get("encoding").text(), encoding);
+        assert_eq!(hits[0].get("original_hex").text(), hex);
+        assert_eq!(hits[0].get("context").get("text").text(), "x😀 token");
+        let (code, rows) = stream(&tree.0, &flags);
+        assert_eq!(code, EXIT_OK);
+        assert_eq!(rows[0].get("requested_encoding").text(), encoding);
+        assert!(rows.last().unwrap().get("match_count_complete").flag());
+
+        // A trailing half code unit makes this observation incomplete.
+        let mut broken = source[2..].to_vec();
+        broken.push(0);
+        tree.file("source.rs", &broken);
+        let (code, doc) = invoke(&tree.0, &flags);
+        assert_eq!(code, EXIT_PARTIAL);
+        assert!(!doc.get("summary").get("match_count_complete").flag());
+        assert!(doc.get("hits").array().is_empty());
+    }
+}
+
+#[test]
 fn explicit_errors_and_human_output_use_the_new_route_without_source_side_effects() {
     let tree = Tree::new("arguments");
     let missing = tree.0.join("never-opened");
-    let (code, result) = invoke(&missing, &["--text", "x", "--encoding", "auto"]);
+    let (code, result) = invoke(&missing, &["--text", "x", "--max-files", "128"]);
     assert_eq!(code, EXIT_ERROR);
     assert_eq!(result.get("error").get("code").text(), "CLI_PROGRESSIVE_UNSUPPORTED_OPTIONS");
     let (code, rows) = stream(&missing, &["--raw-hex", "f"]);

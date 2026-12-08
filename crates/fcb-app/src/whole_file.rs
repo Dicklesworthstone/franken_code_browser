@@ -15,7 +15,7 @@ use fcb::search::{CaptureRequest, DetectedEncoding, ExtentConsistency, FileSearc
     StreamingMode, StreamingNeedle};
 use fcb::search::workspace::WorkspaceCatalog;
 use crate::{AppError, SCHEMA, EXIT_OK, EXIT_NO_MATCH, EXIT_PARTIAL, allocation, owner, generation, revision, file_id};
-use crate::args::{Arguments, Encoding, Needle};
+use crate::args::{Arguments, Needle};
 use crate::output::Output;
 use crate::{input, stream_context, workspace};
 
@@ -60,12 +60,7 @@ fn expression_human(args: &Arguments, out: &mut Output) -> Result<(), AppError> 
 }
 fn options(args: &Arguments, bytes: u64, calls: u64, matches: usize) -> StreamReadOptions {
     StreamReadOptions { generation: generation(), max_matches: matches, max_bytes: bytes, max_read_calls: calls,
-        encoding: match args.encoding {
-            Encoding::Auto => None,
-            Encoding::Utf8 => Some(DetectedEncoding::Utf8 { has_bom: true }),
-            Encoding::Utf16Le => Some(DetectedEncoding::Utf16Le),
-            Encoding::Utf16Be => Some(DetectedEncoding::Utf16Be),
-        }}
+        encoding: args.encoding.stream_override() }
 }
 #[allow(clippy::too_many_arguments)]
 fn scan<'needle>(file: File, request: CaptureRequest, needle: &'needle StreamingNeedle,
