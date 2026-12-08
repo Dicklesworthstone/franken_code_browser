@@ -30,6 +30,9 @@ pub(crate) enum IndexCommand<'a> {
     BeginWindow { generation: u64, index_generation: u64, text: &'a str,
         scope: &'a AtlasSearchScope, expression: bool, count_all_matches: bool,
         result_offset: u64, max_matches: usize, max_scan_bytes: u64 },
+    BeginRegex { generation: u64, index_generation: u64, pattern: &'a str,
+        scope: &'a AtlasSearchScope, result_offset: u64, max_matches: usize,
+        max_scan_bytes: u64, max_transitions: u64 },
     BeginStructure { generation: u64, index_generation: u64, needle: &'a str,
         scope: &'a AtlasSearchScope, options: AtlasIndexedStructureOptions },
     BeginStructureWindow { generation: u64, index_generation: u64, needle: &'a str,
@@ -81,6 +84,11 @@ impl AtlasSessions {
                 session.search.begin_indexed_window_scoped(&session.atlas, generation, index_generation,
                     text, scope.clone(), expression, count_all_matches, result_offset,
                     max_matches, max_scan_bytes, &mut stop),
+            IndexCommand::BeginRegex { generation, index_generation, pattern, scope,
+                result_offset, max_matches, max_scan_bytes, max_transitions } =>
+                session.search.begin_indexed_regex_scoped(&session.atlas, generation, index_generation,
+                    pattern, scope.clone(), result_offset, max_matches, max_scan_bytes,
+                    max_transitions, &mut stop),
             IndexCommand::BeginStructure { generation, index_generation, needle, scope, options } =>
                 session.search.begin_indexed_structure(&session.atlas, generation, index_generation,
                     needle, scope.clone(), options, &mut stop),
@@ -134,3 +142,6 @@ mod progressive_tests;
 #[cfg(all(test, unix))]
 #[path = "atlas_index_build_sessions_tests.rs"]
 mod build_tests;
+#[cfg(all(test, unix))]
+#[path = "atlas_index_regex_sessions_tests.rs"]
+mod regex_tests;

@@ -15,6 +15,9 @@ use fcb::search::regex::{RegexAccumulator, RegexCoverage, RegexOptions, RegexPat
     regex_workspace_bytes};
 use fcb::source::{CaptureEncodingMap, SpanKind, detect_encoding};
 
+#[path = "indexed_regex.rs"]
+mod indexed;
+
 /// Aggregate verifier work across the requested scope, not a per-file quota.
 pub const MAX_ATLAS_REGEX_TRANSITIONS: u64 = 1024 * 1024 * 1024;
 /// Native activation independently verifies both the decoded spelling and the
@@ -75,6 +78,14 @@ pub(super) struct RegexWork {
     options: AtlasSearchOptions,
     scan_id: ResourceAllocationId,
     io: workspace::IoCounts,
+    accumulator: RegexAccumulator,
+}
+
+/// A query over the accepted index's immutable source population. The shared
+/// capture cursor is independent of failed/unavailable capture accounting.
+pub(super) struct IndexedRegexWork {
+    captures: super::indexed::IndexedStructureWork,
+    scan_id: ResourceAllocationId,
     accumulator: RegexAccumulator,
 }
 

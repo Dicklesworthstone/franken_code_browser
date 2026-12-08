@@ -263,6 +263,30 @@ pub unsafe extern "C" fn fcb_atlas_search_indexed_begin_window(handle: u64, gene
     }))
 }
 
+/// Admit a case-sensitive regex window over the accepted immutable index.
+/// Every eligible capture is verified by the shared bounded regex engine;
+/// arbitrary patterns never use literal-gram exclusions or reopen live source.
+/// Counts continue after the retained window fills, including count-only calls.
+/// Resume with ordinary search_step/page/overlay/open_reader entrypoints.
+/// # Safety
+/// pattern is readable through NUL or 1025 bytes, whichever comes first. Scope
+/// pointers follow indexed_begin_window. No foreign borrow survives this call.
+/// Free every non-null response exactly once with fcb_free_string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fcb_atlas_search_indexed_begin_regex(handle: u64, generation: u64,
+    index_generation: u64, pattern: *const c_char, extensions: *const c_char,
+    filenames: *const c_char, path_kind: u64, path: *const c_char, result_offset: u64,
+    max_matches: u64, max_scan_bytes: u64, max_transitions: u64) -> *mut c_char {
+    reply(|| answer(handle, |atlases| {
+        let pattern = unsafe { super::regex::bounded_pattern(pattern) }?;
+        let scope = unsafe { parse_path_scope(extensions, filenames, path_kind, path) }?
+            .with_case_sensitive(true);
+        atlases.execute_index(handle, IndexCommand::BeginRegex { generation, index_generation,
+            pattern, scope: &scope, result_offset, max_matches: number(max_matches)?,
+            max_scan_bytes, max_transitions }, || false)
+    }))
+}
+
 unsafe fn bounded_window_text<'a>(pointer: *const c_char) -> Result<&'a str, AccessError> {
     if pointer.is_null() { return Err(AccessError::InvalidArgument); }
     for length in 0..=MAX_ATLAS_SEARCH_NEEDLE_BYTES {
@@ -287,6 +311,9 @@ mod tests;
 #[cfg(test)]
 #[path = "atlas_index_build_ffi_tests.rs"]
 mod build_tests;
+#[cfg(all(test, unix))]
+#[path = "atlas_index_regex_ffi_tests.rs"]
+mod regex_tests;
 
 #[path = "atlas_index_source_ffi.rs"]
 mod source;

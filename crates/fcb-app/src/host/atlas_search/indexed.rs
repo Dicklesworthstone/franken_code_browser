@@ -146,6 +146,7 @@ pub(super) struct IndexQueryUsage {
 }
 impl IndexQueryUsage {
     pub(super) fn capture_unavailable(&self) -> usize { self.capture_unavailable }
+    pub(super) fn set_result_offset(&mut self, result_offset: u64) { self.result_offset = result_offset; }
     pub(super) fn encode_window(&self, out: &mut Output, matches: u64, retained: usize)
         -> Result<(), AtlasSearchError> {
         let end = self.result_offset.checked_add(retained as u64);

@@ -77,6 +77,7 @@ pub(super) enum SearchExecution {
     Indexed(IndexedWork), Structure(super::structure::StructureWork),
     Expression(super::expression::ExpressionWork),
     Regex(super::regex::RegexWork), RegexWindow(super::regex::RegexWindowWork),
+    IndexedRegex(super::regex::IndexedRegexWork),
 }
 /// Raw source bytes offered to the shared verifier by one host step. File
 /// capture and result presentation have independent, explicitly larger limits.
@@ -262,6 +263,7 @@ impl RetainedAtlasSearch {
             SearchExecution::Expression(expression) => self.advance_expression_work(atlas, snapshot, expression, canceled)?,
             SearchExecution::Regex(regex) => self.advance_regex_work(atlas, snapshot, regex, canceled)?,
             SearchExecution::RegexWindow(regex) => self.advance_regex_window(atlas, snapshot, regex, canceled)?,
+            SearchExecution::IndexedRegex(regex) => self.advance_indexed_regex_work(atlas, snapshot, regex, canceled)?,
         }
         self.validate(atlas)?; check(canceled)?;
         // Every execution variant publishes at most one finalized member.

@@ -2,6 +2,7 @@
 #define FCB_ATLAS_INDEX_H
 #include <stdint.h>
 #include "fcb_atlas_search.h"
+#include "fcb_atlas_regex.h"
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -205,6 +206,42 @@ char *fcb_atlas_search_indexed_begin_window(uint64_t handle, uint64_t generation
     const char *filenames, uint64_t path_kind, const char *path,
     uint64_t case_sensitive, uint64_t expression, uint64_t count_all_matches,
     uint64_t skip_matches, uint64_t max_matches, uint64_t max_scan_bytes);
+
+/* Regex over the SAME accepted immutable index, with no source I/O during
+ * query admission, verification or later result windows. Uses the bounded,
+ * case-sensitive fcb-bounded-regex/1 profile documented in fcb_atlas_regex.h;
+ * no literal-gram prefilter is valid for arbitrary patterns. Each search_step
+ * verifies at most one complete capture, with the same 1 MiB original/decoded
+ * member bounds and 64 Mi-transition member allowance as live Regex. The
+ * independent aggregate max_transitions is 0..FCB_ATLAS_REGEX_MAX_TRANSITIONS.
+ * max_scan_bytes is 0..33554432; incomplete members do not contribute tentative
+ * hits/counts. Excluded, unavailable and uncaptured files remain explicit.
+ *
+ * result_offset skips that many verified occurrences in the frozen scope;
+ * skipped matches still consume verification work. max_matches is 0..4096;
+ * zero counts without retaining rows. Counts always continue beyond the row
+ * window. Responses use command begin-indexed-regex and strategy
+ * retained-capture-regex, retain index_generation/capture_manifest and the
+ * indexed result_offset/skipped_matches/has_more_matches/next_match_offset
+ * fields. source_bytes_read/read_calls/skipped_by_index stay zero; fallback_files
+ * counts captures submitted to regex verification. Count completeness is
+ * separate from omitted rows, byte/work limits and capture completeness.
+ *
+ * Use ordinary search_step/page/overlay/focus/open_reader after begin. Each
+ * row carries its original captured bytes, decoded spelling and whole-source
+ * occurrence identity. Later queries/windows may reuse that index after live
+ * files change. Index clear/replacement cannot retarget already opened readers.
+ * Invalid/canceled replacements preserve accepted queries. Query attempts use
+ * fresh generations; each non-null response has independent string ownership.
+ * pattern is UTF-8 <=1024 bytes, readable until NUL or 1025 bytes, whichever is
+ * first. Scope pointers obey indexed_begin_window and need survive only this
+ * call. All operations and destruction belong on a host worker.
+ */
+char *fcb_atlas_search_indexed_begin_regex(uint64_t handle, uint64_t generation,
+    uint64_t index_generation, const char *pattern, const char *extensions,
+    const char *filenames, uint64_t path_kind, const char *path,
+    uint64_t result_offset, uint64_t max_matches, uint64_t max_scan_bytes,
+    uint64_t max_transitions);
 
 /* Clear index and builder, not completed result captures or opened readers.
  * Result-clear leaves index/build state intact. Atlas cancellation invalidates

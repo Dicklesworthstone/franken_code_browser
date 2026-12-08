@@ -41,7 +41,7 @@ pub unsafe extern "C" fn fcb_atlas_search_begin_regex(
 
 // Leave empty and unsupported syntax to the shared parser, preserving its
 // specific REGEX_* error. Never read past the published pattern bound.
-unsafe fn bounded_pattern<'a>(pointer: *const c_char) -> Result<&'a str, AccessError> {
+pub(super) unsafe fn bounded_pattern<'a>(pointer: *const c_char) -> Result<&'a str, AccessError> {
     if pointer.is_null() { return Err(AccessError::InvalidArgument); }
     for length in 0..=MAX_REGEX_PATTERN_BYTES {
         if unsafe { *pointer.add(length) } == 0 {

@@ -537,6 +537,7 @@ fn summary(out: &mut Output, atlas: &AtlasSession, snapshot: &Snapshot) -> Resul
     out.quoted(if snapshot.live_window.as_ref().is_some_and(LiveResultWindow::is_replay) { "retained-live-result-window" }
         else if snapshot.structure.is_some() && snapshot.index_usage.is_some() { "retained-capture-structure" }
         else if snapshot.structure.is_some() { "live-structure-scan" }
+        else if snapshot.regex.is_some() && snapshot.index_usage.is_some() { "retained-capture-regex" }
         else if snapshot.index_usage.is_some() { "retained-ephemeral-index" } else { "live-capture-scan" })?;
     if let Some(usage) = &snapshot.index_usage {
         usage.encode(out)?;
