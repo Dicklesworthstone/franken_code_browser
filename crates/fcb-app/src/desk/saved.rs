@@ -61,6 +61,10 @@ pub(super) const SAVED_HELP: &str = "\nOffline FCBS repositories (not FCBK readi
   saved-links-page TOKEN REL_GEN OFFSET COUNT\n\
   saved-links-from TOKEN REL_GEN MEMBER OFFSET COUNT\n\
   saved-backlinks TOKEN REL_GEN MEMBER OFFSET COUNT\n\
+  saved-link-descendants TOKEN REL_GEN MEMBER OFFSET COUNT\n\
+  saved-link-ancestors TOKEN REL_GEN MEMBER OFFSET COUNT\n\
+  saved-link-cycle TOKEN REL_GEN MEMBER OFFSET COUNT\n\
+  saved-link-path TOKEN REL_GEN FROM_MEMBER TO_MEMBER OFFSET COUNT\n\
   saved-link-source TOKEN REL_GEN LINK_ID | saved-link-target TOKEN REL_GEN LINK_ID\n\
   saved-links-clear TOKEN NEW_REL_GEN\n\
   saved-imports-build TOKEN IMPORT_GEN MAX_LINKS MAX_SOURCE_BYTES\n\
@@ -305,12 +309,21 @@ impl SavedCommands {
             ("saved-links-page", [token, generation, first, limit]) =>
                 Ok(self.get(number(token)?)?.relationship_page(number(generation)?, None, RelationshipDirection::All,
                     count(first)?, count(limit)?, &mut *canceled)?),
-            ("saved-links-from" | "saved-backlinks", [token, generation, member, first, limit]) => {
-                let direction = if command == "saved-links-from" { RelationshipDirection::Outgoing }
-                    else { RelationshipDirection::Incoming };
+            ("saved-links-from" | "saved-backlinks" | "saved-link-descendants" | "saved-link-ancestors"
+                | "saved-link-cycle", [token, generation, member, first, limit]) => {
+                let direction = match command {
+                    "saved-links-from" => RelationshipDirection::Outgoing,
+                    "saved-link-descendants" => RelationshipDirection::Dependencies,
+                    "saved-link-ancestors" => RelationshipDirection::Dependents,
+                    "saved-link-cycle" => RelationshipDirection::Cycle,
+                    _ => RelationshipDirection::Incoming,
+                };
                 Ok(self.get(number(token)?)?.relationship_page(number(generation)?, Some(count(member)?), direction,
                     count(first)?, count(limit)?, &mut *canceled)?)
             }
+            ("saved-link-path", [token, generation, source, target, first, limit]) =>
+                Ok(self.get(number(token)?)?.relationship_path(number(generation)?, count(source)?, count(target)?,
+                    count(first)?, count(limit)?, &mut *canceled)?),
             ("saved-link-source" | "saved-link-target", [token, generation, link]) => {
                 let side = if command == "saved-link-source" { RelationshipSide::Evidence } else { RelationshipSide::Target };
                 let saved = self.get(number(token)?)?;

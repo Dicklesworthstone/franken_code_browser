@@ -818,7 +818,14 @@ char *fcb_saved_open_structure_hit_reader(uint64_t handle, uint64_t reader,
  * execution occurs. Accepted projections retain metadata, not source payloads.
  *
  * direction 0 = all links (member MUST be 0), 1 = outgoing links from member,
- * 2 = incoming backlinks to member. Member ordinals and filtered page starts are
+ * 2 = incoming backlinks, 3 = linked descendants, 4 = link ancestors, and
+ * 5 = the member's strongly connected link cycle (including a self-link).
+ * Graph modes require a captured root and retain only links whose endpoints
+ * are captured members. graph_projection is captured-document-links-v1;
+ * graph_omitted_links counts retained links outside this projection.
+ * graph_depth is the source's minimum distance in the chosen direction.
+ * Reachable counts exclude the root; coverage remains qualified by extraction
+ * completeness and omissions. Member ordinals and filtered page starts are
  * zero-based; link IDs are one-based. Page limit is 1..128. Missing, unavailable,
  * external and unresolved destinations remain explicit on link rows. Matching
  * is exact: there is no case folding, extension inference or directory fallback.
@@ -828,6 +835,22 @@ char *fcb_saved_prepare_relationships(uint64_t handle, uint64_t generation,
     uint64_t max_links, uint64_t max_source_bytes);
 char *fcb_saved_relationships(uint64_t handle, uint64_t generation,
     uint64_t direction, uint64_t member, uint64_t start, uint64_t limit);
+/* Shortest directed documentation link chain between captured archive members.
+ * Endpoint ordinals and start are zero-based; limit is 1..128. Both endpoints
+ * must be captured, even for a zero-hop path. The accepted generation does not
+ * change. direction is path; graph_projection is captured-document-links-v1;
+ * path_policy is unit-hop-bfs-ascending-file-id-first-occurrence-v1.
+ * Every edge costs one hop, ties use ascending file IDs and the first retained
+ * occurrence per parallel edge. Rows retain their original occurrence IDs in
+ * hop order, so IDs can decrease. Existing link-reader calls open each hop's
+ * whole captured Markdown evidence or its qualified target/fragment.
+ * path_found=true with path_hops=0 means equal captured endpoints. No route is
+ * path_found=false, path_hops=null and no rows; this conclusion applies only to
+ * the retained projection with its reported omissions and extraction coverage.
+ * No member payload or live path is read. Cancellation uses fcb_saved_cancel.
+ * Every non-null reply is caller-owned and released once by fcb_free_string. */
+char *fcb_saved_relationships_path(uint64_t handle, uint64_t generation,
+    uint64_t source_member, uint64_t target_member, uint64_t start, uint64_t limit);
 char *fcb_saved_clear_relationships(uint64_t handle, uint64_t generation);
 
 /* Lexical import navigation over the same closed saved manifest. This inventory

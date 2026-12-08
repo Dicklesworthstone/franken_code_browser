@@ -339,7 +339,8 @@ pub extern "C" fn fcb_saved_prepare_relationships(handle: u64, generation: u64,
     reply(|| answer(handle, |sessions| sessions.execute(handle,
         Command::PrepareRelationships { generation, max_links: number(max_links)?, max_source_bytes }, || false)))
 }
-/// direction: 0 = all (member must be zero), 1 = outgoing, 2 = incoming.
+/// direction: 0 = all (member must be zero), 1 = outgoing, 2 = incoming,
+/// 3 = linked descendants, 4 = link ancestors, 5 = the member's link cycle.
 /// Filtered member ordinals are zero-based. No archive member payload is read.
 #[unsafe(no_mangle)]
 pub extern "C" fn fcb_saved_relationships(handle: u64, generation: u64, direction: u64,
@@ -349,11 +350,24 @@ pub extern "C" fn fcb_saved_relationships(handle: u64, generation: u64, directio
             0 if member == 0 => (RelationshipDirection::All, None),
             1 => (RelationshipDirection::Outgoing, Some(number(member)?)),
             2 => (RelationshipDirection::Incoming, Some(number(member)?)),
+            3 => (RelationshipDirection::Dependencies, Some(number(member)?)),
+            4 => (RelationshipDirection::Dependents, Some(number(member)?)),
+            5 => (RelationshipDirection::Cycle, Some(number(member)?)),
             _ => return Err(AccessError::InvalidArgument),
         };
         sessions.execute(handle, Command::Relationships { generation, member, direction,
             start: number(start)?, limit: number(limit)? }, || false)
     }))
+}
+/// Explain a shortest directed documentation link chain between two captured
+/// archive members. Query and page operations use accepted metadata only;
+/// original occurrence IDs still authorize the existing exact reader actions.
+#[unsafe(no_mangle)]
+pub extern "C" fn fcb_saved_relationships_path(handle: u64, generation: u64,
+    source_member: u64, target_member: u64, start: u64, limit: u64) -> *mut c_char {
+    reply(|| answer(handle, |sessions| sessions.execute(handle, Command::RelationshipPath {
+        generation, source_member: number(source_member)?, target_member: number(target_member)?,
+        start: number(start)?, limit: number(limit)? }, || false)))
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn fcb_saved_clear_relationships(handle: u64, generation: u64) -> *mut c_char {

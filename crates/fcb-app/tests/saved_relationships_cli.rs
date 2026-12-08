@@ -123,3 +123,47 @@ fn relationship_generations_tokens_and_failed_replacements_are_independent_of_te
     assert_eq!(rows[9].get("saved_query_generation"), &Json::Null);
     assert_eq!(rows[10].get("accepted_revision").number(), 0);
 }
+
+#[test]
+fn saved_link_journeys_follow_archived_hops_and_keep_each_original_evidence_reader() {
+    // Extraction IDs are A->Z = 1 and Z->B = 2; the reverse route must not be
+    // invented. There are no live files at any of these archived member paths.
+    let a = b"[last](z.md)\n";
+    let z = b"[middle](b.rs)\n";
+    let f = Fixture::new(&[entry(b"a.md", a), entry(b"b.rs", b"fn exact() {}\n"), entry(b"z.md", z)], true);
+    let (exit, rows) = invoke(&format!(
+        "0\tsaved-open\t{}\n\
+         0\tsaved-links-build\t1\t9007199254740993\t64\t4096\n\
+         0\tsaved-link-descendants\t1\t9007199254740993\t0\t0\t64\n\
+         0\tsaved-link-ancestors\t1\t9007199254740993\t1\t0\t64\n\
+         0\tsaved-link-cycle\t1\t9007199254740993\t0\t0\t64\n\
+         0\tsaved-link-path\t1\t9007199254740993\t0\t1\t0\t1\n\
+         0\tsaved-link-path\t1\t9007199254740993\t0\t1\t1\t1\n\
+         0\tsaved-link-source\t1\t9007199254740993\t2\n\
+         8\tcopy\t1\n\
+         8\tpin\t1\n\
+         10\tsaved-link-target\t1\t9007199254740993\t2\n\
+         11\tread\t2\t0\t64\t4\n\
+         11\tsaved-link-path\t1\t9007199254740993\t1\t0\t0\t64\n\
+         11\tsaved-close\t1\n\
+         11\tread\t2\t0\t64\t4\n\
+         11\tquit\n", f.path.display()));
+    assert_eq!(exit, EXIT_OK); assert_eq!(rows.len(), 16);
+    for row in [&rows[2], &rows[3]] {
+        assert_eq!(result(row).get("matching_links").number(), 2);
+        assert_eq!(result(row).get("graph_projection").text(), "captured-document-links-v1");
+    }
+    assert!(!result(&rows[4]).get("graph_has_cycle").flag());
+    assert!(result(&rows[4]).get("links").array().is_empty());
+    assert_eq!(result(&rows[5]).get("path_hops").number(), 2);
+    assert_eq!(result(&rows[5]).get("next_offset").number(), 1);
+    assert_eq!(result(&rows[5]).get("links").array()[0].get("link_id").number(), 1);
+    assert_eq!(result(&rows[6]).get("links").array()[0].get("link_id").number(), 2);
+    assert_eq!(result(&rows[6]).get("next_offset"), &Json::Null);
+    assert_eq!(result(&rows[8]).get("original_hex").text(), hex(z));
+    assert_eq!(result(&rows[11]).get("text").text(), "fn exact() {}\n");
+    assert!(!result(&rows[12]).get("path_found").flag());
+    assert_eq!(result(&rows[12]).get("path_hops"), &Json::Null);
+    assert_eq!(result(&rows[14]).get("text").text(), "fn exact() {}\n");
+    assert!(!f.root.join("a.md").exists() && !f.root.join("z.md").exists());
+}

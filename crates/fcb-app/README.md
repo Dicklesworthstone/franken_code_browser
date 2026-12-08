@@ -1976,6 +1976,48 @@ after activation, that source remains readable after clearing the index or
 detaching the repository. Repository search itself does not change the Desk
 revision; successful hit activation does.
 
+## Follow documentation chains in a saved repository
+
+An accepted saved-document link inventory supports direct links, backlinks,
+transitive descendants and ancestors, cycles containing a selected member, and
+shortest directed chains. These queries use captured archive members and the
+existing first-party graph kernel; they do not read source payloads or resolve
+live filesystem paths. Build the inventory with `saved-links-build`, then use
+the same repository token and accepted relationship generation:
+
+```text
+saved-link-descendants TOKEN REL_GEN MEMBER OFFSET COUNT
+saved-link-ancestors TOKEN REL_GEN MEMBER OFFSET COUNT
+saved-link-cycle TOKEN REL_GEN MEMBER OFFSET COUNT
+saved-link-path TOKEN REL_GEN FROM_MEMBER TO_MEMBER OFFSET COUNT
+```
+
+Prefix each stdio command with the current expected Desk revision. Member and
+page offsets are zero-based; counts are 1..128. Graph roots and both path
+endpoints must have captured payloads, including a zero-hop path to the same
+member. Missing and unavailable members cannot create a route. External,
+missing, escaping and unavailable link destinations remain in the direct
+inventory and contribute to `graph_omitted_links`.
+
+Graph pages preserve extraction-order link IDs, duplicate evidence and
+`graph_depth`. Paths use minimum hop count, ascending file-ID tie breaking and
+the first original link occurrence for each hop. Their link IDs need not ascend.
+`next_offset` advances by the number of rows actually returned, including when
+long reversible paths require a smaller response page. `path_found: false`
+applies only to this captured projection and its reported extraction coverage.
+
+Use each returned `link_id` with `saved-link-source` or `saved-link-target` to
+open its original Markdown evidence or captured target. Existing fragment
+resolution and exact archived reader handoffs still apply. Rust hosts use
+`SavedRepositorySession::relationship_page` and `relationship_path`; C hosts
+use `fcb_saved_relationships` directions 3/4/5 and
+`fcb_saved_relationships_path`. They retain the existing cancellation,
+generation, response ownership and independent-reader lifetimes.
+
+Host, C and stdio regression sources cover graph topology, deterministic paths,
+partial coverage, pagination, stale generations and exact archived reader
+activation. Code-first, batch verification pending.
+
 ## Follow saved imports in a persistent reading desk
 
 `fcb desk --stdio` can browse lexical source imports inside an opened FCBS

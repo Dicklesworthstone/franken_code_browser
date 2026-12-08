@@ -15,6 +15,8 @@ use fcb::document::links::{CapturedDocumentLinks, DocumentLinkError,
     MAX_DOCUMENT_LINK_DESTINATION_BYTES, MAX_DOCUMENT_LINK_SOURCE_BYTES,
     MAX_DOCUMENT_LINKS, resolve_document_destination};
 use fcb::search::CaptureRequest;
+use fcb::search::imports::graph::{ImportGraphError, ImportGraphFilter as LinkGraphFilter,
+    ImportGraphMode as LinkGraphMode, IMPORT_GRAPH_MAX_BYTES};
 use crate::host::document_fragment::markdown;
 use super::{ArenaOwnerId, AppError, ByteLength, FileId, HostResponse, Output,
     OutputError, PagedCapture, PagedMemberData, PagedSearchError, QueryGeneration,
@@ -22,6 +24,7 @@ use super::{ArenaOwnerId, AppError, ByteLength, FileId, HostResponse, Output,
     SavedRepositorySession, Sha256Digest, SourceRevision, MAX_SAVED_PAGE, check, copy_text, optional};
 
 mod fragments;
+mod path;
 pub(super) use fragments::FragmentResolution;
 use fragments::{encode_fragment, prepare_fragment};
 
@@ -29,10 +32,16 @@ pub const MAX_SAVED_RELATIONSHIPS: usize = MAX_DOCUMENT_LINKS;
 pub const MAX_RELATIONSHIP_SOURCE_BYTES: u64 = 32 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RelationshipDirection { All, Outgoing, Incoming }
+pub enum RelationshipDirection { All, Outgoing, Incoming, Dependencies, Dependents, Cycle }
 impl RelationshipDirection {
     pub const fn name(self) -> &'static str {
-        match self { Self::All => "all", Self::Outgoing => "outgoing", Self::Incoming => "incoming" }
+        match self { Self::All => "all", Self::Outgoing => "outgoing", Self::Incoming => "incoming",
+            Self::Dependencies => "dependencies", Self::Dependents => "dependents", Self::Cycle => "cycle" }
+    }
+    const fn graph_mode(self) -> Option<LinkGraphMode> {
+        match self { Self::Dependencies => Some(LinkGraphMode::Dependencies),
+            Self::Dependents => Some(LinkGraphMode::Dependents), Self::Cycle => Some(LinkGraphMode::Cycle),
+            _ => None }
     }
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -43,7 +52,7 @@ impl RelationshipSide {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SavedRelationshipError {
-    Saved(SavedRepositoryError), Document(DocumentLinkError), InvalidLimits,
+    Saved(SavedRepositoryError), Document(DocumentLinkError), Graph(ImportGraphError), InvalidLimits,
     MissingRelationships, StaleGeneration, MissingLink, UnresolvedTarget,
     TargetUnavailable, OwnerMismatch,
 }
@@ -51,6 +60,7 @@ impl std::fmt::Display for SavedRelationshipError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Saved(error) => write!(f, "{error}"), Self::Document(error) => write!(f, "{error}"),
+            Self::Graph(error) => write!(f, "{error}"),
             Self::InvalidLimits => f.write_str("SAVED_RELATIONSHIP_INVALID_LIMITS"),
             Self::MissingRelationships => f.write_str("SAVED_RELATIONSHIP_NOT_PREPARED"),
             Self::StaleGeneration => f.write_str("SAVED_RELATIONSHIP_STALE_GENERATION"),
@@ -64,13 +74,15 @@ impl std::fmt::Display for SavedRelationshipError {
 impl std::error::Error for SavedRelationshipError {}
 impl From<SavedRepositoryError> for SavedRelationshipError { fn from(e: SavedRepositoryError) -> Self { Self::Saved(e) } }
 impl From<DocumentLinkError> for SavedRelationshipError { fn from(e: DocumentLinkError) -> Self { Self::Document(e) } }
+impl From<ImportGraphError> for SavedRelationshipError { fn from(e: ImportGraphError) -> Self { Self::Graph(e) } }
 impl From<OutputError> for SavedRelationshipError { fn from(e: OutputError) -> Self { Self::Saved(e.into()) } }
 impl From<AppError> for SavedRelationshipError { fn from(e: AppError) -> Self { Self::Saved(e.into()) } }
 impl From<PagedSearchError> for SavedRelationshipError { fn from(e: PagedSearchError) -> Self { Self::Saved(e.into()) } }
 impl From<ReaderSessionError> for SavedRelationshipError { fn from(e: ReaderSessionError) -> Self { Self::Saved(e.into()) } }
 impl SavedRelationshipError {
     pub fn is_canceled(self) -> bool {
-        match self { Self::Saved(e) => e.is_canceled(), Self::Document(DocumentLinkError::Canceled) => true, _ => false }
+        match self { Self::Saved(e) => e.is_canceled(),
+            Self::Document(DocumentLinkError::Canceled) | Self::Graph(ImportGraphError::Canceled) => true, _ => false }
     }
 }
 
@@ -89,7 +101,14 @@ struct Link {
     suffix: String, fragment: FragmentResolution, fragment_slug: Option<String>, _text_lease: ResourceLease,
 }
 impl Link {
-    fn matches(&self, member: Option<usize>, direction: RelationshipDirection) -> bool {
+    fn matches(&self, member: Option<usize>, direction: RelationshipDirection,
+        graph: Option<&LinkGraphFilter>) -> bool {
+        if let Some(graph) = graph {
+            if self.resolution != Resolution::Captured { return false; }
+            let Some(target) = self.target_member else { return false; };
+            let (Ok(source), Ok(target)) = (member_id(self.source_member), member_id(target)) else { return false; };
+            return graph.includes(source, target);
+        }
         match (member, direction) {
             (None, RelationshipDirection::All) => true,
             (Some(id), RelationshipDirection::All) => self.source_member == id || self.target_member == Some(id),
@@ -105,6 +124,7 @@ pub(super) struct AcceptedRelationships {
     source_limited: u64, diagnostic: u64, links_seen: u64, truncated: bool,
     source_bytes: u64, read_calls: u64, complete: bool, _lease: ResourceLease,
 }
+struct RelationshipGraph { filter: LinkGraphFilter, omitted: usize, _lease: ResourceLease }
 
 /// Internal identity obtained only from an accepted relationship occurrence.
 /// A byte-equal member in another repository is not interchangeable authority.
@@ -218,14 +238,15 @@ impl SavedRepositorySession {
             && candidate.scanned == candidate.markdown && candidate.diagnostic == 0 && !candidate.truncated;
         let mut out = self.output("relationships-prepare")?;
         self.encode_relationship_page(&mut out, &candidate, None, RelationshipDirection::All,
-            0, 64.min(MAX_SAVED_PAGE), &mut canceled)?;
+            0, 64.min(MAX_SAVED_PAGE), None, &mut canceled)?;
         let response = self.finish(out, !candidate.complete, &mut canceled)?;
         self.relationships = Some(candidate);
         Ok(response)
     }
 
     /// Paginates filtered occurrence identities without rereading or reparsing.
-    /// All+member includes either endpoint. Incoming/outgoing require a member.
+    /// All+member includes either endpoint. Incoming/outgoing require a member;
+    /// transitive modes require a captured member and follow captured links only.
     pub fn relationship_page(&mut self, generation: u64, member: Option<usize>,
         direction: RelationshipDirection, start: usize, limit: usize,
         mut canceled: impl FnMut() -> bool) -> Result<HostResponse, SavedRelationshipError> {
@@ -234,11 +255,38 @@ impl SavedRepositorySession {
         if member.is_some_and(|id| id >= self.archive.directory().len())
             || (member.is_none() && direction != RelationshipDirection::All)
             || !(1..=MAX_SAVED_PAGE).contains(&limit) { return Err(SavedRelationshipError::InvalidLimits); }
+        let graph = self.relationship_graph(generation, member, direction, &mut canceled)?;
         let mut out = self.output("relationships")?;
         let index = self.accepted_relationships(generation)?;
-        self.encode_relationship_page(&mut out, index, member, direction, start, limit, &mut canceled)?;
+        self.encode_relationship_page(&mut out, index, member, direction, start, limit, graph.as_ref(), &mut canceled)?;
         let partial = !index.complete;
         Ok(self.finish(out, partial, &mut canceled)?)
+    }
+
+    /// The archive's accepted link table supplies endpoint authority. The
+    /// shared fnx adapter computes topology without rereading source payloads.
+    fn relationship_graph(&mut self, generation: u64, member: Option<usize>, direction: RelationshipDirection,
+        canceled: &mut impl FnMut() -> bool) -> Result<Option<RelationshipGraph>, SavedRelationshipError> {
+        let Some(mode) = direction.graph_mode() else { return Ok(None); };
+        let root = self.captured_relationship_member(member.ok_or(SavedRelationshipError::InvalidLimits)?)?;
+        let [allocation] = self.allocations()?;
+        let lease = self.budget.try_reserve_managed(self.owner(), allocation,
+            ByteLength::new(IMPORT_GRAPH_MAX_BYTES as u64)).map_err(|_| AppError::Admission)?;
+        let index = self.accepted_relationships(generation)?;
+        let (edges, _) = captured_edges(index, canceled)?;
+        let omitted = index.links.len() - edges.len();
+        let filter = LinkGraphFilter::build(root, &edges, mode, &mut *canceled)?;
+        Ok(Some(RelationshipGraph { filter, omitted, _lease: lease }))
+    }
+
+    /// A saved catalog entry without payload is not a captured graph vertex,
+    /// including when a path request names it as both endpoints.
+    fn captured_relationship_member(&self, member: usize) -> Result<u64, SavedRelationshipError> {
+        let entry = self.archive.directory().member(member).ok_or(SavedRelationshipError::InvalidLimits)?;
+        if !matches!(entry.data, PagedMemberData::Captured { .. }) {
+            return Err(SavedRelationshipError::TargetUnavailable);
+        }
+        member_id(member)
     }
 
     pub fn clear_relationships(&mut self, generation: u64, mut canceled: impl FnMut() -> bool)
@@ -349,37 +397,54 @@ impl SavedRepositorySession {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn encode_relationship_page(&self, out: &mut Output, index: &AcceptedRelationships,
         member: Option<usize>, direction: RelationshipDirection, start: usize, limit: usize,
+        graph: Option<&RelationshipGraph>,
         canceled: &mut impl FnMut() -> bool) -> Result<(), SavedRelationshipError> {
-        let count = index.links.iter().filter(|link| link.matches(member, direction)).count();
+        let filter = graph.map(|graph| &graph.filter);
+        let count = index.links.iter().filter(|link| link.matches(member, direction, filter)).count();
         if start > count { return Err(SavedRelationshipError::InvalidLimits); }
-        out.literal(",\"relationship_generation\":")?; out.integer(index.generation)?;
-        out.literal(",\"projection\":\"markdown-document-links\",\"evidence_precision\":\"whole-captured-markdown-document\",\"resolver\":\"fmd-exact-member-v1\",\"extractor\":\"franken-markdown-d6fbd1d5/document-evidence-v1\",\"completeness_scope\":\"parsed-document-links-in-saved-manifest\",\"relationships_complete\":")?;
-        out.boolean(index.complete)?;
-        out.literal(",\"truncated\":")?; out.boolean(index.truncated)?;
-        for (key, value) in [("markdown_members", index.markdown), ("scanned_markdown_members", index.scanned),
-            ("unavailable_markdown_members", index.unavailable), ("unsupported_markdown_members", index.unsupported),
-            ("source_limited_members", index.source_limited), ("diagnostic_markdown_members", index.diagnostic),
-            ("retained_links", index.links.len() as u64), ("links_seen", index.links_seen),
-            ("member_bytes_read", index.source_bytes), ("member_read_calls", index.read_calls), ("matching_links", count as u64)] {
+        relationship_summary(out, index)?;
+        for (key, value) in [("offset", start as u64), ("limit", limit as u64), ("matching_links", count as u64)] {
             out.literal(",")?; out.quoted(key)?; out.literal(":")?; out.integer(value)?;
         }
         out.literal(",\"retained_source_payload_bytes\":\"0\",\"direction\":")?; out.quoted(direction.name())?;
         out.literal(",\"filter_member\":")?; optional(out, member.map(|n| n as u64))?;
-        out.literal(",\"links\":[")?;
-        for (position, (id, link)) in index.links.iter().enumerate()
-            .filter(|(_, link)| link.matches(member, direction)).skip(start).take(limit).enumerate() {
-            check(canceled)?;
-            if position > 0 { out.literal(",")?; }
-            self.encode_relationship(out, id as u64 + 1, link)?;
+        if let Some(graph) = graph {
+            out.literal(",\"graph_projection\":\"captured-document-links-v1\"")?;
+            for (key, value) in [("graph_nodes", graph.filter.node_count()), ("graph_edges", graph.filter.edge_count()),
+                ("graph_omitted_links", graph.omitted), ("graph_reachable_files", graph.filter.reachable_files())] {
+                out.literal(",")?; out.quoted(key)?; out.literal(":")?; out.integer(value as u64)?;
+            }
+            out.literal(",\"graph_has_cycle\":")?; out.boolean(graph.filter.has_cycle())?;
         }
-        let end = start.saturating_add(limit).min(count);
-        out.literal("],\"next_offset\":")?; optional(out, (end < count).then_some(end as u64))?;
+        out.literal(",\"links\":[")?;
+        let mut emitted = 0usize;
+        for (id, link) in index.links.iter().enumerate()
+            .filter(|(_, link)| link.matches(member, direction, filter)).skip(start).take(limit) {
+            check(canceled)?;
+            let checkpoint = out.checkpoint();
+            let encoded = (|| {
+                if emitted != 0 { out.literal(",")?; }
+                self.encode_relationship(out, id as u64 + 1, link, filter)?;
+                if out.remaining_bytes() < 128 { return Err(SavedRelationshipError::from(OutputError::Limit)); }
+                Ok(())
+            })();
+            match encoded {
+                Ok(()) => emitted += 1,
+                Err(SavedRelationshipError::Saved(SavedRepositoryError::App(AppError::Output(OutputError::Limit))))
+                    if emitted > 0 => { out.restore(checkpoint)?; break; }
+                Err(error) => return Err(error),
+            }
+        }
+        let next = start.checked_add(emitted).ok_or(AppError::Admission)?;
+        out.literal("],\"next_offset\":")?; optional(out, (next < count).then_some(next as u64))?;
         out.literal("}\n")?;
         Ok(())
     }
-    fn encode_relationship(&self, out: &mut Output, id: u64, link: &Link) -> Result<(), SavedRelationshipError> {
+    fn encode_relationship(&self, out: &mut Output, id: u64, link: &Link,
+        graph: Option<&LinkGraphFilter>) -> Result<(), SavedRelationshipError> {
         let source = self.archive.directory().member(link.source_member).ok_or(SavedRelationshipError::MissingLink)?;
         out.literal("{\"link_id\":")?; out.integer(id)?;
         out.literal(",\"source_member\":")?; out.integer(link.source_member as u64)?;
@@ -400,9 +465,51 @@ impl SavedRepositorySession {
         } else { out.literal("null")?; }
         out.literal(",\"target_suffix\":")?; out.quoted(&link.suffix)?;
         encode_fragment(out, link)?;
+        if let Some(graph) = graph {
+            let depth = graph.source_depth(member_id(link.source_member)?).ok_or(ImportGraphError::InvalidNode)?;
+            out.literal(",\"graph_depth\":")?; out.integer(depth as u64)?;
+        }
         out.literal("}")?;
         Ok(())
     }
+}
+
+fn relationship_summary(out: &mut Output, index: &AcceptedRelationships) -> Result<(), SavedRelationshipError> {
+    out.literal(",\"relationship_generation\":")?; out.integer(index.generation)?;
+    out.literal(",\"projection\":\"markdown-document-links\",\"evidence_precision\":\"whole-captured-markdown-document\",\"resolver\":\"fmd-exact-member-v1\",\"extractor\":\"franken-markdown-d6fbd1d5/document-evidence-v1\",\"completeness_scope\":\"parsed-document-links-in-saved-manifest\",\"relationships_complete\":")?;
+    out.boolean(index.complete)?;
+    out.literal(",\"truncated\":")?; out.boolean(index.truncated)?;
+    for (key, value) in [("markdown_members", index.markdown), ("scanned_markdown_members", index.scanned),
+        ("unavailable_markdown_members", index.unavailable), ("unsupported_markdown_members", index.unsupported),
+        ("source_limited_members", index.source_limited), ("diagnostic_markdown_members", index.diagnostic),
+        ("retained_links", index.links.len() as u64), ("links_seen", index.links_seen),
+        ("member_bytes_read", index.source_bytes), ("member_read_calls", index.read_calls)] {
+        out.literal(",")?; out.quoted(key)?; out.literal(":")?; out.integer(value)?;
+    }
+    Ok(())
+}
+
+/// Each projected pair retains its original occurrence ordinal. Parallel links
+/// may collapse in topology, but never in the evidence table or its pagination.
+fn captured_edges(index: &AcceptedRelationships, canceled: &mut impl FnMut() -> bool)
+    -> Result<(Vec<(u64, u64)>, Vec<usize>), SavedRelationshipError> {
+    let mut edges = Vec::new();
+    let mut ordinals = Vec::new();
+    edges.try_reserve_exact(index.links.len()).map_err(|_| AppError::Admission)?;
+    ordinals.try_reserve_exact(index.links.len()).map_err(|_| AppError::Admission)?;
+    if edges.capacity() > index.links.len() || ordinals.capacity() > index.links.len() {
+        return Err(AppError::Admission.into());
+    }
+    for (ordinal, link) in index.links.iter().enumerate() {
+        check(canceled)?;
+        if link.resolution == Resolution::Captured {
+            let target = link.target_member.ok_or(SavedRelationshipError::UnresolvedTarget)?;
+            if link.target_digest.is_none() { return Err(SavedRelationshipError::UnresolvedTarget); }
+            edges.push((member_id(link.source_member)?, member_id(target)?));
+            ordinals.push(ordinal);
+        }
+    }
+    Ok((edges, ordinals))
 }
 
 fn relationship_attempt(last: &mut u64, next: u64) -> Result<(), SavedRelationshipError> {

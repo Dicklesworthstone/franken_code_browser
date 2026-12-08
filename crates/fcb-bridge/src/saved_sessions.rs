@@ -119,6 +119,7 @@ pub(super) enum Command<'a> {
     ClearStructure { generation: u64 },
     PrepareRelationships { generation: u64, max_links: usize, max_source_bytes: u64 },
     Relationships { generation: u64, member: Option<usize>, direction: RelationshipDirection, start: usize, limit: usize },
+    RelationshipPath { generation: u64, source_member: usize, target_member: usize, start: usize, limit: usize },
     ClearRelationships { generation: u64 },
     PrepareImports { generation: u64, max_links: usize, max_source_bytes: u64 },
     Imports { generation: u64, member: Option<usize>, direction: SavedImportDirection, start: usize, limit: usize },
@@ -281,6 +282,8 @@ impl SavedSessions {
                 session.prepare_relationships(generation, max_links, max_source_bytes, &mut stop).map_err(AccessError::from),
             Command::Relationships { generation, member, direction, start, limit } =>
                 session.relationship_page(generation, member, direction, start, limit, &mut stop).map_err(AccessError::from),
+            Command::RelationshipPath { generation, source_member, target_member, start, limit } =>
+                session.relationship_path(generation, source_member, target_member, start, limit, &mut stop).map_err(AccessError::from),
             Command::ClearRelationships { generation } =>
                 session.clear_relationships(generation, &mut stop).map_err(AccessError::from),
             Command::PrepareImports { generation, max_links, max_source_bytes } =>
