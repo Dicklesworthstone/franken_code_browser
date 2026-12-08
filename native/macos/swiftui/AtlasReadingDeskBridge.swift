@@ -77,6 +77,18 @@ extension AtlasDeskRecoveryService {
     _ revision: UInt64, _ attempt: UInt64, _ generation: UInt64, _ index: UInt64) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("fcb_desk_clear_capture_query") private func fcb_desk_clear_capture_query(_ h: UInt64,
     _ revision: UInt64, _ generation: UInt64) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("fcb_desk_find_passages") private func fcb_desk_find_passages(_ h: UInt64, _ revision: UInt64,
+    _ generation: UInt64, _ flags: UInt64, _ startAfter: UInt64, _ maxMatches: UInt64,
+    _ maxScanBytes: UInt64, _ query: UnsafePointer<UInt8>?, _ queryBytes: UInt64) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("fcb_desk_find_passages_bytes") private func fcb_desk_find_passages_bytes(_ h: UInt64, _ revision: UInt64,
+    _ generation: UInt64, _ startAfter: UInt64, _ maxMatches: UInt64, _ maxScanBytes: UInt64,
+    _ query: UnsafePointer<UInt8>?, _ queryBytes: UInt64) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("fcb_desk_find_passages_next") private func fcb_desk_find_passages_next(_ h: UInt64,
+    _ revision: UInt64, _ accepted: UInt64, _ generation: UInt64) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("fcb_desk_read_passage_hit") private func fcb_desk_read_passage_hit(_ h: UInt64,
+    _ revision: UInt64, _ generation: UInt64, _ index: UInt64) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("fcb_desk_clear_passage_query") private func fcb_desk_clear_passage_query(_ h: UInt64,
+    _ revision: UInt64, _ generation: UInt64) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("fcb_desk_restore") private func fcb_desk_restore(_ h: UInt64, _ revision: UInt64, _ attempt: UInt64, _ path: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("fcb_desk_save") private func fcb_desk_save(_ h: UInt64, _ revision: UInt64, _ path: UnsafePointer<CChar>?, _ bytes: UInt64) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("fcb_desk_export") private func fcb_desk_export(_ h: UInt64, _ revision: UInt64, _ path: UnsafePointer<CChar>?,
@@ -207,6 +219,29 @@ extension AtlasReadingDeskTransport {
         }, clear: { handle, revision, generation in
             guard generation > 0 else { return nil }
             return take(fcb_desk_clear_capture_query(handle, revision, generation))
+        }), passageSearch: AtlasDeskPassageSearchTransport(begin: { handle, revision, generation, mode, caseSensitive, query in
+            guard generation > 0, !query.isEmpty, query.count <= AtlasDeskPassageSearchTransport.maximumQueryBytes,
+                  mode != .bytes || caseSensitive,
+                  mode == .bytes || String(data: Data(query), encoding: .utf8) != nil else { return nil }
+            return query.withUnsafeBufferPointer { bytes in
+                if mode == .bytes {
+                    return take(fcb_desk_find_passages_bytes(handle, revision, generation, 0,
+                        AtlasDeskPassageSearchTransport.retainedLimit, AtlasDeskPassageSearchTransport.maximumScanBytes,
+                        bytes.baseAddress, UInt64(bytes.count)))
+                }
+                return take(fcb_desk_find_passages(handle, revision, generation, caseSensitive ? 0 : 1, 0,
+                    AtlasDeskPassageSearchTransport.retainedLimit, AtlasDeskPassageSearchTransport.maximumScanBytes,
+                    bytes.baseAddress, UInt64(bytes.count)))
+            }
+        }, next: { handle, revision, accepted, generation in
+            guard accepted > 0, generation > accepted else { return nil }
+            return take(fcb_desk_find_passages_next(handle, revision, accepted, generation))
+        }, read: { handle, revision, generation, index in
+            guard generation > 0, index < AtlasDeskPassageSearchTransport.retainedLimit else { return nil }
+            return take(fcb_desk_read_passage_hit(handle, revision, generation, index))
+        }, clear: { handle, revision, generation in
+            guard generation > 0 else { return nil }
+            return take(fcb_desk_clear_passage_query(handle, revision, generation))
         }))
 
     private static func take(_ pointer: UnsafeMutablePointer<CChar>?) -> String? {

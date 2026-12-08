@@ -120,6 +120,29 @@ char *fcb_desk_clear_capture_query(uint64_t h, uint64_t revision, uint64_t gener
     const uint64_t values[] = {h, revision, generation};
     record(values, 3); return reply();
 }
+char *fcb_desk_find_passages(uint64_t h, uint64_t revision, uint64_t generation,
+    uint64_t flags, uint64_t start_after, uint64_t max_matches, uint64_t max_scan_bytes,
+    const uint8_t *query, uint64_t query_bytes) {
+    const uint64_t values[] = {h, revision, generation, flags, start_after, max_matches, max_scan_bytes, query_bytes, 0};
+    record(values, 9); assert(query && query_bytes > 0 && query_bytes <= 1024);
+    body_length = query_bytes; memcpy(body_copy, query, (size_t)query_bytes); return reply();
+}
+char *fcb_desk_find_passages_bytes(uint64_t h, uint64_t revision, uint64_t generation,
+    uint64_t start_after, uint64_t max_matches, uint64_t max_scan_bytes,
+    const uint8_t *query, uint64_t query_bytes) {
+    const uint64_t values[] = {h, revision, generation, start_after, max_matches, max_scan_bytes, query_bytes, 1};
+    record(values, 8); assert(query && query_bytes > 0 && query_bytes <= 1024);
+    body_length = query_bytes; memcpy(body_copy, query, (size_t)query_bytes); return reply();
+}
+char *fcb_desk_find_passages_next(uint64_t h, uint64_t revision, uint64_t accepted, uint64_t generation) {
+    const uint64_t values[] = {h, revision, accepted, generation}; record(values, 4); return reply();
+}
+char *fcb_desk_read_passage_hit(uint64_t h, uint64_t revision, uint64_t generation, uint64_t index) {
+    const uint64_t values[] = {h, revision, generation, index}; record(values, 4); return reply();
+}
+char *fcb_desk_clear_passage_query(uint64_t h, uint64_t revision, uint64_t generation) {
+    const uint64_t values[] = {h, revision, generation}; record(values, 3); return reply();
+}
 
 /* The production bridge remains one unit. Unrelated functions are explicit
  * inert link fixtures; none is used by this observed-passage ABI regression. */

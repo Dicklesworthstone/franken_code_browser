@@ -28,6 +28,7 @@ private final class AtlasDeskFileAccess {
     @State private var readerCapture: AtlasDeskReaderCapture?
     @State private var readerTask: Task<Void, Never>?
     @State private var showSearchResults = false
+    @State private var searchKeptPassages = false
     @State private var pins = AtlasPinnedReaders<AtlasPagedReaderModel>(
         canFork: { $0.canPin }, fork: { try await $0.fork() }, retire: { $0.close() },
         failureMessage: { ($0 as? AtlasReaderError)?.message ?? "The retained source could not be pinned." })
@@ -73,7 +74,10 @@ private final class AtlasDeskFileAccess {
                 .font(.caption2).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(16).frame(minWidth: 900, idealWidth: 1150, minHeight: 600, idealHeight: 740)
-        .onAppear { model.start() }
+        .onAppear {
+            if !model.supportsSearch && model.supportsPassageSearch { searchKeptPassages = true }
+            model.start()
+        }
         .sheet(item: $readerCapture) { capture in
             AtlasDeskReaderView(desk: model, capture: capture, pins: pins, project: project)
         }
@@ -100,18 +104,31 @@ private final class AtlasDeskFileAccess {
 
     private var sidebar: some View {
         VStack(alignment: .leading, spacing: 8) {
-            if model.supportsSearch {
+            if model.supportsSearch || model.supportsPassageSearch {
                 Picker("Desk sidebar", selection: $showSearchResults) {
                     Text("Sources and notes").tag(false)
                     Text("Find results").tag(true)
                 }.pickerStyle(.segmented)
             }
-            if showSearchResults && model.supportsSearch { searchResults }
+            if showSearchResults && searchKeptPassages && model.supportsPassageSearch { passageSearchResults }
+            else if showSearchResults && model.supportsSearch { searchResults }
             else { sourceSidebar }
         }
     }
 
     private var searchControls: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if model.supportsSearch || model.supportsPassageSearch {
+                Picker("Find in", selection: $searchKeptPassages) {
+                    if model.supportsSearch { Text("Open sources").tag(false) }
+                    if model.supportsPassageSearch { Text("Kept passages").tag(true) }
+                }.pickerStyle(.segmented).frame(maxWidth: 360)
+                if searchKeptPassages { passageSearchControls } else { openSearchControls }
+            }
+        }
+    }
+
+    private var openSearchControls: some View {
         VStack(alignment: .leading, spacing: 5) {
             if model.supportsSearch {
                 HStack {
@@ -132,6 +149,115 @@ private final class AtlasDeskFileAccess {
                 }.disabled(model.closed)
                 Text(model.searchMode.explanation + " Counts cover the captured open-source scope; history-only sources and observed passages are outside it.")
                     .font(.caption2).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private var passageSearchControls: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                Text("Find in kept passages").font(.callout.weight(.semibold))
+                Picker("Passage Find mode", selection: $model.passageSearchMode) {
+                    ForEach(AtlasDeskPassageSearchMode.allCases) { mode in Text(mode.label).tag(mode) }
+                }.labelsHidden().frame(width: 125)
+                TextField(model.passageSearchMode == .bytes ? "00 ff 61" : "Search kept text…", text: $model.passageSearchQuery)
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit { showSearchResults = true; panelNotice = ""; model.findKeptPassages() }
+                    .accessibilityLabel("Find within kept passage selections")
+                if model.passageSearchMode == .text {
+                    Toggle("Match case", isOn: $model.passageSearchCaseSensitive).toggleStyle(.checkbox)
+                        .help("When off, matching uses Unicode lowercase without full case folding or normalization.")
+                }
+                Button("Find") { showSearchResults = true; panelNotice = ""; model.findKeptPassages() }
+                    .disabled(!model.canFindKeptPassages)
+                Button("Clear", action: model.clearPassageSearch)
+                    .disabled(!model.canOperate || (model.passageSearchPage == nil && model.state?.acceptedPassageQueryGeneration == nil))
+            }.disabled(model.closed)
+            Text(model.passageSearchMode.explanation + " Counts cover saved selections; overlapping passages each retain their own occurrences.")
+                .font(.caption2).foregroundStyle(.secondary)
+        }
+    }
+
+    private var passageSearchResults: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if model.passageSearchInProgress {
+                HStack { ProgressView().controlSize(.small); Text("Searching kept selections…").font(.caption) }
+            }
+            if let result = model.passageSearchPage {
+                Text("\(result.mode.label) · kept selections").font(.caption.weight(.semibold))
+                Text(verbatim: result.queryDescription).font(.caption.monospaced()).lineLimit(3).textSelection(.enabled)
+                Text(result.summary).font(.caption).foregroundStyle(.secondary)
+                if !model.passageSearchAuthorityVerified {
+                    Label("Run Find again before opening these rows.", systemImage: "exclamationmark.triangle")
+                        .font(.caption).foregroundStyle(.orange)
+                } else if !result.matchesKeptPassages(in: model.state) {
+                    Text("These results retain an earlier set of saved selections. Changed or forgotten passages cannot be opened from those rows. Run Find to include the current passages.")
+                        .font(.caption).foregroundStyle(.orange)
+                }
+                if result.unavailablePassages > 0 || result.unexaminedPassages > 0 {
+                    Text("\(result.unavailablePassages) passages unavailable · \(result.unexaminedPassages) unexamined")
+                        .font(.caption).foregroundStyle(.orange)
+                }
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 10) {
+                        ForEach(result.entries) { entry in
+                            let hits = result.hits.filter { $0.passage_index.value == entry.id }
+                            if !hits.isEmpty || !entry.search_complete {
+                                VStack(alignment: .leading, spacing: 5) {
+                                    Text(verbatim: entry.passage.label).font(.caption.weight(.semibold)).lineLimit(2)
+                                    Text(verbatim: entry.observation.path).font(.caption2).lineLimit(2).truncationMode(.middle)
+                                    if !entry.search_complete { Text(passageSearchStatus(entry.state)).font(.caption2).foregroundStyle(.secondary) }
+                                    ForEach(hits) { hit in
+                                        Button { openPassageHit(result, hit) } label: {
+                                            VStack(alignment: .leading, spacing: 3) {
+                                                Text("Match \(hit.scope_occurrence_id.value) · passage occurrence \(hit.passage_occurrence_id.value)")
+                                                    .font(.caption)
+                                                Text("Bytes \(hit.original_range.start)..<\(hit.original_range.end)").font(.caption2.monospaced())
+                                                Text(verbatim: String((hit.text ?? hit.original_hex).prefix(100)))
+                                                    .font(.caption.monospaced()).lineLimit(2)
+                                            }.frame(maxWidth: .infinity, alignment: .leading)
+                                        }.disabled(!model.canReadPassageSearchHit(generation: result.generation, index: hit.id))
+                                            .help("Read this exact saved passage with the matched original range, or edit its note.")
+                                    }
+                                }.padding(.vertical, 4)
+                            }
+                        }
+                        if result.hits.isEmpty {
+                            Text(result.complete ? "No matches in these kept selections." : "No retained rows. Passage coverage is incomplete.")
+                                .font(.callout).foregroundStyle(.secondary)
+                        }
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                }
+                Button("Next matches", action: model.findNextPassageWindow).disabled(!model.canFindNextPassageWindow)
+                    .help("Continue within the same frozen saved selections. No source is reopened.")
+            } else {
+                Text("Find saved evidence from large-file readers, retained captures and streamed search, including passages recovered offline.")
+                    .font(.callout).foregroundStyle(.secondary)
+                Spacer()
+            }
+            Text(model.passageSearchNotice).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+        }.padding(.trailing, 12)
+    }
+
+    private func passageSearchStatus(_ state: String) -> String {
+        switch state {
+        case "excluded-byte-passage": return "Byte-only passage; use Hex bytes to search its original selection."
+        case "unsupported-text": return "This text selection could not be decoded losslessly."
+        case "scan-byte-limit": return "The scan allowance could not admit this whole selection."
+        default: return "This selection was outside the remaining scan allowance."
+        }
+    }
+    private func openPassageHit(_ result: AtlasDeskPassageSearchPage, _ hit: AtlasDeskPassageSearchPage.Hit) {
+        guard readerTask == nil, model.canReadPassageSearchHit(generation: result.generation, index: hit.id) else { return }
+        panelNotice = ""
+        readerTask = Task {
+            defer { readerTask = nil }
+            do {
+                let focus = try await model.readPassageSearchHit(generation: result.generation, index: hit.id)
+                try Task.checkCancellation()
+                observedDraft = AtlasDeskObservedNoteDraft(target: focus.page.target, searchFocus: focus)
+            } catch {
+                panelNotice = (error as? AtlasReadingDeskError)?.message ?? "The saved match could not be opened. Run Find again to use current passages."
             }
         }
     }

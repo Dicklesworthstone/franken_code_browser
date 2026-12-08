@@ -6,6 +6,7 @@ import Observation
 @Observable @MainActor final class AtlasDeskObservedNoteDraft: Identifiable {
     let id = UUID()
     private(set) var target: AtlasDeskObservedTarget
+    let searchFocus: AtlasDeskPassageSearchFocus?
     var label: String {
         didSet { if !label.utf8.elementsEqual(oldValue.utf8) { closeRevision = UUID() } }
     }
@@ -19,8 +20,12 @@ import Observation
     private var acceptedBody: String
     private var closeRevision = UUID()
 
-    init(target: AtlasDeskObservedTarget) {
+    init(target: AtlasDeskObservedTarget, searchFocus: AtlasDeskPassageSearchFocus? = nil) {
         self.target = target
+        self.searchFocus = searchFocus.flatMap {
+            $0.page.target.owner == target.owner && $0.page.target.observation == target.observation
+                && $0.page.target.passage.matches(target.passage) ? $0 : nil
+        }
         label = target.passage.label; body = target.passage.body
         acceptedLabel = target.passage.label; acceptedBody = target.passage.body
     }

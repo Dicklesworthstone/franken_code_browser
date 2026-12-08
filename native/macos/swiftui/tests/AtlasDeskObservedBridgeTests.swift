@@ -107,6 +107,34 @@ enum AtlasWorkspaceStreamTransport { static let nativeDomain = UUID() }
             "Raw stream import is attempted once; an absent reply never authorizes replay")
 
         let retained = AtlasReadingDeskTransport.native.retainedPassage!
+        let passageSearch = AtlasReadingDeskTransport.native.passageSearch!
+        reset()
+        let textNeedle = Array("x\0😀".utf8), rawNeedle: [UInt8] = [0, 0xff, 0x80]
+        precondition(passageSearch.begin(h, r, o, .text, false, textNeedle) == "{}")
+        for (index, value) in [h, r, o, 1, 0, 64, 32 * 1024 * 1024, UInt64(textNeedle.count), 0].enumerated() {
+            precondition(argument(UInt64(index)) == value)
+        }
+        for (index, byte) in textNeedle.enumerated() { precondition(bodyByte(UInt64(index)) == UInt64(byte)) }
+        precondition(passageSearch.begin(h, r, o, .bytes, true, rawNeedle) == "{}")
+        for (index, value) in [h, r, o, 0, 64, 32 * 1024 * 1024, 3, 1].enumerated() {
+            precondition(argument(UInt64(index)) == value)
+        }
+        for (index, byte) in rawNeedle.enumerated() { precondition(bodyByte(UInt64(index)) == UInt64(byte)) }
+        precondition(passageSearch.next(h, r, o, o + 1) == "{}" && argument(2) == o && argument(3) == o + 1)
+        precondition(passageSearch.read(h, r, o, 63) == "{}" && argument(3) == 63)
+        precondition(passageSearch.clear(h, r, o) == "{}" && argument(2) == o)
+        precondition(calls() == 5 && frees() == 5)
+        precondition(passageSearch.begin(h, r, 0, .text, true, textNeedle) == nil)
+        precondition(passageSearch.begin(h, r, o, .text, true, rawNeedle) == nil)
+        precondition(passageSearch.begin(h, r, o, .bytes, false, rawNeedle) == nil)
+        precondition(passageSearch.begin(h, r, o, .bytes, true, []) == nil)
+        precondition(passageSearch.begin(h, r, o, .bytes, true, Array(repeating: 0, count: 1025)) == nil)
+        precondition(passageSearch.next(h, r, o, o) == nil)
+        precondition(passageSearch.read(h, r, o, 64) == nil)
+        precondition(passageSearch.clear(h, r, 0) == nil && calls() == 5)
+        mode(1)
+        precondition(passageSearch.begin(h, r, o, .bytes, true, rawNeedle) == nil && calls() == 6 && frees() == 5,
+            "An absent query reply is not retried by the adapter")
         precondition(retained.domain == AtlasReaderTransport.native.comparison!.domain)
         let retainedStart: UInt64 = 5 * 1024 * 1024, retainedEnd = retainedStart + 262_144
         reset()

@@ -507,9 +507,10 @@ struct AtlasDeskObservedPage: Sendable {
 
     var isOriginalBytes: Bool { target.passage.kind == .bytes }
 
-    static func decode(_ json: String?, state: AtlasDeskState, target: AtlasDeskObservedTarget) throws -> Self {
+    static func decode(_ json: String?, state: AtlasDeskState, target: AtlasDeskObservedTarget,
+        command: String = "observed-passage") throws -> Self {
         guard target.isCurrent(in: state) else { throw AtlasReadingDeskError.staleNote }
-        let data = try AtlasDeskWire.admit(json, handle: state.owner, command: "observed-passage")
+        let data = try AtlasDeskWire.admit(json, handle: state.owner, command: command)
         do {
             let wire = try JSONDecoder().decode(Wire.self, from: data)
             guard wire.model_revision.value == state.revision, wire.last_attempt.value == state.lastAttempt,
@@ -719,6 +720,8 @@ struct AtlasDeskState: Sendable {
     var observedPassages: [AtlasDeskObservedPassage] = []
     var acceptedCaptureQueryGeneration: UInt64? = nil
     var lastCaptureQueryAttempt: UInt64? = nil
+    var acceptedPassageQueryGeneration: UInt64? = nil
+    var lastPassageQueryAttempt: UInt64? = nil
     var annotationCount: Int { bookmarks.count + observedPassages.count }
     var active: AtlasDeskPane? { panes.first { $0.id == activePane } }
 
@@ -759,6 +762,11 @@ struct AtlasDeskState: Sendable {
             } else if w.capture_query_retains_sources != nil || w.accepted_capture_query_generation != nil {
                 throw AtlasReadingDeskError.invalidResponse
             }
+            if let last = w.last_passage_query_attempt?.value {
+                guard (w.accepted_passage_query_generation?.value).map({ $0 > 0 && $0 <= last }) ?? true else {
+                    throw AtlasReadingDeskError.invalidResponse
+                }
+            } else if w.accepted_passage_query_generation != nil { throw AtlasReadingDeskError.invalidResponse }
             if let acceptedAttempt {
                 guard acceptedAttempt > 0, w.model_revision.value == acceptedAttempt,
                       w.last_attempt.value == acceptedAttempt else { throw AtlasReadingDeskError.invalidResponse }
@@ -769,7 +777,9 @@ struct AtlasDeskState: Sendable {
                 canBack: w.can_go_back, canForward: w.can_go_forward,
                 observations: w.observations, observedPassages: w.observed_passages,
                 acceptedCaptureQueryGeneration: w.accepted_capture_query_generation?.value,
-                lastCaptureQueryAttempt: w.last_capture_query_attempt?.value)
+                lastCaptureQueryAttempt: w.last_capture_query_attempt?.value,
+                acceptedPassageQueryGeneration: w.accepted_passage_query_generation?.value,
+                lastPassageQueryAttempt: w.last_passage_query_attempt?.value)
         } catch let error as AtlasReadingDeskError { throw error }
         catch { throw AtlasReadingDeskError.invalidResponse }
     }
@@ -786,13 +796,15 @@ struct AtlasDeskState: Sendable {
         let observations: [AtlasDeskObservation]
         let observed_passages: [AtlasDeskObservedPassage]
         let accepted_capture_query_generation, last_capture_query_attempt: AtlasDeskNumber?
+        let accepted_passage_query_generation, last_passage_query_attempt: AtlasDeskNumber?
         let capture_query_retains_sources: Bool?
         enum CodingKeys: CodingKey {
             case model_revision, last_attempt, panes, bookmarks, active_pane,
                  retained_sources, retained_source_bytes, can_go_back, can_go_forward,
                  persistence, autosave, native_presented, additional_source_bytes_read,
                  observations, observed_passages, accepted_capture_query_generation,
-                 last_capture_query_attempt, capture_query_retains_sources
+                 last_capture_query_attempt, capture_query_retains_sources,
+                 accepted_passage_query_generation, last_passage_query_attempt
         }
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -804,6 +816,12 @@ struct AtlasDeskState: Sendable {
             accepted_capture_query_generation = try c.decodeIfPresent(AtlasDeskNumber.self, forKey: .accepted_capture_query_generation)
             last_capture_query_attempt = try c.decodeIfPresent(AtlasDeskNumber.self, forKey: .last_capture_query_attempt)
             capture_query_retains_sources = try c.decodeIfPresent(Bool.self, forKey: .capture_query_retains_sources)
+            guard c.contains(.last_passage_query_attempt) == c.contains(.accepted_passage_query_generation) else {
+                throw AtlasReadingDeskError.invalidResponse
+            }
+            last_passage_query_attempt = c.contains(.last_passage_query_attempt)
+                ? try c.decode(AtlasDeskNumber.self, forKey: .last_passage_query_attempt) : nil
+            accepted_passage_query_generation = try c.decodeIfPresent(AtlasDeskNumber.self, forKey: .accepted_passage_query_generation)
             model_revision = try c.decode(AtlasDeskNumber.self, forKey: .model_revision)
             last_attempt = try c.decode(AtlasDeskNumber.self, forKey: .last_attempt)
             panes = try c.decode([AtlasDeskPane].self, forKey: .panes)
@@ -1122,8 +1140,8 @@ enum AtlasDeskWire {
         catch { throw AtlasReadingDeskError.invalidResponse }
         guard handle > 0, header.schema == "fcb.reading-desk/1", header.owner.value == handle,
               ["ok", "error"].contains(header.status) else { throw AtlasReadingDeskError.invalidResponse }
-        let commandLimit = ["find-captures", "find-captures-next"].contains(command)
-            ? 8 * 1024 * 1024 : maximumNonStateResponseBytes
+        let commandLimit = ["find-passages", "find-passages-next"].contains(command) ? maximumResponseBytes
+            : (["find-captures", "find-captures-next"].contains(command) ? 8 * 1024 * 1024 : maximumNonStateResponseBytes)
         guard (command == "state" && header.command == "state") || data.count <= commandLimit else {
             throw AtlasReadingDeskError.invalidResponse
         }
@@ -1171,6 +1189,9 @@ struct AtlasReadingDeskTransport: Sendable {
     /// Optional retained, all-open-source Find. Older embedded transports keep
     /// their existing Desk behavior without acquiring a pathname search route.
     let search: AtlasDeskSearchTransport?
+    /// Independent Find over saved passage selections, including byte-only
+    /// evidence. It never widens the existing open-pane search scope.
+    let passageSearch: AtlasDeskPassageSearchTransport?
 
     init(create: @escaping @Sendable () -> UInt64,
         run: @escaping @Sendable (UInt64, AtlasDeskRequest) -> String?,
@@ -1179,11 +1200,11 @@ struct AtlasReadingDeskTransport: Sendable {
         retirementFailed: @escaping @Sendable () -> Void,
         readerDomain: UUID? = nil, observed: AtlasDeskObservedTransport? = nil,
         stream: AtlasDeskStreamTransport? = nil, retainedPassage: AtlasDeskRetainedPassageTransport? = nil,
-        search: AtlasDeskSearchTransport? = nil) {
+        search: AtlasDeskSearchTransport? = nil, passageSearch: AtlasDeskPassageSearchTransport? = nil) {
         self.create = create; self.run = run; self.cancel = cancel; self.close = close
         self.retirementFailed = retirementFailed; self.readerDomain = readerDomain
         self.observed = observed; self.stream = stream; self.retainedPassage = retainedPassage
-        self.search = search
+        self.search = search; self.passageSearch = passageSearch
     }
 }
 
@@ -1206,6 +1227,360 @@ enum AtlasDeskSearchMode: UInt64, CaseIterable, Identifiable, Sendable {
         case .expression: return "decoded-text-expression"
         case .identifier: return "whole-token-text-candidate"
         }
+    }
+}
+
+enum AtlasDeskPassageSearchMode: UInt64, CaseIterable, Identifiable, Sendable {
+    case text = 0, bytes = 1
+    var id: UInt64 { rawValue }
+    var label: String { self == .text ? "Text" : "Hex bytes" }
+    var explanation: String {
+        self == .text
+            ? "Find decoded text within kept text selections. Byte-only passages remain outside text coverage."
+            : "Find original bytes within every kept selection, including binary data and partial Unicode characters. Enter pairs such as 00 ff 61."
+    }
+    func wireMode(caseSensitive: Bool) -> String {
+        self == .bytes ? "original-bytes" : (caseSensitive ? "exact-decoded-literal" : "unicode-lowercase-literal")
+    }
+}
+
+struct AtlasDeskPassageSearchTransport: Sendable {
+    let begin: @Sendable (UInt64, UInt64, UInt64, AtlasDeskPassageSearchMode, Bool, [UInt8]) -> String?
+    let next: @Sendable (UInt64, UInt64, UInt64, UInt64) -> String?
+    let read: @Sendable (UInt64, UInt64, UInt64, UInt64) -> String?
+    let clear: @Sendable (UInt64, UInt64, UInt64) -> String?
+    static let retainedLimit: UInt64 = 64
+    static let maximumScanBytes: UInt64 = 32 * 1024 * 1024
+    static let maximumQueryBytes = 1024
+
+    /// Native hex framing only; matching and text decoding remain in Rust.
+    static func payload(_ input: String, mode: AtlasDeskPassageSearchMode) -> [UInt8]? {
+        if mode == .text {
+            guard !input.isEmpty, input.utf8.count <= maximumQueryBytes else { return nil }
+            return Array(input.utf8)
+        }
+        guard !input.isEmpty, input.utf8.count <= 8 * maximumQueryBytes else { return nil }
+        var bytes: [UInt8] = [], high: UInt8?
+        for scalar in input.utf8 {
+            if [9, 10, 13, 32].contains(scalar) { continue }
+            let nibble: UInt8
+            switch scalar {
+            case 48...57: nibble = scalar - 48
+            case 65...70: nibble = scalar - 55
+            case 97...102: nibble = scalar - 87
+            default: return nil
+            }
+            if let first = high {
+                guard bytes.count < maximumQueryBytes else { return nil }
+                bytes.append(first * 16 + nibble); high = nil
+            } else { high = nibble }
+        }
+        return !bytes.isEmpty && high == nil ? bytes : nil
+    }
+    static func hex(_ bytes: [UInt8]) -> String {
+        let digits = Array("0123456789abcdef".utf8)
+        return String(decoding: bytes.flatMap { [digits[Int($0 >> 4)], digits[Int($0 & 15)]] }, as: UTF8.self)
+    }
+}
+
+/// A separate closed scope of saved selections. Shared observation backing is
+/// not deduplicated: two saved passages retain their own notes and occurrences.
+struct AtlasDeskPassageSearchPage: Sendable {
+    struct Entry: Decodable, Sendable, Identifiable {
+        let passage_index: AtlasDeskNumber
+        let observation: AtlasDeskObservation
+        let passage: AtlasDeskObservedPassage
+        let state: String
+        let search_complete: Bool
+        let matches_seen, scanned_bytes, skipped_matches, retained_hits: AtlasDeskNumber
+        var id: UInt64 { passage_index.value }
+        func target(in state: AtlasDeskState) -> AtlasDeskObservedTarget? {
+            guard state.observations.contains(observation) else { return nil }
+            return AtlasDeskObservedTarget(state: state, passage: passage)
+        }
+        func sameSelection(as other: Self) -> Bool {
+            id == other.id && observation == other.observation && passage.matches(other.passage)
+        }
+    }
+    struct Hit: Decodable, Sendable, Identifiable {
+        let hit, passage_index, scope_occurrence_id, passage_occurrence_id: AtlasDeskNumber
+        let original_range: AtlasDeskObservedRange
+        let original_hex: String
+        private let matched_text: AtlasDeskPresentOptional<String>
+        private let text_range: AtlasDeskPresentOptional<AtlasDeskRange>
+        var id: UInt64 { hit.value }
+        var text: String? { matched_text.value }
+        var textRange: AtlasDeskRange? { text_range.value }
+        func matches(_ other: Self) -> Bool {
+            let sameText: Bool
+            switch (text, other.text) {
+            case (nil, nil): sameText = true
+            case (let lhs?, let rhs?): sameText = lhs.utf8.elementsEqual(rhs.utf8)
+            default: sameText = false
+            }
+            return id == other.id && passage_index.value == other.passage_index.value
+                && scope_occurrence_id.value == other.scope_occurrence_id.value
+                && passage_occurrence_id.value == other.passage_occurrence_id.value
+                && original_range == other.original_range && original_hex == other.original_hex
+                && textRange == other.textRange && sameText
+        }
+    }
+    let owner, generation, scopeGeneration, scopeRevision: UInt64
+    let mode: AtlasDeskPassageSearchMode
+    let caseSensitive: Bool
+    let payload: [UInt8]
+    let startAfter, matchesSeen, scannedBytes: UInt64
+    let nextStartAfter: UInt64?
+    let complete, rowsTruncated: Bool
+    let excludedPassages, unavailablePassages, unexaminedPassages: UInt64
+    let entries: [Entry]
+    let hits: [Hit]
+    var queryDescription: String {
+        mode == .bytes ? AtlasDeskPassageSearchTransport.hex(payload) : String(decoding: payload, as: UTF8.self)
+    }
+    var summary: String {
+        let count = complete ? "\(matchesSeen) matches" : "At least \(matchesSeen) matches"
+        let rows = hits.first.flatMap { first in hits.last.map { " · showing \(first.scope_occurrence_id.value)–\($0.scope_occurrence_id.value)" } } ?? ""
+        let excluded = excludedPassages == 0 ? "" : " · \(excludedPassages) byte-only passages excluded from Text"
+        return "\(count)\(rows) in \(entries.count) kept selections\(excluded)."
+    }
+    func target(for hit: Hit, in state: AtlasDeskState?) -> AtlasDeskObservedTarget? {
+        guard let state, state.owner == owner, hits.contains(where: { $0.matches(hit) }),
+              hit.passage_index.value < UInt64(entries.count) else { return nil }
+        return entries[Int(hit.passage_index.value)].target(in: state)
+    }
+    func matchesKeptPassages(in state: AtlasDeskState?) -> Bool {
+        guard let state, state.owner == owner, entries.count == state.observedPassages.count else { return false }
+        return entries.allSatisfy { $0.target(in: state) != nil }
+    }
+    static func decode(_ json: String?, state: AtlasDeskState, generation: UInt64,
+        mode: AtlasDeskPassageSearchMode, caseSensitive: Bool, payload: [UInt8], previous: Self? = nil) throws -> Self {
+        let data = try AtlasDeskWire.admit(json, handle: state.owner,
+            command: previous == nil ? "find-passages" : "find-passages-next")
+        do {
+            let w = try JSONDecoder().decode(Wire.self, from: data)
+            let start = previous?.nextStartAfter ?? 0
+            guard generation > 0, !payload.isEmpty, payload.count <= 1024,
+                  w.model_revision.value == state.revision, w.last_attempt.value == state.lastAttempt,
+                  w.query_generation.value == generation, w.scope_generation.value == (previous?.scopeGeneration ?? generation),
+                  w.scope_model_revision.value == (previous?.scopeRevision ?? state.revision),
+                  w.scope == "kept-passage-selections", w.occurrence_basis == "passage-occurrences-in-frozen-order",
+                  w.mode == mode.wireMode(caseSensitive: caseSensitive), w.case_sensitive == caseSensitive,
+                  mode != .bytes || caseSensitive, w.count_all_matches,
+                  w.scan_input == (mode == .bytes ? "original-bytes" : "decoded-utf8"),
+                  w.retained_limit.value == AtlasDeskPassageSearchTransport.retainedLimit,
+                  w.max_scan_bytes.value == AtlasDeskPassageSearchTransport.maximumScanBytes,
+                  w.page_start_after.value == start, w.skipped_matches.value == min(start, w.matches_seen.value),
+                  w.scanned_bytes.value <= w.max_scan_bytes.value, w.passage_count.value <= 32,
+                  w.passage_count.value == UInt64(w.passages.count),
+                  w.retained_hits.value == UInt64(w.hits.count), w.hits.count <= 64,
+                  w.search_complete == w.match_count_complete,
+                  w.additional_source_bytes_read.value == 0, !w.native_presented else { throw AtlasReadingDeskError.invalidResponse }
+            if mode == .text {
+                guard w.needle_hex.value == nil, let needle = w.needle.value,
+                      needle.utf8.elementsEqual(payload) else { throw AtlasReadingDeskError.invalidResponse }
+            } else {
+                guard w.needle.value == nil, w.needle_hex.value == AtlasDeskPassageSearchTransport.hex(payload) else {
+                    throw AtlasReadingDeskError.invalidResponse
+                }
+            }
+            var seen: UInt64 = 0, scanned: UInt64 = 0, skipped: UInt64 = 0, retained: UInt64 = 0
+            var completed: UInt64 = 0, excluded: UInt64 = 0, unavailable: UInt64 = 0, unexamined: UInt64 = 0
+            guard Set(w.passages.map { $0.passage.id }).count == w.passages.count,
+                  previous.map({ $0.entries.count == w.passages.count }) ?? (w.passages.count == state.observedPassages.count) else {
+                throw AtlasReadingDeskError.invalidResponse
+            }
+            for (index, entry) in w.passages.enumerated() {
+                let selection = entry.passage.selection
+                guard entry.id == UInt64(index), entry.passage.observation == entry.observation.id,
+                      entry.observation.capturedRange.start <= selection.start,
+                      selection.end <= entry.observation.capturedRange.end,
+                      entry.passage.kind == .bytes || entry.observation.encoding != "unselected",
+                      entry.search_complete == (entry.state == "complete"),
+                      entry.matches_seen.value <= selection.count * 3,
+                      entry.scanned_bytes.value <= selection.count * 3,
+                      entry.skipped_matches.value <= entry.matches_seen.value,
+                      entry.retained_hits.value <= entry.matches_seen.value else { throw AtlasReadingDeskError.invalidResponse }
+                if let previous {
+                    guard entry.sameSelection(as: previous.entries[index]) else { throw AtlasReadingDeskError.invalidResponse }
+                } else if entry.target(in: state) == nil || entry.passage.id != state.observedPassages[index].id {
+                    throw AtlasReadingDeskError.invalidResponse
+                }
+                switch entry.state {
+                case "complete": completed += 1
+                case "excluded-byte-passage":
+                    guard mode == .text, entry.passage.kind == .bytes else { throw AtlasReadingDeskError.invalidResponse }
+                    excluded += 1
+                case "unsupported-text":
+                    guard mode == .text, entry.passage.kind == .text else { throw AtlasReadingDeskError.invalidResponse }
+                    unavailable += 1
+                case "scan-byte-limit": unavailable += 1
+                case "unexamined": unexamined += 1
+                default: throw AtlasReadingDeskError.invalidResponse
+                }
+                if !entry.search_complete {
+                    guard entry.matches_seen.value == 0, entry.scanned_bytes.value == 0,
+                          entry.skipped_matches.value == 0, entry.retained_hits.value == 0 else {
+                        throw AtlasReadingDeskError.invalidResponse
+                    }
+                }
+                if mode == .text && entry.passage.kind == .bytes && entry.state != "excluded-byte-passage" {
+                    throw AtlasReadingDeskError.invalidResponse
+                }
+                if mode == .bytes && entry.search_complete {
+                    guard entry.scanned_bytes.value == selection.count, entry.matches_seen.value <= selection.count else {
+                        throw AtlasReadingDeskError.invalidResponse
+                    }
+                }
+                seen += entry.matches_seen.value; scanned += entry.scanned_bytes.value
+                skipped += entry.skipped_matches.value; retained += entry.retained_hits.value
+            }
+            guard seen == w.matches_seen.value, scanned == w.scanned_bytes.value,
+                  skipped == w.skipped_matches.value, retained == w.retained_hits.value,
+                  completed == w.complete_passages.value, excluded == w.excluded_passages.value,
+                  unavailable == w.unavailable_passages.value, unexamined == w.unexamined_passages.value,
+                  w.search_complete == (completed + excluded == w.passage_count.value) else {
+                throw AtlasReadingDeskError.invalidResponse
+            }
+            var occurrence = start
+            for (index, hit) in w.hits.enumerated() {
+                guard hit.id == UInt64(index), hit.passage_index.value < UInt64(w.passages.count),
+                      occurrence < UInt64.max, hit.scope_occurrence_id.value == occurrence + 1,
+                      hit.scope_occurrence_id.value <= seen else { throw AtlasReadingDeskError.invalidResponse }
+                let entry = w.passages[Int(hit.passage_index.value)]
+                let before = w.passages.prefix(Int(hit.passage_index.value)).reduce(UInt64(0)) { $0 + $1.matches_seen.value }
+                let range = hit.original_range
+                guard entry.search_complete, hit.passage_occurrence_id.value > 0,
+                      hit.passage_occurrence_id.value <= entry.matches_seen.value,
+                      hit.scope_occurrence_id.value == before + hit.passage_occurrence_id.value,
+                      range.start < range.end, range.start >= entry.passage.selection.start,
+                      range.end <= entry.passage.selection.end, range.end - range.start <= 12 * 1024,
+                      AtlasDeskObservation.validHex(hit.original_hex, bytes: range.end - range.start) else {
+                    throw AtlasReadingDeskError.invalidResponse
+                }
+                if mode == .bytes {
+                    guard hit.text == nil, hit.textRange == nil,
+                          hit.original_hex == AtlasDeskPassageSearchTransport.hex(payload) else { throw AtlasReadingDeskError.invalidResponse }
+                } else {
+                    guard let text = hit.text, !text.isEmpty, text.utf8.count <= 12 * 1024,
+                          let textRange = hit.textRange, textRange.start < textRange.end,
+                          textRange.end - textRange.start == UInt64(text.utf8.count),
+                          textRange.end <= entry.passage.selection.count * 3,
+                          !caseSensitive || text.utf8.elementsEqual(payload) else { throw AtlasReadingDeskError.invalidResponse }
+                }
+                occurrence = hit.scope_occurrence_id.value
+            }
+            for entry in w.passages {
+                guard UInt64(w.hits.filter { $0.passage_index.value == entry.id }.count) == entry.retained_hits.value else {
+                    throw AtlasReadingDeskError.invalidResponse
+                }
+            }
+            let end = start.addingReportingOverflow(UInt64(w.hits.count))
+            let more = !end.overflow && end.partialValue < seen
+            let expectedNext = more && !w.hits.isEmpty ? end.partialValue : nil
+            guard w.has_more_matches == more, w.next_start_after.value?.value == expectedNext,
+                  w.rows_truncated == (seen > UInt64(w.hits.count)) else { throw AtlasReadingDeskError.invalidResponse }
+            return Self(owner: state.owner, generation: generation, scopeGeneration: w.scope_generation.value,
+                scopeRevision: w.scope_model_revision.value, mode: mode, caseSensitive: caseSensitive,
+                payload: payload, startAfter: start, matchesSeen: seen, scannedBytes: scanned,
+                nextStartAfter: expectedNext, complete: w.search_complete, rowsTruncated: w.rows_truncated,
+                excludedPassages: excluded, unavailablePassages: unavailable, unexaminedPassages: unexamined,
+                entries: w.passages, hits: w.hits)
+        } catch let error as AtlasReadingDeskError { throw error }
+        catch { throw AtlasReadingDeskError.invalidResponse }
+    }
+    private struct Wire: Decodable {
+        let model_revision, last_attempt, query_generation, scope_generation, scope_model_revision: AtlasDeskNumber
+        let scope, occurrence_basis, mode, scan_input: String
+        let needle, needle_hex: AtlasDeskPresentOptional<String>
+        let case_sensitive, count_all_matches: Bool
+        let retained_limit, max_scan_bytes, page_start_after, skipped_matches, scanned_bytes: AtlasDeskNumber
+        let matches_seen, retained_hits, passage_count, complete_passages, excluded_passages: AtlasDeskNumber
+        let unavailable_passages, unexamined_passages: AtlasDeskNumber
+        let next_start_after: AtlasDeskPresentOptional<AtlasDeskNumber>
+        let has_more_matches, search_complete, match_count_complete, rows_truncated: Bool
+        let passages: [Entry]
+        let hits: [Hit]
+        let additional_source_bytes_read: AtlasDeskNumber
+        let native_presented: Bool
+    }
+}
+
+/// A verified query hit plus the saved passage read through that accepted
+/// query. Neither a row label nor an edited query draft grants read authority.
+struct AtlasDeskPassageSearchFocus: Sendable {
+    let page: AtlasDeskObservedPage
+    let hit: AtlasDeskPassageSearchPage.Hit
+    let byteWindow: AtlasByteWindow?
+    let before, matched, after: String?
+    static func decode(_ json: String?, state: AtlasDeskState, result: AtlasDeskPassageSearchPage,
+        hit: AtlasDeskPassageSearchPage.Hit) throws -> Self {
+        guard let target = result.target(for: hit, in: state) else { throw AtlasReadingDeskError.staleNote }
+        let data = try AtlasDeskWire.admit(json, handle: state.owner, command: "read-passage-hit")
+        do {
+            let receipt = try JSONDecoder().decode(Wire.self, from: data)
+            guard receipt.query_generation.value == result.generation, receipt.match.matches(hit) else {
+                throw AtlasReadingDeskError.invalidResponse
+            }
+            let page = try AtlasDeskObservedPage.decode(json, state: state, target: target, command: "read-passage-hit")
+            let bytes = try AtlasByteWindow(start: target.passage.selection.start,
+                end: target.passage.selection.end, originalHex: page.originalHex, nextOffset: nil)
+            guard bytes.sliceHex(start: hit.original_range.start, end: hit.original_range.end) == hit.original_hex else {
+                throw AtlasReadingDeskError.invalidResponse
+            }
+            if result.mode == .bytes {
+                let lower = max(bytes.start, hit.original_range.start >= 160 ? hit.original_range.start - 160 : 0)
+                let upper = hit.original_range.end + min(160, bytes.end - hit.original_range.end)
+                guard let hex = bytes.sliceHex(start: lower, end: upper) else { throw AtlasReadingDeskError.invalidResponse }
+                let focused = try AtlasByteWindow(start: lower, end: upper, originalHex: hex, nextOffset: nil)
+                return Self(page: page, hit: hit, byteWindow: focused, before: nil, matched: nil, after: nil)
+            }
+            guard let text = page.text, page.containsReplacements == false,
+                  let range = hit.textRange, let matched = hit.text,
+                  range.end <= UInt64(text.utf8.count) else { throw AtlasReadingDeskError.invalidResponse }
+            let utf8 = Array(text.utf8), start = Int(range.start), end = Int(range.end)
+            guard let before = String(bytes: utf8[..<start], encoding: .utf8),
+                  let actual = String(bytes: utf8[start..<end], encoding: .utf8),
+                  let after = String(bytes: utf8[end...], encoding: .utf8),
+                  actual.utf8.elementsEqual(matched.utf8) else { throw AtlasReadingDeskError.invalidResponse }
+            let encoding: String.Encoding
+            switch target.observation.encoding {
+            case "utf8": encoding = .utf8
+            case "utf16le": encoding = .utf16LittleEndian
+            case "utf16be": encoding = .utf16BigEndian
+            default: throw AtlasReadingDeskError.invalidResponse
+            }
+            guard let prefix = before.data(using: encoding), let selected = matched.data(using: encoding),
+                  hit.original_range.start == target.passage.selection.start + UInt64(prefix.count),
+                  hit.original_range.end - hit.original_range.start == UInt64(selected.count),
+                  AtlasDeskPassageSearchTransport.hex(Array(selected)) == hit.original_hex else {
+                throw AtlasReadingDeskError.invalidResponse
+            }
+            return Self(page: page, hit: hit, byteWindow: nil, before: before, matched: matched, after: after)
+        } catch let error as AtlasReadingDeskError { throw error }
+        catch { throw AtlasReadingDeskError.invalidResponse }
+    }
+    private struct Wire: Decodable {
+        let query_generation: AtlasDeskNumber
+        let match: AtlasDeskPassageSearchPage.Hit
+    }
+}
+
+enum AtlasDeskPassageSearchClear {
+    static func decode(_ json: String?, state: AtlasDeskState, generation: UInt64) throws {
+        let data = try AtlasDeskWire.admit(json, handle: state.owner, command: "clear-passage-query")
+        do {
+            let w = try JSONDecoder().decode(Wire.self, from: data)
+            guard w.model_revision.value == state.revision, w.last_attempt.value == state.lastAttempt,
+                  w.query_generation.value == generation, w.accepted_passage_query_generation.value == nil,
+                  w.additional_source_bytes_read.value == 0, !w.native_presented else { throw AtlasReadingDeskError.invalidResponse }
+        } catch let error as AtlasReadingDeskError { throw error }
+        catch { throw AtlasReadingDeskError.invalidResponse }
+    }
+    private struct Wire: Decodable {
+        let model_revision, last_attempt, query_generation, additional_source_bytes_read: AtlasDeskNumber
+        let accepted_passage_query_generation: AtlasDeskPresentOptional<AtlasDeskNumber>
+        let native_presented: Bool
     }
 }
 

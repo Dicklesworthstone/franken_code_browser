@@ -123,6 +123,13 @@ private final class AtlasDeskCancellation: @unchecked Sendable {
     var searchQuery = ""
     var searchMode = AtlasDeskSearchMode.literal
     var searchCaseSensitive = true
+    private(set) var passageSearchPage: AtlasDeskPassageSearchPage?
+    private(set) var passageSearchInProgress = false
+    private(set) var passageSearchAuthorityVerified = false
+    private(set) var passageSearchNotice = "Find within kept selections, including passages recovered from a checkpoint."
+    var passageSearchQuery = ""
+    var passageSearchMode = AtlasDeskPassageSearchMode.text
+    var passageSearchCaseSensitive = true
     private(set) var hasUnverifiedChanges = false
     private(set) var recoveryEnabled = false
     private(set) var recoverySaving = false
@@ -150,6 +157,7 @@ private final class AtlasDeskCancellation: @unchecked Sendable {
     @ObservationIgnored private var operationCancellation: AtlasDeskCancellation?
     @ObservationIgnored private var lastIssuedAttempt: UInt64 = 0
     @ObservationIgnored private var lastSearchAttempt: UInt64 = 0
+    @ObservationIgnored private var lastPassageSearchAttempt: UInt64 = 0
     @ObservationIgnored private var noteDrafts: [UUID: @MainActor () -> UUID?] = [:]
 
     init(transport: AtlasReadingDeskTransport, recovery: AtlasDeskRecoveryService? = nil) {
@@ -166,6 +174,19 @@ private final class AtlasDeskCancellation: @unchecked Sendable {
     var supportsStreamByteExcerpts: Bool { transport.stream?.keepBytes != nil && transport.observed != nil }
     var supportsRecovery: Bool { recovery != nil }
     var supportsSearch: Bool { transport.search != nil }
+    var supportsPassageSearch: Bool { transport.passageSearch != nil && transport.observed != nil }
+    var canFindKeptPassages: Bool {
+        canOperate && supportsPassageSearch && state?.observedPassages.isEmpty == false
+            && AtlasDeskPassageSearchTransport.payload(passageSearchQuery, mode: passageSearchMode) != nil
+    }
+    var canFindNextPassageWindow: Bool {
+        canOperate && passageSearchAuthorityVerified && passageSearchPage?.nextStartAfter != nil
+    }
+    func canReadPassageSearchHit(generation: UInt64, index: UInt64) -> Bool {
+        guard canOperate, passageSearchAuthorityVerified, let result = passageSearchPage,
+              result.generation == generation, let hit = result.hits.first(where: { $0.id == index }) else { return false }
+        return result.target(for: hit, in: state) != nil
+    }
     var canFindOpenSources: Bool {
         canOperate && supportsSearch && state?.panes.isEmpty == false
             && AtlasDeskSearchTransport.validQuery(searchQuery)
@@ -606,6 +627,137 @@ private final class AtlasDeskCancellation: @unchecked Sendable {
         return "The retained-source Find response could not be verified."
     }
 
+
+    func findKeptPassages() {
+        guard canFindKeptPassages, let search = transport.passageSearch,
+              let payload = AtlasDeskPassageSearchTransport.payload(passageSearchQuery, mode: passageSearchMode) else {
+            passageSearchNotice = passageSearchMode == .bytes
+                ? "Enter 1–1,024 bytes as hexadecimal pairs, with optional spaces."
+                : "Enter a text query of 1–1,024 UTF-8 bytes."
+            return
+        }
+        let mode = passageSearchMode, caseSensitive = passageSearchMode == .bytes || passageSearchCaseSensitive
+        runPassageSearch { state, generation in
+            try AtlasDeskPassageSearchPage.decode(search.begin(state.owner, state.revision, generation, mode, caseSensitive, payload),
+                state: state, generation: generation, mode: mode, caseSensitive: caseSensitive, payload: payload)
+        }
+    }
+    func findNextPassageWindow() {
+        guard canFindNextPassageWindow, let previous = passageSearchPage, let search = transport.passageSearch else { return }
+        runPassageSearch { state, generation in
+            try AtlasDeskPassageSearchPage.decode(search.next(state.owner, state.revision, previous.generation, generation),
+                state: state, generation: generation, mode: previous.mode,
+                caseSensitive: previous.caseSensitive, payload: previous.payload, previous: previous)
+        }
+    }
+    private func runPassageSearch(_ request: @escaping @Sendable (AtlasDeskState, UInt64) throws -> AtlasDeskPassageSearchPage) {
+        guard canOperate else { return }
+        passageSearchInProgress = true
+        passageSearchNotice = "Searching retained passage selections… Earlier results remain visible until acceptance."
+        perform { model, _, cancellation in
+            defer { model.passageSearchInProgress = false }
+            var enteredLease: AtlasDeskSessionLease?
+            do {
+                let lease = try await model.ensureStarted(cancellation)
+                enteredLease = lease
+                guard let state = model.state, let last = state.lastPassageQueryAttempt else {
+                    throw AtlasReadingDeskError.unavailable
+                }
+                let prior = max(model.lastPassageSearchAttempt, last)
+                guard prior < UInt64.max else { throw AtlasReadingDeskError.unavailable }
+                let generation = prior + 1
+                model.lastPassageSearchAttempt = generation
+                let result = try await model.io.perform(keepingAlive: [lease], cancellation: cancellation) {
+                    try request(state, generation)
+                }
+                guard !model.closed, model.state?.owner == state.owner, model.state?.revision == state.revision else { return }
+                model.passageSearchPage = result; model.passageSearchAuthorityVerified = true
+                model.passageSearchNotice = result.summary
+                model.notice = "Find kept passages uses saved selections only. No source path was reopened."
+            } catch {
+                if let lease = enteredLease { await model.reconcilePassageSearch(lease) }
+                guard !model.closed else { return }
+                model.passageSearchNotice = Self.searchMessage(error)
+                if model.passageSearchPage != nil && !model.passageSearchAuthorityVerified {
+                    model.passageSearchNotice += " Earlier rows remain visible, but a new Find is needed before opening them."
+                }
+            }
+        }
+    }
+    /// Reading a match is not a Desk mutation. The host verifies the accepted
+    /// query and unchanged passage before returning its exact retained bytes.
+    func readPassageSearchHit(generation: UInt64, index: UInt64) async throws -> AtlasDeskPassageSearchFocus {
+        guard canReadPassageSearchHit(generation: generation, index: index), let search = transport.passageSearch,
+              let result = passageSearchPage, let hit = result.hits.first(where: { $0.id == index }) else {
+            throw AtlasReadingDeskError.staleNote
+        }
+        try Task.checkCancellation()
+        let cancellation = AtlasDeskCancellation()
+        operationCancellation = cancellation; busy = true
+        defer {
+            busy = false; operationCancellation = nil
+            if closed { releaseSession() }
+        }
+        let lease = try await ensureStarted(cancellation), transport = transport
+        guard let state, result.target(for: hit, in: state) != nil else { throw AtlasReadingDeskError.staleNote }
+        do {
+            let focus = try await withTaskCancellationHandler(operation: {
+                try await io.perform(keepingAlive: [lease], cancellation: cancellation) {
+                    let json = search.read(lease.handle, state.revision, generation, index)
+                    try cancellation.check()
+                    return try AtlasDeskPassageSearchFocus.decode(json, state: state, result: result, hit: hit)
+                }
+            }, onCancel: { cancellation.cancel(); _ = transport.cancel(lease.handle) })
+            try cancellation.check(); try Task.checkCancellation()
+            guard !closed, self.state?.revision == state.revision,
+                  passageSearchPage?.generation == generation, focus.page.target.isCurrent(in: self.state) else {
+                throw AtlasReadingDeskError.staleNote
+            }
+            return focus
+        } catch {
+            await reconcilePassageSearch(lease)
+            throw error
+        }
+    }
+    func clearPassageSearch() {
+        guard canOperate, let search = transport.passageSearch else { return }
+        perform { model, _, cancellation in
+            let lease = try await model.ensureStarted(cancellation)
+            guard await model.reconcilePassageSearch(lease), let state = model.state,
+                  state.lastPassageQueryAttempt != nil else {
+                model.passageSearchNotice = "The accepted passage query could not be verified. Existing rows remain visible."
+                return
+            }
+            guard let generation = state.acceptedPassageQueryGeneration else { model.resetPassageSearch(); return }
+            do {
+                try await model.io.perform(keepingAlive: [lease], cancellation: cancellation) {
+                    try AtlasDeskPassageSearchClear.decode(search.clear(lease.handle, state.revision, generation),
+                        state: state, generation: generation)
+                }
+                if !model.closed { model.resetPassageSearch() }
+            } catch {
+                if await model.reconcilePassageSearch(lease), model.state?.lastPassageQueryAttempt != nil,
+                   model.state?.acceptedPassageQueryGeneration == nil { model.resetPassageSearch() }
+                else { model.passageSearchNotice = Self.searchMessage(error) }
+            }
+        }
+    }
+    @discardableResult private func reconcilePassageSearch(_ lease: AtlasDeskSessionLease) async -> Bool {
+        guard !closed else { return false }
+        let transport = transport
+        do {
+            let accepted = try await io.perform(keepingAlive: [lease]) {
+                try AtlasDeskState.decode(transport.run(lease.handle, .state), handle: lease.handle)
+            }
+            guard !closed else { return false }
+            installState(accepted)
+            return true
+        } catch { passageSearchAuthorityVerified = false; return false }
+    }
+    private func resetPassageSearch() {
+        passageSearchPage = nil; passageSearchAuthorityVerified = false
+        passageSearchNotice = "Kept-passage results cleared. Saved passages, notes and the query draft remain available."
+    }
 
     /// Compare immutable retained captures on the desk's worker. The result is
     /// only review material: no navigation, note mutation or attempt is issued.
@@ -1403,6 +1555,9 @@ private final class AtlasDeskCancellation: @unchecked Sendable {
         if fromCheckpoint || (acceptedRevision == nil && !contents) { checkpointRevision = version }
         state = accepted; acceptedRevision = version; acceptedContents = contents; hasUnverifiedChanges = false
         if let last = accepted.lastCaptureQueryAttempt { lastSearchAttempt = max(lastSearchAttempt, last) }
+        if let last = accepted.lastPassageQueryAttempt { lastPassageSearchAttempt = max(lastPassageSearchAttempt, last) }
+        passageSearchAuthorityVerified = accepted.lastPassageQueryAttempt != nil && passageSearchPage != nil
+            && accepted.acceptedPassageQueryGeneration == passageSearchPage?.generation
         searchAuthorityVerified = accepted.lastCaptureQueryAttempt != nil && searchPage != nil
             && accepted.acceptedCaptureQueryGeneration == searchPage?.generation
         if let index = selectedSearchHit, let result = searchPage,
@@ -1421,6 +1576,7 @@ private final class AtlasDeskCancellation: @unchecked Sendable {
     }
     private func invalidateState() {
         state = nil; page = nil; hasUnverifiedChanges = true; searchAuthorityVerified = false
+        passageSearchAuthorityVerified = false
     }
     private static func containsContents(_ state: AtlasDeskState) -> Bool {
         state.retainedSources > 0 || !state.panes.isEmpty || !state.bookmarks.isEmpty
@@ -1429,6 +1585,7 @@ private final class AtlasDeskCancellation: @unchecked Sendable {
     private func releaseSession() {
         page = nil; state = nil; session = nil; noteDrafts.removeAll()
         searchPage = nil; searchAuthorityVerified = false; selectedSearchHit = nil
+        passageSearchPage = nil; passageSearchAuthorityVerified = false
     }
     private static func validPath(_ path: String) -> Bool {
         path.hasPrefix("/") && path.utf8.count <= 16_384 && !path.utf8.contains(0)

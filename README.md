@@ -326,6 +326,18 @@ malformed encoding or output limit prevents including readable text; original
 bytes and notes remain available. This source implementation awaits
 independent executable and physical-Mac verification.
 
+**Find can search the Reading Desk's kept passages.** Choose **Kept passages**
+to search saved selections from large-file readers, retained captures and
+streamed search, including passages recovered from checkpoints. **Text** finds
+literal text with optional Unicode lowercase comparison; **Hex bytes** searches
+the original bytes of every selection, including binary and malformed input.
+Results retain their original scope for later pages and open the exact saved
+passage with its match highlighted. Edited or forgotten passages cannot receive
+an old hit. Counts and incomplete coverage are shown separately from displayed
+rows. See [Find in kept passages](native/macos/README.md#searching-the-reading-desks-kept-passages).
+Production and regression sources are included; executable verification remains
+pending.
+
 **Saved repositories can preserve larger workspaces with bounded capture memory.**
 The Mac save workflow offers an explicit **Large workspace** preset for up to
 65,536 known files, 32 MiB per member and 1 GiB of source. The standard preset

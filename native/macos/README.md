@@ -3198,8 +3198,9 @@ and physical-Mac qualification remain pending.
 
 ## Searching the Reading Desk's open sources
 
-The Reading Desk can search its open complete-source panes together. Keep the
-files you want to investigate in the Desk, enter a query in **Find in open
+The Reading Desk can search its open complete-source panes together. Choose
+**Open sources** under **Find in**, keep the files you want to investigate in
+the Desk, enter a query in **Find in open
 sources**, and choose literal text, an expression or an identifier. The search
 uses the exact captures already retained by the Desk, including captures from
 different projects and restored checkpoints. It performs no source-path reads.
@@ -3239,6 +3240,55 @@ query owns activation before enabling old rows again. Checkpoint replacement
 clears the old query. Focused host, CLI, C bridge and native regression sources
 cover these workflows; executable verification remains pending under the
 repository's code-first worker rules.
+
+## Searching the Reading Desk's kept passages
+
+Choose **Kept passages** under **Find in** to search the saved selections in the
+Desk's **Observed passages** collection. This includes excerpts from large-file
+readers, immutable captured readers, streamed search and restored checkpoints.
+The query searches retained selection bytes without opening their source paths.
+Unselected decoding context, personal-note text and the unknown remainder of a
+file are outside this scope.
+
+**Text** finds literal text within saved text passages. **Match case** controls
+exact comparison or Unicode lowercase comparison; lowercase does not perform
+full case folding or normalization. Saved byte-only passages are explicitly
+excluded from Text coverage, even if their bytes could decode as text.
+**Hex bytes** searches every saved selection's original bytes. Enter hexadecimal
+pairs, for example `00 ff 61`, to find binary data, BOMs, malformed text or partial
+Unicode characters. Hex mode does not select a decoder or change a passage's
+kind. Text and byte needles accept 1–1,024 bytes.
+
+Each saved passage contributes its own occurrences, including overlapping
+selections from the same source. The query freezes the passage order, selections,
+notes and backing bytes. New passages do not join later pages. **Next matches**
+uses that original scope and query even when the query field has been edited;
+use **Find** again to search the current collection. Open-source Find and
+kept-passage Find retain independent results.
+
+The native query counts all admitted occurrences and retains up to 64 rows per
+page. Its aggregate scan allowance is 32 MiB of decoded UTF-8 in Text mode or
+original bytes in Hex mode. A whole selection must fit the remaining allowance;
+an incomplete prefix cannot establish a match count. Unsupported text and
+unexamined passages keep coverage partial. Counts, excluded passages, unavailable
+passages and displayed rows are reported separately.
+
+Selecting a Text result opens its saved passage with the exact match highlighted
+and its absolute original-byte range shown. Hex results open a bounded byte
+neighborhood with the original match selected, including for saved text passages.
+The existing note editor and copy actions remain available. Reading a result
+does not change the Desk's selection or reading history. The host checks the
+saved record, note update sequence and retained observation before activation;
+an edited, forgotten or checkpoint-replaced passage cannot be opened through an
+old result. Already accepted query pages retain their frozen evidence.
+
+Search, continuation, reads and clear use the Desk's serialized worker and its
+cancel/drain lifetime. An uncertain reply is reconciled against the separately
+accepted passage-query generation before old rows can activate. Checkpoint
+replacement clears accepted queries while retaining the generation high-water.
+Older embedded transports without this capability retain their existing Desk
+behavior. Host, CLI, C boundary, registry and native regression sources cover the
+workflow; executable and physical-Mac qualification remain pending.
 
 ## Keeping large-file passages in the Reading Desk
 

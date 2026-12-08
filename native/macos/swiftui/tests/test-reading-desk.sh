@@ -15,6 +15,10 @@ swiftc "$@" -swift-version 6 -warnings-as-errors \
     "$src/tests/AtlasDeskSearchTests.swift" -o "$out/desk-search-tests"
 "$out/desk-search-tests"
 swiftc "$@" -swift-version 6 -warnings-as-errors \
+    "$src/AtlasByteWindow.swift" "$src/AtlasReadingDesk.swift" "$src/AtlasDeskRecovery.swift" "$src/AtlasReadingDeskModel.swift" \
+    "$src/tests/AtlasDeskPassageSearchTests.swift" -o "$out/desk-passage-search-tests"
+"$out/desk-passage-search-tests"
+swiftc "$@" -swift-version 6 -warnings-as-errors \
     "$src/AtlasSearch.swift" "$src/AtlasSearchExpression.swift" "$src/AtlasSearchCoordinator.swift" "$src/AtlasProjectIO.swift" \
     "$src/AtlasSource.swift" "$src/AtlasByteWindow.swift" "$src/AtlasObservedReader.swift" "$src/AtlasObservedReaderSearch.swift" "$src/AtlasObservedReaderModel.swift" \
     "$src/AtlasReadingDesk.swift" "$src/AtlasDeskRecovery.swift" "$src/AtlasReadingDeskModel.swift" \

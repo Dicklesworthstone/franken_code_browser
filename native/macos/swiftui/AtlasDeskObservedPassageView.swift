@@ -17,6 +17,11 @@ import AppKit
               page.target.isCurrent(in: model.state) else { return nil }
         return page
     }
+    private var currentFocus: AtlasDeskPassageSearchFocus? {
+        guard let focus = draft.searchFocus, focus.page.target.isCurrent(in: model.state),
+              focus.page.target.passage.matches(draft.target.passage) else { return nil }
+        return focus
+    }
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
@@ -28,8 +33,16 @@ import AppKit
                 }.keyboardShortcut(.cancelAction).disabled(command != nil || draft.saving)
             }
             provenance
+            if let focus = currentFocus {
+                Text("Find match \(focus.hit.scope_occurrence_id.value) · original bytes \(focus.hit.original_range.start)..<\(focus.hit.original_range.end)")
+                    .font(.caption.weight(.semibold)).textSelection(.enabled)
+                if let matched = focus.matched {
+                    Text(verbatim: matched).font(.system(.callout, design: .monospaced)).foregroundStyle(Color.accentColor)
+                        .lineLimit(4).textSelection(.enabled)
+                }
+            }
             if let page = currentPage {
-                if let window = page.byteWindow {
+                if let window = currentFocus?.byteWindow ?? page.byteWindow {
                     AtlasHexReaderView(window: window, selection: byteSelection,
                         isEnabled: model.canOperate && command == nil,
                         onSelect: { start, end in
@@ -47,11 +60,13 @@ import AppKit
                         })
                         .id("\(page.target.owner):\(page.target.id):\(page.target.passage.updateSequence)")
                         .frame(minHeight: 180, idealHeight: 260, maxHeight: 360)
-                    Text("This passage preserves original bytes. No text decoding was applied, including at partial characters or malformed bytes.")
+                    Text(page.isOriginalBytes
+                        ? "This passage preserves original bytes. No text decoding was applied, including at partial characters or malformed bytes."
+                        : "Hex shows the original bytes around the search match. The saved text passage and its note keep their original kind and selection.")
                         .font(.caption).foregroundStyle(.secondary)
                 } else if let text = page.text {
                     ScrollView([.horizontal, .vertical]) {
-                        Text(verbatim: text).font(.system(size: 12, design: .monospaced))
+                        passageText(text).font(.system(size: 12, design: .monospaced))
                             .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                             .frame(maxWidth: .infinity, alignment: .topLeading).padding(10)
                     }
@@ -173,6 +188,12 @@ import AppKit
     }
     private func load() {
         guard command == nil, model.canOperate else { return }
+        if let focus = currentFocus {
+            page = focus.page
+            byteSelection = focus.byteWindow == nil ? nil : focus.hit.original_range.start..<focus.hit.original_range.end
+            notice = "Opened the accepted search match in its exact saved passage."
+            return
+        }
         command = Task {
             do {
                 page = try await model.readObservedPassage(draft.target)
@@ -185,6 +206,12 @@ import AppKit
             }
             command = nil
         }
+    }
+    private func passageText(_ text: String) -> Text {
+        guard let focus = currentFocus, let before = focus.before, let matched = focus.matched, let after = focus.after else {
+            return Text(verbatim: text)
+        }
+        return Text(verbatim: before) + Text(verbatim: matched).bold().foregroundColor(.accentColor) + Text(verbatim: after)
     }
     private func save(check: Bool) {
         guard command == nil else { return }
