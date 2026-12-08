@@ -13,6 +13,7 @@ use fcb::{ArenaOwnerId, ByteLength, FileId, QueryGeneration, SourceRevision};
 use fcb::search::{RawPath, ResourceAllocationId, ResourceBudget};
 use fcb::search::paged_snapshot::{PagedCapture, PagedSearchError, PagedSnapshot,
     PagedSnapshotError, PagedMemberData};
+use fcb::search::snapshot_scope::SnapshotScope;
 use fcb::search::snapshot_comparison::{SnapshotChange, SnapshotChangeKind,
     SnapshotComparison, SnapshotCompareError};
 pub use fcb::search::snapshot::SnapshotLimits;
@@ -66,7 +67,7 @@ impl SnapshotChangeFilter {
 pub enum SnapshotComparisonError {
     App(AppError), Archive(PagedSnapshotError), Compare(SnapshotCompareError),
     Query(PagedSearchError), Reader(ReaderSessionError),
-    InvalidLimits, MissingComparison, StaleGeneration, MissingEntry,
+    InvalidLimits, MissingComparison, StaleGeneration, MissingEntry, PathNotFound,
     UnavailableSide, OwnerMismatch, IdentityExhausted, Canceled,
 }
 impl SnapshotComparisonError {
@@ -97,6 +98,7 @@ impl std::fmt::Display for SnapshotComparisonError {
             Self::MissingComparison => f.write_str("SNAPSHOT_COMPARISON_NOT_READY"),
             Self::StaleGeneration => f.write_str("SNAPSHOT_COMPARISON_STALE_GENERATION"),
             Self::MissingEntry => f.write_str("SNAPSHOT_COMPARISON_NO_ENTRY"),
+            Self::PathNotFound => f.write_str("SNAPSHOT_COMPARISON_PATH_NOT_FOUND"),
             Self::UnavailableSide => f.write_str("SNAPSHOT_COMPARISON_SIDE_UNAVAILABLE"),
             Self::OwnerMismatch => f.write_str("SNAPSHOT_COMPARISON_OWNER_MISMATCH"),
             Self::IdentityExhausted => f.write_str("SNAPSHOT_COMPARISON_IDENTITY_EXHAUSTED"),
@@ -238,6 +240,33 @@ impl SnapshotComparisonSession {
         mut canceled: impl FnMut() -> bool) -> Result<HostResponse, SnapshotComparisonError> {
         self.page_command("page", generation, filter, start, limit, &mut canceled)
     }
+    /// Return an ordinary All page starting at the exact raw member path in the
+    /// accepted merge. Both the search and publication use retained metadata.
+    pub fn locate_path(&mut self, generation: u64, path: &[u8], limit: usize,
+        mut canceled: impl FnMut() -> bool) -> Result<HostResponse, SnapshotComparisonError> {
+        check(&mut canceled)?;
+        let state = self.accepted(generation)?;
+        SnapshotScope::Member(path).validate()?;
+        if !(1..=MAX_SNAPSHOT_COMPARISON_PAGE).contains(&limit) {
+            return Err(SnapshotComparisonError::InvalidLimits);
+        }
+        let (before, after) = (self.before.directory(), self.after.directory());
+        // SnapshotChange::path is fallible. Preserve a bad descriptor's error
+        // instead of treating it as a key ordering or a missing member.
+        let (mut low, mut high) = (0, state.entries.len());
+        while low < high {
+            check(&mut canceled)?;
+            let middle = low + (high - low) / 2;
+            match state.entries[middle].path(before, after)?.cmp(path) {
+                std::cmp::Ordering::Less => low = middle + 1,
+                std::cmp::Ordering::Greater => high = middle,
+                std::cmp::Ordering::Equal => return self.page(generation, SnapshotChangeFilter::All,
+                    middle, limit, &mut canceled),
+            }
+        }
+        Err(SnapshotComparisonError::PathNotFound)
+    }
+
     fn page_command(&mut self, command: &str, generation: u64, filter: SnapshotChangeFilter,
         start: usize, limit: usize, canceled: &mut impl FnMut() -> bool)
         -> Result<HostResponse, SnapshotComparisonError> {

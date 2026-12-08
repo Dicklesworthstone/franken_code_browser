@@ -406,3 +406,47 @@ fn generation_exhaustion_and_empty_terminal_pages_never_reuse_old_authority() {
     assert!(!page.get("page_limited").flag());
     assert_eq!(session.last_attempt(), u64::MAX);
 }
+
+#[test]
+fn locate_path_seeks_the_accepted_raw_merge_without_scanning_earlier_rows_or_loading_members() {
+    let mut paths: Vec<Vec<u8>> = (0..512).map(|i| format!("src/{i:04}.rs").into_bytes()).collect();
+    paths.push(b"src/\xff.rs".to_vec());
+    let entries: Vec<_> = paths.iter().map(|path| entry(path, b"source")).collect();
+    let fixture = Fixture::new(&entries[..512], &entries);
+    let mut session = fixture.open(58130);
+    assert_eq!(session.locate_path(1, &paths[511], 2, || false).err(), Some(Error::MissingComparison));
+    finish(&mut session, 1, 1024);
+    session.begin(2, || false).unwrap();
+    let mut checkpoints = 0;
+    let response = session.locate_path(1, &paths[511], 2, || {
+        checkpoints += 1;
+        checkpoints > 40
+    }).unwrap();
+    let located = json(&response);
+    assert_eq!(located.get("command").text(), "page");
+    assert_eq!(located.get("filter").text(), "all");
+    assert_eq!(located.get("offset").number(), 511);
+    assert_eq!(located.get("next_offset"), &Json::Null);
+    assert_eq!(located.get("entries").array()[0].get("entry_id").number(), 512);
+    assert_eq!(located.get("entries").array()[0].get("kind").text(), "unchanged");
+    assert_eq!(located.get("entries").array()[1].get("entry_id").number(), 513);
+    let raw = json(&session.locate_path(1, b"src/\xff.rs", 1, || false).unwrap());
+    assert_eq!(raw.get("entries").array()[0].get("path").get("hex").text(), hex(b"src/\xff.rs"));
+    assert_eq!(raw.get("entries").array()[0].get("kind").text(), "added");
+    for missing in [b"!".as_slice(), b"src/0010", b"src/\xff.rsx"] {
+        assert_eq!(session.locate_path(1, missing, 1, || false).err(), Some(Error::PathNotFound));
+    }
+    for invalid in [b"".as_slice(), b"/src", b"src/../x", b"bad\0name"] {
+        assert_eq!(session.locate_path(1, invalid, 1, || false).err(),
+            Some(Error::Query(PagedSearchError::InvalidScope)));
+    }
+    for limit in [0, 129] {
+        assert_eq!(session.locate_path(1, &paths[0], limit, || false).err(), Some(Error::InvalidLimits));
+    }
+    assert_eq!(session.locate_path(2, &paths[0], 1, || false).err(), Some(Error::StaleGeneration));
+    let mut polls = 0;
+    assert_eq!(session.locate_path(1, &paths[0], 1, || { polls += 1; polls == 3 }).err(), Some(Error::Canceled));
+    assert_eq!(session.accepted_generation(), Some(1));
+    assert_eq!(session.pending_generation(), Some(2));
+    assert_eq!(reads(&mut session), [(0, 0), (0, 0)]);
+}

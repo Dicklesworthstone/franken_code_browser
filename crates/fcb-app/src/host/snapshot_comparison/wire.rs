@@ -72,12 +72,15 @@ impl SnapshotComparisonSession {
         out.literal(",\"matching_entries\":")?; out.integer(total as u64)?;
         out.literal(",\"entries\":[")?;
         let desired = limit.min(total - start);
-        let (mut skipped, mut emitted) = (0usize, 0usize);
-        for (index, change) in state.entries.iter().enumerate() {
+        // All offsets already are global merge positions. Jump directly to
+        // the requested slice, including when locating a path near the end.
+        let (first, mut to_skip) = if filter == SnapshotChangeFilter::All { (start, 0) } else { (0, start) };
+        let mut emitted = 0usize;
+        for (index, change) in state.entries.iter().enumerate().skip(first) {
             if emitted == desired { break; }
             check(canceled)?;
             if !filter.includes(change.kind()) { continue; }
-            if skipped < start { skipped += 1; continue; }
+            if to_skip > 0 { to_skip -= 1; continue; }
             let checkpoint = out.checkpoint();
             let result = (|| -> Result<(), SnapshotComparisonError> {
                 if emitted != 0 { out.literal(",")?; }
