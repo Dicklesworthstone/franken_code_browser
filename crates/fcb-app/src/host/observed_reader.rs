@@ -23,10 +23,13 @@
 //! literal witnesses. Showing surrounding current bytes is a separate window
 //! observation; it cannot silently replace the bytes behind an older hit.
 
+mod export;
 mod lines;
 pub(crate) mod position;
 mod search;
 mod selection;
+pub use export::{MAX_OBSERVED_READER_EXPORT_BYTES, MAX_OBSERVED_READER_EXPORT_CHUNK_BYTES,
+    MAX_OBSERVED_READER_EXPORT_READ_CALLS, MAX_OBSERVED_READER_EXPORT_WRITE_CALLS};
 pub use lines::{MAX_OBSERVED_READER_LINES, MAX_OBSERVED_READER_LINE_READ_CALLS,
     MAX_OBSERVED_READER_LINE_SCAN_BYTES};
 pub use search::{ObservedReaderSearchKind, MAX_OBSERVED_READER_MATCHES, MAX_OBSERVED_READER_NEEDLE_BYTES,

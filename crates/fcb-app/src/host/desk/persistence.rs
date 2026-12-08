@@ -193,17 +193,41 @@ pub(super) fn publish_new_payload(destination: &Path, bytes: &[u8], outcome: &mu
 /// reports effects through borrowed counters even when it returns an error.
 pub(crate) fn publish_new_bytes(destination: &Path, bytes: &[u8], effect: &mut CheckpointSaveEffect,
     bytes_written: &mut u64, canceled: &mut impl FnMut() -> bool) -> Result<(), CheckpointIoError> {
+    let (mut file, parent) = create_new_output(destination, canceled)?;
+    *effect = CheckpointSaveEffect::Created;
+    write_bytes(&mut file, bytes, effect, bytes_written, canceled)?;
+    synchronize_output(&file, &parent, effect, canceled)
+}
+/// Create-only publication when the producer cannot retain its whole payload.
+/// The producer owns bounded source reads, write-call/byte accounting and its
+/// terminal receipt. It must return success only after the full requested
+/// payload has been written. An error leaves every actual destination effect
+/// visible; neither this helper nor cancellation deletes or retries the file.
+pub(crate) fn publish_new_stream<C, E>(destination: &Path, effect: &mut CheckpointSaveEffect,
+    canceled: &mut C, write: impl FnOnce(&mut File, &mut C) -> Result<(), E>) -> Result<(), E>
+where C: FnMut() -> bool, E: From<CheckpointIoError> {
+    let (mut file, parent) = create_new_output(destination, canceled).map_err(E::from)?;
+    *effect = CheckpointSaveEffect::Created;
+    write(&mut file, canceled)?;
+    // No cancellation gate may hide a complete write behind Created.
+    *effect = CheckpointSaveEffect::Written;
+    synchronize_output(&file, &parent, effect, canceled).map_err(E::from)
+}
+fn create_new_output(destination: &Path, canceled: &mut impl FnMut() -> bool)
+    -> Result<(File, File), CheckpointIoError> {
     let parent = File::open(destination.parent().ok_or(CheckpointIoError::InvalidPath)?)
         .map_err(|_| CheckpointIoError::Io)?;
     if !parent.metadata().map_err(|_| CheckpointIoError::Io)?.is_dir() { return Err(CheckpointIoError::InvalidPath); }
     stop(canceled)?;
     let mut options = OpenOptions::new(); options.write(true).create_new(true);
     #[cfg(unix)] { use std::os::unix::fs::OpenOptionsExt; options.mode(0o600); }
-    let mut file = options.open(destination).map_err(|e| if e.kind() == io::ErrorKind::AlreadyExists {
+    let file = options.open(destination).map_err(|e| if e.kind() == io::ErrorKind::AlreadyExists {
         CheckpointIoError::DestinationExists
     } else { CheckpointIoError::Io })?;
-    *effect = CheckpointSaveEffect::Created;
-    write_bytes(&mut file, bytes, effect, bytes_written, canceled)?;
+    Ok((file, parent))
+}
+fn synchronize_output(file: &File, parent: &File, effect: &mut CheckpointSaveEffect,
+    canceled: &mut impl FnMut() -> bool) -> Result<(), CheckpointIoError> {
     stop(canceled)?;
     file.sync_all().map_err(|_| CheckpointIoError::Io)?;
     *effect = CheckpointSaveEffect::FileSynced;

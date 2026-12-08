@@ -224,6 +224,23 @@ impl ObservedReaderSessions {
         cell.validate(epoch)?;
         result.map_err(AccessError::from)
     }
+    /// Stream a fresh observation of the admitted file to one chosen NEW
+    /// destination. The cell, source grant and admission permit survive until
+    /// the writer returns; no registry lock encloses source or destination I/O.
+    /// Terminal write effects must survive late cancellation and source close.
+    pub(super) fn export_range(&self, handle: u64, start: u64, end: u64,
+        destination: &Path, mut canceled: impl FnMut() -> bool) -> Result<HostResponse, AccessError> {
+        let cell = self.get(handle)?;
+        let epoch = cell.epoch.load(Ordering::Acquire);
+        let mut state = lock(&cell.state)?;
+        cell.validate(epoch)?;
+        let reader = state.as_mut().ok_or(AccessError::NotOpen)?;
+        // The host records cancellation in its terminal effect receipt. A
+        // post-write epoch check would hide an already-created destination.
+        reader.export_range(start, end, destination,
+            || cell.validate(epoch).is_err() || canceled()).map_err(AccessError::from)
+    }
+
     /// Borrow an accepted observation provider for an explicit cross-owner
     /// transfer. Both cancellation epochs are checked through publication and
     /// response delivery. A canceled delivery does not undo accepted Desk work.
@@ -272,3 +289,7 @@ fn lock<T>(mutex: &Mutex<T>) -> Result<MutexGuard<'_, T>, AccessError> {
 #[cfg(all(test, unix))]
 #[path = "observed_reader_sessions_tests.rs"]
 mod tests;
+
+#[cfg(all(test, unix))]
+#[path = "observed_reader_export_sessions_tests.rs"]
+mod export_tests;

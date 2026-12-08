@@ -412,3 +412,6 @@ mod lines_tests;
 #[cfg(all(test, unix))]
 #[path = "observed_reader_selection_ffi_tests.rs"]
 mod selection_tests;
+
+#[path = "observed_reader_export_ffi.rs"]
+mod export;

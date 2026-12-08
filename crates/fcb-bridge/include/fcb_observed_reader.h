@@ -32,7 +32,7 @@ extern "C" {
  * replacement. Explicitly open a NEW handle to follow the current pathname.
  * Source grants and filename labels do not establish old exact-anchor authority.
  *
- * Every non-null result is independently owned fcb.observed-reader/1 JSON
+ * Read operations return independently owned fcb.observed-reader/1 JSON
  * (<=8 MiB), released once by fcb_free_string from this library. A null result
  * means no response was delivered; it does not revoke previously retained
  * observations. Do not infer successful open or observation from non-null alone.
@@ -129,6 +129,43 @@ char *fcb_observed_reader_position(uint64_t handle, uint64_t line, uint64_t colu
 char *fcb_observed_reader_retained(uint64_t handle, uint64_t observation);
 char *fcb_observed_reader_copy(uint64_t handle, uint64_t observation,
     uint64_t start, uint64_t end);
+
+/* Stream a FRESH original-byte range from the SAME admitted file object to an
+ * explicitly chosen NEW absolute destination. start/end are zero-based u64
+ * offsets; start<=end and end-start<=4294967296 (4 GiB). The source may be much
+ * larger than that and the range may span any number of reader windows. Empty
+ * ranges create empty files. No decoding, BOM removal, old-observation replay,
+ * whole-file buffer, pathname reopen or overwrite occurs.
+ *
+ * destination is NUL-terminated UTF-8, at most 16384 native bytes; only that bound
+ * plus its terminator is inspected. Keep the admitted source and selected write
+ * grants through return. This synchronous worker operation reserves its 64 KiB
+ * buffer and terminal response before creation and caps read/write calls at
+ * 1048576 each. A native filesystem syscall itself may block despite cancellation.
+ *
+ * ALWAYS deliver the terminal receipt, including after cancellation or close.
+ * Entered writers return fcb.observed-reader-export/1 JSON (<=256 KiB), with fresh
+ * export_observation identity, original_range, before/after lengths, explicit
+ * non-atomic consistency, source/read/write counters, actual bytes_written and
+ * written_sha256 of only the prefix successfully written. The digest is null
+ * iff no destination was created. complete means all requested bytes reached
+ * the destination; it is independent of consistency and synchronization.
+ * effect distinguishes none, created-incomplete, written and file/parent sync.
+ * Cancellation, changed source or an I/O error may coexist with a complete file.
+ * Partial files remain for inspection and are never deleted or automatically
+ * retried. source_reopened, whole_file_immutable, overwritten and
+ * power_loss_qualified are false. Matching metadata is not an atomic snapshot.
+ *
+ * Invalid handles/arguments or admission failures return the ordinary error
+ * schema only BEFORE destination effects. A null or malformed reply is UNKNOWN
+ * delivery, never proof of rollback or permission to replay. Existing retained
+ * windows keep their original bytes and identities. Poll/context obey the
+ * worker lifetime above; cancel/close may revoke work without discarding its
+ * write receipt. Free every non-null receipt once with fcb_free_string.
+ */
+char *fcb_observed_reader_export_range_cancelable(uint64_t handle,
+    uint64_t start, uint64_t end, const char *destination,
+    fcb_observed_reader_poll poll, void *context);
 
 /* Resolve one nonempty selection in the accepted observation's displayed
  * logical text. utf8_start/end are half-open UTF-8 byte offsets LOCAL to that
@@ -355,8 +392,9 @@ char *fcb_observed_reader_observe_hit(uint64_t handle, uint64_t generation,
     uint64_t hit_index, uint64_t context_bytes, uint64_t window_bytes,
     fcb_observed_reader_poll poll, void *context);
 
-/* Cancellation revokes in-flight delivery without waiting on source work.
+/* Cancellation revokes in-flight read delivery without waiting on source work.
  * Close removes authority immediately; its admission survives in-flight calls.
+ * Entered exporters still deliver their terminal write-effect receipts.
  * Returns 1 on success, 0 for unknown/busy/exhausted handles. */
 uint8_t fcb_observed_reader_cancel(uint64_t handle);
 uint8_t fcb_observed_reader_close(uint64_t handle);
