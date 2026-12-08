@@ -252,14 +252,15 @@ pub fn parse(args: &[OsString]) -> Result<Arguments, ArgumentError> {
         }
     }
     if parsed.stdin && parsed.file.is_some() { return Err(ArgumentError::MultipleSources); }
-    // Regex has its own bounded, retained-input semantics. It never falls
-    // through to literal indexing or the fixed-witness streaming matcher.
-    if matches!(parsed.needle.as_ref(), Some(Needle::Regex(_)))
-        && (parsed.command != Command::Search || parsed.whole_file || parsed.progressive
-            || parsed.stream || parsed.ignore_case) {
+    // Progressive regex walks the catalog while retaining bounded COMPLETE
+    // members. It never falls through to the continuous whole-file matcher.
+    let regex = matches!(parsed.needle.as_ref(), Some(Needle::Regex(_)));
+    let progressive_regex = regex && parsed.progressive && parsed.workspace;
+    if regex && (parsed.command != Command::Search || parsed.whole_file || parsed.ignore_case
+        || (parsed.progressive || parsed.stream) && !progressive_regex) {
         return Err(ArgumentError::IncompatibleOptions);
     }
-    if parsed.stream && (parsed.json || parsed.command != Command::Search || !parsed.whole_file) {
+    if parsed.stream && (parsed.json || parsed.command != Command::Search || !parsed.whole_file && !progressive_regex) {
         return Err(ArgumentError::IncompatibleOptions);
     }
     if seen & 4194304 != 0 && (parsed.command != Command::Search
@@ -290,18 +291,19 @@ pub fn parse(args: &[OsString]) -> Result<Arguments, ArgumentError> {
         return Err(ArgumentError::ProgressiveOptions);
     }
     if parsed.progressive {
-        if parsed.command != Command::Search || !parsed.workspace || !parsed.whole_file
-            || seen & 1024 != 0 {
+        if parsed.command != Command::Search || !parsed.workspace || !parsed.whole_file && !progressive_regex
+            || parsed.stdin || seen & (4 | 8 | 1024 | 2048 | 4096) != 0
+            || progressive_regex && seen & 32 != 0 {
             return Err(ArgumentError::ProgressiveOptions);
         }
         if !parsed.respect_ignores && !parsed.include_excluded { return Err(ArgumentError::ProgressivePolicy); }
         let query_bytes = match parsed.needle.as_ref() {
-            Some(Needle::Text(text) | Needle::Identifier(text)) => text.len(),
+            Some(Needle::Text(text) | Needle::Identifier(text) | Needle::Regex(text)) => text.len(),
             Some(Needle::Query(query)) => query.raw_query.len(),
             Some(Needle::Raw(bytes)) => bytes.len(),
             _ => return Err(ArgumentError::ProgressiveOptions),
         };
-        if query_bytes > 1024 || parsed.limit > 256 || (parsed.limit == 0 && !parsed.count_all)
+        if query_bytes > 1024 || parsed.limit > 256 || (parsed.limit == 0 && !parsed.count_all && !progressive_regex)
             || !(1..=4u64 * 1024 * 1024 * 1024).contains(&parsed.max_scan_bytes)
             || parsed.skip_matches.checked_add(parsed.limit as u64).and_then(|n| n.checked_add(1)).is_none() {
             return Err(ArgumentError::ProgressiveLimits);
@@ -473,6 +475,31 @@ mod tests {
             vec!["inspect", "root", "--workspace", "--progressive"], vec!["--progressive", "root"]] {
             assert!(parse(&args(&input)).is_err(), "{input:?}");
         }
+    }
+
+    #[test]
+    fn progressive_regex_uses_complete_member_limits_without_claiming_streaming_whole_files() {
+        for policy in ["--respect-ignores", "--include-excluded"] {
+            let base = ["search", "root", "--workspace", "--progressive", policy, "--regex", "a(b|c)+"];
+            for output in ["--json", "--stream"] {
+                let mut input = args(&base);
+                input.extend(args(&["--directory", "src", "--limit", "0", "--skip-matches", "9007199254740993", output]));
+                let parsed = parse(&input).unwrap();
+                assert!(parsed.progressive && !parsed.whole_file);
+                assert_eq!(parsed.stream, output == "--stream");
+                assert_eq!(parsed.limit, 0, "regex always counts admitted members");
+                assert_eq!(parsed.skip_matches, 9_007_199_254_740_993);
+            }
+            for suffix in [vec!["--whole-file"], vec!["--ignore-case"], vec!["--max-files", "100"],
+                vec!["--max-file-bytes", "1"], vec!["--max-total-bytes", "1"], vec!["--offset", "0"],
+                vec!["--bytes", "4"], vec!["--encoding", "auto"], vec!["--stdin"],
+                vec!["--json", "--stream"], vec!["--limit", "257"], vec!["--max-scan-bytes", "4294967297"]] {
+                let mut input = args(&base); input.extend(args(&suffix));
+                assert!(parse(&input).is_err(), "{suffix:?}");
+            }
+        }
+        assert_eq!(parse(&args(&["search", "root", "--workspace", "--progressive", "--regex", "a+"])),
+            Err(ArgumentError::ProgressivePolicy));
     }
 
     #[test]

@@ -10,35 +10,39 @@ use crate::{AppError, EXIT_CANCELED, EXIT_ERROR, EXIT_NO_MATCH, EXIT_OK, EXIT_PA
     allocation, owner};
 use crate::args::{ArgumentError, Arguments, Needle};
 use crate::output::{Output, OutputError, MAX_RESPONSE_BYTES};
-use crate::host::atlas_search::AtlasSearchScope;
-use crate::host::atlas_stream_search::{AtlasStreamSearchOptions, MAX_ATLAS_STREAM_SEARCH_READ_CALLS};
-use crate::host::catalog_session::{CatalogContentSearchError, CatalogContentSearchMode,
-    CatalogContentSearchOptions, CatalogContentSearchSession, CatalogDiscoveryPolicy, CatalogSearchProgress};
+use crate::host::catalog_session::{CatalogContentSearchError, CatalogRegexSearchError,
+    CatalogDiscoveryPolicy, CatalogSearchProgress};
 use super::ndjson::{self, Sink};
+mod session;
+use session::Session;
 
 const SCHEMA: &str = "fcb.progressive-search/1";
 const STREAM_SCHEMA: &str = "fcb.progressive-search-stream/1";
 const PROGRESS_STEPS: u64 = 256;
 
 #[derive(Clone, Copy)]
-enum Error { App(AppError), Search(CatalogContentSearchError) }
+enum Error { App(AppError), Search(CatalogContentSearchError), Regex(CatalogRegexSearchError) }
 impl From<AppError> for Error { fn from(error: AppError) -> Self { Self::App(error) } }
 impl From<OutputError> for Error { fn from(error: OutputError) -> Self { Self::App(error.into()) } }
 impl From<CatalogContentSearchError> for Error { fn from(error: CatalogContentSearchError) -> Self { Self::Search(error) } }
 impl Error {
-    fn canceled(self) -> bool { match self { Self::App(e) => e.is_canceled(), Self::Search(e) => e.is_canceled() } }
+    fn canceled(self) -> bool { match self { Self::App(e) => e.is_canceled(),
+        Self::Search(e) => e.is_canceled(), Self::Regex(e) => e.is_canceled() } }
     fn output_limit(self) -> bool {
         matches!(self, Self::App(AppError::Output(OutputError::Limit))
-            | Self::Search(CatalogContentSearchError::App(AppError::Output(OutputError::Limit))))
+            | Self::Search(CatalogContentSearchError::App(AppError::Output(OutputError::Limit)))
+            | Self::Regex(CatalogRegexSearchError::App(AppError::Output(OutputError::Limit))))
     }
-    fn code(self) -> String { match self { Self::App(e) => e.code(), Self::Search(e) => e.to_string() } }
+    fn code(self) -> String { match self { Self::App(e) => e.code(), Self::Search(e) => e.to_string(),
+        Self::Regex(e) => e.to_string() } }
     fn app(self) -> Option<AppError> {
-        match self { Self::App(error) | Self::Search(CatalogContentSearchError::App(error)) => Some(error), _ => None }
+        match self { Self::App(error) | Self::Search(CatalogContentSearchError::App(error))
+            | Self::Regex(CatalogRegexSearchError::App(error)) => Some(error), _ => None }
     }
 }
 type Failure = ndjson::Failure<Error>;
-impl From<CatalogContentSearchError> for Failure {
-    fn from(error: CatalogContentSearchError) -> Self { Self::Service(error.into()) }
+impl From<Error> for Failure {
+    fn from(error: Error) -> Self { Self::Service(error) }
 }
 
 pub(crate) fn run(parsed: Result<Arguments, ArgumentError>, json: bool, stream: bool,
@@ -53,41 +57,19 @@ fn discovery_policy(args: &Arguments) -> CatalogDiscoveryPolicy {
     else { CatalogDiscoveryPolicy::RepositoryRules }
 }
 
-fn open(args: &Arguments, canceled: &mut impl FnMut() -> bool)
-    -> Result<CatalogContentSearchSession, CatalogContentSearchError> {
-    let mut scope = AtlasSearchScope::all().with_case_sensitive(!args.ignore_case);
-    if let Some((kind, path)) = args.progressive_target_bytes() {
-        scope = scope.with_raw_path(kind, path)?;
-    }
-    let root = args.file.as_deref().ok_or(AppError::InvalidRange)?;
-    let mut options = CatalogContentSearchOptions {
-        mode: CatalogContentSearchMode::RawBytes, count_all_matches: args.count_all,
-        start_after: args.skip_matches,
-        limits: AtlasStreamSearchOptions { max_matches: args.limit, max_scan_bytes: args.max_scan_bytes,
-            max_read_calls: MAX_ATLAS_STREAM_SEARCH_READ_CALLS },
-        scope };
-    if let Some(Needle::Raw(bytes)) = args.needle.as_ref() {
-        return CatalogContentSearchSession::open_raw_with_policy(owner(), root, 1, bytes,
-            options, discovery_policy(args), canceled);
-    }
-    let (mode, query) = match args.needle.as_ref() {
-        Some(Needle::Text(text)) => (CatalogContentSearchMode::Text, text.as_str()),
-        Some(Needle::Identifier(text)) => (CatalogContentSearchMode::Occurrences, text.as_str()),
-        Some(Needle::Query(query)) => (CatalogContentSearchMode::Expression, query.raw_query.as_str()),
-        _ => return Err(CatalogContentSearchError::InvalidLimits),
-    };
-    options.mode = mode;
-    CatalogContentSearchSession::open_text_with_encoding(owner(), root, 1, query,
-        options, discovery_policy(args), args.encoding, canceled)
+fn bounded_captures(args: &Arguments) -> bool { matches!(args.needle.as_ref(), Some(Needle::Regex(_))) }
+fn scope(bounded_captures: bool) -> &'static str {
+    if bounded_captures { "progressively-discovered-bounded-captures" }
+    else { "progressively-discovered-whole-files" }
 }
 
 /// Poll cancellation before every bounded service step. An accepted file is
 /// never undone; stop drops only unfinished work. The observer can stop this
 /// driver on backpressure before another source or discovery operation occurs.
-fn drive<C: FnMut() -> bool>(args: &Arguments, session: &mut Option<CatalogContentSearchSession>,
-    canceled: &mut C, mut observe: impl FnMut(&CatalogContentSearchSession, bool, &mut C) -> Result<(), Failure>)
+fn drive<C: FnMut() -> bool>(args: &Arguments, session: &mut Option<Session>,
+    canceled: &mut C, mut observe: impl FnMut(&Session, bool, &mut C) -> Result<(), Failure>)
     -> Result<(), Failure> {
-    *session = Some(open(args, canceled)?);
+    *session = Some(Session::open(args, canceled)?);
     let session = session.as_mut().expect("installed progressive search");
     observe(session, true, canceled)?;
     while session.cli_progress().more {
@@ -185,10 +167,13 @@ fn stream_response<C: FnMut() -> bool>(parsed: Result<Arguments, ArgumentError>,
     };
     let mut session = None;
     let mut delivered = 0usize;
+    let bounded = parsed.as_ref().is_ok_and(bounded_captures);
     let result: Result<(), Failure> = (|| {
         let args = parsed.map_err(AppError::from)?;
         sink.emit("start", canceled, |out, _| {
-            out.literal(",\"command\":\"search\",\"identity_scope\":\"invocation-local\",\"scope\":\"progressively-discovered-whole-files\",\"requested_path\":")?;
+            out.literal(",\"command\":\"search\",\"identity_scope\":\"invocation-local\",\"scope\":")?;
+            out.quoted(scope(bounded))?;
+            out.literal(",\"requested_path\":")?;
             out.path(args.file.as_deref().ok_or(AppError::InvalidRange)?)?;
             out.literal(",\"membership\":\"progressive-observation\",\"ordering\":\"provisional-discovery-order\",\"respect_ignores\":")?;
             out.boolean(args.respect_ignores)?;
@@ -202,7 +187,9 @@ fn stream_response<C: FnMut() -> bool>(parsed: Result<Arguments, ArgumentError>,
             }
             out.literal(",\"include_excluded\":")?; out.boolean(args.include_excluded)?;
             out.literal(",\"discovery_policy\":")?; out.quoted(discovery_policy(&args).name())?;
-            out.literal(",\"terminal_required\":true,\"capture_limits_applied\":false,\"aggregate_file_limit\":null,\"aggregate_path_byte_limit\":null")?;
+            out.literal(",\"terminal_required\":true,\"capture_limits_applied\":")?;
+            out.boolean(bounded)?;
+            out.literal(",\"aggregate_file_limit\":null,\"aggregate_path_byte_limit\":null")?;
             integer(out, "max_record_bytes", MAX_RESPONSE_BYTES as u64)?;
             integer(out, "max_stream_output_bytes", ndjson::MAX_STREAM_OUTPUT_BYTES)?;
             integer(out, "max_write_calls_per_record", ndjson::MAX_WRITE_CALLS as u64)?;
@@ -243,18 +230,18 @@ fn stream_response<C: FnMut() -> bool>(parsed: Result<Arguments, ArgumentError>,
     if error.is_some() {
         if let Some(search) = &mut session { let _ = search.stop_cli(); }
     }
-    let progress = session.as_ref().map_or_else(CatalogSearchProgress::default, CatalogContentSearchSession::cli_progress);
+    let progress = session.as_ref().map_or_else(CatalogSearchProgress::default, Session::cli_progress);
     let code = exit(progress, error);
     // A clean record boundary can report cancellation. A failed write/flush
     // above already returned and can never be repaired with another record.
     let result = if code == EXIT_CANCELED {
-        sink.emit("terminal", &mut || false, |out, _| terminal_fields(out, progress, delivered, code, error))
-    } else { sink.emit("terminal", canceled, |out, _| terminal_fields(out, progress, delivered, code, error)) };
+        sink.emit("terminal", &mut || false, |out, _| terminal_fields(out, progress, delivered, code, error, bounded))
+    } else { sink.emit("terminal", canceled, |out, _| terminal_fields(out, progress, delivered, code, error, bounded)) };
     match result {
         Ok(()) => code,
         Err(Failure::Service(error)) if error.canceled() => {
             match sink.emit("terminal", &mut || false, |out, _| {
-                terminal_fields(out, progress, delivered, EXIT_CANCELED, Some(error))
+                terminal_fields(out, progress, delivered, EXIT_CANCELED, Some(error), bounded)
             }) {
                 Ok(()) => EXIT_CANCELED,
                 Err(Failure::Delivery { canceled }) => interrupted(stderr, canceled),
@@ -266,9 +253,11 @@ fn stream_response<C: FnMut() -> bool>(parsed: Result<Arguments, ArgumentError>,
     }
 }
 fn terminal_fields(out: &mut Output, progress: CatalogSearchProgress, delivered: usize,
-    exit: u8, error: Option<Error>) -> Result<(), Error> {
+    exit: u8, error: Option<Error>, bounded: bool) -> Result<(), Error> {
     out.literal(",\"status\":")?; out.quoted(status(exit))?;
     integer(out, "exit_code", exit as u64)?;
+    out.literal(",\"scope\":")?; out.quoted(scope(bounded))?;
+    out.literal(",\"capture_limits_applied\":")?; out.boolean(bounded)?;
     summary(out, progress, delivered, error.is_none() && progress.complete)?;
     out.literal(",\"stop_reason\":")?;
     if exit == EXIT_CANCELED { out.quoted("canceled")?; }
@@ -287,6 +276,7 @@ fn document_response(parsed: Result<Arguments, ArgumentError>, json: bool, stdou
     };
     let mut session = None;
     let policy = parsed.as_ref().ok().map(discovery_policy);
+    let bounded = parsed.as_ref().is_ok_and(bounded_captures);
     let result = match parsed {
         Ok(args) => drive(&args, &mut session, canceled, |_, _, _| Ok(())),
         Err(error) => Err(Failure::Service(AppError::from(error).into())),
@@ -296,22 +286,22 @@ fn document_response(parsed: Result<Arguments, ArgumentError>, json: bool, stdou
     if error.is_some() {
         if let Some(search) = &mut session { let _ = search.stop_cli(); }
     }
-    let progress = session.as_ref().map_or_else(CatalogSearchProgress::default, CatalogContentSearchSession::cli_progress);
+    let progress = session.as_ref().map_or_else(CatalogSearchProgress::default, Session::cli_progress);
     let mut code = exit(progress, error);
-    let encoded = encode_document(&mut out, session.as_ref(), policy, progress, json, code, error);
+    let encoded = encode_document(&mut out, session.as_ref(), policy, progress, json, code, error, bounded);
     if let Err(failure) = encoded {
         error = Some(failure); code = if failure.canceled() { EXIT_CANCELED } else { EXIT_ERROR };
         out.clear();
-        if encode_document(&mut out, None, policy, progress, json, code, error).is_err() {
+        if encode_document(&mut out, None, policy, progress, json, code, error, bounded).is_err() {
             let _ = stderr.write(b"CLI_ERROR_ENCODING_FAILED\n"); return EXIT_ERROR;
         }
     }
     if code != EXIT_CANCELED && canceled() {
         code = EXIT_CANCELED; error = Some(AppError::Canceled.into());
         out.clear();
-        if encode_document(&mut out, session.as_ref(), policy, progress, json, code, error).is_err() {
+        if encode_document(&mut out, session.as_ref(), policy, progress, json, code, error, bounded).is_err() {
             out.clear();
-            if encode_document(&mut out, None, policy, progress, json, code, error).is_err() {
+            if encode_document(&mut out, None, policy, progress, json, code, error, bounded).is_err() {
                 let _ = stderr.write(b"CLI_ERROR_ENCODING_FAILED\n"); return EXIT_ERROR;
             }
         }
@@ -326,13 +316,14 @@ fn document_response(parsed: Result<Arguments, ArgumentError>, json: bool, stdou
     if delivered.is_err() { return interrupted(stderr, delivery_canceled); }
     code
 }
-fn encode_document(out: &mut Output, session: Option<&CatalogContentSearchSession>, policy: Option<CatalogDiscoveryPolicy>, p: CatalogSearchProgress,
-    json: bool, exit: u8, error: Option<Error>) -> Result<(), Error> {
+fn encode_document(out: &mut Output, session: Option<&Session>, policy: Option<CatalogDiscoveryPolicy>, p: CatalogSearchProgress,
+    json: bool, exit: u8, error: Option<Error>, bounded: bool) -> Result<(), Error> {
     if json {
         out.literal("{\"schema\":")?; out.quoted(SCHEMA)?;
         out.literal(",\"command\":\"search\",\"identity_scope\":\"invocation-local\",\"status\":")?; out.quoted(status(exit))?;
         integer(out, "exit_code", exit as u64)?;
-        out.literal(",\"aggregate_file_limit\":null,\"aggregate_path_byte_limit\":null,\"capture_limits_applied\":false")?;
+        out.literal(",\"aggregate_file_limit\":null,\"aggregate_path_byte_limit\":null,\"capture_limits_applied\":")?;
+        out.boolean(bounded)?;
         if let Some(search) = session { search.encode_cli_metadata(out)?; }
         out.literal(",\"hits\":[")?;
         let delivered = if let Some(search) = session {
@@ -342,11 +333,12 @@ fn encode_document(out: &mut Output, session: Option<&CatalogContentSearchSessio
             }
             p.retained_hits
         } else { 0 };
-        out.literal("],\"summary\":{\"scope\":\"progressively-discovered-whole-files\"")?;
+        out.literal("],\"summary\":{\"scope\":")?; out.quoted(scope(bounded))?;
         summary(out, p, delivered, error.is_none() && p.complete)?;
         out.literal("}")?; error_field(out, error)?; out.literal("}\n")?;
     } else {
         out.literal("Progressive workspace search; ")?;
+        if bounded { out.literal("bounded complete-capture regex; ")?; }
         out.literal(policy.map_or("discovery policy not admitted", CatalogDiscoveryPolicy::name))?;
         out.literal("; observed discovery order\n")?;
         if let Some(search) = session { search.encode_cli_human_matches(out)?; }

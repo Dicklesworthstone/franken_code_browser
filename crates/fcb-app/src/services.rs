@@ -64,7 +64,8 @@ Limits: 1024 pattern bytes, 256 states, 1 MiB original/decoded bytes per capture
 67,108,864 transitions per invocation, 4096 retained hits. Incomplete scans\n\
 never become complete no-match results. A partial window's ^/$ applies only\n\
 to that retained window; it does not establish whole-file match coverage.\n\
---ignore-case, --whole-file, --progressive and --stream are incompatible.\n\n\
+--ignore-case and --whole-file are incompatible with regex. Progressive workspace\n\
+regex below has a separate bounded capture route and supports --stream.\n\n\
 Continuous whole-file search, without retaining full source:\n\
   fcb search FILE --whole-file --text TEXT [--ignore-case] [--json]\n\
   fcb search ROOT --workspace --whole-file --text TEXT [--ignore-case] [--json]\n\
@@ -126,6 +127,20 @@ fcb.progressive-search-stream/1 start/progress/match/terminal records.\n\
 JSON admission failure returns one error document; stream exhaustion retains\n\
 delivered records and a partial terminal. Cancellation retains finalized hits.\n\
 A new invocation/offset starts a new live walk, not an immutable continuation.\n\n\
+Progressive project regex over bounded complete captures:\n\
+  fcb search ROOT --workspace --progressive --regex PATTERN\n\
+      (--respect-ignores | --include-excluded) [--directory DIR | --file FILE]\n\
+      [--skip-matches N] [--limit 0..256] [--json | --stream]\n\
+This route visits beyond the frozen catalog prefix without --whole-file. It\n\
+captures at most 1 MiB original/decoded bytes per member, retains at most 32 MiB\n\
+of matching sources, and counts every completely scanned admitted member.\n\
+Oversized, malformed and limited members make coverage partial, never no-match.\n\
+Regex work is separately bounded to 67108864 transitions/member and 268435456\n\
+transitions/invocation. --max-scan-bytes admits 1..4294967296 bytes of source I/O.\n\
+JSON/NDJSON use the same progressive schemas; strategy and capture_limits_applied\n\
+identify bounded captures. Long matches retain exact ranges and clipped witnesses\n\
+with witness_complete:false. --limit 0 counts without storing result rows.\n\
+--whole-file, --ignore-case and explicit capture/window limits remain rejected.\n\n\
 File-window options: --offset DECIMAL --bytes DECIMAL --limit DECIMAL\n\
                      --encoding auto|utf8|utf16le|utf16be\n\
 --limit also bounds workspace result/listing rows; -- ends options.\n\

@@ -1266,11 +1266,76 @@ catalog order. Each hit keeps its member-local `occurrence_id` and its
 page is available. Inputs are captured anew on each live invocation. Use a
 saved snapshot for pagination across a fixed set of source bytes.
 
-`--ignore-case`, `--whole-file`, `--progressive`, and `--stream` are
-incompatible with this CLI route. Window/stdin
+`--ignore-case` and `--whole-file` are incompatible with regex.
+The retained-window and frozen-workspace routes do not accept `--stream`;
+the explicit progressive workspace route below supports it. Window/stdin
 `--max-scan-bytes` is rejected; use `--bytes` for the retained domain.
 The capability is **implemented-unqualified**. Regression coverage lives in
 `tests/regex_search_cli.rs`; this does not close native qualification gates.
+
+### Progressive project Regex from the CLI
+
+Add `--progressive` to workspace Regex search to interleave discovery and
+complete member scans beyond the frozen catalog's retained prefix:
+
+```sh
+fcb search repo --workspace --progressive --respect-ignores \
+  --regex 'TODO[^\n]*' --limit 100 --json
+fcb search repo --workspace --progressive --respect-ignores --directory src \
+  --regex '(error|warning)[ \t]+[0-9]+' --stream
+fcb search repo --workspace --progressive --include-excluded \
+  --regex 'generated_[0-9]+' --skip-matches 256 --limit 100 --json
+fcb search repo --workspace --progressive --respect-ignores \
+  --regex 'unsafe[ \t]+fn' --limit 0 --json
+```
+
+The CLI drives `CatalogRegexSearchSession`, the same first-party service used
+by embedders. It compiles the pattern once and captures each admitted regular
+file completely before matching. `--whole-file` remains incompatible: each
+member is limited to 1 MiB of original and decoded bytes. Larger members,
+malformed text, failed captures, and members that exceed work limits remain
+explicit omissions. Their prefixes never produce successful whole-file counts
+or no-match claims.
+
+Choose exactly one of `--respect-ignores` or `--include-excluded`. Directory,
+file, and hexadecimal path selectors use the same root-relative scope and
+discovery policy as progressive text search. Discovery retains four metadata
+pages and has no cumulative file-count or path-storage quota; directory depth,
+queue, per-path, rule, and I/O limits still apply. Results retain observed
+discovery order and each invocation is a new live observation.
+
+The service always counts every completely scanned admitted member, including
+after `--limit` fills or with `--limit 0`; `--count-all` is accepted for
+consistency. The CLI retains at most 256 hits and 32 MiB of their complete
+source captures. `--skip-matches` chooses a later occurrence window within a
+new walk. Source I/O defaults to 256 MiB and accepts `--max-scan-bytes` from
+1 byte through 4 GiB, with at most 1,048,576 read calls. Independent regex work
+limits are 67,108,864 transitions per member and 268,435,456 per invocation.
+Explicit window, encoding, frozen-catalog, and capture-limit switches are
+rejected, so those options cannot appear to change the admitted search domain.
+
+JSON uses `fcb.progressive-search/1`; `--stream` emits the bounded
+`fcb.progressive-search-stream/1` start, progress, match, and terminal records.
+`scope: "progressively-discovered-bounded-captures"`,
+`strategy: "bounded-complete-capture-regex"`, and
+`capture_limits_applied: true` identify this route. Detailed metadata exposes
+oversized, unsupported, unavailable, decoded-limited, and work-limited files,
+source-retention omissions, and the actual limits. Count completeness remains
+separate from discovery completeness and retained-row truncation.
+
+Matches carry exact original-byte and decoded UTF-8 ranges, captured source
+identity, encoding, and digest. Their bounded `matched_text` and `original_hex`
+witnesses may cover only the beginning of a long match;
+`witness_range` and `witness_complete` say exactly what was retained for
+display. The full `original_range` is never shortened to the witness. UTF-16
+BOMs and surrogate pairs keep their original encoded coordinates.
+
+Cancellation preserves finalized member results and returns a canceled
+terminal at a clean stream boundary. A failed write or flush stops the driver
+before another service step and never appends a fabricated recovery record.
+The same per-record, total-output, and protected-terminal bounds apply as in
+progressive text search. Added regressions in `tests/progressive_regex_cli.rs`
+remain **code-first, batch verification pending**.
 
 ### Project Regex search and captured result windows
 

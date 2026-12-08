@@ -397,10 +397,33 @@ pub(crate) fn read_capture_with_call_limit(root: &Path, request: CaptureRequest,
     limit: usize, total_limit: u64, max_read_calls: u64, io: &mut IoCounts,
     budget: &ResourceBudget, read_allocation: fcb::search::ResourceAllocationId,
     canceled: &mut impl FnMut() -> bool) -> Result<CompleteCapture, SourceError> {
-    if canceled() { return Err(SourceError::Canceled); }
+    read_capture_with_detailed_limits(root, request, path, limit, total_limit, max_read_calls,
+        io, budget, read_allocation, canceled).map_err(|error| match error {
+            CaptureReadError::Source(error) => error,
+            CaptureReadError::FileByteLimit | CaptureReadError::TotalByteLimit => SourceError::PayloadTooLarge,
+        })
+}
+
+/// A source growing past its per-file cap is distinct from a valid-sized file
+/// that no longer fits the query's remaining allowance. Preserve the cause
+/// from the original opening metadata; a second pathname read cannot establish
+/// which observation caused the refusal.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CaptureReadError { Source(SourceError), FileByteLimit, TotalByteLimit }
+impl From<SourceError> for CaptureReadError {
+    fn from(error: SourceError) -> Self { Self::Source(error) }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn read_capture_with_detailed_limits(root: &Path, request: CaptureRequest, path: &NormalizedPath,
+    limit: usize, total_limit: u64, max_read_calls: u64, io: &mut IoCounts,
+    budget: &ResourceBudget, read_allocation: fcb::search::ResourceAllocationId,
+    canceled: &mut impl FnMut() -> bool) -> Result<CompleteCapture, CaptureReadError> {
+    if canceled() { return Err(SourceError::Canceled.into()); }
     let native = checked_source_path(root, path)?;
     let (file, metadata) = input::open_regular(&native).map_err(|_| SourceError::CaptureUnavailable)?;
-    if metadata.len() > limit as u64 || metadata.len() > total_limit.saturating_sub(io.bytes) { return Err(SourceError::PayloadTooLarge); }
+    if metadata.len() > limit as u64 { return Err(CaptureReadError::FileByteLimit); }
+    if metadata.len() > total_limit.saturating_sub(io.bytes) { return Err(CaptureReadError::TotalByteLimit); }
     let mut reader = FileRangeReader::new(request.file(), file).map_err(|_| SourceError::CaptureUnavailable)?;
     let length = ByteLength::new(metadata.len());
     let mut read_request = request;
@@ -410,8 +433,8 @@ pub(crate) fn read_capture_with_call_limit(root: &Path, request: CaptureRequest,
     }
     let mut read = reader.begin(read_request, budget, read_allocation).map_err(|_| SourceError::CaptureUnavailable)?;
     while read.state() == ExtentReadState::Pending {
-        if canceled() { return Err(SourceError::Canceled); }
-        if io.calls >= max_read_calls { return Err(SourceError::CaptureUnavailable); }
+        if canceled() { return Err(SourceError::Canceled.into()); }
+        if io.calls >= max_read_calls { return Err(SourceError::CaptureUnavailable.into()); }
         let before = read.stats();
         let status = read.step(ExtentStepBudget { max_bytes: 64 * 1024, max_calls: (max_read_calls - io.calls).min(32) as usize }, &mut *canceled);
         let after = read.stats();
@@ -425,9 +448,9 @@ pub(crate) fn read_capture_with_call_limit(root: &Path, request: CaptureRequest,
         } else { SourceError::CaptureUnavailable })?;
     if !extent.request_filled() || !extent.covers_whole_observation()
         || extent.final_length() != Some(length) || extent.consistency() != ExtentConsistency::UnchangedMetadata {
-        return Err(SourceError::MetadataMismatch);
+        return Err(SourceError::MetadataMismatch.into());
     }
-    CompleteCapture::new(request, length, Arc::from(extent.bytes()))
+    Ok(CompleteCapture::new(request, length, Arc::from(extent.bytes()))?)
 }
 
 /// Refuse observed symlinks; final native open applies its own checks.
