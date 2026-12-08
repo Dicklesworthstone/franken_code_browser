@@ -8,6 +8,7 @@ private final class CityFixture: @unchecked Sendable {
     private let lock = NSLock()
     private var creates = 0, opens = 0, infos = 0, views = 0, presents = 0, picks = 0, closes = 0
     private var width = 300.0, height = 100.0
+    private var camera = AtlasCityCamera(center_x: 150, center_y: 50, scale: 1, yaw: 0, tilt: 0.7)
     private var acknowledged: (generation: UInt64, frame: UInt64, display: UInt64) = (0, 0, 0)
     private var blockedGeneration: UInt64?
     private var blockedOpen = false
@@ -55,17 +56,24 @@ private final class CityFixture: @unchecked Sendable {
                 let generation: UInt64
                 lock.lock()
                 switch command {
-                case .view(let g, let w, let h, _), .fit(let g, let w, let h):
+                case .view(let g, let w, let h, let c):
+                    generation = g; width = w; height = h; camera = c
+                case .focus(let g, let base, let id):
+                    precondition(base == acknowledged.generation && [UInt64(91), 92].contains(id))
+                    generation = g
+                    camera = AtlasCityCamera(center_x: id == 91 ? 50 : 250, center_y: 48,
+                        scale: 2.0, yaw: camera.yaw, tilt: camera.tilt)
+                case .fit(let g, let w, let h):
                     generation = g; width = w; height = h
                 case .resize(let g, _, let w, let h): generation = g; width = w; height = h
                 case .pan(let g, _, _, _), .orbit(let g, _, _, _), .zoom(let g, _, _, _, _): generation = g
                 case .info, .present, .pick: preconditionFailure("handled above")
                 }
                 views += 1
-                let w = width, h = height, block = generation == blockedGeneration
+                let w = width, h = height, c = camera, block = generation == blockedGeneration
                 lock.unlock()
                 if block { precondition(gate.wait(timeout: .now() + 5) == .success, "view gate deadline") }
-                return Self.view(owner: handle, generation: generation, width: w, height: h)
+                return Self.view(owner: handle, generation: generation, width: w, height: h, camera: c)
             }
         }, close: { [self] _ in
             precondition(!Thread.isMainThread)
@@ -85,11 +93,13 @@ private final class CityFixture: @unchecked Sendable {
                 ["file_id": "92", "rect": [50.0, -50.0, 100.0, 100.0], "height": 13.0, "observed_bytes": "2048"],
             ]])
     }
-    static func view(owner: UInt64 = 71, generation: UInt64, width: Double = 300, height: Double = 100) -> String {
+    static func view(owner: UInt64 = 71, generation: UInt64, width: Double = 300, height: Double = 100,
+                     camera: AtlasCityCamera = AtlasCityCamera(center_x: 150, center_y: 50, scale: 1, yaw: 0, tilt: 0.7)) -> String {
         json(["schema": "fcb.city/1", "status": "ok", "command": "view", "owner": String(owner), "layout": "1",
             "generation": String(generation), "projection": "orthographic", "width": width, "height": height,
             "matrix": [1.0,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1],
-            "camera": ["center_x": 150.0, "center_y": 50.0, "scale": 1.0, "yaw": 0.0, "tilt": 0.7],
+            "camera": ["center_x": camera.center_x, "center_y": camera.center_y, "scale": camera.scale,
+                "yaw": camera.yaw, "tilt": camera.tilt],
             "native_presented": false, "source_payload_read": false])
     }
     static func present(owner: UInt64 = 71, generation: UInt64, frame: UInt64, display: UInt64) -> String {
@@ -143,12 +153,13 @@ private final class CityFixture: @unchecked Sendable {
             "ordinary City opening still derives its camera from the 2D atlas")
         try wireIdentityAndRefusal()
         try await lostReplyRecoveryAndAcceptedSelection()
+        try await focusAndBackFollowDisplayedBuildings()
         try await delayedOldStyleAcknowledgmentCannotRestorePicking()
         try await resizeAndCloseFenceLateWork()
         try await canceledOpenRetiresItsSceneAdmission()
         try await globalSceneAdmissionAndRetry()
         try await wrongOwnerCannotPublish()
-        print("City: 7 wire/worker/model regression scenarios passed. No GPU pixels or physical-Mac qualification claimed.")
+        print("City: 8 wire/worker/model regression scenarios passed. No GPU pixels or physical-Mac qualification claimed.")
     }
 
     static func wireIdentityAndRefusal() throws {
@@ -197,6 +208,43 @@ private final class CityFixture: @unchecked Sendable {
         precondition(selected == 92, "a refused open cannot advance the navigation cursor")
         try await finish(&model)
         try await until { fixture.counts.closes == 1 }
+    }
+
+    static func focusAndBackFollowDisplayedBuildings() async throws {
+        let fixture = CityFixture()
+        var model: AtlasCityModel? = make(fixture)
+        try await until { model?.frame?.generation == 1 && model?.busy == false }
+        var opened: [[UInt8]] = []
+        model?.onSelect = { opened.append($0.rawPath); return true }
+        model?.selectPath("first.rs")
+        model?.focusAdjacent(1)
+        precondition(model?.canNavigate == false && fixture.counts.views == 1)
+        try await acknowledge(model!, frame: 1)
+        let origin = model!.frame!.camera
+        model?.focusAdjacent(1)
+        try await until { model?.frame?.generation == 2 && model?.busy == false }
+        model?.readFocused()
+        precondition(model?.focusedIndex == nil && opened.isEmpty && model?.canGoBack == false)
+        try await acknowledge(model!, frame: 2)
+        precondition(model?.focusedFile?.id == 92 && model?.selectedIndex == 0 && opened.isEmpty)
+        let second = model!.frame!.camera
+        precondition(second != origin && model?.canGoBack == true)
+        model?.readFocused()
+        precondition(opened == [[255, 46, 114, 115]])
+        model?.focusAdjacent(1)
+        try await until { model?.frame?.generation == 3 && model?.busy == false }
+        try await acknowledge(model!, frame: 3)
+        precondition(model?.focusedFile?.id == 91)
+        model?.move(.back)
+        try await until { model?.frame?.generation == 4 && model?.busy == false }
+        try await acknowledge(model!, frame: 4)
+        precondition(model?.frame?.camera == second && model?.focusedFile?.id == 92)
+        model?.move(.back)
+        try await until { model?.frame?.generation == 5 && model?.busy == false }
+        try await acknowledge(model!, frame: 5)
+        precondition(model?.frame?.camera == origin && model?.focusedIndex == nil && model?.canGoBack == false)
+        precondition(opened.count == 1)
+        try await finish(&model)
     }
 
     static func delayedOldStyleAcknowledgmentCannotRestorePicking() async throws {

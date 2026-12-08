@@ -198,6 +198,7 @@ enum AtlasCityCommand: Sendable {
     case info
     case view(UInt64, Double, Double, AtlasCityCamera)
     case fit(UInt64, Double, Double)
+    case focus(UInt64, UInt64, UInt64)
     case pan(UInt64, UInt64, Double, Double)
     case zoom(UInt64, UInt64, Double, Double, Double)
     case orbit(UInt64, UInt64, Double, Double)
@@ -231,6 +232,8 @@ private enum AtlasCityWire {
     _ scale: Double, _ yaw: Double, _ tilt: Double) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("fcb_city_fit") private func cityFit(_ handle: UInt64, _ generation: UInt64,
     _ width: Double, _ height: Double) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("fcb_city_focus") private func cityFocus(_ handle: UInt64, _ generation: UInt64,
+    _ base: UInt64, _ fileID: UInt64) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("fcb_city_pan") private func cityPan(_ handle: UInt64, _ generation: UInt64,
     _ base: UInt64, _ x: Double, _ y: Double) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("fcb_city_zoom") private func cityZoom(_ handle: UInt64, _ generation: UInt64,
@@ -269,6 +272,7 @@ extension AtlasCityTransport {
         case .view(let g, let w, let h, let c):
             return take(cityView(handle, g, w, h, c.center_x, c.center_y, c.scale, c.yaw, c.tilt))
         case .fit(let g, let w, let h): return take(cityFit(handle, g, w, h))
+        case .focus(let g, let b, let id): return take(cityFocus(handle, g, b, id))
         case .pan(let g, let b, let x, let y): return take(cityPan(handle, g, b, x, y))
         case .zoom(let g, let b, let x, let y, let f): return take(cityZoom(handle, g, b, x, y, f))
         case .orbit(let g, let b, let y, let t): return take(cityOrbit(handle, g, b, y, t))

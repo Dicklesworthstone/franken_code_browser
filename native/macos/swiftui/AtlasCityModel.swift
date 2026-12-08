@@ -144,6 +144,7 @@ struct AtlasCitySeed: Sendable {
 
 enum AtlasCityMotion: Sendable, Equatable {
     case initial, fit, pan(Double, Double), zoom(Double, Double, Double), orbit(Double, Double), resize
+    case focus(UInt32), back
     /// There is one newest waiting motion. Repeated events of the same gesture
     /// accumulate in fixed storage; a different gesture replaces waiting input.
     func coalescing(_ next: Self) -> Self {
@@ -184,6 +185,19 @@ enum AtlasCityMotion: Sendable, Equatable {
     // Observed-range readers open in a separate sheet. Keep their admitted
     // navigation position without advertising an unconfirmed source selection.
     private var lastActivatedIndex: UInt32?
+    private struct Place {
+        let camera: AtlasCityCamera
+        let focus: UInt32?
+    }
+    private struct Navigation {
+        var generation: UInt64
+        let from: Place
+        let destination: UInt32?
+        let back: Bool
+    }
+    private var history: [Place] = []
+    private var navigation: Navigation?
+    private(set) var focusedIndex: UInt32?
     private var selectedPath: [UInt8]?
     private var operation = UUID()
     private var task: Task<Void, Never>?
@@ -210,6 +224,16 @@ enum AtlasCityMotion: Sendable, Equatable {
     }
     var ready: Bool { scene != nil && !failed && !closed }
     var canPick: Bool { ready && actual != nil && accepted == actual && actual?.view == frame }
+    var canNavigate: Bool { canPick && !busy && awaitingPresentation == nil && pendingMotion == nil && navigation == nil }
+    var canGoBack: Bool { canNavigate && !history.isEmpty }
+    var highlightIndex: UInt32 {
+        if let navigation, navigation.generation == frame?.generation { return navigation.destination ?? selectedIndex }
+        return focusedIndex ?? selectedIndex
+    }
+    var focusedFile: AtlasProjectCatalog.Entry? {
+        guard let scene, let index = focusedIndex, Int(index) < scene.instances.count else { return nil }
+        return files[scene.instances[Int(index)].id]
+    }
     var selectedDescription: String? {
         guard let scene, Int(selectedIndex) < scene.instances.count,
               let entry = files[scene.instances[Int(selectedIndex)].id] else { return nil }
@@ -258,6 +282,10 @@ enum AtlasCityMotion: Sendable, Equatable {
             guard x.isFinite, y.isFinite else { return }
         case .zoom(let x, let y, let factor):
             guard x.isFinite, y.isFinite, factor.isFinite, factor > 0 else { return }
+        case .focus(let index):
+            guard canNavigate, let scene, Int(index) < scene.instances.count else { return }
+        case .back:
+            guard canGoBack else { return }
         case .initial, .fit, .resize: break
         }
         pendingMotion = pendingMotion.map { $0.coalescing(motion) } ?? motion
@@ -267,6 +295,18 @@ enum AtlasCityMotion: Sendable, Equatable {
         selectedPath = path.map { Array($0.utf8) }
         lastActivatedIndex = nil
         updateSelectedIndex()
+    }
+    func focusAdjacent(_ direction: Int) {
+        guard canNavigate, let scene, !scene.instances.isEmpty else { return }
+        let count = scene.instances.count
+        let cursor = Int(focusedIndex ?? lastActivatedIndex ?? selectedIndex)
+        let current = cursor < count ? cursor : (direction < 0 ? 0 : count - 1)
+        let index = (current + (direction < 0 ? count - 1 : 1)) % count
+        move(.focus(UInt32(index)))
+    }
+    func readFocused() {
+        guard canNavigate, let file = focusedFile else { return }
+        activate(file)
     }
     func readAdjacent(_ direction: Int) {
         guard ready, let scene, !scene.instances.isEmpty else { return }
@@ -300,6 +340,7 @@ enum AtlasCityMotion: Sendable, Equatable {
     }
     func renderingFailed(_ message: String) {
         guard !closed else { return }
+        navigation = nil
         failed = true; notice = message; frame = nil; actual = nil; accepted = nil
         pendingMotion = nil; pendingClick = nil; pendingReceipt = nil; awaitingPresentation = nil
     }
@@ -311,6 +352,7 @@ enum AtlasCityMotion: Sendable, Equatable {
         workerStarted = false
         scene = nil; frame = nil; base = nil; files = [:]; indices = [:]
         actual = nil; accepted = nil; pendingReceipt = nil; pendingClick = nil; pendingMotion = nil
+        navigation = nil; history.removeAll(); focusedIndex = nil
         awaitingPresentation = nil; generation = 0; selectedIndex = .max; busy = false
         notice = "Preparing City from the retained atlas footprints…"; failed = false
         start()
@@ -322,6 +364,7 @@ enum AtlasCityMotion: Sendable, Equatable {
         actual = nil; accepted = nil; pendingReceipt = nil; pendingClick = nil; pendingMotion = nil
         awaitingPresentation = nil; frame = nil; busy = false; onSelect = nil; onPresentedCamera = nil
         scene = nil; base = nil; files = [:]; indices = [:]
+        navigation = nil; history.removeAll(); focusedIndex = nil
         entries = []
     }
 
@@ -346,6 +389,15 @@ enum AtlasCityMotion: Sendable, Equatable {
                     guard let self, self.operation == ticket, !self.closed else { return }
                     if self.actual == receipt && self.display == receipt.display && self.frame == receipt.view {
                         self.accepted = receipt; self.notice = ""
+                        if let navigation = self.navigation, navigation.generation == receipt.view.generation {
+                            self.focusedIndex = navigation.destination
+                            if navigation.back { _ = self.history.popLast() }
+                            else {
+                                if self.history.count == 32 { self.history.removeFirst() }
+                                self.history.append(navigation.from)
+                            }
+                            self.navigation = nil
+                        }
                         if self.awaitingPresentation == receipt.view.generation { self.awaitingPresentation = nil }
                     }
                     self.finishOperation()
@@ -392,6 +444,16 @@ enum AtlasCityMotion: Sendable, Equatable {
             switch motion {
             case .initial, .fit: command = .fit(generation, width, height)
             case .resize: command = .resize(generation, base.generation, width, height)
+            case .focus(let index):
+                guard Int(index) < scene.instances.count else { return }
+                navigation = Navigation(generation: generation, from: Place(camera: base.camera, focus: focusedIndex),
+                    destination: index, back: false)
+                command = .focus(generation, base.generation, scene.instances[Int(index)].id)
+            case .back:
+                guard let target = history.last else { return }
+                navigation = Navigation(generation: generation, from: Place(camera: base.camera, focus: focusedIndex),
+                    destination: target.focus, back: true)
+                command = .view(generation, width, height, target.camera)
             case .pan(let x, let y): command = .pan(generation, base.generation, x, y)
             case .zoom(let x, let y, let factor): command = .zoom(generation, base.generation, x, y, factor)
             case .orbit(let yaw, let tilt): command = .orbit(generation, base.generation, yaw, tilt)
@@ -400,6 +462,9 @@ enum AtlasCityMotion: Sendable, Equatable {
         } else if motion == .initial, let camera = seed?.camera(width: width, height: height) {
             command = .view(generation, width, height, camera)
         } else { command = .fit(generation, width, height) }
+        // A resize can retire the drawable carrying a focus transition. The
+        // resized camera inherits that transition and commits it exactly once.
+        if case .resize = command, navigation != nil { navigation?.generation = generation }
         busy = true
         task = Task { [weak self] in
             do {

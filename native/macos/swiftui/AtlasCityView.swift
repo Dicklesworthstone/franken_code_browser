@@ -23,7 +23,7 @@ import SwiftUI
     var body: some View {
         ZStack(alignment: .topLeading) {
             AtlasCityMetalView(scene: model.scene, frame: model.frame, display: model.display,
-                selected: model.selectedIndex,
+                selected: model.highlightIndex,
                 viewport: { model.resize(width: $0, height: $1, backing: $2) },
                 move: model.move, click: { model.click(x: $0, y: $1) },
                 presented: model.presented, failed: model.renderingFailed)
@@ -48,12 +48,12 @@ import SwiftUI
 
             VStack {
                 Spacer()
-                if let selected = model.selectedDescription {
-                    Text(verbatim: selected).font(.system(size: 11, design: .monospaced))
+                if let path = model.focusedFile?.displayPath ?? model.selectedDescription {
+                    Text(verbatim: path).font(.system(size: 11, design: .monospaced))
                         .lineLimit(1).truncationMode(.middle)
                         .padding(.horizontal, 10).padding(.vertical, 5)
                         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 6))
-                        .accessibilityLabel("Selected file: " + selected)
+                        .accessibilityLabel((model.focusedFile == nil ? "Selected file: " : "Focused building: ") + path)
                 }
                 controls
             }.padding(12)
@@ -99,14 +99,22 @@ import SwiftUI
                 control("Zoom in", "plus.magnifyingglass") { zoom(1.4) }
             }.disabled(!model.ready)
             HStack(spacing: 12) {
-                Button("Read previous file") { model.readAdjacent(-1) }
-                    .keyboardShortcut("[", modifiers: [.command, .option])
-                    .disabled(!model.ready)
-                Button("Read next file") { model.readAdjacent(1) }
-                    .keyboardShortcut("]", modifiers: [.command, .option])
-                    .disabled(!model.ready)
-                Text("Arrow keys pan; Option-arrows rotate and tilt.")
-                    .font(.caption2).foregroundStyle(.secondary)
+                control("Back to previous City view", "chevron.backward") { model.move(.back) }
+                    .disabled(!model.canGoBack)
+                control("Focus previous building", "arrowtriangle.left") { model.focusAdjacent(-1) }
+                    .disabled(!model.canNavigate)
+                control("Focus next building", "arrowtriangle.right") { model.focusAdjacent(1) }
+                    .disabled(!model.canNavigate)
+                Button("Read focused file", action: model.readFocused)
+                    .disabled(!model.canNavigate || model.focusedFile == nil)
+                Menu("File navigation") {
+                    Button("Focus selected file") { model.move(.focus(model.selectedIndex)) }
+                        .disabled(!model.canNavigate || model.selectedIndex == .max)
+                    Button("Read previous file") { model.readAdjacent(-1) }
+                        .keyboardShortcut("[", modifiers: [.command, .option])
+                    Button("Read next file") { model.readAdjacent(1) }
+                        .keyboardShortcut("]", modifiers: [.command, .option])
+                }.disabled(!model.ready)
                 Spacer(minLength: 4)
                 Button("Return to 2D", action: returnTo2D)
                     .help("Return to the same 2D camera and selection")

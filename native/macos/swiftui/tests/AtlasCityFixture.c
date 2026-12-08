@@ -16,6 +16,9 @@ char *fcb_city_view(uint64_t h, uint64_t g, double w, double v, double x, double
 char *fcb_city_fit(uint64_t h, uint64_t g, double w, double v) {
     (void)h; (void)g; (void)w; (void)v; return NULL;
 }
+char *fcb_city_focus(uint64_t h, uint64_t g, uint64_t b, uint64_t id) {
+    (void)h; (void)g; (void)b; (void)id; return NULL;
+}
 char *fcb_city_pan(uint64_t h, uint64_t g, uint64_t b, double x, double y) {
     (void)h; (void)g; (void)b; (void)x; (void)y; return NULL;
 }
