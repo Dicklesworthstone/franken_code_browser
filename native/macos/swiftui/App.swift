@@ -511,7 +511,6 @@ private struct AtlasPreparedProjectRefresh: Sendable {
     }
 
     private func openWorkspaceStreamSearch() {
-        guard searchMode != .regex else { status = AtlasSearchError.unsupportedRegexRoute.message; return }
         guard let authority = snapshotExportSource else { return }
         let pathScope: AtlasSearchPathScope
         let streamTransport: AtlasWorkspaceStreamTransport
@@ -538,7 +537,11 @@ private struct AtlasPreparedProjectRefresh: Sendable {
         let source = AtlasWorkspaceStreamSource(root: authority.root,
             project: authority.identity.project, browserOwner: authority.identity.browserOwner,
             access: authority.access, fileScope: types, pathScope: pathScope)
-        if searchMode == .symbols || searchMode == .headings {
+        if searchMode == .regex {
+            workspaceStructureSearch = AtlasWorkspaceStructurePresentation(source: source, query: query,
+                mode: .regex, nameMode: .contains, caseSensitive: true,
+                discoveryPolicy: projectBrowser.discoveryPolicy, transport: .regex)
+        } else if searchMode == .symbols || searchMode == .headings {
             workspaceStructureSearch = AtlasWorkspaceStructurePresentation(source: source, query: query,
                 mode: searchMode == .symbols ? .symbols : .headings, nameMode: searchNameMode,
                 caseSensitive: searchCaseSensitive,
@@ -1407,11 +1410,11 @@ private struct AtlasPreparedProjectRefresh: Sendable {
                     .padding(.horizontal, 10).padding(.top, 4)
             }
             Button(action: openWorkspaceStreamSearch) {
-                Label(searchMode == .symbols || searchMode == .headings
+                Label(searchMode == .regex ? "Search project Regex…" : searchMode == .symbols || searchMode == .headings
                     ? "Search project structure…" : "Search large project files…", systemImage: "doc.text.magnifyingglass")
             }
-            .disabled(snapshotExportSource == nil || searchMode == .regex)
-            .help(searchMode == .regex ? "Large-file streaming does not support Regex. Project Regex requires complete original and decoded captures of at most 1 MiB each."
+            .disabled(snapshotExportSource == nil)
+            .help(searchMode == .regex ? "Discover Regex matches beyond the atlas file-count limit within the selected scope. The sheet scans complete original and decoded captures up to 1 MiB each, reports skipped files, and opens exact retained match ranges."
                 : searchMode == .symbols || searchMode == .headings
                 ? "Discover symbols or Markdown headings beyond the atlas file-count limit. The sheet keeps the selected location, file types and discovery policy fixed and reports sources it cannot analyze."
                 : "Search text with optional Unicode lowercase matching in the selected location and file types, including sources beyond capture limits. The sheet keeps this scope fixed and offers a total I/O budget.")

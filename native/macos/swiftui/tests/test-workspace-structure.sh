@@ -36,7 +36,7 @@ set -- "$@" -swift-version 6 -warnings-as-errors \
     "$src/AtlasNavigationHistory.swift" "$src/AtlasDocumentLinkHistory.swift" "$src/AtlasPinnedReaders.swift" \
     "$src/AtlasSource.swift" "$src/AtlasProjectCatalog.swift" \
     "$src/AtlasDocumentPreviewModel.swift" "$src/AtlasPagedReaderModel.swift" \
-    "$src/AtlasWorkspaceStructure.swift" "$src/AtlasWorkspaceStructureBridge.swift"
+    "$src/AtlasWorkspaceStructure.swift" "$src/AtlasWorkspaceStructureBridge.swift" "$src/AtlasWorkspaceRegexBridge.swift"
 swiftc "$@" "$out/Source.swift" "$out/Model.swift" \
     "$src/tests/AtlasWorkspaceStructureFixture.swift" "$src/tests/AtlasWorkspaceStructureTests.swift" \
     "$out/structure-fixture.o" -o "$out/model-tests"

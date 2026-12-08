@@ -576,6 +576,20 @@ remain explicit partial coverage. See
 [workspace Regex search](native/macos/README.md#workspace-regex-search).
 Executable and physical-Mac verification remain pending.
 
+**Project Regex now discovers files beyond the atlas limit.** Select **Regex**
+and choose **Search project Regex…** to progressively search the selected
+workspace, folder, file or frozen visible-file scope. The sheet offers
+**Pause** / **Continue**, **Stop and keep matches**, retained-result paging and
+later match windows, with separate source-I/O and matcher-work budgets. Each
+admitted file must fit **1 MiB in both original and decoded form**; skipped or
+unfinished files remain explicit partial coverage. Counts continue after the
+256-row retention limit, and opening a result selects its full original match
+from the retained capture even when the list preview is clipped. The CLI exposes
+the same discovery service through
+`fcb search ./project --workspace --progressive --respect-ignores --regex 'TODO|FIXME' --json`
+or `--stream`. See [progressive project Regex](native/macos/README.md#progressive-project-regex)
+for scope, limits and pending executable/native qualification.
+
 **Project relationships keep your reading place.** Documentation links and
 backlinks open exact captured sources. Their Markdown preview can follow local
 links through the retained inventory, with Back/Forward across three retained

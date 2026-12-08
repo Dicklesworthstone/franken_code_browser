@@ -1,12 +1,13 @@
 import Foundation
 
 enum AtlasWorkspaceStructureMode: String, CaseIterable, Identifiable, Sendable {
-    case symbols, headings
+    case symbols, headings, regex
     var id: String { rawValue }
-    var label: String { self == .symbols ? "Symbols" : "Headings" }
+    var label: String { switch self { case .symbols: "Symbols"; case .headings: "Headings"; case .regex: "Regex" } }
     var code: UInt64 { self == .symbols ? 0 : 1 }
-    var evidence: String { self == .symbols ? "heuristic-outline-candidate" : "fmd-heading" }
-    var maximumFileBytes: UInt64 { self == .symbols ? 1024 * 1024 : 262_144 }
+    var evidence: String { switch self { case .symbols: "heuristic-outline-candidate"; case .headings: "fmd-heading"; case .regex: "decoded-text-regex" } }
+    var maximumFileBytes: UInt64 { self == .headings ? 262_144 : 1024 * 1024 }
+    var schema: String { self == .regex ? "fcb.catalog-regex/1" : "fcb.catalog-structure/1" }
 }
 
 enum AtlasWorkspaceStructureLimits {
@@ -17,6 +18,9 @@ enum AtlasWorkspaceStructureLimits {
     static let maximumScanBytes: UInt64 = 4 * 1024 * 1024 * 1024
     static let maximumReadCalls: UInt64 = 1_048_576
     static let retainedSourceBytes: UInt64 = 32 * 1024 * 1024
+    static let defaultTransitions: UInt64 = 256 * 1024 * 1024
+    static let maximumTransitions: UInt64 = 4 * 1024 * 1024 * 1024
+    static let fileTransitions: UInt64 = 64 * 1024 * 1024
 }
 
 enum AtlasWorkspaceStructureError: Error, Sendable {
@@ -24,11 +28,11 @@ enum AtlasWorkspaceStructureError: Error, Sendable {
     case engine(String)
     var message: String {
         switch self {
-        case .invalidInput: return "Enter a name or heading of 1–1,024 UTF-8 bytes without NUL and choose a supported scan limit."
-        case .invalidResponse: return "The structural search response could not be verified. Previously opened source is unchanged."
-        case .unavailable: return "Project structure search is unavailable. Close another search or reopen this sheet."
+        case .invalidInput: return "Enter a name, heading or Regex pattern of 1–1,024 UTF-8 bytes without NUL and choose supported scan limits. Regex is case-sensitive."
+        case .invalidResponse: return "The project search response could not be verified. Previously opened source is unchanged."
+        case .unavailable: return "Project search is unavailable. Close another search or reopen this sheet."
         case .canceled: return "Search canceled. Entered work may still be draining."
-        case .engine(let code): return "The structural search operation was refused (\(code))."
+        case .engine(let code): return "The project search operation was refused (\(code))."
         }
     }
 }
@@ -42,6 +46,7 @@ struct AtlasWorkspaceStructureRequest: Equatable, Sendable {
     let pathScope: AtlasSearchPathScope
     let discoveryPolicy: AtlasDiscoveryPolicy
     let maximumMatches, maximumScanBytes, maximumReadCalls, startAfter: UInt64
+    let maximumTransitions: UInt64
 
     init(needle: String, mode: AtlasWorkspaceStructureMode, nameMode: AtlasSearchNameMode,
         caseSensitive: Bool = true,
@@ -50,17 +55,21 @@ struct AtlasWorkspaceStructureRequest: Equatable, Sendable {
         maximumMatches: UInt64 = AtlasWorkspaceStructureLimits.maximumMatches,
         maximumScanBytes: UInt64 = AtlasWorkspaceStructureLimits.defaultScanBytes,
         maximumReadCalls: UInt64 = AtlasWorkspaceStructureLimits.maximumReadCalls,
+        maximumTransitions: UInt64 = AtlasWorkspaceStructureLimits.defaultTransitions,
         startAfter: UInt64 = 0) throws {
         let end = startAfter.addingReportingOverflow(maximumMatches)
         guard !needle.isEmpty, needle.utf8.count <= 1024, !needle.utf8.contains(0),
               (1...AtlasWorkspaceStructureLimits.maximumMatches).contains(maximumMatches),
               (1...AtlasWorkspaceStructureLimits.maximumScanBytes).contains(maximumScanBytes),
               (1...AtlasWorkspaceStructureLimits.maximumReadCalls).contains(maximumReadCalls),
+              (1...AtlasWorkspaceStructureLimits.maximumTransitions).contains(maximumTransitions),
+              mode != .regex || (caseSensitive && nameMode == .contains),
               !end.overflow, end.partialValue < UInt64.max else { throw AtlasWorkspaceStructureError.invalidInput }
         self.needle = needle; self.mode = mode; self.nameMode = nameMode; self.caseSensitive = caseSensitive
         self.fileScope = fileScope; self.pathScope = pathScope; self.discoveryPolicy = discoveryPolicy
         self.maximumMatches = maximumMatches; self.maximumScanBytes = maximumScanBytes
         self.maximumReadCalls = maximumReadCalls; self.startAfter = startAfter
+        self.maximumTransitions = maximumTransitions
     }
 
     static func == (a: Self, b: Self) -> Bool {
@@ -69,6 +78,7 @@ struct AtlasWorkspaceStructureRequest: Equatable, Sendable {
             && a.fileScope == b.fileScope && a.pathScope == b.pathScope && a.discoveryPolicy == b.discoveryPolicy
             && a.maximumMatches == b.maximumMatches && a.maximumScanBytes == b.maximumScanBytes
             && a.maximumReadCalls == b.maximumReadCalls && a.startAfter == b.startAfter
+            && a.maximumTransitions == b.maximumTransitions
     }
 
     /// Literal case-sensitive predicates can be checked against the receipt.
@@ -76,6 +86,7 @@ struct AtlasWorkspaceStructureRequest: Equatable, Sendable {
     /// not a second matching implementation. Both policy echoes, source proof
     /// and every original range are still validated for insensitive results.
     func admitsName(_ name: String, qualifiedName: String? = nil, language: String? = nil) -> Bool {
+        if mode == .regex { return true } // The first-party bounded matcher owns Regex semantics.
         guard caseSensitive else { return true }
         return AtlasSearchQualification.matchesExactCase(name: name,
             qualifiedName: mode == .symbols ? qualifiedName : nil, language: language,
@@ -91,12 +102,55 @@ struct AtlasWorkspaceStructureRange: Equatable, Sendable {
     }
 }
 
+/// A bounded preview of a Regex match. The full original range remains on the
+/// hit; this witness cannot shorten reader selection, Keep, or source export.
+struct AtlasWorkspaceRegexWitness: Equatable, Sendable {
+    let fileOccurrence: UInt64
+    let decoded, original: AtlasWorkspaceStructureRange
+    let complete: Bool
+    let text, hex: String
+
+    init(_ wire: AtlasWorkspaceStructureWire, sourceBytes: UInt64,
+         full: AtlasWorkspaceStructureRange, encoding: String) throws {
+        fileOccurrence = try wire.number("file_occurrence_id")
+        decoded = try .init(wire.object("decoded_range"), sourceBytes: 1024 * 1024)
+        original = try .init(wire.object("witness_range"), sourceBytes: sourceBytes)
+        complete = try wire.flag("witness_complete")
+        text = try wire.text("matched_text"); hex = try wire.text("original_hex")
+        guard fileOccurrence > 0, original.start == full.start, original.end <= full.end,
+              original.end - original.start <= 1024, !text.isEmpty, text.utf8.count <= 3 * 1024,
+              complete == (original == full),
+              AtlasWorkspaceStructureWire.hex(hex, bytes: Int(original.end - original.start)),
+              try AtlasReaderPosition.verifiesSourceOffset(text: text, utf8Offset: 0, utf16Offset: 0,
+                  originalHex: hex, visibleStart: original.start, originalOffset: original.start,
+                  encoding: encoding, hasReplacements: false) else { throw AtlasWorkspaceStructureError.invalidResponse }
+        if complete {
+            guard decoded.end - decoded.start == UInt64(text.utf8.count) else { throw AtlasWorkspaceStructureError.invalidResponse }
+        } else {
+            guard decoded.end - decoded.start > UInt64(text.utf8.count),
+                  original.end - original.start >= 1021 else { throw AtlasWorkspaceStructureError.invalidResponse }
+        }
+        if encoding != "utf8" {
+            guard full.start.isMultiple(of: 2), full.end.isMultiple(of: 2),
+                  original.start.isMultiple(of: 2), original.end.isMultiple(of: 2) else {
+                throw AtlasWorkspaceStructureError.invalidResponse
+            }
+        }
+    }
+
+    static func == (a: Self, b: Self) -> Bool {
+        a.fileOccurrence == b.fileOccurrence && a.decoded == b.decoded && a.original == b.original
+            && a.complete == b.complete && a.text.utf8.elementsEqual(b.text.utf8) && a.hex == b.hex
+    }
+}
+
 struct AtlasWorkspaceStructureHit: Equatable, Sendable, Identifiable {
     let index, occurrence, candidate, file, sourceRevision, sourceBytes: UInt64
     let path: [UInt8]
     let displayPath, name, kind, language, digest, encoding: String
     let headingSlug, qualifiedName: String?
     let qualificationOrigin: AtlasSearchQualification.Origin
+    let regexWitness: AtlasWorkspaceRegexWitness?
     var displayName: String { qualifiedName ?? name }
     var metadataBytes: Int { name.utf8.count + (headingSlug?.utf8.count ?? 0) + (qualifiedName?.utf8.count ?? 0) }
     let range, evidenceRange: AtlasWorkspaceStructureRange
@@ -104,29 +158,39 @@ struct AtlasWorkspaceStructureHit: Equatable, Sendable, Identifiable {
 
     init(_ wire: AtlasWorkspaceStructureWire, summary: AtlasWorkspaceStructureSummary) throws {
         index = try wire.number("index"); occurrence = try wire.number("occurrence_id")
-        candidate = try wire.number("candidate_id"); file = try wire.number("file_id")
+        file = try wire.number("file_id")
         sourceRevision = try wire.number("source_revision"); sourceBytes = try wire.number("source_length")
         let nativePath = try wire.object("path")
         path = try nativePath.path(maximumBytes: 2048)
         displayPath = try nativePath.text("display")
-        name = try wire.text("name"); kind = try wire.text("kind"); language = try wire.text("language")
-        headingSlug = try wire.optionalText("heading_slug", required: true)
-        let hasQualifiedName = wire.fields.contains(.init("qualified_name"))
-        guard hasQualifiedName == wire.fields.contains(.init("qualification_basis")) else {
-            throw AtlasWorkspaceStructureError.invalidResponse
-        }
-        qualifiedName = try hasQualifiedName ? wire.text("qualified_name") : nil
-        let basis = try hasQualifiedName ? wire.text("qualification_basis") : nil
-        qualificationOrigin = basis.flatMap(AtlasSearchQualification.Origin.init(rawValue:)) ?? .lexical
-        guard AtlasSearchQualification.admits(name: name, qualifiedName: qualifiedName, qualificationBasis: basis,
-            language: language, evidence: summary.request.mode.evidence, headingSlug: headingSlug, kind: kind) else {
-            throw AtlasWorkspaceStructureError.invalidResponse
-        }
         digest = try wire.text("capture_sha256"); encoding = try wire.text("encoding")
         range = try .init(wire.object("original_range"), sourceBytes: sourceBytes)
-        evidenceRange = try .init(wire.object("evidence_range"), sourceBytes: sourceBytes)
+        if summary.request.mode == .regex {
+            let witness = try AtlasWorkspaceRegexWitness(wire, sourceBytes: sourceBytes, full: range, encoding: encoding)
+            regexWitness = witness; candidate = 0; name = witness.text; kind = "regex-match"; language = "text"
+            headingSlug = nil; qualifiedName = nil; qualificationOrigin = .lexical; evidenceRange = witness.original
+        } else {
+            regexWitness = nil; candidate = try wire.number("candidate_id")
+            name = try wire.text("name"); kind = try wire.text("kind"); language = try wire.text("language")
+            headingSlug = try wire.optionalText("heading_slug", required: true)
+            let hasQualifiedName = wire.fields.contains(.init("qualified_name"))
+            guard hasQualifiedName == wire.fields.contains(.init("qualification_basis")) else {
+                throw AtlasWorkspaceStructureError.invalidResponse
+            }
+            qualifiedName = try hasQualifiedName ? wire.text("qualified_name") : nil
+            let basis = try hasQualifiedName ? wire.text("qualification_basis") : nil
+            qualificationOrigin = basis.flatMap(AtlasSearchQualification.Origin.init(rawValue:)) ?? .lexical
+            guard AtlasSearchQualification.admits(name: name, qualifiedName: qualifiedName, qualificationBasis: basis,
+                language: language, evidence: summary.request.mode.evidence, headingSlug: headingSlug, kind: kind) else {
+                throw AtlasWorkspaceStructureError.invalidResponse
+            }
+            evidenceRange = try .init(wire.object("evidence_range"), sourceBytes: sourceBytes)
+            guard candidate > 0, evidenceRange.start <= range.start, range.end <= evidenceRange.end else {
+                throw AtlasWorkspaceStructureError.invalidResponse
+            }
+        }
         guard index < summary.retainedHits, occurrence > summary.request.startAfter,
-              occurrence <= summary.matchesSeen, candidate > 0, file > 0, sourceRevision > 0,
+              occurrence <= summary.matchesSeen, file > 0, sourceRevision > 0,
               sourceBytes <= summary.request.mode.maximumFileBytes,
               AtlasDirectoryFocus.project.containsFile(path),
               summary.request.fileScope.admitsRawPath(path), summary.request.pathScope.admitsRawPath(path),
@@ -136,10 +200,10 @@ struct AtlasWorkspaceStructureHit: Equatable, Sendable, Identifiable {
               headingSlug.map({ $0.utf8.count <= 4096 }) ?? true,
               AtlasWorkspaceStructureWire.hex(digest, bytes: 32),
               ["utf8", "utf16le", "utf16be"].contains(encoding),
-              try wire.flag("capture_complete"), try wire.text("consistency") == "unchanged-metadata-not-atomic",
-              evidenceRange.start <= range.start, range.end <= evidenceRange.end else {
+              try wire.flag("capture_complete"), try wire.text("consistency") == "unchanged-metadata-not-atomic" else {
             throw AtlasWorkspaceStructureError.invalidResponse
         }
+        if let regexWitness, regexWitness.fileOccurrence > occurrence { throw AtlasWorkspaceStructureError.invalidResponse }
         if summary.request.mode == .headings {
             guard headingSlug != nil, kind == "heading", language == "markdown" else {
                 throw AtlasWorkspaceStructureError.invalidResponse
@@ -155,6 +219,7 @@ struct AtlasWorkspaceStructureHit: Equatable, Sendable, Identifiable {
             && a.language.utf8.elementsEqual(b.language.utf8) && a.digest == b.digest && a.encoding == b.encoding
             && a.headingSlug.map { Array($0.utf8) } == b.headingSlug.map { Array($0.utf8) }
             && a.qualificationOrigin == b.qualificationOrigin && AtlasSearchText.sameActualText(a.qualifiedName, b.qualifiedName)
+            && a.regexWitness == b.regexWitness
     }
 }
 
@@ -173,11 +238,15 @@ struct AtlasWorkspaceStructureSummary: Equatable, Sendable {
     private static let counterKeys = [
         "catalogued_files", "eligible_files", "excluded_files", "pending_catalogued_files",
         "files_examined", "files_unexamined", "files_scanned", "incomplete_files", "unsupported_files",
-        "oversized_files", "unavailable_files", "analysis_limited_files", "matching_files", "matches_seen",
-        "retained_hits", "retained_matching_files", "retained_source_bytes", "structure_metadata_bytes",
-        "structure_metadata_omitted", "source_retention_omitted_files", "page_start_after", "skipped_matches",
+        "oversized_files", "unavailable_files", "matching_files", "matches_seen",
+        "retained_hits", "retained_matching_files", "retained_source_bytes",
+        "source_retention_omitted_files", "page_start_after", "skipped_matches",
         "payload_bytes_read", "read_calls", "retained_catalog_pages", "retained_catalog_files"
     ]
+    private static func counterKeys(for mode: AtlasWorkspaceStructureMode) -> [String] {
+        counterKeys + (mode == .regex ? ["decoded_limited_files", "work_limited_files", "transitions"]
+            : ["analysis_limited_files", "structure_metadata_bytes", "structure_metadata_omitted"])
+    }
 
     init(_ wire: AtlasWorkspaceStructureWire, owner: UInt64, generation: UInt64, root: [UInt8],
         request: AtlasWorkspaceStructureRequest, acceptingCanonicalRoot: Bool = false) throws {
@@ -195,24 +264,37 @@ struct AtlasWorkspaceStructureSummary: Equatable, Sendable {
                 omittingEmptySubsequences: false).contains(where: {
                     $0.isEmpty || $0.elementsEqual([46]) || $0.elementsEqual([46, 46])
                 }),
-              try wire.text("scope") == "progressively-discovered-whole-files",
-              try wire.text("strategy") == "bounded-complete-capture-extraction",
+              try wire.text("scope") == (request.mode == .regex
+                ? "progressively-discovered-bounded-captures" : "progressively-discovered-whole-files"),
+              try wire.text("strategy") == (request.mode == .regex
+                ? "bounded-complete-capture-regex" : "bounded-complete-capture-extraction"),
               try wire.text("capture_kind") == "complete-retained-source",
               try wire.text("source_observation") == "per-file-captures-not-atomic-workspace",
               try wire.text("ordering") == "provisional-discovery-order",
               try wire.text("membership") == "progressive-observation",
               try wire.text("requested_mode") == request.mode.rawValue,
               try wire.text("realized_mode") == request.mode.evidence,
-              try wire.text("evidence_level") == request.mode.evidence,
-              try !wire.flag("semantic_complete"), try !wire.flag("compiler_resolved"),
-              try wire.text("name_case") == (request.caseSensitive ? "sensitive" : "unicode-lowercase"),
               try wire.flag("case_sensitive") == request.caseSensitive,
-              try wire.text("name_mode") == request.nameMode.rawValue,
               try wire.text("needle").utf8.elementsEqual(request.needle.utf8),
-              try wire.text("completeness_basis") == "admitted-extraction-processing",
+              try wire.text("completeness_basis") == (request.mode == .regex
+                ? "admitted-complete-member-regex" : "admitted-extraction-processing"),
               request.discoveryPolicy.admits(try wire.text("discovery_policy")),
               try wire.flag("rule_files_enabled") == !request.discoveryPolicy.includesExcluded else {
             throw AtlasWorkspaceStructureError.invalidResponse
+        }
+        if request.mode == .regex {
+            guard try wire.text("mode") == "decoded-text-regex",
+                  try wire.text("query_syntax") == "fcb-bounded-regex/1",
+                  try wire.text("match_policy") == "leftmost-longest-nonoverlapping" else {
+                throw AtlasWorkspaceStructureError.invalidResponse
+            }
+        } else {
+            guard try wire.text("evidence_level") == request.mode.evidence,
+                  try !wire.flag("semantic_complete"), try !wire.flag("compiler_resolved"),
+                  try wire.text("name_case") == (request.caseSensitive ? "sensitive" : "unicode-lowercase"),
+                  try wire.text("name_mode") == request.nameMode.rawValue else {
+                throw AtlasWorkspaceStructureError.invalidResponse
+            }
         }
         if request.discoveryPolicy.includesExcluded { try wire.requireNull("rule_policy") }
         let limits = try wire.object("limits")
@@ -222,8 +304,14 @@ struct AtlasWorkspaceStructureSummary: Equatable, Sendable {
               try limits.number("max_file_bytes") == request.mode.maximumFileBytes,
               try limits.number("max_retained_source_bytes") == AtlasWorkspaceStructureLimits.retainedSourceBytes,
               try limits.number("max_steps_per_advance") == 16 else { throw AtlasWorkspaceStructureError.invalidResponse }
+        if request.mode == .regex {
+            guard try limits.number("max_decoded_bytes") == 1024 * 1024,
+                  try limits.number("max_transitions") == request.maximumTransitions,
+                  try limits.number("max_file_transitions") == AtlasWorkspaceStructureLimits.fileTransitions,
+                  try limits.number("max_witness_bytes") == 1024 else { throw AtlasWorkspaceStructureError.invalidResponse }
+        }
         var counters: [String: UInt64] = [:]
-        for key in Self.counterKeys { counters[key] = try wire.number(key) }
+        for key in Self.counterKeys(for: request.mode) { counters[key] = try wire.number(key) }
         counts = counters
         more = try wire.flag("more"); complete = try wire.flag("search_complete")
         discoveryComplete = try wire.flag("discovery_complete"); discoveryMore = try wire.flag("discovery_more")
@@ -243,8 +331,6 @@ struct AtlasWorkspaceStructureSummary: Equatable, Sendable {
               counters["page_start_after"]! == request.startAfter,
               counters["skipped_matches"]! == min(request.startAfter, seen),
               counters["retained_source_bytes"]! <= AtlasWorkspaceStructureLimits.retainedSourceBytes,
-              counters["structure_metadata_bytes"]! <= 2 * 1024 * 1024,
-              counters["structure_metadata_omitted"]! <= seen,
               counters["source_retention_omitted_files"]! <= counters["matching_files"]!,
               counters["payload_bytes_read"]! <= request.maximumScanBytes,
               counters["read_calls"]! <= request.maximumReadCalls,
@@ -257,9 +343,17 @@ struct AtlasWorkspaceStructureSummary: Equatable, Sendable {
               more == (state == "discovering"), complete == (state == "complete"),
               !discoveryComplete || !discoveryMore,
               stopReason == nil || ["source-byte-limit", "read-call-limit", "user-stopped",
-                "discovery-unavailable", "work-failed"].contains(stopReason!),
+                "discovery-unavailable", "work-failed"].contains(stopReason!)
+                || (request.mode == .regex && stopReason == "transition-limit"),
               !more || stopReason == nil else { throw AtlasWorkspaceStructureError.invalidResponse }
-        for key in ["unsupported_files", "oversized_files", "unavailable_files", "analysis_limited_files"] {
+        if request.mode == .regex {
+            guard counters["transitions"]! <= request.maximumTransitions else { throw AtlasWorkspaceStructureError.invalidResponse }
+        } else {
+            guard counters["structure_metadata_bytes"]! <= 2 * 1024 * 1024,
+                  counters["structure_metadata_omitted"]! <= seen else { throw AtlasWorkspaceStructureError.invalidResponse }
+        }
+        let limited = request.mode == .regex ? ["decoded_limited_files", "work_limited_files"] : ["analysis_limited_files"]
+        for key in ["unsupported_files", "oversized_files", "unavailable_files"] + limited {
             guard counters[key]! <= counters["incomplete_files"]! else { throw AtlasWorkspaceStructureError.invalidResponse }
         }
         if complete {
@@ -285,15 +379,35 @@ struct AtlasWorkspaceStructureSummary: Equatable, Sendable {
               request == previous.request, previous.revision < UInt64.max, revision == previous.revision + 1,
               previous.more, !previous.discoveryComplete || discoveryComplete else { return false }
         let variable = Set(["pending_catalogued_files", "files_unexamined", "retained_catalog_pages", "retained_catalog_files"])
-        return Self.counterKeys.filter { !variable.contains($0) }.allSatisfy { counts[$0]! >= previous.counts[$0]! }
+        return Self.counterKeys(for: request.mode).filter { !variable.contains($0) }.allSatisfy { counts[$0]! >= previous.counts[$0]! }
     }
 
     var coverage: String {
+        if request.mode == .regex {
+            let label = complete ? "Admitted Regex scan complete" : (more ? "Discovery and Regex scanning in progress" : "Partial Regex coverage")
+            return "\(label) · \(matchesSeen) matches in \(counts["matching_files"]!) files · "
+                + "\(retainedHits) retained results · \(counts["files_examined"]!) of \(counts["eligible_files"]!) admitted files examined."
+        }
         let label = complete ? "Extraction processing complete" : (more ? "Discovery and extraction in progress" : "Partial extraction coverage")
         return "\(label) · \(matchesSeen) matching candidates in \(counts["matching_files"]!) files · "
             + "\(retainedHits) retained results · \(counts["files_examined"]!) of \(counts["eligible_files"]!) admitted files examined."
     }
     var limitations: String {
+        if request.mode == .regex {
+            var parts = ["Case-sensitive, leftmost-longest nonoverlapping matches over complete captures. Original and decoded files are limited to 1 MiB each; larger files are skipped and reported."]
+            if counts["incomplete_files"]! > 0 {
+                parts.append("\(counts["incomplete_files"]!) incomplete files: \(counts["unsupported_files"]!) unsupported, "
+                    + "\(counts["oversized_files"]!) oversized, \(counts["unavailable_files"]!) unavailable, "
+                    + "\(counts["decoded_limited_files"]!) decoded-size-limited, \(counts["work_limited_files"]!) work-limited.")
+            }
+            parts.append("\(counts["transitions"]!) of \(request.maximumTransitions) matcher transitions used. Match rows preview at most 1 KiB of original bytes; opening a result selects the complete match.")
+            if counts["source_retention_omitted_files"]! > 0 {
+                parts.append("\(counts["source_retention_omitted_files"]!) matching files exceeded retained-source capacity; counts can exceed available rows.")
+            }
+            if missingScopeFiles > 0 { parts.append("\(missingScopeFiles) requested visible files were not observed.") }
+            if let stopReason { parts.append("Stopped: \(stopReason).") }
+            return parts.joined(separator: " ")
+        }
         var parts = ["Symbols are heuristic candidates; headings use the shared Markdown extractor. No compiler-complete claim is made."]
         if counts["incomplete_files"]! > 0 {
             parts.append("\(counts["incomplete_files"]!) incomplete files: \(counts["unsupported_files"]!) unsupported, "
@@ -324,7 +438,7 @@ struct AtlasWorkspaceStructurePage: Sendable {
         count: UInt64 = AtlasWorkspaceStructureLimits.page, acceptingCanonicalRoot: Bool = false) throws -> Self {
         do {
             guard count > 0, count <= AtlasWorkspaceStructureLimits.page else { throw AtlasWorkspaceStructureError.invalidInput }
-            let wire = try AtlasWorkspaceStructureWire.read(json, owner: owner, command: command)
+            let wire = try AtlasWorkspaceStructureWire.read(json, owner: owner, command: command, mode: request.mode)
             let summary = try AtlasWorkspaceStructureSummary(wire, owner: owner, generation: generation, root: root,
                 request: request, acceptingCanonicalRoot: acceptingCanonicalRoot)
             if acceptingCanonicalRoot {
@@ -342,7 +456,7 @@ struct AtlasWorkspaceStructurePage: Sendable {
                   UInt64(rows.count) == min(count, summary.retainedHits - offset) else {
                 throw AtlasWorkspaceStructureError.invalidResponse
             }
-            guard UInt64(rows.reduce(0) { $0 + $1.metadataBytes }) <= summary.counts["structure_metadata_bytes"]! else {
+            guard request.mode == .regex || UInt64(rows.reduce(0) { $0 + $1.metadataBytes }) <= summary.counts["structure_metadata_bytes"]! else {
                 throw AtlasWorkspaceStructureError.invalidResponse
             }
             var lastOccurrence = request.startAfter
@@ -394,13 +508,13 @@ struct AtlasWorkspaceStructureWire: Decodable {
     }
     let fields: KeyedDecodingContainer<Key>
     init(from decoder: Decoder) throws { fields = try decoder.container(keyedBy: Key.self) }
-    static func read(_ json: String?, owner: UInt64, command: String) throws -> Self {
+    static func read(_ json: String?, owner: UInt64, command: String, mode: AtlasWorkspaceStructureMode = .symbols) throws -> Self {
         guard owner > 0, let json, !json.isEmpty, json.utf8.count <= AtlasWorkspaceStructureLimits.responseBytes else {
             throw AtlasWorkspaceStructureError.invalidResponse
         }
         do {
             let wire = try JSONDecoder().decode(Self.self, from: Data(json.utf8))
-            guard try wire.text("schema") == "fcb.catalog-structure/1", try wire.number("owner") == owner else {
+            guard try wire.text("schema") == mode.schema, try wire.number("owner") == owner else {
                 throw AtlasWorkspaceStructureError.invalidResponse
             }
             if try wire.text("status") == "error" {

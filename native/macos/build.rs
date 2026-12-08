@@ -37,6 +37,7 @@ fn main() {
         "swiftui/AtlasSearch.swift",
         "swiftui/AtlasWorkspaceStructure.swift",
         "swiftui/AtlasWorkspaceStructureBridge.swift",
+        "swiftui/AtlasWorkspaceRegexBridge.swift",
         "swiftui/AtlasWorkspaceStructureModel.swift",
         "swiftui/AtlasWorkspaceStructureView.swift",
         "swiftui/AtlasSavedRepository.swift",

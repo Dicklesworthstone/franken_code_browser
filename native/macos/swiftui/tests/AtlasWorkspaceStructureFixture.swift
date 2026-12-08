@@ -52,13 +52,14 @@ final class WorkspaceStructureFixture: @unchecked Sendable {
     }
     static let digest = String(repeating: "a", count: 64)
     static func relativePath(_ request: AtlasWorkspaceStructureRequest) -> [UInt8] {
-        Array((request.mode == .symbols ? "src/lib.rs" : "docs/readme.md").utf8)
+        Array((request.mode == .headings ? "docs/readme.md" : "src/lib.rs").utf8)
     }
     static func source(_ request: AtlasWorkspaceStructureRequest) -> [UInt8] {
         Array(String(repeating: line(request), count: 100).utf8)
     }
     private static func line(_ request: AtlasWorkspaceStructureRequest) -> String {
-        request.mode == .symbols ? "fn " + request.needle + "() {}\n" : "# " + request.needle + "\n"
+        request.mode == .regex ? request.needle + "\n"
+            : request.mode == .symbols ? "fn " + request.needle + "() {}\n" : "# " + request.needle + "\n"
     }
     static func occurrences(_ request: AtlasWorkspaceStructureRequest, round: Int) -> [UInt64] {
         guard round > 0 else { return [] }
@@ -69,7 +70,16 @@ final class WorkspaceStructureFixture: @unchecked Sendable {
     }
     static func hit(_ request: AtlasWorkspaceStructureRequest, index: UInt64, occurrence: UInt64) -> [String: Any] {
         let stride = UInt64(line(request).utf8.count)
-        let start = (occurrence - 1) * stride + (request.mode == .symbols ? 3 : 2)
+        let start = (occurrence - 1) * stride + (request.mode == .regex ? 0 : request.mode == .symbols ? 3 : 2)
+        if request.mode == .regex {
+            let range = ["start": String(start), "end": String(start + UInt64(request.needle.utf8.count))]
+            return ["index": String(index), "occurrence_id": String(occurrence), "file_occurrence_id": String(occurrence),
+                "file_id": "7", "source_revision": "9", "source_length": String(source(request).count),
+                "path": path(relativePath(request)), "original_range": range, "decoded_range": range,
+                "witness_range": range, "witness_complete": true, "matched_text": request.needle,
+                "original_hex": hex(request.needle.utf8), "capture_sha256": digest, "capture_complete": true,
+                "consistency": "unchanged-metadata-not-atomic", "encoding": "utf8"]
+        }
         return ["index": String(index), "occurrence_id": String(occurrence), "candidate_id": String(occurrence),
             "file_id": "7", "source_revision": "9", "source_length": String(source(request).count),
             "path": path(relativePath(request)), "name": request.needle,
@@ -151,6 +161,26 @@ final class WorkspaceStructureFixture: @unchecked Sendable {
             value["files_examined"] = round > 0 ? String(rawPaths.count) : "0"
             value["files_unexamined"] = round > 0 ? "0" : String(rawPaths.count)
             value["files_scanned"] = round > 0 ? String(rawPaths.count) : "0"
+        }
+        if request.mode == .regex {
+            value["schema"] = request.mode.schema
+            value["scope"] = "progressively-discovered-bounded-captures"
+            value["strategy"] = "bounded-complete-capture-regex"
+            value["mode"] = "decoded-text-regex"
+            value["query_syntax"] = "fcb-bounded-regex/1"
+            value["match_policy"] = "leftmost-longest-nonoverlapping"
+            value["completeness_basis"] = "admitted-complete-member-regex"
+            for key in ["evidence_level", "semantic_complete", "compiler_resolved", "name_case", "name_mode",
+                "analysis_limited_files", "structure_metadata_bytes", "structure_metadata_omitted"] {
+                value.removeValue(forKey: key)
+            }
+            value["decoded_limited_files"] = "0"; value["work_limited_files"] = "0"
+            value["transitions"] = round == 0 ? "0" : String(examined)
+            var limits = value["limits"] as! [String: String]
+            limits["max_decoded_bytes"] = "1048576"
+            limits["max_transitions"] = String(request.maximumTransitions)
+            limits["max_file_transitions"] = "67108864"; limits["max_witness_bytes"] = "1024"
+            value["limits"] = limits
         }
         return value
     }

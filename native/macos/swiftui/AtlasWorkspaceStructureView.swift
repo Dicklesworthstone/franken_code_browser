@@ -18,11 +18,14 @@ import SwiftUI
         _model = State(initialValue: presentation.model)
     }
     private var pinGroup: String { "workspace-structure:\(presentation.id.uuidString)" }
+    private var declarationSearch: ((AtlasPagedReaderModel, AtlasReaderSelectionQuery) -> Void)? {
+        model.regexOnly ? nil : findDeclarations
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Label("Project symbols and headings", systemImage: "list.bullet.rectangle")
+                Label(model.regexOnly ? "Project Regex search" : "Project symbols and headings", systemImage: "list.bullet.rectangle")
                     .font(.headline)
                 Spacer()
                 Button("Done") { close(); dismiss() }
@@ -37,8 +40,14 @@ import SwiftUI
                 : "Applies repository ignore rules within this fixed location and file-type scope.")
                 .font(.caption).foregroundStyle(.secondary)
             queryControls
-            Text("Discovery continues beyond the atlas file-count limit. Turn off Match case to compare names using Unicode lowercase. Symbols use complete files up to 1 MiB, with up to 65,536 physical lines; Markdown headings use complete files up to 256 KiB. Larger or unsupported files remain explicit incomplete coverage.")
+            Text(model.regexOnly
+                ? "Discovery continues beyond the atlas file-count limit. Regex examines complete files with original and decoded text up to 1 MiB each. Oversized, unsupported and work-limited files remain explicit incomplete coverage. Matches are case-sensitive and do not overlap."
+                : "Discovery continues beyond the atlas file-count limit. Turn off Match case to compare names using Unicode lowercase. Symbols use complete files up to 1 MiB, with up to 65,536 physical lines; Markdown headings use complete files up to 256 KiB. Larger or unsupported files remain explicit incomplete coverage.")
                 .font(.caption).foregroundStyle(.secondary)
+            if model.regexOnly {
+                Text("Supported: groups, alternation, character classes, . * + ? and ASCII \\d \\w \\s. ^ and $ anchor the complete input; dot excludes line feed. Empty matches, flags, lookaround, backreferences and counted or lazy repeats are refused.")
+                    .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+            }
             if let page = model.page {
                 coverage(page)
             }
@@ -62,29 +71,41 @@ import SwiftUI
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 Picker("Search mode", selection: $model.mode) {
-                    ForEach(AtlasWorkspaceStructureMode.allCases) { mode in Text(mode.label).tag(mode) }
+                    ForEach(model.availableModes) { mode in Text(mode.label).tag(mode) }
                 }.frame(width: 160)
+                if !model.regexOnly {
                 Picker("Name matching", selection: $model.nameMode) {
                     ForEach(AtlasSearchNameMode.allCases) { mode in Text(mode.label).tag(mode) }
                 }.frame(width: 170)
-                TextField(model.mode == .symbols ? "Declaration name" : "Markdown heading title", text: $model.queryText)
+                }
+                TextField(model.regexOnly ? "Regex pattern, for example: fn\\s+[A-Za-z_]\\w*"
+                    : model.mode == .symbols ? "Declaration name" : "Markdown heading title", text: $model.queryText)
                     .textFieldStyle(.roundedBorder).focused($queryFocused)
                     .onSubmit { if model.canSearch { model.search() } }
-                    .accessibilityLabel("Project structure name query")
+                    .accessibilityLabel(model.regexOnly ? "Project Regex pattern" : "Project structure name query")
                 Button(model.running ? "Restart search" : "Search", action: model.search)
                     .disabled(!model.canSearch).keyboardShortcut(.defaultAction)
             }
             HStack(spacing: 8) {
+                if model.regexOnly {
+                    Picker("Matcher work", selection: $model.maximumTransitions) {
+                        Text("256M transitions").tag(UInt64(256 * 1024 * 1024))
+                        Text("1G transitions").tag(UInt64(1024 * 1024 * 1024))
+                        Text("4G transitions").tag(UInt64(4 * 1024 * 1024 * 1024))
+                    }.frame(width: 230)
+                        .help("Total bounded matcher work for this query. Each file has a separate 64M-transition allowance.")
+                } else {
                 Toggle("Match case", isOn: $model.caseSensitive)
                     .toggleStyle(.checkbox)
                     .help("When off, names use Unicode scalar lowercase. Original source spelling is preserved; full case folding and canonical normalization are not applied.")
+                }
                 Picker("Total source bytes", selection: $model.scanBytes) {
                     Text("256 MiB").tag(UInt64(256 * 1024 * 1024))
                     Text("1 GiB").tag(UInt64(1024 * 1024 * 1024))
                     Text("4 GiB").tag(UInt64(4 * 1024 * 1024 * 1024))
                 }.frame(width: 240)
                     .help("The total read allowance for one query, separate from per-file analysis and retained-result limits")
-                if model.busy { ProgressView().controlSize(.small).accessibilityLabel("Searching project structure") }
+                if model.busy { ProgressView().controlSize(.small).accessibilityLabel(model.regexOnly ? "Searching project Regex" : "Searching project structure") }
                 if model.running || model.pausing {
                     Button(model.pausing ? "Pausing…" : "Pause", action: model.pause)
                         .disabled(!model.canPause)
@@ -136,7 +157,7 @@ import SwiftUI
             if let page = model.page {
                 if page.rows.isEmpty {
                     ContentUnavailableView {
-                        Label(page.summary.more ? "Discovering matching names" : "No retained matches", systemImage: "magnifyingglass")
+                        Label(page.summary.more ? (model.regexOnly ? "Discovering Regex matches" : "Discovering matching names") : "No retained matches", systemImage: "magnifyingglass")
                     } description: {
                         Text(page.summary.more ? "Results appear as complete files are analyzed."
                             : "Check the coverage report before treating this as no matches in the project.")
@@ -156,9 +177,14 @@ import SwiftUI
                                     Text(verbatim: hit.displayName).font(.body.weight(.semibold)).lineLimit(2)
                                     Text(verbatim: hit.displayPath).font(.system(.caption, design: .monospaced))
                                         .lineLimit(2).truncationMode(.middle)
-                                    Text(hit.headingSlug == nil ? "\(hit.language) · \(hit.kind) · heuristic candidate" : "Markdown heading")
-                                        .font(.caption).foregroundStyle(.secondary)
-                                    Text("Candidate \(hit.occurrence) · original bytes \(hit.range.start)..<\(hit.range.end)")
+                                    if let witness = hit.regexWitness {
+                                        Text(witness.complete ? "Regex match · \(hit.encoding)" : "Regex match preview · first \(witness.original.end - witness.original.start) original bytes")
+                                            .font(.caption).foregroundStyle(.secondary)
+                                    } else {
+                                        Text(hit.headingSlug == nil ? "\(hit.language) · \(hit.kind) · heuristic candidate" : "Markdown heading")
+                                            .font(.caption).foregroundStyle(.secondary)
+                                    }
+                                    Text("\(hit.regexWitness == nil ? "Candidate" : "Match") \(hit.occurrence) · original bytes \(hit.range.start)..<\(hit.range.end)")
                                         .font(.caption2).foregroundStyle(.secondary)
                                 }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
                             }.buttonStyle(.plain).disabled(!model.canActivate || target == nil)
@@ -187,9 +213,10 @@ import SwiftUI
                 }
             } else {
                 ContentUnavailableView {
-                    Label("Find a declaration or heading", systemImage: "list.bullet.rectangle")
+                    Label(model.regexOnly ? "Find a Regex match" : "Find a declaration or heading", systemImage: "list.bullet.rectangle")
                 } description: {
-                    Text("Enter a name, choose a matching rule, then Search. Discovery and extraction use the selected project scope.")
+                    Text(model.regexOnly ? "Enter a bounded Regex pattern and choose Search. Discovery and matching use the selected project scope."
+                        : "Enter a name, choose a matching rule, then Search. Discovery and extraction use the selected project scope.")
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
@@ -209,16 +236,16 @@ import SwiftUI
                     Button("Close history", action: model.closeReader)
                         .help("Close the retained reading history. Pinned readers and Reading Desk copies stay open.")
                 }.controlSize(.small)
-                Text("\(model.readerHistorySummary) · candidate original bytes \(capture.hit.range.start)..<\(capture.hit.range.end)")
+                Text("\(model.readerHistorySummary) · \(capture.hit.regexWitness == nil ? "candidate" : "complete match") original bytes \(capture.hit.range.start)..<\(capture.hit.range.end)")
                     .font(.caption).foregroundStyle(.secondary)
                 HSplitView {
                     AtlasPagedSourceView(model: capture.reader, canPin: !model.closed && pins.canAdd,
                         pin: { source in pins.pin(source, root: pinGroup, label: capture.hit.displayPath) },
-                        canKeep: desk.canOperate, keep: keep, findDeclarations: findDeclarations, searchScopeName: "this search")
+                        canKeep: desk.canOperate, keep: keep, findDeclarations: declarationSearch, searchScopeName: "this search")
                         .id(capture.id).frame(minWidth: 330, maxWidth: .infinity, maxHeight: .infinity)
                     if !pins.entries.isEmpty || pins.busy {
                         AtlasPinnedReadersView(readers: pins, canKeep: desk.canOperate, keep: keep,
-                            findDeclarations: findDeclarations, searchScopeName: "this search")
+                            findDeclarations: declarationSearch, searchScopeName: "this search")
                             .frame(minWidth: 330, idealWidth: 430)
                     }
                 }
@@ -227,7 +254,7 @@ import SwiftUI
             }
         } else if !pins.entries.isEmpty || pins.busy {
             AtlasPinnedReadersView(readers: pins, canKeep: desk.canOperate, keep: keep,
-                findDeclarations: findDeclarations, searchScopeName: "this search")
+                findDeclarations: declarationSearch, searchScopeName: "this search")
         } else {
             ContentUnavailableView {
                 Label("Read the captured source", systemImage: "doc.text")

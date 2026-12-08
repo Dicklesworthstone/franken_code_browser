@@ -46,7 +46,8 @@ struct AtlasWorkspaceStructureReaderReceipt: Sendable {
             guard destination > 0, destination != summary.owner,
                   target.owner == summary.owner, target.generation == summary.generation,
                   target.revision == summary.revision else { throw AtlasWorkspaceStructureError.invalidResponse }
-            let wire = try AtlasWorkspaceStructureWire.read(json, owner: summary.owner, command: "open-reader")
+            let wire = try AtlasWorkspaceStructureWire.read(json, owner: summary.owner, command: "open-reader",
+                mode: summary.request.mode)
             let repeatedSummary = try AtlasWorkspaceStructureSummary(wire, owner: summary.owner,
                 generation: summary.generation, root: root, request: summary.request)
             let hit = try AtlasWorkspaceStructureHit(wire.object("hit"), summary: repeatedSummary)
@@ -183,6 +184,11 @@ private final class AtlasWorkspaceStructureSession: @unchecked Sendable {
     var scanBytes: UInt64 = AtlasWorkspaceStructureLimits.defaultScanBytes {
         didSet { if oldValue != scanBytes { edited() } }
     }
+    var maximumTransitions: UInt64 = AtlasWorkspaceStructureLimits.defaultTransitions {
+        didSet { if oldValue != maximumTransitions { edited() } }
+    }
+    let regexOnly: Bool
+    var availableModes: [AtlasWorkspaceStructureMode] { regexOnly ? [.regex] : [.symbols, .headings] }
     let discoveryPolicy: AtlasDiscoveryPolicy
     private(set) var page: AtlasWorkspaceStructurePage?
     var currentReader: AtlasWorkspaceStructureReader? { readerHistory.current }
@@ -218,8 +224,9 @@ private final class AtlasWorkspaceStructureSession: @unchecked Sendable {
         nameMode: AtlasSearchNameMode = .contains, caseSensitive: Bool = true,
         discoveryPolicy: AtlasDiscoveryPolicy = .repositoryRules,
         registryDomain: UUID?, makeReader: @escaping @MainActor () -> AtlasPagedReaderModel) {
-        self.transport = transport; queryText = query; self.mode = mode; self.nameMode = nameMode
-        self.caseSensitive = caseSensitive
+        self.transport = transport; queryText = query; self.mode = mode
+        regexOnly = mode == .regex; self.nameMode = mode == .regex ? .contains : nameMode
+        self.caseSensitive = mode == .regex ? true : caseSensitive
         self.discoveryPolicy = discoveryPolicy; self.registryDomain = registryDomain; self.makeReader = makeReader
     }
     deinit { task?.cancel() }
@@ -251,10 +258,11 @@ private final class AtlasWorkspaceStructureSession: @unchecked Sendable {
 
     private func request(startAfter: UInt64) throws -> AtlasWorkspaceStructureRequest {
         guard let authority else { throw AtlasWorkspaceStructureError.unavailable }
+        guard regexOnly == (mode == .regex) else { throw AtlasWorkspaceStructureError.invalidInput }
         return try .init(needle: queryText, mode: mode, nameMode: nameMode,
             caseSensitive: caseSensitive,
             fileScope: authority.fileScope, pathScope: authority.pathScope, discoveryPolicy: discoveryPolicy,
-            maximumScanBytes: scanBytes, startAfter: startAfter)
+            maximumScanBytes: scanBytes, maximumTransitions: maximumTransitions, startAfter: startAfter)
     }
 
     func open(_ source: AtlasWorkspaceStreamSource) {
@@ -273,7 +281,7 @@ private final class AtlasWorkspaceStructureSession: @unchecked Sendable {
     /// Follow another spelling from an independent reader in this search.
     /// Retain its source history and the sheet's original project scope.
     func findDeclarations(_ query: AtlasReaderSelectionQuery, from reader: AtlasPagedReaderModel) {
-        guard !closed, authority != nil, generation < UInt64.max, query.mode == .symbols,
+        guard !regexOnly, !closed, authority != nil, generation < UInt64.max, query.mode == .symbols,
               reader.page?.identity.matches(query.identity) == true,
               !query.text.isEmpty, query.text.utf8.count <= 1024, !query.text.utf8.contains(0) else { return }
         guard !readerHistory.busy else {
@@ -362,9 +370,15 @@ private final class AtlasWorkspaceStructureSession: @unchecked Sendable {
             notice = next.summary.coverage
         }
         finish(ticket)
-        notice = accepted.summary.complete
-            ? "Finished the admitted extraction. Retained results open exact captured source; language and extraction limits remain explicit."
-            : "Search ended with partial extraction coverage. Retained results remain available."
+        if accepted.summary.request.mode == .regex {
+            notice = accepted.summary.complete
+                ? "Finished the admitted Regex scan. Open a retained result to select its complete original match."
+                : "Search ended with partial Regex coverage. Retained matches remain available; consult Coverage details for skipped files and limits."
+        } else {
+            notice = accepted.summary.complete
+                ? "Finished the admitted extraction. Retained results open exact captured source; language and extraction limits remain explicit."
+                : "Search ended with partial extraction coverage. Retained results remain available."
+        }
     }
 
     func pause() {
@@ -530,7 +544,8 @@ private final class AtlasWorkspaceStructureSession: @unchecked Sendable {
                     throw AtlasWorkspaceStructureError.invalidResponse
                 }
                 pendingReader = nil; finish(ticket)
-                notice = "Opened the retained capture at original byte \(target.hit.range.start). Candidate range: "
+                notice = "Opened the retained capture at original byte \(target.hit.range.start). "
+                    + (target.hit.regexWitness == nil ? "Candidate range: " : "Complete Regex match: ")
                     + "\(target.hit.range.start)..<\(target.hit.range.end). Back and Forward retain the last three sources."
                 return AtlasWorkspaceStructureReader(hit: target.hit, reader: next)
             } catch {

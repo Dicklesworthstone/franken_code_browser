@@ -26,12 +26,134 @@ import Foundation
         while !condition() && ProcessInfo.processInfo.systemUptime < deadline { await Task.yield() }
         precondition(condition(), "Structural search did not reach its expected boundary")
     }
-    @MainActor private static func model(_ fixture: WorkspaceStructureFixture) -> AtlasWorkspaceStructureModel {
-        .init(transport: fixture.transport, query: "needle", registryDomain: fixture.domain,
+    @MainActor private static func model(_ fixture: WorkspaceStructureFixture,
+        mode: AtlasWorkspaceStructureMode = .symbols) -> AtlasWorkspaceStructureModel {
+        .init(transport: fixture.transport, query: "needle", mode: mode, registryDomain: fixture.domain,
             makeReader: { AtlasPagedReaderModel(transport: fixture.readerTransport) })
     }
     @MainActor private static func source(access: AnyObject? = nil) -> AtlasWorkspaceStreamSource {
         .init(root: "/tmp/project", project: UUID(), browserOwner: 77, access: access)
+    }
+
+    private static func regexWireContracts() throws {
+        let request = try Self.request(mode: .regex)
+        let value = WorkspaceStructureFixture.page(owner: owner, request: request)
+        let page = try decode(value, request: request), hit = page.rows[0], target = page.target(hit)!
+        precondition(page.summary.request.mode == .regex && page.summary.complete
+            && page.summary.counts["catalogued_files"] == 5001 && hit.regexWitness?.complete == true)
+        precondition(hit.range == hit.regexWitness?.original && hit.name == "needle")
+        precondition(page.summary.coverage.contains("Regex") && page.summary.limitations.contains("1 MiB"))
+        let reader = owner + 100
+        let receipt = WorkspaceStructureFixture.receipt(owner: owner, reader: reader, request: request)
+        _ = try AtlasWorkspaceStructureReaderReceipt.decode(WorkspaceStructureFixture.json(receipt),
+            target: target, summary: page.summary, root: root, destination: reader)
+        for (key, badValue) in [
+            ("schema", "fcb.catalog-structure/1"), ("strategy", "bounded-complete-capture-extraction"),
+            ("scope", "progressively-discovered-whole-files"), ("query_syntax", "pcre"),
+            ("match_policy", "overlapping"), ("requested_mode", "text"),
+            ("realized_mode", "literal-text"), ("transitions", "268435457"),
+            ("work_limited_files", "1"), ("decoded_limited_files", "1")
+        ] {
+            var bad = value; bad[key] = badValue; refuse(bad, request: request)
+        }
+        for (key, badValue) in [
+            ("max_file_bytes", "1048577"), ("max_decoded_bytes", "1048577"),
+            ("max_transitions", "268435457"), ("max_file_transitions", "67108865"), ("max_witness_bytes", "1025")
+        ] {
+            var bad = value, limits = value["limits"] as! [String: String]
+            limits[key] = badValue; bad["limits"] = limits; refuse(bad, request: request)
+        }
+        for (key, badValue) in [
+            ("file_occurrence_id", "0"), ("matched_text", "Needle"), ("original_hex", "6e6565646c65ff"),
+            ("encoding", "utf16le"), ("source_revision", "0"), ("source_length", "1048577")
+        ] {
+            var bad = value, rows = value["hits"] as! [[String: Any]]
+            rows[0][key] = badValue; bad["hits"] = rows; refuse(bad, request: request)
+        }
+        for key in ["decoded_range", "witness_range"] {
+            var bad = value, rows = value["hits"] as! [[String: Any]]
+            rows[0][key] = ["start": "1", "end": "6"]; bad["hits"] = rows; refuse(bad, request: request)
+        }
+        do {
+            var bad = value, rows = value["hits"] as! [[String: Any]]
+            rows[0]["witness_complete"] = false; bad["hits"] = rows; refuse(bad, request: request)
+            var wrongReceipt = receipt
+            wrongReceipt["schema"] = "fcb.catalog-structure/1"
+            do { _ = try AtlasWorkspaceStructureReaderReceipt.decode(WorkspaceStructureFixture.json(wrongReceipt),
+                target: target, summary: page.summary, root: root, destination: reader)
+                preconditionFailure("Regex reader accepted structure registry evidence")
+            } catch AtlasWorkspaceStructureError.invalidResponse { }
+            do { _ = try Self.request(mode: .regex, caseSensitive: false)
+                preconditionFailure("Regex silently accepted insensitive matching")
+            } catch AtlasWorkspaceStructureError.invalidInput { }
+        }
+        do {
+            var partial = value
+            partial["incomplete_files"] = "2"; partial["oversized_files"] = "1"; partial["work_limited_files"] = "1"
+            partial["search_complete"] = false; partial["match_count_complete"] = false; partial["state"] = "partial"
+            let accepted = try decode(partial, request: request)
+            precondition(!accepted.summary.complete && accepted.summary.limitations.contains("work-limited"))
+            partial["stop_reason"] = "transition-limit"
+            _ = try decode(partial, request: request)
+        }
+        // UTF-16 original offsets and a supplementary scalar are checked
+        // against the witness bytes, not a native String character index.
+        for encoding in ["utf16le", "utf16be"] {
+            var packet = value, row = (value["hits"] as! [[String: Any]])[0]
+            let text = "e\u{301}😀"
+            let bytes = text.utf16.flatMap { unit -> [UInt8] in
+                encoding == "utf16le" ? [UInt8(unit & 255), UInt8(unit >> 8)]
+                    : [UInt8(unit >> 8), UInt8(unit & 255)]
+            }
+            row["encoding"] = encoding; row["matched_text"] = text
+            row["original_hex"] = WorkspaceStructureFixture.hex(bytes)
+            row["original_range"] = ["start": "2", "end": String(2 + bytes.count)]
+            row["witness_range"] = row["original_range"]
+            row["decoded_range"] = ["start": "0", "end": String(text.utf8.count)]
+            packet["hits"] = [row]; packet["retained_hits"] = "1"; packet["page_count"] = "1"; packet["next_offset"] = NSNull()
+            let accepted = try decode(packet, request: request)
+            precondition(accepted.rows[0].name.utf8.elementsEqual(text.utf8))
+            row["matched_text"] = "é😀"; packet["hits"] = [row]; refuse(packet, request: request)
+        }
+        // A wide result keeps its complete range even though the list preview
+        // and initial source window are bounded. Retained transfer may not
+        // substitute the preview range as the selected match.
+        do {
+            var packet = value, row = (value["hits"] as! [[String: Any]])[0]
+            row["source_length"] = "20000"
+            row["original_range"] = ["start": "0", "end": "20000"]
+            row["decoded_range"] = row["original_range"]
+            row["witness_range"] = ["start": "0", "end": "1024"]
+            row["witness_complete"] = false; row["matched_text"] = String(repeating: "x", count: 1024)
+            row["original_hex"] = String(repeating: "78", count: 1024)
+            packet["hits"] = [row]; packet["retained_hits"] = "1"; packet["page_count"] = "1"; packet["next_offset"] = NSNull()
+            packet["retained_source_bytes"] = "20000"
+            let accepted = try decode(packet, request: request), wide = accepted.rows[0]
+            precondition(wide.range.end == 20000 && wide.regexWitness?.original.end == 1024 && wide.regexWitness?.complete == false)
+            var info = WorkspaceStructureFixture.readerInfo(owner: reader, request: request, path: wide.path)
+            info["captured_bytes"] = "20000"
+            var window = info
+            window["command"] = "window"; window["text_kind"] = "logical-captured-text-not-shaped"
+            window["requested_original_range"] = ["start": "0", "end": "16384"]
+            window["visible_range"] = window["requested_original_range"]
+            window["range_limited"] = false; window["boundaries_adjusted"] = false; window["has_replacements"] = false
+            window["first_physical_line"] = NSNull(); window["next_offset"] = "16384"; window["selection"] = NSNull()
+            window["text"] = String(repeating: "x", count: 16384); window["original_hex"] = String(repeating: "78", count: 16384)
+            var transfer = packet
+            transfer["command"] = "open-reader"; transfer["hit"] = row; transfer["reader"] = info; transfer["window"] = window
+            transfer["reader_owner"] = String(reader); transfer["activation_source"] = "retained-search-capture"
+            transfer["additional_source_bytes_read"] = "0"; transfer["additional_read_calls"] = "0"
+            let wideTarget = accepted.target(wide)!
+            let imported = try AtlasWorkspaceStructureReaderReceipt.decode(WorkspaceStructureFixture.json(transfer),
+                target: wideTarget, summary: accepted.summary, root: root, destination: reader)
+            precondition(imported.info.identity.capturedBytes == 20000 && wideTarget.hit.range.end == 20000)
+            row["original_range"] = row["witness_range"]; row["decoded_range"] = row["witness_range"]; row["witness_complete"] = true
+            transfer["hit"] = row
+            do { _ = try AtlasWorkspaceStructureReaderReceipt.decode(WorkspaceStructureFixture.json(transfer),
+                target: wideTarget, summary: accepted.summary, root: root, destination: reader)
+                preconditionFailure("Wide Regex selection was replaced by its preview prefix")
+            } catch AtlasWorkspaceStructureError.invalidResponse { }
+        }
     }
 
     private static func qualifiedNamesBindCatalogRowsAndReaders() throws {
@@ -109,6 +231,7 @@ import Foundation
     }
 
     @MainActor static func main() async throws {
+        try regexWireContracts()
         try qualifiedNamesBindCatalogRowsAndReaders()
         let request = try Self.request()
         let valid = WorkspaceStructureFixture.page(owner: owner, request: request)
@@ -198,7 +321,7 @@ import Foundation
             precondition(exactBytes.admitsName("é") && !exactBytes.admitsName("e\u{301}"))
             precondition(!exactBytes.admitsName("É"))
         }
-        for mode in AtlasWorkspaceStructureMode.allCases {
+        for mode in [AtlasWorkspaceStructureMode.symbols, .headings] {
             let insensitive = try self.request(mode: mode, caseSensitive: false)
             var result = WorkspaceStructureFixture.page(owner: owner, request: insensitive)
             var hits = result["hits"] as! [[String: Any]]
@@ -597,8 +720,7 @@ import Foundation
 
     @MainActor private static func pausedProgress(_ fixture: WorkspaceStructureFixture,
         mode: AtlasWorkspaceStructureMode = .symbols) async -> AtlasWorkspaceStructureModel {
-        let model = Self.model(fixture)
-        model.mode = mode
+        let model = Self.model(fixture, mode: mode)
         fixture.pause("advance"); model.open(source(access: NSObject()))
         await waitFor { fixture.isBlocked }
         model.pause(); fixture.gate.signal()
@@ -628,7 +750,7 @@ import Foundation
     }
 
     @MainActor private static func progressiveResultActivation() async {
-        for mode in [AtlasWorkspaceStructureMode.symbols, .headings] {
+        for mode in [AtlasWorkspaceStructureMode.symbols, .headings, .regex] {
             let fixture = WorkspaceStructureFixture(terminalAdvance: 3)
             let model = await pausedProgress(fixture, mode: mode)
             let first = model.page!, summary = first.summary
@@ -644,7 +766,7 @@ import Foundation
                 && model.page?.summary.revision == 3 && model.page?.summary.more == true
                 && model.page?.rows == first.rows && model.page?.summary.request == summary.request,
                 "Activation must revalidate one hit at the latest batch without replacing the visible result page")
-            if mode == .symbols {
+            if mode != .headings {
                 fixture.pause("advance"); fixture.gate.signal()
                 await waitFor { fixture.isBlocked }
                 guard let reading = model.currentReader else { preconditionFailure(model.notice) }

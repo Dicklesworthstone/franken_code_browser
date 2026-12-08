@@ -59,6 +59,7 @@ import CoreText
                     VStack(alignment: .leading) {
                         if let selection = currentSelection {
                             Text(verbatim: selection.selectedText).accessibilityLabel("Selected reading text")
+                                .accessibilityValue(selection.selectedText)
                             Button("Copy selected reading text") { copySelection(selection, .renderedText) }
                                 .disabled(!enabled)
                         }
@@ -85,7 +86,7 @@ import CoreText
                     }
                 }
         }
-        .onChange(of: page.id) { _ in selected = nil }
+        .onChange(of: page.id) { _, _ in selected = nil }
     }
 }
 

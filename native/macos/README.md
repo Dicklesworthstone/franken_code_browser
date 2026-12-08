@@ -2102,6 +2102,11 @@ and discovery-policy controls retain their normal meaning. Every request uses
 the shared bounded Regex engine against complete captures; results arrive as
 individual files finish verification.
 
+The sidebar and **Captured index** routes below use a bounded admitted catalog.
+Choose **Search project Regex…** for the separate
+[progressive project Regex](#progressive-project-regex) workflow, which discovers
+later files beyond that catalog and the atlas's file-count limit.
+
 Enable **Captured index** to capture the selected scope once and reuse its
 immutable bytes across new Regex patterns and result windows. These queries
 perform no source reads. **Refresh** builds a replacement index from the current
@@ -2160,10 +2165,6 @@ so a published match can be verified by the reader's bounded engine.
 Activation requests just the selected witness, so a later oversized match
 outside the project result window cannot block opening an already admitted hit.
 
-**Search large project files** remains unavailable while Regex is selected.
-Workspace Regex operates on complete bounded captures. Observed-file and
-large-file-sheet modes retain their own explicit capabilities.
-
 The additive `fcb_atlas_search_begin_regex` ABI carries the complete selected
 scope and work budgets; its flags are reserved and zero.
 `fcb_atlas_search_indexed_begin_regex` additionally binds the accepted index
@@ -2176,6 +2177,66 @@ They are registered in
 `swiftui/tests/test-progressive-search.sh`, `test-captured-search.sh` and
 `test-indexed-search.sh`. These Swift sources have not been compiled or executed
 in this session; independent native and physical-Mac qualification remain pending.
+
+### Progressive project Regex
+
+Select **Regex** in the project sidebar, then **Search project Regex…**. The
+sheet fixes the selected workspace, folder, exact file or frozen visible-file
+membership, file-type filters and discovery policy for the query. It discovers
+and checks files progressively, including files beyond the atlas's retained
+file-count prefix. Visible-file membership stays limited to the explicitly
+selected set. This route uses the same first-party pattern language and
+case-sensitive, leftmost-longest nonoverlapping matching described above.
+
+Each file must be completely captured and decoded before any of its matches or
+counts are accepted. Original bytes and decoded UTF-8 each have a **1 MiB**
+per-file limit. UTF-8 and BOM-marked UTF-16 in either byte order preserve their
+original byte coordinates. Oversized, unsupported, unavailable, decoded-size-
+limited and work-limited files are reported separately. A completed discovery
+does not make unfinished member scans complete.
+
+The sheet provides a **256 MiB, 1 GiB or 4 GiB source-byte budget** and an
+independent **256M, 1G or 4G matcher-transition budget**. Each file also has a
+**64M-transition** allowance; these controls count binary multiples of
+1,048,576. One query admits at most **1,048,576 source read calls**. Discovery,
+I/O and matching run in bounded worker batches. **Pause** / **Continue** keep
+the same query and observation; **Stop and keep matches** preserves accepted
+results with explicit partial coverage.
+
+The query counts every match in completed admitted files while retaining at
+most **256 rows** and **32 MiB of matching source captures**. Result pages hold
+up to **32 rows** and read no source payload. Source-retention omissions are
+separate from scan completeness, so counts may exceed available rows. Later
+and earlier match windows start a new live observation using matching ordinals;
+files may have changed between those observations. Already opened readers keep
+their accepted source bytes.
+
+Each row carries the complete original and decoded match ranges plus a
+scalar-aligned preview of at most **1 KiB of original bytes**. A clipped preview
+is labeled explicitly. Opening a result transfers its complete retained
+capture into an independent reader and selects the **full original match**,
+including matches wider than the preview or initial reader page. It does not
+reopen the live pathname. Reader Back/Forward, pinning, Copy, Keep and export
+use that retained capture and full selection.
+
+The same service is available from the CLI:
+
+```sh
+fcb search ./project --workspace --progressive --respect-ignores \
+  --regex 'TODO|FIXME' --limit 100 --json
+fcb search ./project --workspace --progressive --respect-ignores \
+  --regex '(error|warning)[ \t]+[0-9]+' --stream
+```
+
+The `fcb_catalog_regex_*` C API owns a distinct search registry and the
+`fcb.catalog-regex/1` wire schema. Native receipts validate the query, scope,
+generation, revision, source identity, work limits and exact UTF-8/UTF-16
+witnesses before accepting rows or readers. The bridge is included in the
+native build manifests and `swiftui/tests/test-workspace-structure.sh`.
+Regression sources cover malformed receipts, cross-registry requests,
+Unicode witnesses, wide match selection and activation while discovery
+continues. These sources have not been compiled or executed in this code-first
+session; independent executable and physical-Mac qualification remain pending.
 
 ## Workspace expression search
 

@@ -48,7 +48,52 @@ import Foundation
         catch { preconditionFailure("Unexpected input refusal: \(error)") }
     }
 
+    static func regexBridge() throws {
+        reset()
+        let transport = AtlasWorkspaceStructureTransport.regex
+        precondition(transport.create() == owner)
+        let types = try AtlasSearchFileScope(extensions: ["rs"], filenames: ["README.md"])
+        let request = try AtlasWorkspaceStructureRequest(needle: "e\u{301}\\s+😀", mode: .regex,
+            nameMode: .contains, fileScope: types, pathScope: .init(kind: .directory, path: "src/café"),
+            discoveryPolicy: .includeExcluded, maximumMatches: 137, maximumScanBytes: 1 << 32,
+            maximumReadCalls: 1_048_575, maximumTransitions: 1 << 32, startAfter: ordinal)
+        check(try transport.open(owner, root, generation, request) == reply)
+        expectArguments([owner, generation, UInt64(request.needle.utf8.count), ordinal, 1,
+            137, 1 << 32, 1_048_575, 1 << 32, 1])
+        expectField(0, root); expectField(1, request.needle)
+        expectField(2, "rs"); expectField(3, "readme.md"); expectField(4, "src/café")
+        let before = calls(1)
+        expectInvalidInput { _ = try AtlasWorkspaceStructureTransport.native.open(owner, root, generation, request) }
+        expectInvalidInput { _ = try transport.open(owner, root, generation, Self.request()) }
+        precondition(calls(1) == before, "A pattern was sent to the wrong registry")
+        check(try transport.advance(owner, generation, revision, 16) == reply)
+        expectArguments([owner, generation, revision, 16])
+        check(try transport.page(owner, generation, revision, ordinal, 32) == reply)
+        expectArguments([owner, generation, revision, ordinal, 32])
+        check(try transport.stop(owner, generation) == reply); expectArguments([owner, generation])
+        check(try transport.openReader(owner, destination, generation, revision, ordinal) == reply)
+        expectArguments([owner, destination, generation, revision, ordinal])
+        for status in [UInt8(0), 1, 2, 255] {
+            statusByte(status)
+            precondition(transport.cancel(owner) == (status == 1))
+            precondition(transport.close(owner) == (status == 1))
+        }
+        statusByte(1)
+        for mode in [Int32(2), 3, 4, 5] {
+            responseMode(mode)
+            let released = frees()
+            do { _ = try transport.page(owner, generation, revision, 0, 32)
+                preconditionFailure("Regex bridge accepted malformed or oversized text")
+            } catch AtlasWorkspaceStructureError.invalidResponse { }
+            precondition(frees() == released + 1 && allocations() == frees())
+        }
+        responseMode(1)
+        check(try transport.page(owner, generation, revision, 0, 32) == nil)
+        reset()
+    }
+
     static func main() throws {
+        try regexBridge()
         reset()
         let transport = AtlasWorkspaceStructureTransport.native
         precondition(transport.create() == owner && calls(0) == 1)

@@ -1,5 +1,6 @@
 // ABI/ownership fixture only. No source discovery or structural extraction.
 #include "../../../../crates/fcb-bridge/include/fcb_catalog_structure.h"
+#include "../../../../crates/fcb-bridge/include/fcb_catalog_regex.h"
 #include <assert.h>
 #include <stdlib.h>
 #include <string.h>
@@ -137,6 +138,37 @@ uint8_t fcb_catalog_structure_cancel(uint64_t handle) {
 uint8_t fcb_catalog_structure_close(uint64_t handle) {
     begin_call(7); arguments[0] = handle; return status_byte;
 }
+uint64_t fcb_catalog_regex_create(void) { return fcb_catalog_structure_create(); }
+char *fcb_catalog_regex_open_with_policy(uint64_t handle, const char *root,
+        uint64_t generation, const uint8_t *query, uint64_t query_bytes, uint64_t start_after,
+        const char *extensions, const char *filenames, uint64_t path_kind, const char *path,
+        uint64_t max_matches, uint64_t max_scan_bytes, uint64_t max_read_calls,
+        uint64_t max_transitions, uint64_t discovery_policy) {
+    begin_call(1);
+    assert(query && query_bytes > 0 && query_bytes <= 1024);
+    uint64_t values[] = { handle, generation, query_bytes, start_after, path_kind,
+        max_matches, max_scan_bytes, max_read_calls, max_transitions, discovery_policy };
+    memcpy(arguments, values, sizeof values);
+    capture_text(0, root, 16 * 1024); capture_bytes(1, query, (size_t)query_bytes);
+    capture_text(2, extensions, 1024); capture_text(3, filenames, 1024);
+    capture_text(4, path, 1024 * 1024);
+    return response();
+}
+char *fcb_catalog_regex_advance(uint64_t handle, uint64_t generation, uint64_t revision, uint64_t steps) {
+    return fcb_catalog_structure_advance(handle, generation, revision, steps);
+}
+char *fcb_catalog_regex_page(uint64_t handle, uint64_t generation, uint64_t revision, uint64_t offset, uint64_t count) {
+    return fcb_catalog_structure_page(handle, generation, revision, offset, count);
+}
+char *fcb_catalog_regex_stop(uint64_t handle, uint64_t generation) {
+    return fcb_catalog_structure_stop(handle, generation);
+}
+char *fcb_catalog_regex_open_hit_reader(uint64_t handle, uint64_t reader,
+        uint64_t generation, uint64_t revision, uint64_t index) {
+    return fcb_catalog_structure_open_hit_reader(handle, reader, generation, revision, index);
+}
+uint8_t fcb_catalog_regex_cancel(uint64_t handle) { return fcb_catalog_structure_cancel(handle); }
+uint8_t fcb_catalog_regex_close(uint64_t handle) { return fcb_catalog_structure_close(handle); }
 void fcb_free_string(char *pointer) {
     assert(pointer && pointer == live_reply);
     ++freed; free(pointer); live_reply = NULL;

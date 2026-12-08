@@ -35,7 +35,7 @@ struct AtlasWorkspaceStructureTransport: Sendable {
 extension AtlasWorkspaceStructureTransport {
     static let native = Self(create: { structureCreate() },
         open: { owner, root, generation, request in
-            guard owner > 0, generation > 0, root.utf8.first == 47,
+            guard request.mode != .regex, owner > 0, generation > 0, root.utf8.first == 47,
                   root.utf8.count <= 16_384, !root.utf8.contains(0) else {
                 throw AtlasWorkspaceStructureError.invalidInput
             }
