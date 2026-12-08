@@ -27,7 +27,7 @@ const PICK_STACK: usize = 64;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum CityError {
-    TooManyRecords, InvalidRecord, DuplicateFile, InvalidCamera, InvalidPoint,
+    TooManyRecords, InvalidRecord, MissingFile, DuplicateFile, InvalidCamera, InvalidPoint,
     PrecisionLost, ResourceDenied, Canceled, OwnerMismatch, StaleFrame,
 }
 impl CityError {
@@ -35,6 +35,7 @@ impl CityError {
         match self {
             Self::TooManyRecords => "CITY_RECORD_LIMIT",
             Self::InvalidRecord => "CITY_INVALID_RECORD",
+            Self::MissingFile => "CITY_MISSING_FILE",
             Self::DuplicateFile => "CITY_DUPLICATE_FILE",
             Self::InvalidCamera => "CITY_INVALID_CAMERA",
             Self::InvalidPoint => "CITY_INVALID_POINT",
@@ -222,20 +223,33 @@ impl Scene {
     pub fn fit_camera(&self, width: f64, height: f64, padding_points: f64) -> Result<Camera, CityError> {
         let initial = Camera::new(width, height, self.origin[0], self.origin[1], 1.0,
             0.0, DEFAULT_TILT_RADIANS)?;
-        if !padding_points.is_finite() || padding_points < 0.0
-            || padding_points * 2.0 >= width || padding_points * 2.0 >= height {
+        self.frame_bounds(initial, self.nodes.first().map(|root| root.bounds), padding_points)
+    }
+
+    /// Frame the retained cuboid including the roof at the current yaw and pitch.
+    /// IDs refer to this immutable layout's canonical, sorted instance table.
+    pub fn focus_camera(&self, camera: Camera, file_id: u64, padding_points: f64) -> Result<Camera, CityError> {
+        let index = self.instances.binary_search_by_key(&file_id, |instance| instance.file_id)
+            .map_err(|_| CityError::MissingFile)?;
+        self.frame_bounds(camera, Some(self.instances[index].bounds()), padding_points)
+    }
+
+    fn frame_bounds(&self, camera: Camera, bounds: Option<Bounds>, padding: f64) -> Result<Camera, CityError> {
+        let (width, height) = (camera.width, camera.height);
+        if !padding.is_finite() || padding < 0.0 || padding * 2.0 >= width || padding * 2.0 >= height {
             return Err(CityError::InvalidCamera);
         }
-        let Some(root) = self.nodes.first() else { return Ok(initial); };
-        let basis = initial.basis();
-        let (left, right) = root.bounds.projection(basis.right);
-        let (top, bottom) = root.bounds.projection(basis.down);
-        let scale = ((width - 2.0 * padding_points) / (right - left))
-            .min((height - 2.0 * padding_points) / (bottom - top));
-        let rotated_x = left + (right - left) * 0.5;
-        let rotated_y = (top + (bottom - top) * 0.5) / initial.tilt.cos();
-        Camera::new(width, height, self.origin[0] + rotated_x,
-            self.origin[1] + rotated_y, scale, initial.yaw, initial.tilt)
+        let Some(bounds) = bounds else { return Ok(camera); };
+        let basis = camera.basis();
+        let (left, right) = bounds.projection(basis.right);
+        let (top, bottom) = bounds.projection(basis.down);
+        let scale = ((width - 2.0 * padding) / (right - left))
+            .min((height - 2.0 * padding) / (bottom - top));
+        let x = left + (right - left) * 0.5;
+        let y = (top + (bottom - top) * 0.5) / camera.tilt.cos();
+        let (sin, cos) = camera.yaw.sin_cos();
+        Camera::new(width, height, self.origin[0] + (cos * x + sin * y),
+            self.origin[1] + (-sin * x + cos * y), scale, camera.yaw, camera.tilt)
     }
 
     /// Prepare one immutable camera receipt. Native drawing and CPU picking

@@ -45,6 +45,9 @@ char *fcb_city_info(uint64_t handle);
 char *fcb_city_view(uint64_t handle, uint64_t generation, double width, double height,
     double center_x, double center_y, double scale, double yaw, double tilt);
 char *fcb_city_fit(uint64_t handle, uint64_t generation, double width, double height);
+/* Frame this layout's retained cuboid, preserving the base view's orientation.
+ * The returned candidate follows the same presentation contract as pan/zoom. */
+char *fcb_city_focus(uint64_t handle, uint64_t generation, uint64_t base, uint64_t file_id);
 char *fcb_city_pan(uint64_t handle, uint64_t generation, uint64_t base, double dx, double dy);
 char *fcb_city_zoom(uint64_t handle, uint64_t generation, uint64_t base, double x, double y, double factor);
 char *fcb_city_orbit(uint64_t handle, uint64_t generation, uint64_t base, double yaw, double tilt);

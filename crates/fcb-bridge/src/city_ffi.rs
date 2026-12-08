@@ -64,6 +64,10 @@ pub extern "C" fn fcb_city_fit(handle: u64, generation: u64, width: f64, height:
     prepare(handle, generation, CityViewAction::Fit { width, height })
 }
 #[unsafe(no_mangle)]
+pub extern "C" fn fcb_city_focus(handle: u64, generation: u64, base: u64, file_id: u64) -> *mut c_char {
+    prepare(handle, generation, CityViewAction::Focus { base, file_id })
+}
+#[unsafe(no_mangle)]
 pub extern "C" fn fcb_city_pan(handle: u64, generation: u64, base: u64, dx: f64, dy: f64) -> *mut c_char {
     prepare(handle, generation, CityViewAction::Pan { base, dx, dy })
 }

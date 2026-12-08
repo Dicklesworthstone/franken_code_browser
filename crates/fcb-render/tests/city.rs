@@ -181,3 +181,34 @@ fn invalid_inputs_empty_scene_and_stale_frame_fail_explicitly() {
     let other = ArenaOwnerId::new(72).unwrap();
     assert!(matches!(replacement.frame(PresentedFrameId::new(other, 1).unwrap(), frame.camera()), Err(CityError::OwnerMismatch)));
 }
+
+#[test]
+fn focused_cuboid_is_centered_and_padded_at_the_existing_orbit() {
+    let far = 1.0e9;
+    let id = u64::MAX;
+    let scene = scene(&[record(7, far, far, 192.0, 48.0, None),
+        record(id, far + 256.0, far + 128.0, 16.0, 32.0, Some(METRIC_CAP_BYTES))], &budget());
+    for (yaw, tilt) in [(0.0, 0.0), (std::f64::consts::FRAC_PI_2, 0.7), (4.35, MAX_TILT_RADIANS)] {
+        let camera = Camera::new(720.0, 480.0, 0.0, 0.0, 3.0, yaw, tilt).unwrap();
+        assert!(matches!(scene.focus_camera(camera, 0, 30.0), Err(CityError::MissingFile)));
+        for instance in scene.instances() {
+            let focus = scene.focus_camera(camera, instance.file_id(), 30.0).unwrap();
+            assert_eq!((focus.yaw(), focus.tilt()), (camera.yaw(), camera.tilt()));
+            let frame = scene.frame(frame_id(1), focus).unwrap();
+            let [x, y, w, h] = instance.rect();
+            let mut low = [f64::INFINITY; 2];
+            let mut high = [f64::NEG_INFINITY; 2];
+            for x in [x, x + w] { for y in [y, y + h] { for z in [0.0, instance.height()] {
+                let point = projected(&frame, [scene.origin()[0] + f64::from(x),
+                    scene.origin()[1] + f64::from(y), f64::from(z)]);
+                for axis in 0..2 {
+                    low[axis] = low[axis].min(point[axis]);
+                    high[axis] = high[axis].max(point[axis]);
+                }
+            }}}
+            close((low[0] + high[0]) * 0.5, 360.0, 0.001);
+            close((low[1] + high[1]) * 0.5, 240.0, 0.001);
+            close(low[0].min(low[1]), 30.0, 0.001);
+        }
+    }
+}

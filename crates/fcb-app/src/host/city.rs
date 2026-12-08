@@ -61,6 +61,7 @@ pub enum CityViewAction {
     View { width: f64, height: f64, center_x: f64, center_y: f64,
         scale: f64, yaw: f64, tilt: f64 },
     Fit { width: f64, height: f64 },
+    Focus { base: u64, file_id: u64 },
     Pan { base: u64, dx: f64, dy: f64 },
     Zoom { base: u64, x: f64, y: f64, factor: f64 },
     Orbit { base: u64, yaw: f64, tilt: f64 },
@@ -161,6 +162,11 @@ impl CitySession {
             CityViewAction::View { width, height, center_x, center_y, scale, yaw, tilt } =>
                 Camera::new(width, height, center_x, center_y, scale, yaw, tilt)?,
             CityViewAction::Fit { width, height } => self.scene.fit_camera(width, height, 24.0)?,
+            CityViewAction::Focus { base, file_id } => {
+                let camera = self.candidate(base)?.frame.camera();
+                let padding = (camera.width().min(camera.height()) * 0.12).min(48.0);
+                self.scene.focus_camera(camera, file_id, padding)?
+            }
             CityViewAction::Pan { base, dx, dy } => self.candidate(base)?.frame.camera().pan(dx, dy)?,
             CityViewAction::Zoom { base, x, y, factor } => self.candidate(base)?.frame.camera().zoom_at(x, y, factor)?,
             CityViewAction::Orbit { base, yaw, tilt } => self.candidate(base)?.frame.camera().orbit(yaw, tilt)?,

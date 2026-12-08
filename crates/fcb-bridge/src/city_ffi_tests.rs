@@ -31,10 +31,14 @@ fn numeric_city_abi_requires_presentation_and_preserves_full_width_ids() {
     let picked = text(fcb_city_pick(handle, 1, 1, 50.0, 50.0));
     assert!(picked.contains(&format!("\"file_id\":\"{id}\"")));
     assert!(picked.contains("\"source_payload_read\":false"));
-    text(fcb_city_pan(handle, 2, 1, 500.0, 0.0));
+    assert!(text(fcb_city_focus(handle, 2, 1, id + 1)).contains("CITY_MISSING_FILE"));
+    assert!(text(fcb_city_focus(handle, 3, 999, id)).contains("CITY_SESSION_MISSING_VIEW"));
+    assert!(text(fcb_city_focus(handle, 4, 1, id)).contains("\"matrix\":["));
+    assert_eq!(text(fcb_city_pick(handle, 1, 1, 50.0, 50.0)), picked);
+    text(fcb_city_pan(handle, 5, 4, 500.0, 0.0));
     assert_eq!(text(fcb_city_pick(handle, 1, 1, 50.0, 50.0)), picked);
     assert_eq!(fcb_city_cancel(handle), 1);
-    assert!(text(fcb_city_present(handle, 2, 2, 1)).contains("CITY_SESSION_MISSING_VIEW"));
+    assert!(text(fcb_city_present(handle, 4, 2, 1)).contains("CITY_SESSION_MISSING_VIEW"));
     assert_eq!(text(fcb_city_pick(handle, 1, 1, 50.0, 50.0)), picked);
     assert_eq!(fcb_city_close(handle), 1); assert_eq!(fcb_city_close(handle), 0);
     assert!(text(fcb_city_info(handle)).contains("CITY_HANDLE_UNKNOWN"));
