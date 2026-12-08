@@ -37,7 +37,7 @@ import Foundation
     static func nativeIdentityIsNotUnicodeCanonicalEquality() {
         let composed = "é.rs", decomposed = "e\u{301}.rs"
         require(composed == decomposed, "negative control must be Swift-canonically equal")
-        guard case .open(let path, _) = outcome(argv(decomposed)) else { fatalError("missing filename") }
+        guard case .open(let path, _, _) = outcome(argv(decomposed)) else { fatalError("missing filename") }
         require(path.utf8.elementsEqual(decomposed.utf8) && !path.utf8.elementsEqual(composed.utf8), "raw filename identity")
         require(outcome(argv(composed, root: "/é"), root: "/e\u{301}") == .differentRoot, "raw root identity")
     }
@@ -76,6 +76,19 @@ import Foundation
         require(outcome(argv("x") + [String(repeating: "a", count: 32_768), String(repeating: "b", count: 32_768)]) == .invalid, "total byte bound")
     }
     static func requestedLinesPreserveFullWidthIdentity() {
+        let location = argv("main.rs") + ["-fcb.column", String(UInt64.max), "-fcb.line", "20"]
+        require(outcome(location) == .open(path: "main.rs", line: 20, column: .max),
+            "retained reader receives the exact column regardless of argument order")
+        require(outcome(location + ["-fcb.file-bytes", "100"], captureLimit: 99)
+            == .observe(path: "main.rs", line: 20, column: .max), "range reader receives the same column")
+        require(outcome(argv("main.rs") + ["-fcb.column", "10"]) == .invalid, "column needs a line")
+        for extra in [["-fcb.column", "2"], ["-fcb.column", "0"], ["-fcb.column", "01"]] {
+            require(outcome(location + extra) == .invalid, "duplicate or invalid column")
+        }
+        for value in ["0", "01", "-1", "18446744073709551616"] {
+            require(outcome(argv("main.rs") + ["-fcb.line", "20", "-fcb.column", value]) == .invalid,
+                "invalid column cannot fall back to the start of the line")
+        }
         for line in [UInt64(1), 120, 9_007_199_254_740_993, UInt64.max] {
             require(outcome(argv("main.rs") + ["-fcb.line", String(line)]) == .open(path: "main.rs", line: line),
                 "one-based line is preserved without floating-point conversion")
@@ -125,7 +138,7 @@ import Foundation
         let path = "sources/e\u{301}/-fcb.root"
         let flags = ["app", "-fcb.relative-file-hex", hex(path), "-fcb.root", "/project",
                      "-fcb.line", "48", "-fcb.file-bytes", "33"]
-        guard case .open(let selected, 48) = outcome(flags, captureLimit: 33) else {
+        guard case .open(let selected, 48, 1) = outcome(flags, captureLimit: 33) else {
             fatalError("a nested file must open at the requested line")
         }
         require(selected.utf8.elementsEqual(path.utf8), "preserve nested path bytes")

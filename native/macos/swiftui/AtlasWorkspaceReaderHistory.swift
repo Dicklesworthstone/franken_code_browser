@@ -88,7 +88,7 @@ import Observation
         return retained
     }
 
-    func open(root: String, path: String, accessLease: AnyObject?, initialLine: UInt64? = nil,
+    func open(root: String, path: String, accessLease: AnyObject?, initialLine: UInt64? = nil, initialColumn: UInt64 = 1,
               captured: AtlasSearchCapturedHit? = nil,
               makeReader: @escaping @MainActor () -> AtlasPagedReaderModel) {
         bind(root: root, accessIdentity: accessLease.map(ObjectIdentifier.init))
@@ -106,7 +106,7 @@ import Observation
         submit(Request(label: path, open: {
             let reader = makeReader()
             do {
-                try await reader.prepareOpen(root: root, path: path, accessLease: accessLease, initialLine: initialLine)
+                try await reader.prepareOpen(root: root, path: path, accessLease: accessLease, initialLine: initialLine, initialColumn: initialColumn)
                 try Task.checkCancellation()
                 return try AtlasWorkspaceReaderCapture(root: root, relativePath: relativePath,
                     label: path, reader: reader)

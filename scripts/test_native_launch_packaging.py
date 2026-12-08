@@ -55,6 +55,7 @@ elif name == "codesign":
             assert (resources / "fcb-launch-file-v1").read_bytes() == b"", "file marker must precede signing"
             assert (resources / "fcb-launch-line-v1").read_bytes() == b"", "line marker must precede signing"
             assert (resources / "fcb-launch-relative-file-v1").read_bytes() == b"", "relative-file marker must precede signing"
+            assert (resources / "fcb-launch-column-v1").read_bytes() == b"", "column marker must precede signing"
 elif name != "sbh":
     raise SystemExit("unexpected fixture tool " + name)
 '''
@@ -128,6 +129,7 @@ class NativeLaunchPackaging(unittest.TestCase):
         self.assertEqual((self.app / "Contents/Resources/fcb-launch-file-v1").read_bytes(), b"")
         self.assertEqual((self.app / "Contents/Resources/fcb-launch-line-v1").read_bytes(), b"")
         self.assertEqual((self.app / "Contents/Resources/fcb-launch-relative-file-v1").read_bytes(), b"")
+        self.assertEqual((self.app / "Contents/Resources/fcb-launch-column-v1").read_bytes(), b"")
         self.assertFalse((self.app / "Contents/Resources/fcb-launch-picker-v1").exists())
         self.assertFalse((self.app / "Contents/Resources/fcb-launch-document-v1").exists())
         signs = [args for name, args in self.calls() if name == "codesign"]
@@ -159,6 +161,7 @@ class NativeLaunchPackaging(unittest.TestCase):
         self.assertEqual((self.app / "Contents/Resources/fcb-launch-file-v1").read_bytes(), b"")
         self.assertEqual((self.app / "Contents/Resources/fcb-launch-line-v1").read_bytes(), b"")
         self.assertEqual((self.app / "Contents/Resources/fcb-launch-relative-file-v1").read_bytes(), b"")
+        self.assertEqual((self.app / "Contents/Resources/fcb-launch-column-v1").read_bytes(), b"")
 
     def test_sandbox_staging_never_advertises_cli_file_access(self) -> None:
         # Deliberately stop at the build-number guard before platform PlistBuddy.
@@ -173,6 +176,7 @@ class NativeLaunchPackaging(unittest.TestCase):
         self.assertFalse((resources / "fcb-launch-file-v1").exists())
         self.assertFalse((resources / "fcb-launch-line-v1").exists())
         self.assertFalse((resources / "fcb-launch-relative-file-v1").exists())
+        self.assertFalse((resources / "fcb-launch-column-v1").exists())
         self.assertFalse((self.app / "Contents/MacOS/fcb").exists())
         compiler = next(args for name, args in self.calls() if name == "xcrun")
         self.assertIn("FCB_APP_STORE", compiler)

@@ -999,9 +999,9 @@ enum AtlasReaderCurrentComparisonScope: Equatable, Sendable {
         }
     }
 
-    func open(root: String, path: String, accessLease: AnyObject?, initialLine: UInt64? = nil) {
+    func open(root: String, path: String, accessLease: AnyObject?, initialLine: UInt64? = nil, initialColumn: UInt64 = 1) {
         do {
-            let request = try beginOpen(root: root, path: path, accessLease: accessLease, initialLine: initialLine)
+            let request = try beginOpen(root: root, path: path, accessLease: accessLease, initialLine: initialLine, initialColumn: initialColumn)
             task = Task {
                 do { try await completeOpen(request) }
                 catch { /* completeOpen reports failure and retires an unpublished capture. */ }
@@ -1014,10 +1014,10 @@ enum AtlasReaderCurrentComparisonScope: Equatable, Sendable {
     /// Prepare a new, independent reader before a workspace history accepts it.
     /// The caller owns publication and closes this model if it is superseded.
     /// Cancellation waits for entered native work to drain before returning.
-    func prepareOpen(root: String, path: String, accessLease: AnyObject?, initialLine: UInt64? = nil) async throws {
+    func prepareOpen(root: String, path: String, accessLease: AnyObject?, initialLine: UInt64? = nil, initialColumn: UInt64 = 1) async throws {
         try Task.checkCancellation()
         guard page == nil, !busy else { throw AtlasReaderError.unavailable }
-        let request = try beginOpen(root: root, path: path, accessLease: accessLease, initialLine: initialLine)
+        let request = try beginOpen(root: root, path: path, accessLease: accessLease, initialLine: initialLine, initialColumn: initialColumn)
         try await completeOpen(request)
     }
 
@@ -1026,16 +1026,18 @@ enum AtlasReaderCurrentComparisonScope: Equatable, Sendable {
         let accessLease: AnyObject?
         let imageSource: AtlasDocumentImageSource?
         let initialLine: UInt64?
+        let initialColumn: UInt64
         let ticket: UUID
     }
 
     /// Set up the operation before assigning the view-owned Task: begin()
     /// cancels earlier work and must never cancel the task being initialized.
     private func beginOpen(root: String, path: String, accessLease: AnyObject?,
-                           initialLine: UInt64?) throws -> PreparedOpen {
+                           initialLine: UInt64?, initialColumn: UInt64) throws -> PreparedOpen {
         close()
         let input: AtlasReaderInput
         guard capturedTarget == nil || suppliedSource == nil else { throw AtlasReaderError.invalidInput }
+        guard initialColumn > 0, initialLine != nil || initialColumn == 1 else { throw AtlasReaderError.invalidInput }
         if let initialLine {
             guard initialLine > 0, capturedTarget == nil else { throw AtlasReaderError.invalidInput }
         }
@@ -1075,14 +1077,17 @@ enum AtlasReaderCurrentComparisonScope: Equatable, Sendable {
         refreshImageSource = livePath.flatMap { try? AtlasDocumentImageSource(root: root, relativePath: $0) }
         refreshAccessLease = accessLease
         let imageSource = refreshImageSource
-        if let initialLine { lineInput = String(initialLine) }
+        if let initialLine {
+            lineInput = String(initialLine)
+            columnInput = String(initialColumn)
+        }
         let ticket = begin(query: capturedTarget?.mode.isTextual == true,
             references: capturedTarget?.mode == .occurrences, position: initialLine != nil)
         notice = capturedTarget != nil ? "Opening the exact retained search capture…"
             : suppliedSource != nil ? "Opening the complete source already displayed…"
             : "Capturing source for bounded page navigation…"
         return PreparedOpen(input: input, accessLease: accessLease, imageSource: imageSource,
-            initialLine: initialLine, ticket: ticket)
+            initialLine: initialLine, initialColumn: initialColumn, ticket: ticket)
     }
 
     private func completeOpen(_ request: PreparedOpen) async throws {
@@ -1171,23 +1176,24 @@ enum AtlasReaderCurrentComparisonScope: Equatable, Sendable {
                         : "Opened retained \(target.mode == .headings ? "heading" : "declaration") evidence at original bytes \(target.start)–\(target.end). No live-file reread."
                 }
             } else if let initialLine {
-                let request = AtlasReaderRequest.position(line: initialLine, column: 1,
+                let location = "line \(initialLine), column \(request.initialColumn)"
+                let position = AtlasReaderRequest.position(line: initialLine, column: request.initialColumn,
                     kind: .unicodeScalar, bytes: AtlasReaderLimits.pageBytes)
                 do {
                     // Resolve against the just-opened immutable capture.
                     // No native offset guess, second open or live reread.
-                    let located = try await coordinator.read(request)
+                    let located = try await coordinator.read(position)
                     guard operation == ticket, !Task.isCancelled else { throw AtlasReaderError.canceled }
-                    install(located, request: request)
+                    install(located, request: position)
                     finish(ticket)
-                    notice = "Opened requested line \(initialLine) in the retained source."
+                    notice = "Opened requested \(location) in the retained source."
                 } catch {
                     guard operation == ticket, !Task.isCancelled else { throw AtlasReaderError.canceled }
                     // Keep a useful readable capture when the requested
                     // line is absent or cannot be mapped, and report it.
                     install(opened, request: .firstPage)
                     finish(ticket)
-                    notice = "Could not open requested line \(initialLine). Showing the first page. "
+                    notice = "Could not open requested \(location). Showing the first page. "
                         + ((error as? AtlasReaderError)?.message ?? AtlasReaderError.unavailable.message)
                 }
             } else {

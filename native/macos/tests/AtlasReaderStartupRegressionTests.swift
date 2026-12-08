@@ -23,23 +23,23 @@ import Foundation
         let name = "e\u{301} source.rs"
         let hex = name.utf8.map { String(format: "%02x", $0) }.joined()
         var startup = AtlasStartupFileRequest(arguments: ["app", "-fcb.root", "/project",
-            "-fcb.file-hex", hex, "-fcb.line", "3"])
-        guard case .open(let path, let line) = startup.consume(root: "/project") else {
+            "-fcb.file-hex", hex, "-fcb.line", "2", "-fcb.column", "3"])
+        guard case .open(let path, let line, let column) = startup.consume(root: "/project") else {
             fatalError("startup request was not admitted")
         }
         let model = AtlasPagedReaderModel(transport: fixture.transport)
-        model.open(root: "/project", path: path, accessLease: nil, initialLine: line)
+        model.open(root: "/project", path: path, accessLease: nil, initialLine: line, initialColumn: column)
         try await settle(model)
-        require(model.page?.position?.line == 3 && model.page?.position?.column == 1,
+        require(model.page?.position?.line == 2 && model.page?.position?.column == 3,
                 "the requested physical line is the first accepted location")
-        require(model.page?.position?.originalOffset == 10
-                && model.nativeSelectionRange == NSRange(location: 7, length: 0),
+        require(model.page?.position?.originalOffset == 9
+                && model.nativeSelectionRange == NSRange(location: 6, length: 0),
                 "CRLF, original UTF-8 bytes and native UTF-16 caret are distinct domains")
         require(model.page?.identity.pathBytes == Array(("/project/" + name).utf8),
                 "startup preserves the exact filename bytes")
-        require(fixture.base.snapshot.opens == [1] && fixture.snapshot.calls == [.init(handle: 1, line: 3, column: 1, kind: 1)],
-                "location resolution uses the same capture and explicit scalar column one")
-        require(!model.canGoBack && !model.canGoForward && model.lineInput == "3",
+        require(fixture.base.snapshot.opens == [1] && fixture.snapshot.calls == [.init(handle: 1, line: 2, column: 3, kind: 1)],
+                "location resolution uses the same capture and the requested scalar column")
+        require(!model.canGoBack && !model.canGoForward && model.lineInput == "2" && model.columnInput == "3",
                 "startup establishes the requested location as the initial history entry")
         require(startup.consume(root: "/project") == .none, "startup is single-use")
         model.close()
@@ -166,14 +166,19 @@ private final class PositionFixture: @unchecked Sendable {
             return (gate, state.forgeIdentity)
         }
         gate?.wait() // Deliberately deliver even after cancellation.
-        guard let capture = base.snapshot.captures[handle], column == 1, kind == 1, bytes >= 4 else { return nil }
+        guard let capture = base.snapshot.captures[handle], column > 0, kind == 1, bytes >= 4 else { return nil }
         let raw = Array(capture.text.utf8)
         var starts: [UInt64] = [0]
         for (offset, byte) in raw.enumerated() where byte == 10 && offset + 1 < raw.count {
             starts.append(UInt64(offset + 1))
         }
         guard line > 0, line <= UInt64(starts.count) else { return nil }
-        let target = starts[Int(line - 1)]
+        let lineStart = starts[Int(line - 1)]
+        let lineBytes = raw.dropFirst(Int(lineStart)).prefix { $0 != 10 && $0 != 13 }
+        let scalars = String(decoding: lineBytes, as: UTF8.self).unicodeScalars
+        guard column - 1 <= UInt64(scalars.count) else { return nil }
+        let prefix = scalars.prefix(Int(column - 1))
+        let target = lineStart + UInt64(prefix.reduce(0) { $0 + $1.utf8.count })
         let start = target - min(target, (bytes - 4) / 2)
         guard let page = base.transport.window(handle, start, bytes), let data = page.data(using: .utf8),
               var wire = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }

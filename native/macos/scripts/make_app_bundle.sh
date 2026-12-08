@@ -86,6 +86,7 @@ else
     : > "$APP/Contents/Resources/fcb-launch-file-v1"
     : > "$APP/Contents/Resources/fcb-launch-line-v1"
     : > "$APP/Contents/Resources/fcb-launch-relative-file-v1"
+    : > "$APP/Contents/Resources/fcb-launch-column-v1"
 fi
 if [ "${FCB_APP_STORE:-0}" = 1 ]; then
     app_store_build_number=${FCB_APP_STORE_BUILD_NUMBER:-4}

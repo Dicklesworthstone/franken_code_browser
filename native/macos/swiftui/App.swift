@@ -2705,7 +2705,7 @@ private struct AtlasPreparedProjectRefresh: Sendable {
     /// usable until the new reader has validated its first page/exact target.
     private func openWorkspaceReader(_ path: String, captured: AtlasSearchCapturedHit? = nil,
                                      supplied: AtlasSuppliedReaderSource? = nil, initialLine: UInt64? = nil,
-                                     startup: AtlasProjectOpening.Ticket? = nil) {
+                                     initialColumn: UInt64 = 1, startup: AtlasProjectOpening.Ticket? = nil) {
         guard !loadingProject || startup.map({ projectOpening.accepts($0) }) == true else { return }
         let accessLease: AnyObject?
 #if FCB_APP_STORE
@@ -2728,7 +2728,7 @@ private struct AtlasPreparedProjectRefresh: Sendable {
         let readerTransport: AtlasReaderTransport = startup != nil
             ? .scopedProjectFile(root: root, relativePath: path) : .native
         readerHistory.open(root: root, path: path, accessLease: accessLease, initialLine: initialLine,
-            captured: captured) {
+            initialColumn: initialColumn, captured: captured) {
             AtlasPagedReaderModel(transport: readerTransport, search: .native, outline: .native,
                 document: .native, captured: captured, supplied: supplied)
         }
@@ -3193,16 +3193,16 @@ private struct AtlasPreparedProjectRefresh: Sendable {
         // admits the exact relative filename beneath its command-line project root.
         let outcome = AtlasFileStartup.consume(root: root, captureLimit: AtlasReaderLimits.captureBytes)
         switch outcome {
-        case .open(let path, let line):
-            openWorkspaceReader(path, initialLine: line, startup: ticket)
-        case .observe(let path, let line):
+        case .open(let path, let line, let column):
+            openWorkspaceReader(path, initialLine: line, initialColumn: column, startup: ticket)
+        case .observe(let path, let line, let column):
             guard let input = try? AtlasObservedReaderInput(root: root, relativePath: Array(path.utf8)) else {
                 status = "The startup path could not be admitted by the range reader."
                 return
             }
             let source = AtlasObservedReaderSource(input: input, project: ticket.project, access: nil)
             observedReader = AtlasObservedReaderPresentation(source: source, transport: .native,
-                initialLocation: line.map { (line: $0, column: 1) })
+                initialLocation: line.map { (line: $0, column: column) })
         default:
             if let message = outcome.message { status = message }
         }

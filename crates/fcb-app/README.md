@@ -293,15 +293,17 @@ and execution remain pending the independent strict-RCH verification lane.
 ## Native file and line startup on macOS
 
 ```sh
-fcb open /absolute/path/to/main.rs --line 120
+fcb open /absolute/path/to/main.rs --line 120 --column 9
 fcb open --line 120 -- -notes.rs
 fcb open /absolute/path/to/main.rs --line 120 --json
 ```
 
-The first two commands request a native reader at physical line 120,
-column one. Lines are one-based canonical decimal integers. The third command
+The first command opens physical line 120 at Unicode scalar column 9. The second
+opens at column one. Both coordinates are one-based canonical decimal integers.
+Native column handoff requires a direct-download app with the `fcb-launch-column-v1`
+marker. Tabs count as one scalar. For UTF-16 or UTF-8 columns, use the headless reader. The third command
 uses the existing headless line reader and does not launch a window. Native
-`--line` applies to a regular file; other reader options require `read` or
+`--line` and `--column` apply to a regular file. Other reader options require `read` or
 `open --json`.
 
 In the direct-download app, the file's immediate parent is the default project.
