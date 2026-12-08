@@ -269,6 +269,33 @@ fn navigation_keeps_working_after_history_capacity_and_replays_recent_endpoints(
     assert!(info.as_str().contains("\"forward_history_depth\":\"0\""));
 }
 
+
+#[test]
+fn history_restores_selection_with_the_camera_and_parcel_highlight() {
+    let fixture = Fixture::new();
+    let mut session = fixture.open();
+    let expected_selection = |path: &[u8]| {
+        let index = session.view().index().unwrap();
+        let ordinal = index.find_path(path).unwrap().ordinal();
+        format!("\"selection\":{{\"ordinal\":\"{ordinal}\"")
+    };
+    let a = expected_selection(b"src/a.rs");
+    let b = expected_selection(b"src/b.rs");
+    focus(&mut session, 1, b"src/a.rs");
+    focus(&mut session, 2, b"src/b.rs");
+    let previous = session.prepare(3, AtlasAction::Back, || false).unwrap();
+    assert!(previous.as_str().contains(&a));
+    assert!(previous.as_str().contains("\"contains_selection\":true"));
+    let initial = session.prepare(4, AtlasAction::Back, || false).unwrap();
+    assert!(initial.as_str().contains("\"selection\":null"));
+    assert!(!initial.as_str().contains("\"contains_selection\":true"));
+    for (generation, expected) in [(5, a), (6, b)] {
+        let restored = session.prepare(generation, AtlasAction::Forward, || false).unwrap();
+        assert!(restored.as_str().contains(&expected));
+        assert!(restored.as_str().contains("\"contains_selection\":true"));
+    }
+}
+
 #[test]
 fn refocus_after_pan_is_reversible_and_forward_adapts_to_current_display() {
     let fixture = Fixture::new(); let mut session = fixture.open();

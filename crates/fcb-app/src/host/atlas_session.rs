@@ -125,7 +125,7 @@ pub enum AtlasAction {
     Scope(AtlasScope),
 }
 #[derive(Clone, Copy)]
-struct Position { focus: AtlasFocus, camera: Camera2D }
+struct Position { focus: AtlasFocus, camera: Camera2D, selected: Option<AtlasNodeId> }
 
 /// A pending or presented plan pins the layout that gives its node ordinals
 /// meaning. Repacking another scope must not retire the displayed frame's
@@ -159,7 +159,6 @@ pub struct AtlasSession {
     scope: AtlasScope,
     next_layout: u64,
     position: Position,
-    selected: Option<AtlasNodeId>,
     history: Vec<Position>,
     forward: Vec<Position>,
     pending: Option<PlannedAtlas>,
@@ -271,7 +270,7 @@ impl AtlasSession {
         }
         check(&mut canceled)?;
         Ok(Self { atlas: Arc::new(atlas), scoped: None, scope: AtlasScope::All, next_layout: 2,
-            position: Position { focus: AtlasFocus::new(focus), camera }, selected: None, history, forward, pending: None,
+            position: Position { focus: AtlasFocus::new(focus), camera, selected: None }, history, forward, pending: None,
             presented: None, frame: None, last_attempt: 0, last_display_generation: 1, next_allocation: 10,
             visible: options.visible, budget, _lease: lease })
     }
@@ -415,7 +414,6 @@ impl AtlasSession {
         let index = active.index()?;
         let old = self.position;
         let mut next = old;
-        let mut selected = self.selected;
         let mut history_change = HistoryChange::Keep;
         match action {
             AtlasAction::Scope(_) => {},
@@ -431,7 +429,7 @@ impl AtlasSession {
                     || next.camera.points_per_unit() != old.camera.points_per_unit() {
                     history_change = HistoryChange::Push;
                 }
-                if active.file(node).is_ok() { selected = Some(node); }
+                if active.file(node).is_ok() { next.selected = Some(node); }
             }
             AtlasAction::Back => {
                 next = *self.history.last().ok_or(AtlasSessionError::EmptyHistory)?;
@@ -456,7 +454,7 @@ impl AtlasSession {
             // to the new layout's root.
             next.focus = AtlasFocus::new(index.root_node());
             next.camera = index.focus_camera(next.focus.node(), camera_id, old.camera.display(), 12.0)?;
-            selected = None;
+            next.selected = None;
             history_change = HistoryChange::Reset;
         }
         (next.focus, next.camera) = next.focus.accommodate(&index, next.camera)?;
@@ -478,7 +476,7 @@ impl AtlasSession {
         let limited = plan.stats().budget_aggregates != 0 || plan.stats().precision_aggregates != 0;
         out.literal(",\"plan_generation\":")?; out.integer(generation)?;
         out.literal(",\"host_acknowledgment_required\":true,\"native_presented\":false,\"detail_limited\":")?; out.boolean(limited)?;
-        position_json(&mut out, &active, next, selected)?;
+        position_json(&mut out, &active, next)?;
         out.literal(",\"parcels\":[")?;
         for (i, parcel) in plan.parcels().iter().enumerate() {
             check(&mut canceled)?;
@@ -488,7 +486,7 @@ impl AtlasSession {
             out.literal(",\"logical_rect\":")?; rectangle(&mut out, parcel.logical_rect())?;
             out.literal(",\"represented_leaves\":")?; out.integer(parcel.represented_leaves() as u64)?;
             out.literal(",\"contains_selection\":")?;
-            out.boolean(selected.map(|node| parcel.contains_file(&index, node)).transpose()?.unwrap_or(false))?;
+            out.boolean(next.selected.map(|node| parcel.contains_file(&index, node)).transpose()?.unwrap_or(false))?;
             out.literal(",\"reason\":")?; out.quoted(&format!("{:?}", parcel.reason()))?;
             out.literal("}")?;
         }
@@ -521,7 +519,7 @@ impl AtlasSession {
             self.scoped = Some((next_scope, Arc::clone(&active)));
         }
         self.scope = next_scope;
-        self.position = next; self.selected = selected;
+        self.position = next;
         self.pending = Some(PlannedAtlas { plan, atlas: active, scope: next_scope });
         Ok(response)
     }
@@ -632,7 +630,7 @@ impl AtlasSession {
         out.literal(",\"source_observation\":\"new-capture-after-metadata-selection\",\"reader\":")?;
         out.literal(reader_info.as_str())?; out.literal("}\n")?;
         let response = self.finish(out, false, &mut canceled)?;
-        self.selected = self.view().node_for_file(target.file).ok();
+        self.position.selected = self.view().node_for_file(target.file).ok();
         Ok(response)
     }
 
@@ -671,7 +669,7 @@ impl AtlasSession {
         out.path(&self.atlas.catalog().grant().root_path().to_path_buf())?;
         out.literal(",\"source_manifest\":")?;
         out.integer(self.atlas.catalog().id().revision())?;
-        position_json(&mut out, self.view(), self.position, self.selected)?;
+        position_json(&mut out, self.view(), self.position)?;
         out.literal(",\"history_depth\":")?; out.integer(self.history.len() as u64)?;
         out.literal(",\"forward_history_depth\":")?; out.integer(self.forward.len() as u64)?;
         out.literal(",\"pending_plan_generation\":")?; optional(&mut out, self.pending_plan().map(|p| p.generation().get()))?;
@@ -720,10 +718,10 @@ impl AtlasSession {
         Ok(HostResponse { text, exit_code: if partial || !self.atlas.discovery_complete() { EXIT_PARTIAL } else { EXIT_OK }, _lease: lease })
     }
 }
-fn position_json(out: &mut Output, atlas: &RetainedWorkspaceAtlas, position: Position, selected: Option<AtlasNodeId>) -> Result<(), AtlasSessionError> {
+fn position_json(out: &mut Output, atlas: &RetainedWorkspaceAtlas, position: Position) -> Result<(), AtlasSessionError> {
     out.literal(",\"focus\":")?; node_json(out, atlas, position.focus.node())?;
     out.literal(",\"selection\":")?;
-    if let Some(node) = selected { node_json(out, atlas, node)?; } else { out.literal("null")?; }
+    if let Some(node) = position.selected { node_json(out, atlas, node)?; } else { out.literal("null")?; }
     let c = position.camera;
     out.literal(",\"camera\":{\"generation\":")?; out.integer(c.generation().get())?;
     out.literal(",\"display_generation\":")?; out.integer(c.display().generation().get())?;
@@ -868,7 +866,7 @@ mod admission_tests {
             let scope = session.scope;
             let layout = session.view().layout().nodes().as_ptr();
             let position = session.position;
-            let selected = session.selected;
+            let selected = session.position.selected;
             let history: Vec<_> = session.history.iter().map(|p| (p.focus, p.camera)).collect();
             let before_pick = session.pick(1, 1, at, || false).unwrap().as_str().to_owned();
             let reserved = session.budget.accounting().reserved();
@@ -894,7 +892,7 @@ mod admission_tests {
             assert_eq!(session.view().layout().nodes().as_ptr(), layout);
             assert_eq!(session.position.focus, position.focus);
             assert_eq!(session.position.camera, position.camera);
-            assert_eq!(session.selected, selected);
+            assert_eq!(session.position.selected, selected);
             assert_eq!(session.history.iter().map(|p| (p.focus, p.camera)).collect::<Vec<_>>(), history);
             assert_eq!(session.pending_plan().unwrap().generation().get(), 3);
             assert_eq!(session.presented_plan().unwrap().generation().get(), 2);
