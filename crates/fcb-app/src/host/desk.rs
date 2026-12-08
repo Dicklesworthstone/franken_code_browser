@@ -13,6 +13,7 @@ use fcb::{ArenaOwnerId, ByteLength, ByteOffset, ByteRange, FileId, QueryGenerati
 use fcb::search::{QueryError, ReaderError, ReaderLimits, ReadingSeekState,
     ReadingTarget, ReadingWindowOptions, ResourceAllocationId, ResourceBudget, StreamReadError,
     StreamingHit, ExtentQueryError};
+use fcb::search::regex::RegexError;
 use fcb::source::RawPath;
 use fcb_core::ResourceLease;
 pub use fcb::ui::reading_panes::desk::{DeskChange, DeskCommand, DeskError, DeskLimits,
@@ -31,8 +32,8 @@ pub const MAX_DESK_COPY_BYTES: usize = 256 * 1024;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DeskSessionError {
     Desk(DeskError), Host(HostError), App(AppError), Reader(ReaderError),
-    Stream(StreamReadError), Query(QueryError), ExtentQuery(ExtentQueryError), Output(OutputError), Observed(ObservedReaderError),
-    MissingQuery, StaleQuery, MissingHit, NoMoreMatches, ExpressionScopeUnsupported,
+    Stream(StreamReadError), Query(QueryError), Regex(RegexError), ExtentQuery(ExtentQueryError), Output(OutputError), Observed(ObservedReaderError),
+    MissingQuery, StaleQuery, MissingHit, NoMoreMatches, ExpressionScopeUnsupported, RegexMatchLimit,
 }
 impl std::fmt::Display for DeskSessionError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -41,11 +42,13 @@ impl std::fmt::Display for DeskSessionError {
             Self::App(e) => write!(f, "{e}"), Self::Reader(e) => write!(f, "{e}"),
             Self::Stream(e) => write!(f, "{e}"), Self::Output(e) => write!(f, "{e}"),
             Self::Observed(e) => write!(f, "{e}"), Self::Query(e) => write!(f, "{e}"),
+            Self::Regex(e) => write!(f, "{e}"),
             Self::ExtentQuery(e) => write!(f, "{e}"),
             Self::MissingQuery => f.write_str("DESK_NO_QUERY"), Self::StaleQuery => f.write_str("DESK_STALE_QUERY"),
             Self::MissingHit => f.write_str("DESK_MISSING_HIT"),
             Self::NoMoreMatches => f.write_str("DESK_NO_MORE_MATCHES"),
             Self::ExpressionScopeUnsupported => f.write_str("DESK_EXPRESSION_SCOPE_UNSUPPORTED"),
+            Self::RegexMatchLimit => f.write_str("DESK_REGEX_MATCH_LIMIT"),
         }
     }
 }
@@ -56,6 +59,7 @@ impl From<AppError> for DeskSessionError { fn from(e: AppError) -> Self { Self::
 impl From<ReaderError> for DeskSessionError { fn from(e: ReaderError) -> Self { Self::Reader(e) } }
 impl From<StreamReadError> for DeskSessionError { fn from(e: StreamReadError) -> Self { Self::Stream(e) } }
 impl From<QueryError> for DeskSessionError { fn from(e: QueryError) -> Self { Self::Query(e) } }
+impl From<RegexError> for DeskSessionError { fn from(e: RegexError) -> Self { Self::Regex(e) } }
 impl From<ExtentQueryError> for DeskSessionError { fn from(e: ExtentQueryError) -> Self { Self::ExtentQuery(e) } }
 impl From<OutputError> for DeskSessionError { fn from(e: OutputError) -> Self { Self::Output(e) } }
 impl From<ObservedReaderError> for DeskSessionError { fn from(e: ObservedReaderError) -> Self { Self::Observed(e) } }

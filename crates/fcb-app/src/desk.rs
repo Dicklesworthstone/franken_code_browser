@@ -106,7 +106,13 @@ one-based across the capture. Advance START_AFTER by the accepted retained_hits.
 Failed/canceled replacements preserve old rows. Find preserves notes and selection.\n\
 find-captures searches all distinct complete captures in the CURRENT OPEN panes,\n\
 once per file/revision even when multiple panes show it. History-only captures\n\
-and observed passages are outside that scope. MODE/CASE/COUNT match find-page.\n\
+and observed passages are outside that scope. MODE/CASE/COUNT match find-page;\n\
+this scope also accepts MODE regex with CASE sensitive. Regex uses bounded\n\
+first-party leftmost-longest nonoverlapping matching, <=1 MiB original AND\n\
+decoded bytes per source, and <=67,108,864 aggregate transitions. Unsupported\n\
+text and size/work limits stay explicit; no partial source matches are accepted.\n\
+Stored Regex witnesses are <=16 KiB original AND decoded bytes; longer matches\n\
+require a narrower pattern or count-only LIMIT 0 with COUNT count-all.\n\
 SCAN_BYTES is shared by all captures. The accepted query freezes its sources,\n\
 order and options; find-captures-next replays that SAME scope with a fresh\n\
 generation and advances by actual retained rows. Newly opened panes do not\n\
@@ -511,9 +517,10 @@ fn execute(session: &mut DeskSession, attempt: u64, frame: &str,
         ("clear-query", [generation]) => { session.clear_query(number(generation)?)?; None }
         ("find-captures" | "find-captures-text-hex", [generation, mode, case, counting, after, limit, bytes, text]) => {
             let mode = match *mode {
-                "literal" => DeskFindMode::Literal,
-                "expression" => DeskFindMode::Expression,
-                "identifier" => DeskFindMode::Identifier,
+                "literal" => Some(DeskFindMode::Literal),
+                "expression" => Some(DeskFindMode::Expression),
+                "identifier" => Some(DeskFindMode::Identifier),
+                "regex" => None,
                 _ => return Err(Failure::Protocol("DESK_FIND_MODE")),
             };
             let case_sensitive = match *case {
@@ -524,14 +531,21 @@ fn execute(session: &mut DeskSession, attempt: u64, frame: &str,
                 "bounded" => false, "count-all" => true,
                 _ => return Err(Failure::Protocol("DESK_FIND_COUNT")),
             };
+            if mode.is_none() && !case_sensitive { return Err(Failure::Protocol("DESK_REGEX_CASE_UNSUPPORTED")); }
             let decoded;
             let needle = if command == "find-captures-text-hex" {
                 decoded = String::from_utf8(hex(text, 1024)?).map_err(|_| Failure::Protocol("DESK_INVALID_TEXT"))?;
                 decoded.as_str()
             } else { text };
-            let options = DeskFindOptions { mode, case_sensitive, count_all_matches, start_after: number(after)? };
-            return Ok((session.search_open_captures(expected, number(generation)?, needle,
-                count(limit)?, number(bytes)?, options, &mut *canceled)?, false));
+            let response = if let Some(mode) = mode {
+                let options = DeskFindOptions { mode, case_sensitive, count_all_matches, start_after: number(after)? };
+                session.search_open_captures(expected, number(generation)?, needle,
+                    count(limit)?, number(bytes)?, options, &mut *canceled)?
+            } else {
+                session.search_open_captures_regex(expected, number(generation)?, needle,
+                    count(limit)?, number(bytes)?, count_all_matches, number(after)?, &mut *canceled)?
+            };
+            return Ok((response, false));
         }
         ("find-captures-next", [accepted, generation]) => return Ok((session.next_open_capture_matches(
             expected, number(accepted)?, number(generation)?, &mut *canceled)?, false)),

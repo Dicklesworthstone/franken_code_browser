@@ -93,8 +93,9 @@ pub extern "C" fn fcb_desk_window(handle: u64, expected: u64, pane: u64, offset:
         Command::Window { expected, pane, offset, bytes: number(bytes)? }, || false)))
 }
 /// Search the distinct complete captures in all currently open Desk panes.
-/// mode: 0 literal, 1 expression, 2 whole-token candidate. flags: bit 0 selects
-/// Unicode lowercase matching; bit 1 requests exhaustive counting. Scope and
+/// mode: 0 literal, 1 expression, 2 whole-token candidate, 3 bounded Regex.
+/// flags: bit 0 selects Unicode lowercase matching (unavailable for Regex);
+/// bit 1 requests exhaustive counting. Scope and
 /// options remain frozen for later pages. This performs no source-path I/O.
 /// # Safety
 /// For an admitted length (1..=1024), query must address query_bytes initialized
@@ -107,12 +108,19 @@ pub unsafe extern "C" fn fcb_desk_find_captures(handle: u64, expected: u64, gene
     mode: u64, flags: u64, start_after: u64, max_matches: u64, max_scan_bytes: u64,
     query: *const u8, query_bytes: u64) -> *mut c_char {
     reply(|| answer(handle, |desks| {
-        let options = capture_find_options(mode, flags, start_after)?;
+        let options = if mode == 3 {
+            if flags & !2 != 0 { return Err(AccessError::InvalidArgument); }
+            None
+        } else { Some(capture_find_options(mode, flags, start_after)?) };
         let max_matches = number(max_matches)?;
         if max_matches > fcb_app::host::desk::MAX_DESK_MATCHES { return Err(AccessError::InvalidArgument); }
         let needle = unsafe { capture_query(query, query_bytes) }?;
-        desks.execute(handle, Command::FindCaptures { expected, generation, needle,
-            max_matches, max_scan_bytes, options }, || false)
+        match options {
+            Some(options) => desks.execute(handle, Command::FindCaptures { expected, generation, needle,
+                max_matches, max_scan_bytes, options }, || false),
+            None => desks.execute(handle, Command::FindCaptureRegex { expected, generation, pattern: needle,
+                max_matches, max_scan_bytes, count_all_matches: flags & 2 != 0, start_after }, || false),
+        }
     }))
 }
 fn capture_find_options(mode: u64, flags: u64, start_after: u64) -> Result<DeskFindOptions, AccessError> {

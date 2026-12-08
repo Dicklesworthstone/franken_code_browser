@@ -1592,7 +1592,7 @@ find-page PANE QUERY_GEN MODE CASE COUNT START_AFTER LIMIT SCAN_BYTES TEXT
 find-page-text-hex PANE QUERY_GEN MODE CASE COUNT START_AFTER LIMIT SCAN_BYTES UTF8_TEXT_HEX
 ```
 
-`MODE` is `literal`, `expression` or `identifier`; `CASE` is `sensitive` or
+`MODE` is `literal`, `expression`, `identifier` or `regex`; `CASE` is `sensitive` or
 `unicode-lowercase`; `COUNT` is `bounded` or `count-all`. Unicode lowercase
 does not claim full case folding or normalization. Identifier mode requires
 sensitive case and returns textual candidates, including comments and strings,
@@ -1647,6 +1647,30 @@ textual candidates, including comments and strings. Expressions qualify their
 required and excluded terms within each individual capture. Labels do not
 provide repository metadata, so path and language filters are refused.
 
+`regex` requires `CASE sensitive` and uses the shared first-party
+`fcb-bounded-regex/1` engine. It supports Unicode-scalar literals, character
+classes, grouping, alternation, repetition and whole-input anchors, with
+leftmost-longest nonoverlapping matches. Unsupported constructs, including
+lookaround and backreferences, receive specific `REGEX_*` errors. Patterns
+that can match empty input are refused. For example, `a[0-9]+` finds variable
+length identifiers such as `a1` and `a333`, with each hit carrying its matched
+source spelling and original bytes rather than the pattern text.
+
+Regex admits at most **1 MiB of original bytes and 1 MiB of decoded UTF-8 per
+source**, and shares **67,108,864 NFA transitions** across one result window.
+The response records actual aggregate and per-source transitions. Source-size,
+decoded-size, malformed-text, byte and work limits remain explicit partial
+coverage. Incomplete Regex members contribute no tentative matches; a short
+byte allowance never turns a source prefix into a false end-of-input match.
+Later healthy captures can still contribute after a source-size or decoding
+exclusion. Byte or aggregate work exhaustion leaves remaining members unexamined.
+
+Retained Regex matches must fit within **16 KiB in both original and decoded
+form**. A longer retained witness fails with `DESK_REGEX_MATCH_LIMIT` and
+preserves the preceding accepted query. `LIMIT 0` with `COUNT count-all` counts
+longer matches without retaining their witnesses. Continuation shares the same
+accepted-query namespace and frozen source identities as the other modes.
+
 The query freezes its source membership, order, text, options and budgets.
 `SCAN_BYTES` is one aggregate original-byte allowance, including read-ahead and
 bytes examined again to reach later occurrence windows. `LIMIT` retains at most
@@ -1690,11 +1714,16 @@ reconcile `accepted_capture_query_generation` in Desk state before retrying.
 Clear requires that accepted generation; it preserves the query-attempt
 high-water. Successful checkpoint replacement clears the old open-source query.
 
-Rust hosts use `DeskSession::search_open_captures`,
+Rust hosts use `DeskSession::search_open_captures`, `search_open_captures_regex`,
 `next_open_capture_matches`, `activate_open_capture_hit` and
 `clear_open_capture_query`. The corresponding C entrypoints are
 `fcb_desk_find_captures`, `fcb_desk_find_captures_next`,
 `fcb_desk_activate_capture_hit` and `fcb_desk_clear_capture_query`.
+The existing C begin entrypoint selects Regex with mode 3, permits count-all
+flag bit 1, and rejects lowercase flag bit 0 before borrowing query bytes.
+The new host, C and stdio Regex regression sources cover encoding, exact
+activation, continuation, resource limits and failed-query preservation;
+code-first, batch verification pending.
 
 ## Find within the Reading Desk's kept passages
 

@@ -24,7 +24,7 @@ fn invoke(script: &str) -> (u8, Vec<Json>) {
 #[test]
 fn capture_find_command_domains_and_extra_fields_fail_without_destroying_the_session() {
     let script = concat!(
-        "0\tfind-captures\t1\tregex\tsensitive\tbounded\t0\t2\t100\tfoo\n",
+        "0\tfind-captures\t1\tunknown-mode\tsensitive\tbounded\t0\t2\t100\tfoo\n",
         "0\tfind-captures\t1\tliteral\tfold\tbounded\t0\t2\t100\tfoo\n",
         "0\tfind-captures\t1\tliteral\tsensitive\tall\t0\t2\t100\tfoo\n",
         "0\tfind-captures\t1\tliteral\tsensitive\tbounded\t01\t2\t100\tfoo\n",
@@ -222,5 +222,44 @@ mod native {
         assert!(full.get("match_count_complete").flag());
         assert!(full.get("rows_truncated").flag());
         assert_eq!(full.get("next_start_after"), &Json::Null);
+    }
+
+    #[test]
+    fn regex_scope_supports_exact_utf16_activation_later_windows_and_failed_replacements() {
+        let root = fixture(); let a = root.join("a.txt"); let b = root.join("b.txt");
+        fs::write(&a, b"a1 a22").unwrap();
+        let utf16: Vec<u8> = "\u{feff}a333".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        fs::write(&b, &utf16).unwrap();
+        let pattern = hex(b"a[0-9]+");
+        let (exit, rows) = invoke(&format!(
+            "0\topen\t{}\n\
+             1\tpin\t1\n\
+             2\topen\t{}\n\
+             3\tfind-captures-text-hex\t1\tregex\tsensitive\tcount-all\t0\t1\t4096\t{pattern}\n\
+             3\tfind-captures\t2\tregex\tunicode-lowercase\tcount-all\t0\t1\t4096\ta[0-9]+\n\
+             3\tfind-captures\t3\tregex\tsensitive\tcount-all\t0\t1\t4096\t(?=a)\n\
+             3\tfind-captures-next\t1\t4\n\
+             3\tfind-captures-next\t4\t5\n\
+             3\tcapture-hit\t5\t0\n\
+             9\tcopy\t2\n\
+             9\tfind-captures\t6\tregex\tsensitive\tcount-all\t0\t0\t4096\ta[0-9]+\n\
+             9\tquit\n", a.display(), b.display()));
+        assert_eq!(exit, EXIT_ERROR); assert_eq!(rows.len(), 12);
+        let first = rows[3].get("result");
+        assert_eq!(first.get("mode").text(), "decoded-text-regex");
+        assert_eq!(first.get("matches_seen").number(), 3);
+        assert_eq!(first.get("hits").array()[0].get("matched_text").text(), "a1");
+        assert_eq!(rows[4].get("error").get("code").text(), "DESK_REGEX_CASE_UNSUPPORTED");
+        assert_eq!(rows[5].get("error").get("code").text(), "REGEX_UNSUPPORTED_SYNTAX");
+        assert_eq!(rows[5].get("accepted_capture_query_generation").number(), 1);
+        assert_eq!(rows[6].get("result").get("hits").array()[0].get("matched_text").text(), "a22");
+        let last = rows[7].get("result");
+        assert_eq!(last.get("scope_generation").number(), 1);
+        assert_eq!(last.get("hits").array()[0].get("original_hex").text(), "6100330033003300");
+        assert_eq!(last.get("next_start_after"), &Json::Null);
+        assert_eq!(rows[9].get("result").get("original_hex").text(), "6100330033003300");
+        assert!(rows[10].get("result").get("hits").array().is_empty());
+        assert_eq!(rows[10].get("result").get("matches_seen").number(), 3);
+        assert!(rows[10].get("result").get("match_count_complete").flag());
     }
 }

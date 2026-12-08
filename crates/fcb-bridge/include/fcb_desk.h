@@ -137,7 +137,17 @@ char *fcb_desk_window(uint64_t handle, uint64_t expected, uint64_t pane,
  * accepted scope freezes their original file/revision identities and bytes;
  * duplicate panes do not duplicate a source. History-only captures and saved
  * observed passages are outside this scope. Pane labels confer no path access.
- * mode: 0 decoded literal, 1 bounded expression, 2 whole-token text candidate.
+ * mode: 0 decoded literal, 1 bounded expression, 2 whole-token text candidate,
+ * 3 case-sensitive Regex (fcb-bounded-regex/1). Regex forbids flag bit 0;
+ * bit 1 still selects count-all. Regex uses the shared first-party engine,
+ * leftmost-longest nonoverlapping Unicode-scalar matches, <=1 MiB original
+ * AND decoded bytes per source and <=67,108,864 aggregate NFA transitions.
+ * Regex source/decoded/work/byte limits and malformed text remain explicit
+ * incomplete coverage; no tentative matches from those members are emitted.
+ * Retained Regex witnesses require <=16 KiB original AND decoded bytes;
+ * DESK_REGEX_MATCH_LIMIT preserves the prior accepted query. Count-only mode
+ * can count longer matches without retaining witnesses. No literal prefilter
+ * restricts Regex eligibility. Unsupported syntax receives a REGEX_* error.
  * flags: bit 0 Unicode lowercase matching; bit 1 count every match. Other bits
  * are invalid. Lowercase is not Unicode normalization or compiler resolution.
  * Expressions qualify within each complete source; path/lang filters fail.

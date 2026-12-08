@@ -108,6 +108,8 @@ pub(super) enum Command<'a> {
     Window { expected: u64, pane: u64, offset: u64, bytes: usize },
     FindCaptures { expected: u64, generation: u64, needle: &'a str,
         max_matches: usize, max_scan_bytes: u64, options: DeskFindOptions },
+    FindCaptureRegex { expected: u64, generation: u64, pattern: &'a str,
+        max_matches: usize, max_scan_bytes: u64, count_all_matches: bool, start_after: u64 },
     NextCaptureMatches { expected: u64, accepted_generation: u64, generation: u64 },
     ActivateCaptureHit { expected: u64, attempt: u64, generation: u64, index: usize },
     ClearCaptureQuery { expected: u64, generation: u64 },
@@ -201,6 +203,11 @@ impl DeskSessions {
                 Command::FindCaptures { expected, generation, needle, max_matches, max_scan_bytes, options } => {
                     return Ok(desk.search_open_captures(expected, generation, needle,
                         max_matches, max_scan_bytes, options, &mut *stop)?);
+                }
+                Command::FindCaptureRegex { expected, generation, pattern, max_matches,
+                    max_scan_bytes, count_all_matches, start_after } => {
+                    return Ok(desk.search_open_captures_regex(expected, generation, pattern,
+                        max_matches, max_scan_bytes, count_all_matches, start_after, &mut *stop)?);
                 }
                 Command::NextCaptureMatches { expected, accepted_generation, generation } => {
                     return Ok(desk.next_open_capture_matches(expected, accepted_generation,

@@ -13,11 +13,16 @@
 use std::{mem::size_of, sync::Arc};
 use fcb::search::{CaptureRequest, ParsedQuery, ReaderSearch, StreamReadOptions,
     StreamReadState, StreamReadStep, StreamingNeedle, MAX_QUERY_LEN, MAX_QUERY_TOKENS};
+use fcb::search::regex::RegexCoverage;
 use fcb::ui::reading_panes::desk::MAX_DESK_PANES;
-use super::{AppError, ByteLength, DeskChange, DeskCommand, DeskError, DeskFindMode,
+use super::{AppError, ByteLength, ByteRange, DeskChange, DeskCommand, DeskError, DeskFindMode,
     DeskFindOptions, DeskPaneId, DeskSession, DeskSessionError, DeskView, HostResponse,
-    Output, OutputError, QueryGeneration, ResourceLease, StreamingHit, EXIT_OK,
+    Output, OutputError, QueryGeneration, ResourceLease, EXIT_OK,
     EXIT_PARTIAL, MAX_DESK_MATCHES, MAX_DESK_NEEDLE_BYTES, check, optional};
+
+#[path = "open_regex.rs"]
+mod regex;
+pub use regex::{MAX_OPEN_REGEX_MATCH_BYTES, MAX_OPEN_REGEX_TRANSITIONS};
 
 /// Shared Unicode-lowercase matching retains at most twelve original/decoded
 /// UTF-8 bytes per query byte. Exact literal/identifier witnesses are smaller.
@@ -29,6 +34,18 @@ struct FrozenSource {
     view: DeskView,
 }
 
+enum OpenPattern {
+    Streaming(StreamingNeedle),
+    Regex(regex::AdmittedRegex),
+}
+impl OpenPattern {
+    fn max_witness_bytes(&self) -> usize {
+        match self { Self::Streaming(pattern) => pattern.max_witness_bytes(),
+            Self::Regex(_) => MAX_OPEN_REGEX_MATCH_BYTES }
+    }
+    fn is_regex(&self) -> bool { matches!(self, Self::Regex(_)) }
+}
+
 struct OpenScope {
     generation: u64,
     model_revision: u64,
@@ -38,28 +55,50 @@ struct OpenScope {
     max_scan_bytes: u64,
     pane_count: usize,
     sources: Vec<FrozenSource>,
-    pattern: StreamingNeedle,
+    pattern: OpenPattern,
     _lease: ResourceLease,
+}
+
+#[derive(Clone, Copy)]
+enum OpenMemberState {
+    Streaming(StreamReadState),
+    Regex(RegexCoverage),
+    RegexSourceLimit,
+}
+impl OpenMemberState {
+    fn complete(self) -> bool {
+        matches!(self, Self::Streaming(StreamReadState::Complete) | Self::Regex(RegexCoverage::Complete))
+    }
+    fn code(self) -> &'static str {
+        match self {
+            Self::Streaming(state) => state.code(),
+            Self::Regex(RegexCoverage::Complete) => "complete-observed-input",
+            Self::Regex(state) => state.code(),
+            Self::RegexSourceLimit => "regex-source-limit",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default)]
 struct MemberStats {
-    state: Option<StreamReadState>,
+    state: Option<OpenMemberState>,
     matches_seen: u64,
     scanned_bytes: u64,
     bytes_read: u64,
     skipped_matches: u64,
     unsupported_at: Option<u64>,
     expression_qualified: Option<bool>,
+    transitions: u64,
 }
 impl MemberStats {
-    fn complete(self) -> bool { self.state == Some(StreamReadState::Complete) }
+    fn complete(self) -> bool { self.state.is_some_and(OpenMemberState::complete) }
 }
 
 struct OpenHit {
     source: usize,
     global_occurrence: u64,
-    hit: StreamingHit,
+    source_occurrence: u64,
+    range: ByteRange,
     text: String,
 }
 
@@ -69,6 +108,7 @@ struct OpenPage {
     matches_seen: u64,
     bytes_read: u64,
     scanned_bytes: u64,
+    transitions: u64,
     members: Vec<MemberStats>,
     hits: Vec<OpenHit>,
     _lease: ResourceLease,
@@ -114,14 +154,7 @@ impl DeskSession {
         }
         self.claim_open_generation(generation)?;
         check(&mut canceled)?;
-        let [scope_id, pattern_id, expression_id] = self.ids()?;
-        // Includes the Arc header, query string, source/alias vectors and their
-        // bounded metadata before any of those allocations or view clones.
-        let charge = size_of::<OpenScope>() + 128 + needle.len()
-            + MAX_DESK_PANES * (size_of::<FrozenSource>()
-                + MAX_DESK_PANES * size_of::<DeskPaneId>());
-        let lease = self.budget.try_reserve_managed(self.desk.owner(), scope_id,
-            ByteLength::new(charge as u64)).map_err(|_| AppError::Admission)?;
+        let [pattern_id, expression_id] = self.ids()?;
         let pattern = match options.mode {
             DeskFindMode::Literal => StreamingNeedle::text_matching(self.desk.owner(),
                 needle, options.case_sensitive, &self.budget, pattern_id)?,
@@ -143,6 +176,25 @@ impl DeskSession {
         if pattern.max_witness_bytes() > MAX_OPEN_MATCH_BYTES {
             return Err(DeskError::InvalidLimits.into());
         }
+        let scope = self.freeze_open_scope(expected, generation, needle, max_matches,
+            max_scan_bytes, options, OpenPattern::Streaming(pattern), &mut canceled)?;
+        let page = self.scan_open_scope(&scope, generation, options.start_after, &mut canceled)?;
+        self.accept_open_page("find-captures", scope, page, &mut canceled)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn freeze_open_scope(&mut self, expected: u64, generation: u64, needle: &str,
+        max_matches: usize, max_scan_bytes: u64, options: DeskFindOptions,
+        pattern: OpenPattern, canceled: &mut impl FnMut() -> bool)
+        -> Result<Arc<OpenScope>, DeskSessionError> {
+        // Includes the Arc header, query string, source/alias vectors and their
+        // bounded metadata before any of those allocations or view clones.
+        let charge = size_of::<OpenScope>() + 128 + needle.len()
+            + MAX_DESK_PANES * (size_of::<FrozenSource>()
+                + MAX_DESK_PANES * size_of::<DeskPaneId>());
+        let id = self.next_id()?;
+        let lease = self.budget.try_reserve_managed(self.desk.owner(), id,
+            ByteLength::new(charge as u64)).map_err(|_| AppError::Admission)?;
         let mut pane_ids = [None; MAX_DESK_PANES];
         let pane_count = self.desk.panes().len();
         if pane_count > MAX_DESK_PANES { return Err(DeskError::PaneLimit.into()); }
@@ -151,7 +203,7 @@ impl DeskSession {
         }
         let mut sources: Vec<FrozenSource> = reserve(MAX_DESK_PANES)?;
         for pane in pane_ids.into_iter().flatten() {
-            check(&mut canceled)?;
+            check(canceled)?;
             let source = self.desk.source(pane, expected)?;
             if let Some(existing) = sources.iter_mut().find(|candidate| {
                 candidate.view.source().file() == source.file()
@@ -171,11 +223,9 @@ impl DeskSession {
                 sources.push(FrozenSource { preferred: pane, panes, view });
             }
         }
-        let scope = Arc::new(OpenScope { generation, model_revision: expected,
+        Ok(Arc::new(OpenScope { generation, model_revision: expected,
             needle: copy_text(needle)?, options, max_matches, max_scan_bytes,
-            pane_count, sources, pattern, _lease: lease });
-        let page = self.scan_open_scope(&scope, generation, options.start_after, &mut canceled)?;
-        self.accept_open_page("find-captures", scope, page, &mut canceled)
+            pane_count, sources, pattern, _lease: lease }))
     }
 
     /// Continue after the actual emitted row prefix of the current page. This
@@ -218,7 +268,7 @@ impl DeskSession {
             self.desk.panes().iter().filter_map(|pane| self.desk.pane_id(pane.id).ok())
                 .find(|pane| matches(*pane))
         }.ok_or(DeskSessionError::StaleQuery)?;
-        let range = hit.hit.original_range();
+        let range = hit.range;
         self.apply(expected, attempt, DeskCommand::Navigate { pane,
             offset: range.start().get(), selection: Some(range) }, canceled)
     }
@@ -263,7 +313,14 @@ impl DeskSession {
         let mut members = reserve(scope.sources.len())?;
         members.resize(scope.sources.len(), MemberStats::default());
         let mut page = OpenPage { generation, start_after, matches_seen: 0, bytes_read: 0,
-            scanned_bytes: 0, members, hits: reserve(scope.max_matches)?, _lease: lease };
+            scanned_bytes: 0, transitions: 0, members, hits: reserve(scope.max_matches)?, _lease: lease };
+        let pattern = match &scope.pattern {
+            OpenPattern::Streaming(pattern) => pattern,
+            OpenPattern::Regex(compiled) => {
+                self.scan_open_regex(scope, compiled, &mut page, canceled)?;
+                return Ok(page);
+            }
+        };
         let qgen = QueryGeneration::new(self.desk.owner(), generation)
             .map_err(|_| DeskError::IdentityExhausted)?;
         for (source_index, source) in scope.sources.iter().enumerate() {
@@ -282,7 +339,7 @@ impl DeskSession {
             // queries: a later malformed chunk must not retroactively change
             // that member's contribution when another result page is requested.
             let mut scan = ReaderSearch::new_page(capture.bytes(), request,
-                ByteLength::new(capture.bytes().len() as u64), &scope.pattern, options,
+                ByteLength::new(capture.bytes().len() as u64), pattern, options,
                 skip, true, &self.budget, worker)?;
             while scan.state() == StreamReadState::Pending {
                 scan.step(StreamReadStep::default(), qgen, &mut *canceled)?;
@@ -295,11 +352,11 @@ impl DeskSession {
             if stats.bytes_read > remaining || report.hits().len() > options.max_matches {
                 return Err(AppError::InvalidRange.into());
             }
-            page.members[source_index] = MemberStats { state: Some(report.state()),
+            page.members[source_index] = MemberStats { state: Some(OpenMemberState::Streaming(report.state())),
                 matches_seen: report.matches_seen(), scanned_bytes: stats.scanned_bytes,
                 bytes_read: stats.bytes_read, skipped_matches: report.skipped_matches(),
                 unsupported_at: report.unsupported_at().map(|offset| offset.get()),
-                expression_qualified: report.expression_qualified() };
+                expression_qualified: report.expression_qualified(), transitions: 0 };
             for (ordinal, hit) in report.hits().iter().enumerate() {
                 check(canceled)?;
                 let range = hit.original_range();
@@ -307,7 +364,7 @@ impl DeskSession {
                 let bytes = capture.bytes().get(start..end).ok_or(AppError::InvalidRange)?;
                 let text = report.matched_text(ordinal)?;
                 if bytes != report.witness_bytes(ordinal)? || bytes.len() > MAX_OPEN_MATCH_BYTES
-                    || text.len() > scope.pattern.max_witness_bytes() {
+                    || text.len() > pattern.max_witness_bytes() {
                     return Err(AppError::InvalidRange.into());
                 }
                 let global = page.matches_seen.checked_add(hit.occurrence_id()).ok_or(AppError::InvalidRange)?;
@@ -317,7 +374,7 @@ impl DeskSession {
                     return Err(AppError::InvalidRange.into());
                 }
                 page.hits.push(OpenHit { source: source_index, global_occurrence: global,
-                    hit: *hit, text: copy_text(text)? });
+                    source_occurrence: hit.occurrence_id(), range, text: copy_text(text)? });
             }
             page.matches_seen = page.matches_seen.checked_add(report.matches_seen()).ok_or(AppError::InvalidRange)?;
             page.bytes_read = page.bytes_read.checked_add(stats.bytes_read).ok_or(AppError::InvalidRange)?;
@@ -359,12 +416,16 @@ impl DeskSession {
         out.integer(page.generation)?;
         out.literal(",\"scope_generation\":")?; out.integer(scope.generation)?;
         out.literal(",\"scope_model_revision\":")?; out.integer(scope.model_revision)?;
-        out.literal(",\"mode\":")?; out.quoted(match scope.options.mode {
-            DeskFindMode::Literal if scope.options.case_sensitive => "exact-decoded-literal",
-            DeskFindMode::Literal => "unicode-lowercase-literal",
-            DeskFindMode::Expression => "decoded-text-expression",
-            DeskFindMode::Identifier => "whole-token-text-candidate",
-        })?;
+        let mode = match &scope.pattern {
+            OpenPattern::Regex(_) => "decoded-text-regex",
+            OpenPattern::Streaming(_) => match scope.options.mode {
+                DeskFindMode::Literal if scope.options.case_sensitive => "exact-decoded-literal",
+                DeskFindMode::Literal => "unicode-lowercase-literal",
+                DeskFindMode::Expression => "decoded-text-expression",
+                DeskFindMode::Identifier => "whole-token-text-candidate",
+            },
+        };
+        out.literal(",\"mode\":")?; out.quoted(mode)?;
         out.literal(",\"needle\":")?; out.quoted(&scope.needle)?;
         out.literal(",\"case_sensitive\":")?; out.boolean(scope.options.case_sensitive)?;
         out.literal(",\"count_all_matches\":")?; out.boolean(scope.options.count_all_matches)?;
@@ -384,9 +445,12 @@ impl DeskSession {
         out.literal(",\"search_complete\":")?; out.boolean(complete)?;
         out.literal(",\"match_count_complete\":")?; out.boolean(complete)?;
         out.literal(",\"rows_truncated\":")?; out.boolean(page.matches_seen > count as u64)?;
-        if scope.options.mode == DeskFindMode::Expression {
+        if let OpenPattern::Regex(compiled) = &scope.pattern {
+            compiled.encode(&mut out, page.transitions)?;
+        } else if scope.options.mode == DeskFindMode::Expression {
             out.literal(",\"query_syntax\":\"fcb-bounded-expression/1\",\"predicate_scope\":\"one-retained-capture\",\"primary_needle\":")?;
-            out.quoted(scope.pattern.text_value().ok_or(AppError::InvalidRange)?)?;
+            let OpenPattern::Streaming(pattern) = &scope.pattern else { return Err(AppError::InvalidRange.into()); };
+            out.quoted(pattern.text_value().ok_or(AppError::InvalidRange)?)?;
         }
         out.literal(",\"sources\":[")?;
         for (index, (source, member)) in scope.sources.iter().zip(&page.members).enumerate() {
@@ -403,7 +467,7 @@ impl DeskSession {
             out.literal(",\"source_revision\":")?; out.integer(capture.revision().get())?;
             out.literal(",\"label\":")?; out.quoted(capture.logical_path())?;
             out.literal(",\"source_bytes\":")?; out.integer(capture.bytes().len() as u64)?;
-            out.literal(",\"state\":")?; out.quoted(member.state.map_or("unexamined", StreamReadState::code))?;
+            out.literal(",\"state\":")?; out.quoted(member.state.map_or("unexamined", OpenMemberState::code))?;
             out.literal(",\"search_complete\":")?; out.boolean(member.complete())?;
             out.literal(",\"match_count_complete\":")?; out.boolean(member.complete())?;
             for (key, value) in [("matches_seen", member.matches_seen), ("scanned_bytes", member.scanned_bytes),
@@ -414,6 +478,7 @@ impl DeskSession {
             out.literal(",\"unsupported_at\":")?; optional(&mut out, member.unsupported_at)?;
             out.literal(",\"expression_qualified\":")?;
             match member.expression_qualified { Some(value) => out.boolean(value)?, None => out.literal("null")? }
+            if scope.pattern.is_regex() { out.literal(",\"transitions\":")?; out.integer(member.transitions)?; }
             out.literal("}")?;
         }
         out.literal("],\"hits\":[")?;
@@ -425,14 +490,14 @@ impl DeskSession {
             out.literal("{\"hit\":")?; out.integer(index as u64)?;
             out.literal(",\"source_index\":")?; out.integer(hit.source as u64)?;
             out.literal(",\"scope_occurrence_id\":")?; out.integer(hit.global_occurrence)?;
-            out.literal(",\"source_occurrence_id\":")?; out.integer(hit.hit.occurrence_id())?;
+            out.literal(",\"source_occurrence_id\":")?; out.integer(hit.source_occurrence)?;
             out.literal(",\"file_id\":")?; out.integer(capture.file().get())?;
             out.literal(",\"source_revision\":")?; out.integer(capture.revision().get())?;
             out.literal(",\"preferred_pane\":")?; out.integer(source.preferred.get())?;
-            out.literal(",\"original_range\":")?; out.range(hit.hit.original_range())?;
+            out.literal(",\"original_range\":")?; out.range(hit.range)?;
             out.literal(",\"matched_text\":")?; out.quoted(&hit.text)?;
             out.literal(",\"original_hex\":")?;
-            let (start, end) = hit.hit.original_range().as_usize_bounds().map_err(|_| AppError::InvalidRange)?;
+            let (start, end) = hit.range.as_usize_bounds().map_err(|_| AppError::InvalidRange)?;
             out.hex(capture.bytes().get(start..end).ok_or(AppError::InvalidRange)?)?;
             out.literal("}")?;
         }

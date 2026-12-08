@@ -39,7 +39,7 @@ fn signatures_and_pointer_limits_are_explicit_and_recoverable() {
     let _guard = crate::reader_ffi::FFI_TEST_LOCK.lock().unwrap();
     let desk = fcb_desk_create(); assert_ne!(desk, 0); consume(fcb_desk_start(desk));
     // Invalid modes/flags/lengths reject a null pointer before any dereference.
-    for (mode, flags, length) in [(3, 0, 1), (0, 4, 1), (0, 0, 1025),
+    for (mode, flags, length) in [(4, 0, 1), (3, 1, 1), (3, 3, 1), (0, 4, 1), (0, 0, 1025),
         (0, 0, u64::MAX), (0, 0, 0), (0, 0, 1)] {
         let error = consume(unsafe { fcb_desk_find_captures(desk, 0, 1, mode,
             flags, 0, 1, 1024, std::ptr::null(), length) });
@@ -136,4 +136,42 @@ fn registry_cancel_preserves_the_accepted_frozen_query_and_does_not_affect_anoth
     assert!(matches!(foreign, Err(AccessError::Desk(fcb_app::host::desk::DeskSessionError::MissingQuery))));
     assert_eq!(field(desks.execute(other, Command::State, || false).unwrap().as_str(), "model_revision"), 0);
     desks.close(desk).unwrap(); desks.close(other).unwrap();
+}
+
+#[test]
+fn regex_abi_freezes_mixed_encodings_pages_and_exact_activation_without_reopening_sources() {
+    let _guard = crate::reader_ffi::FFI_TEST_LOCK.lock().unwrap();
+    let root = directory(); let first = root.join("first.txt"); let second = root.join("second.txt");
+    fs::write(&first, b"a1 a22").unwrap();
+    let utf16: Vec<u8> = "\u{feff}a333".encode_utf16().flat_map(u16::to_le_bytes).collect();
+    fs::write(&second, &utf16).unwrap();
+    let first_path = CString::new(first.as_os_str().as_encoded_bytes()).unwrap();
+    let second_path = CString::new(second.as_os_str().as_encoded_bytes()).unwrap();
+    let desk = fcb_desk_create(); assert_ne!(desk, 0); consume(fcb_desk_start(desk));
+    let opened = consume(unsafe { fcb_desk_open(desk, 0, 1, first_path.as_ptr()) });
+    consume(unsafe { fcb_desk_apply(desk, 1, 2, 6, field(&opened, "pane"), 0, 0, std::ptr::null()) });
+    let opened = consume(unsafe { fcb_desk_open(desk, 2, 3, second_path.as_ptr()) });
+    let second_pane = field(&opened, "active_pane");
+    fs::write(&first, b"replaced").unwrap(); fs::write(&second, b"replaced").unwrap();
+    let generation = 9_007_199_254_740_993;
+    let page = begin(desk, 3, generation, 3, 2, 0, 1, 4096, b"a[0-9]+");
+    assert!(page.contains("\"mode\":\"decoded-text-regex\""));
+    assert!(page.contains("\"query_syntax\":\"fcb-bounded-regex/1\""));
+    assert_eq!(field(&page, "matches_seen"), 3);
+    assert!(page.contains("\"matched_text\":\"a1\""));
+    assert!(begin(desk, 3, generation + 1, 3, 2, 0, 1, 4096, b"(?=a)").contains("REGEX_UNSUPPORTED_SYNTAX"));
+    let later = consume(fcb_desk_find_captures_next(desk, 3, generation, generation + 2));
+    assert!(later.contains("\"matched_text\":\"a22\""));
+    let last = consume(fcb_desk_find_captures_next(desk, 3, generation + 2, generation + 3));
+    assert_eq!(field(&last, "scope_generation"), generation);
+    assert_eq!(field(&last, "scope_occurrence_id"), 3);
+    assert!(last.contains("\"original_range\":{\"start\":\"2\",\"end\":\"10\"}"));
+    assert!(last.contains("\"original_hex\":\"6100330033003300\""));
+    let activated = consume(fcb_desk_activate_capture_hit(desk, 3, 4, generation + 3, 0));
+    assert_eq!(field(&activated, "active_pane"), second_pane);
+    let selected = consume(fcb_desk_window(desk, 4, second_pane, 0, 64));
+    assert!(selected.contains("a333") && !selected.contains("replaced"));
+    assert!(selected.contains("\"selection\":{\"start\":\"2\",\"end\":\"10\"}"));
+    assert_eq!(field(&last, "additional_source_bytes_read"), 0);
+    assert_eq!(fcb_desk_close(desk), 1);
 }
