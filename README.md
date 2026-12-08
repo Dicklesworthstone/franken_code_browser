@@ -326,6 +326,16 @@ malformed encoding or output limit prevents including readable text; original
 bytes and notes remain available. This source implementation awaits
 independent executable and physical-Mac verification.
 
+**Regex can search the Reading Desk's open sources.** Choose **Open sources**
+and **Regex** to search exact captured files together, including restored
+checkpoints and sources from different projects. Results retain the matched
+spelling and original byte ranges, support later pages over the same frozen
+scope, and activate an existing pane of the exact capture. The shared bounded
+engine reports oversized, malformed or work-limited sources as incomplete
+coverage. See [Find in open sources](native/macos/README.md#searching-the-reading-desks-open-sources)
+for syntax, limits and exact navigation. Production and regression sources are
+included; executable and physical-Mac verification remain pending.
+
 **Find can search the Reading Desk's kept passages.** Choose **Kept passages**
 to search saved selections from large-file readers, retained captures and
 streamed search, including passages recovered from checkpoints. **Text** finds

@@ -134,14 +134,18 @@ private final class AtlasDeskFileAccess {
                 HStack {
                     Text("Find in open sources").font(.callout.weight(.semibold))
                     Picker("Find mode", selection: $model.searchMode) {
-                        ForEach(AtlasDeskSearchMode.allCases) { mode in Text(mode.label).tag(mode) }
+                        ForEach(model.searchModes) { mode in Text(mode.label).tag(mode) }
                     }.labelsHidden().frame(width: 125)
                     TextField("Search retained captures…", text: $model.searchQuery)
                         .textFieldStyle(.roundedBorder)
                         .onSubmit { showSearchResults = true; panelNotice = ""; model.findOpenSources() }
                         .accessibilityLabel("Find in open Desk sources, up to 1024 UTF-8 bytes")
-                    Toggle("Match case", isOn: $model.searchCaseSensitive).toggleStyle(.checkbox)
-                        .help("When off, matching uses Unicode lowercase. It does not normalize text or perform full case folding.")
+                    if model.searchMode == .regex {
+                        Text("Case-sensitive").font(.caption).foregroundStyle(.secondary)
+                    } else {
+                        Toggle("Match case", isOn: $model.searchCaseSensitive).toggleStyle(.checkbox)
+                            .help("When off, matching uses Unicode lowercase. It does not normalize text or perform full case folding.")
+                    }
                     Button("Find") { showSearchResults = true; panelNotice = ""; model.findOpenSources() }
                         .disabled(!model.canFindOpenSources)
                     Button("Clear") { model.clearSearch() }
@@ -343,6 +347,9 @@ private final class AtlasDeskFileAccess {
         case "byte-limit": return "The captured-source scan byte allowance was reached."
         case "read-call-limit": return "The bounded read-call allowance was reached."
         case "short-read": return "The captured source was not fully read."
+        case "regex-source-limit": return "This source exceeds the 1 MiB Regex input limit; later smaller sources were still considered."
+        case "decoded-limit": return "The decoded source exceeds the 1 MiB Regex limit; later sources were still considered."
+        case "work-limit": return "The Regex work allowance was reached. No partial matches from this source were accepted."
         case "unexamined": return "This source was outside the remaining scan allowance."
         default: return "This source's search coverage is incomplete."
         }

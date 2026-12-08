@@ -204,7 +204,7 @@ extension AtlasReadingDeskTransport {
                     return take(fcb_desk_import_reader_byte_passage(handle, revision, attempt, reader, start, end))
                 })
         }, search: AtlasDeskSearchTransport(begin: { handle, revision, generation, mode, caseSensitive, query in
-            guard generation > 0, AtlasDeskSearchTransport.validQuery(query) else { return nil }
+            guard generation > 0, AtlasDeskSearchTransport.validQuery(query), mode != .regex || caseSensitive else { return nil }
             return Array(query.utf8).withUnsafeBufferPointer { bytes in
                 take(fcb_desk_find_captures(handle, revision, generation, mode.rawValue,
                     caseSensitive ? 2 : 3, 0, AtlasDeskSearchTransport.retainedLimit,
@@ -219,7 +219,7 @@ extension AtlasReadingDeskTransport {
         }, clear: { handle, revision, generation in
             guard generation > 0 else { return nil }
             return take(fcb_desk_clear_capture_query(handle, revision, generation))
-        }), passageSearch: AtlasDeskPassageSearchTransport(begin: { handle, revision, generation, mode, caseSensitive, query in
+        }, supportsRegex: true), passageSearch: AtlasDeskPassageSearchTransport(begin: { handle, revision, generation, mode, caseSensitive, query in
             guard generation > 0, !query.isEmpty, query.count <= AtlasDeskPassageSearchTransport.maximumQueryBytes,
                   mode != .bytes || caseSensitive,
                   mode == .bytes || String(data: Data(query), encoding: .utf8) != nil else { return nil }

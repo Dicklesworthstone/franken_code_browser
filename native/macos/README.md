@@ -3201,7 +3201,7 @@ and physical-Mac qualification remain pending.
 The Reading Desk can search its open complete-source panes together. Choose
 **Open sources** under **Find in**, keep the files you want to investigate in
 the Desk, enter a query in **Find in open
-sources**, and choose literal text, an expression or an identifier. The search
+sources**, and choose literal text, an expression, an identifier or **Regex**. The search
 uses the exact captures already retained by the Desk, including captures from
 different projects and restored checkpoints. It performs no source-path reads.
 
@@ -3218,6 +3218,29 @@ results are whole-token textual candidates, including comments and strings.
 Expressions can combine a primary phrase with required and excluded terms;
 those predicates apply within each source independently. Path and language
 filters require repository metadata and are unavailable in this scope.
+
+**Regex** uses the shared bounded first-party engine and is always
+case-sensitive. Character classes, grouping, alternation, repetition and
+whole-input anchors are available; lookaround, backreferences and patterns
+that can match empty input receive an explicit error. Matches are leftmost,
+longest and nonoverlapping. The controls show that fixed case policy while
+preserving your case preference for the other modes. Older injected transports
+that do not advertise Regex keep their existing mode choices.
+
+Regex admits at most **1 MiB in both original and decoded form per source** and
+**67,108,864 aggregate transitions** per result window. The source list explains
+size exclusions, malformed text, decoded-size limits, exhausted work and
+unexamined sources. Incomplete sources contribute no tentative matches;
+later healthy sources remain searchable after source-size or decoding
+exclusions. The query can retain matches of up to **16 KiB in both original and
+decoded form**. A larger retained match returns a specific error and preserves
+the preceding accepted query; narrow the pattern to obtain navigable results.
+
+The native decoder verifies the Regex syntax/matching policy, work limits,
+per-source coverage and transition totals before enabling rows. A result's
+matched spelling can differ from its pattern: searching `a[0-9]+` can select
+`a333` at its exact original UTF-8 or UTF-16 range. Existing frozen continuation,
+lost-response reconciliation and capture-specific activation apply to Regex.
 
 The native query retains up to 64 hits at a time and counts matches across the
 frozen captures within a 32 MiB aggregate scan allowance. Its results distinguish

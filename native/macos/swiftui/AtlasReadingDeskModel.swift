@@ -174,6 +174,9 @@ private final class AtlasDeskCancellation: @unchecked Sendable {
     var supportsStreamByteExcerpts: Bool { transport.stream?.keepBytes != nil && transport.observed != nil }
     var supportsRecovery: Bool { recovery != nil }
     var supportsSearch: Bool { transport.search != nil }
+    var searchModes: [AtlasDeskSearchMode] {
+        AtlasDeskSearchMode.allCases.filter { $0 != .regex || transport.search?.supportsRegex == true }
+    }
     var supportsPassageSearch: Bool { transport.passageSearch != nil && transport.observed != nil }
     var canFindKeptPassages: Bool {
         canOperate && supportsPassageSearch && state?.observedPassages.isEmpty == false
@@ -189,7 +192,7 @@ private final class AtlasDeskCancellation: @unchecked Sendable {
     }
     var canFindOpenSources: Bool {
         canOperate && supportsSearch && state?.panes.isEmpty == false
-            && AtlasDeskSearchTransport.validQuery(searchQuery)
+            && searchModes.contains(searchMode) && AtlasDeskSearchTransport.validQuery(searchQuery)
     }
     var canFindNextWindow: Bool {
         canOperate && searchAuthorityVerified && searchPage?.nextStartAfter != nil
@@ -457,7 +460,7 @@ private final class AtlasDeskCancellation: @unchecked Sendable {
             }
             return
         }
-        let query = searchQuery, mode = searchMode, caseSensitive = searchCaseSensitive
+        let query = searchQuery, mode = searchMode, caseSensitive = searchMode == .regex || searchCaseSensitive
         runSearch { state, generation in
             let json = search.begin(state.owner, state.revision, generation, mode, caseSensitive, query)
             return try AtlasDeskSearchPage.decode(json, state: state, generation: generation,
@@ -619,6 +622,10 @@ private final class AtlasDeskCancellation: @unchecked Sendable {
                 case "DESK_NO_QUERY", "DESK_STALE_QUERY": return "These result rows no longer own the accepted Desk query. Run Find again."
                 case "DESK_NO_MORE_MATCHES": return "There are no later matches in this captured scope."
                 case "DESK_EXPRESSION_SCOPE_UNSUPPORTED": return "Desk expressions support text predicates within each capture. Use project search for path or language filters."
+                case "REGEX_SYNTAX", "REGEX_UNSUPPORTED_SYNTAX": return "This Regex pattern uses invalid or unsupported syntax. Use character classes, grouping, alternation and repetition; lookaround and backreferences are unavailable."
+                case "REGEX_NULLABLE_PATTERN", "REGEX_NULLABLE_REPETITION": return "Regex must consume text. Patterns or repeated groups that can match an empty string are unsupported."
+                case "REGEX_STATE_LIMIT", "REGEX_NESTING_LIMIT": return "This Regex pattern exceeds the bounded engine's complexity limit. Simplify its groups or alternatives."
+                case "DESK_REGEX_MATCH_LIMIT": return "A Regex match exceeds the 16 KiB limit for an exact retained result. Narrow the pattern; the preceding accepted results remain available."
                 default: return "Find could not finish (\(code))."
                 }
             }

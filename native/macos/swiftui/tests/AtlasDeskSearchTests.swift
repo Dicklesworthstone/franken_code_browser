@@ -48,6 +48,8 @@ private final class DeskSearchFixture: @unchecked Sendable {
     private var omitQueryMetadata = false
     private var activationCount = 0
     private var closes = 0
+    private let supportsRegex: Bool
+    init(supportsRegex: Bool = false) { self.supportsRegex = supportsRegex }
     private let owner: UInt64 = 44
     private let captures: [Capture] = [
         Capture(file: 1, label: "/checkpoint/one.rs", bytes: 12, witnesses: [
@@ -65,7 +67,7 @@ private final class DeskSearchFixture: @unchecked Sendable {
             search: AtlasDeskSearchTransport(begin: { [self] in begin($0, $1, $2, $3, $4, $5) },
                 next: { [self] in next($0, $1, $2, $3) },
                 activate: { [self] in activate($0, $1, $2, $3, $4) },
-                clear: { [self] in clear($0, $1, $2) }))
+                clear: { [self] in clear($0, $1, $2) }, supportsRegex: supportsRegex))
     }
     func rejectNext() { locked { failBeforeAcceptance = true } }
     func failNextStateRead() { locked { failedStateReads += 1 } }
@@ -260,7 +262,7 @@ private final class DeskSearchFixture: @unchecked Sendable {
         result["match_count_complete"] = complete == query.sources.count
         result["rows_truncated"] = count > rows.count
         result["scan_bytes_read"] = String(query.sources.reduce(UInt64(0)) { $0 + $1.capture.bytes })
-        result["scanned_bytes"] = String(query.sources.reduce(UInt64(0)) { $0 + ($1.capture.unsupported ? 0 : $1.capture.bytes) })
+        result["scanned_bytes"] = String(query.sources.reduce(UInt64(0)) { $0 + ($1.capture.unsupported && query.mode != .regex ? 0 : $1.capture.bytes) })
         result["matches_seen"] = String(count); result["retained_hits"] = String(rows.count)
         let panes = query.sources.reduce(0) { $0 + $1.panes.count }
         result["pane_count"] = String(panes); result["source_count"] = String(query.sources.count)
@@ -271,22 +273,30 @@ private final class DeskSearchFixture: @unchecked Sendable {
         if query.mode == .expression {
             result["query_syntax"] = "fcb-bounded-expression/1"
             result["predicate_scope"] = "one-retained-capture"; result["primary_needle"] = "a1"
+        } else if query.mode == .regex {
+            result["requested_mode"] = "regex"; result["realized_mode"] = "decoded-text-regex"
+            result["query_syntax"] = "fcb-bounded-regex/1"
+            result["match_policy"] = "leftmost-longest-nonoverlapping"
+            result["transition_limit"] = "67108864"; result["transitions"] = String(complete * 20)
+            result["max_regex_source_bytes"] = "1048576"; result["max_match_witness_bytes"] = "16384"
         }
         var preceding: UInt64 = 0
         result["sources"] = query.sources.enumerated().map { index, source -> [String: Any] in
             let capture = source.capture, seen = UInt64(capture.witnesses.count)
             let skipped = min(query.start > preceding ? query.start - preceding : 0, seen)
             preceding += seen
-            return ["source_index": String(index), "preferred_pane": String(source.panes[0]),
+            var row: [String: Any] = ["source_index": String(index), "preferred_pane": String(source.panes[0]),
                 "panes": source.panes.map { String($0) }, "file_id": String(capture.file),
                 "source_revision": String(capture.file), "label": capture.label, "source_bytes": String(capture.bytes),
                 "state": capture.unsupported ? "unsupported-text" : "complete-observed-input",
                 "search_complete": !capture.unsupported, "match_count_complete": !capture.unsupported,
-                "matches_seen": String(seen), "scanned_bytes": String(capture.unsupported ? 0 : capture.bytes),
+                "matches_seen": String(seen), "scanned_bytes": String(capture.unsupported && query.mode != .regex ? 0 : capture.bytes),
                 "scan_bytes_read": String(capture.bytes), "skipped_matches": String(skipped),
                 "retained_hits": String(rows.filter { $0.0 == index }.count),
-                "unsupported_at": capture.unsupported ? "0" as Any : NSNull(),
+                "unsupported_at": capture.unsupported && query.mode != .regex ? "0" as Any : NSNull(),
                 "expression_qualified": query.mode == .expression && !capture.unsupported ? true as Any : NSNull()]
+            if query.mode == .regex { row["transitions"] = capture.unsupported ? "0" : "20" }
+            return row
         }
         result["hits"] = rows.enumerated().map { index, row -> [String: Any] in
             let source = query.sources[row.0], witness = row.2
@@ -307,7 +317,9 @@ private final class DeskSearchFixture: @unchecked Sendable {
 @main enum AtlasDeskSearchTests {
     @MainActor static func main() async throws {
         try decoder()
+        try regexDecoder()
         try await model()
+        try await regexModel()
         print("Desk open-capture Find wire, frozen windows, exact activation and cancellation fixtures passed")
     }
     private static func rewritten(_ json: String, _ change: (inout [String: Any]) -> Void) throws -> String {
@@ -374,6 +386,11 @@ private final class DeskSearchFixture: @unchecked Sendable {
         let fixture = DeskSearchFixture(), model = AtlasReadingDeskModel(transport: fixture.transport)
         model.start(); try await idle(model)
         precondition(model.supportsSearch && model.state?.panes.count == 4)
+        precondition(!model.searchModes.contains(.regex), "Legacy transports do not advertise Regex")
+        model.searchQuery = "a[0-9]"; model.searchMode = .regex
+        precondition(!model.canFindOpenSources)
+        model.findOpenSources(); precondition(fixture.queries == 0)
+        model.searchMode = .literal
         model.searchQuery = "a1"; model.findOpenSources(); try await idle(model)
         precondition(model.searchPage?.generation == 1 && model.searchAuthorityVerified)
         precondition(model.searchPage?.hits.count == 2 && model.canFindNextWindow)
@@ -430,6 +447,82 @@ private final class DeskSearchFixture: @unchecked Sendable {
         model.clearSearch(); try await idle(model)
         precondition(model.searchPage == nil && model.searchQuery == "a1")
         precondition(fixture.activations == 2, "Search never activates a source implicitly")
+        model.close()
+    }
+    private static func regexDecoder() throws {
+        let fixture = DeskSearchFixture(supportsRegex: true), transport = fixture.transport.search!
+        let state = try AtlasDeskState.decode(fixture.currentState, handle: 44)
+        let pattern = "a[0-9]+"
+        let json = transport.begin(44, 1, 1, .regex, true, pattern)!
+        let page = try AtlasDeskSearchPage.decode(json, state: state, generation: 1,
+            query: pattern, mode: .regex, caseSensitive: true)
+        precondition(page.totalMatches == 3 && page.hits.count == 2 && !page.complete)
+        precondition(page.hits[0].matched_text == "a1" && page.query == pattern,
+            "A verified Regex witness is matched source spelling, not the pattern text")
+        precondition(page.sources[2].state == "unsupported-text" && page.sources[2].matches_seen.value == 0)
+        let corruptions: [(inout [String: Any]) -> Void] = [
+            { $0["query_syntax"] = "unbounded-regex" }, { $0["requested_mode"] = "literal" },
+            { $0["match_policy"] = "overlapping" }, { $0["case_sensitive"] = false },
+            { $0.removeValue(forKey: "transition_limit") }, { $0["transition_limit"] = "67108865" },
+            { $0["transitions"] = "67108865" }, { $0["transitions"] = "39" },
+            { $0["max_regex_source_bytes"] = "1048577" }, { $0["max_match_witness_bytes"] = "16385" },
+            { $0["primary_needle"] = "a1" },
+            { object in
+                var sources = object["sources"] as! [[String: Any]]
+                sources[0].removeValue(forKey: "transitions"); object["sources"] = sources
+            },
+            { object in
+                var sources = object["sources"] as! [[String: Any]]
+                sources[0]["transitions"] = String(UInt64.max); object["sources"] = sources
+            },
+            { object in
+                var sources = object["sources"] as! [[String: Any]]
+                sources[2]["unsupported_at"] = "0"; object["sources"] = sources
+            },
+            { object in
+                var sources = object["sources"] as! [[String: Any]]
+                sources[2]["state"] = "regex-source-limit"; object["sources"] = sources
+            }
+        ]
+        for corrupt in corruptions {
+            do {
+                _ = try AtlasDeskSearchPage.decode(try rewritten(json, corrupt), state: state,
+                    generation: 1, query: pattern, mode: .regex, caseSensitive: true)
+                preconditionFailure("Corrupted Regex semantics or work accounting were admitted")
+            } catch AtlasReadingDeskError.invalidResponse { }
+        }
+        let after = try AtlasDeskState.decode(fixture.currentState, handle: 44)
+        let next = try AtlasDeskSearchPage.decode(transport.next(44, 1, 1, 2), state: after,
+            generation: 2, query: pattern, mode: .regex, caseSensitive: true, previous: page)
+        precondition(next.pageStart == 2 && next.scopeGeneration == 1 && next.nextStartAfter == nil)
+        precondition(next.hits[0].original_range.start == 6 && next.hits[0].original_range.end == 10)
+        precondition(next.hits[0].original_hex == "61003100")
+    }
+    @MainActor private static func regexModel() async throws {
+        let fixture = DeskSearchFixture(supportsRegex: true)
+        let model = AtlasReadingDeskModel(transport: fixture.transport)
+        model.start(); try await idle(model)
+        precondition(model.searchModes.contains(.regex))
+        model.searchMode = .regex; model.searchCaseSensitive = false; model.searchQuery = "a[0-9]+"
+        model.findOpenSources(); try await idle(model)
+        precondition(model.searchPage?.mode == .regex && model.searchPage?.caseSensitive == true)
+        precondition(model.searchAuthorityVerified && model.searchPage?.totalMatches == 3)
+        model.findNextWindow(); try await idle(model)
+        precondition(model.searchPage?.pageStart == 2 && model.searchPage?.scopeGeneration == 1)
+        model.activateSearchHit(generation: 2, index: 0); try await idle(model)
+        precondition(model.state?.activePane == 12 && model.page?.text == "a1")
+        precondition(model.state?.active?.location.selection?.start == 6 && model.state?.active?.location.selection?.end == 10)
+        fixture.rejectNext(); model.searchQuery = "(?=a)"; model.findOpenSources(); try await idle(model)
+        precondition(model.searchPage?.generation == 2 && model.searchAuthorityVerified)
+        precondition(model.searchPage?.query == "a[0-9]+" && model.searchQuery == "(?=a)")
+        fixture.loseNextAcceptedReply(); model.searchQuery = "a[0-9]+"; model.findOpenSources(); try await idle(model)
+        precondition(model.searchPage?.generation == 2 && !model.searchAuthorityVerified)
+        precondition(!model.canActivateSearchHit(generation: 2, index: 0))
+        model.findOpenSources(); try await idle(model)
+        precondition(model.searchAuthorityVerified && model.searchPage?.mode == .regex)
+        model.clearSearch(); try await idle(model)
+        precondition(model.searchPage == nil && model.searchQuery == "a[0-9]+")
+        precondition(fixture.activations == 1)
         model.close()
     }
     @MainActor private static func idle(_ model: AtlasReadingDeskModel) async throws {
