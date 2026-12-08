@@ -185,6 +185,7 @@ private final class BracketFixture: @unchecked Sendable {
         try exactOriginalCoordinatesAndReceipts()
         try sourceLimitAdmission()
         await navigatesAcrossPagesAndBack()
+        await selectsMatchedBlockAcrossPages()
         await navigatesBeyondFormerLimitAndPreservesAcceptedSelection()
         await refusalsPreserveSelectionAndHistory()
         await cancellationAndStaleDelivery()
@@ -293,6 +294,38 @@ private final class BracketFixture: @unchecked Sendable {
         model.back()
         await wait("bracket history did not restore far source page") { !model.busy && model.page?.start == 69_745 }
         check(fixture.calls.opened == 1, "back navigation reread disk")
+    }
+
+    private static func selectsMatchedBlockAcrossPages() async {
+        let fixture = BracketFixture(), model = await open(fixture)
+        defer { model.close() }
+        let opening = await select(model, NSRange(location: 0, length: 1))
+        let navigation = model.navigation, source = model.source
+        fixture.setMode(.wrongMate)
+        check(model.useMatchingBracket(.selectBlock, selectionID: opening), "block verification did not start")
+        await wait("invalid block verification did not return") { !model.busy }
+        check(model.currentByteSelection == nil && model.textSelection?.id == opening,
+              "invalid opposite character promoted to a block")
+        fixture.setMode(.matched)
+        check(model.useMatchingBracket(.selectBlock, selectionID: opening), "block selection refused")
+        await wait("cross-page selection did not finish") { !model.busy }
+        check(model.currentByteSelection?.start == 0 && model.currentByteSelection?.end == UInt64(fixture.raw.count)
+              && model.currentByteSelection!.identity.matches(model.page!.identity),
+              "cross-page selection omitted a delimiter or lost capture identity")
+        check(model.source === source && model.navigation == navigation && !model.canGoBack
+              && model.textSelection == nil && model.nativeSelectionRange == nil && fixture.calls.opened == 1,
+              "selecting a block changed pages, created history or fabricated a native selection")
+
+        let again = await select(model, NSRange(location: 0, length: 1))
+        check(model.goToMatchingBracket(selectionID: again), "closing bracket could not be reached")
+        await wait("closing bracket did not resolve") { !model.busy && model.textSelection?.originalStart == 70_001 }
+        let closing = model.textSelection!.id, farPage = model.navigation
+        check(!model.useMatchingBracket(.selectBlock, selectionID: opening), "old selection selected a new block")
+        check(model.useMatchingBracket(.selectBlock, selectionID: closing), "backward block action refused")
+        await wait("backward block did not finish") { !model.busy }
+        check(model.currentByteSelection?.start == 0 && model.currentByteSelection?.end == UInt64(fixture.raw.count)
+              && model.navigation == farPage && model.canGoBack && fixture.calls.opened == 1,
+              "selecting from the closing bracket reversed the range or navigated")
     }
 
     private static func navigatesBeyondFormerLimitAndPreservesAcceptedSelection() async {

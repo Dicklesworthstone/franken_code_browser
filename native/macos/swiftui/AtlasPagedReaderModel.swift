@@ -286,12 +286,16 @@ enum AtlasReaderCurrentComparisonScope: Equatable, Sendable {
     @discardableResult func selectOriginalBytes(start: UInt64, end: UInt64) -> Bool {
         guard canSelectOriginalBytes, let page,
               let selected = try? AtlasReaderByteSelection(identity: page.identity, start: start, end: end) else { return false }
+        installByteSelection(selected)
+        return true
+    }
+
+    private func installByteSelection(_ selected: AtlasReaderByteSelection) {
         clearTextSelection()
         caretIntent = nil
         comparisonSelection = nil
         bracketSelection = nil
         byteSelection = selected
-        return true
     }
 
     /// A Hex-grid callback belongs to one accepted page presentation. It must
@@ -496,9 +500,15 @@ enum AtlasReaderCurrentComparisonScope: Equatable, Sendable {
             && searchableSelection?.matchingBracket != nil
     }
 
-    /// Keep the existing page, exact text selection and history until both the
-    /// lexical receipt and its independently read destination are verified.
+    enum MatchingBracketAction { case jump, selectBlock }
+
     @discardableResult func goToMatchingBracket(selectionID: UUID) -> Bool {
+        useMatchingBracket(.jump, selectionID: selectionID)
+    }
+
+    /// Both actions require the retained lexical receipt and an independent
+    /// read that verifies the matching character in its original encoding.
+    @discardableResult func useMatchingBracket(_ action: MatchingBracketAction, selectionID: UUID) -> Bool {
         guard canGoToMatchingBracket, let selection = searchableSelection,
               selection.id == selectionID, let intent = textSelectionIntent else { return false }
         let ticket = begin(delimiter: true)
@@ -525,17 +535,25 @@ enum AtlasReaderCurrentComparisonScope: Equatable, Sendable {
                 let destination = try await withTaskCancellationHandler(operation: { try await mapping.value },
                     onCancel: { mapping.cancel() })
                 guard acceptsDelimiter(ticket: ticket, selection: selection, intent: intent),
-                      let nativeRange = destination.nativeRange,
-                      install(next, request: request, moving: history.visit(request)) else {
-                    throw AtlasReaderError.canceled
+                      let nativeRange = destination.nativeRange else { throw AtlasReaderError.canceled }
+
+                switch action {
+                case .jump:
+                    guard install(next, request: request, moving: history.visit(request)) else {
+                        throw AtlasReaderError.canceled
+                    }
+                    bracketSelection = destination
+                    delimiterWork = false
+                    notice = result.notice
+                    // Programmatic navigation must resolve the mate's original
+                    // bytes again before copying or starting another action.
+                    if let source { updateTextSelection(source: source, navigation: navigation, range: nativeRange) }
+                case .selectBlock:
+                    let block = try AtlasReaderByteSelection(identity: selection.identity,
+                        start: min(selection.originalStart, range.start), end: max(selection.originalEnd, range.end))
+                    installByteSelection(block)
+                    notice = "Selected matched block including both brackets. " + result.notice
                 }
-                bracketSelection = destination
-                delimiterWork = false
-                notice = result.notice
-                // Programmatic AppKit navigation does not emit a user selection
-                // callback. Resolve the displayed mate through the same exact
-                // selection path so repeated jumps and copying retain provenance.
-                if let source { updateTextSelection(source: source, navigation: navigation, range: nativeRange) }
                 finish(ticket)
             } catch { fail(error, ticket: ticket) }
         }

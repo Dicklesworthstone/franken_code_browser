@@ -505,6 +505,9 @@ import AppKit
                         Button("Go to matching bracket") { model.goToMatchingBracket(selectionID: selected.id) }
                             .disabled(!model.canGoToMatchingBracket)
                             .help("Select one parenthesis, square bracket, or brace. Uses lexical structure across the complete retained source and skips comments and strings; the result is a candidate, without compiler semantics.")
+                        Button("Select matched block") { model.useMatchingBracket(.selectBlock, selectionID: selected.id) }
+                            .disabled(!model.canGoToMatchingBracket)
+                            .help("Select the original bytes between the two brackets, including both ends, even across pages. Keep or export the complete block.")
                         Menu("Search selection") {
                             Button("Find text in this file") { model.findSelectedText(selectionID: selected.id) }
                                 .disabled(!model.canFindSelectedText)
