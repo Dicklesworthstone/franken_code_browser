@@ -301,3 +301,41 @@ fn range_query_refuses_incomplete_options_invalid_lengths_and_missing_members() 
     assert_eq!(code, EXIT_ERROR);
     assert_eq!(missing.get("error").get("code").text(), "SNAPSHOT_DIFF_UNAVAILABLE_PAIR");
 }
+
+#[test]
+fn compare_two_chosen_paths_with_distinct_ordinals_policies_and_original_ranges() {
+    let f = Fixture::new();
+    f.write(true, &[entry(b"a", b"other"), entry(b"old/\xff", b"\xff\xfeA\0B\0")], false, "policy-before");
+    f.write(false, &[entry(b"new/x.rs", b"\xff\xfeY\0A\0B\0")], false, "policy-after");
+    let paths = ["--before-member-hex", "6f6c642fff", "--after-member", "new/x.rs"];
+    let (code, whole) = invoke(&extra(&f, &paths), || false);
+    assert_eq!(code, 1);
+    assert_eq!(whole.get("command").text(), "snapshot-diff-members");
+    assert_eq!(whole.get("relation").text(), "different");
+    assert_eq!(whole.get("before_path").get("hex").text(), "6f6c642fff");
+    assert_eq!(whole.get("after_path").get("hex").text(), "6e65772f782e7273");
+    assert_eq!(whole.get("before").get("ordinal").number(), 1);
+    assert_eq!(whole.get("after").get("ordinal").number(), 0);
+    assert!(!whole.get("history_inferred").flag());
+    let mut ranged = paths.to_vec();
+    ranged.extend(["--before-range", "2..6", "--after-range", "4..8"]);
+    let (code, exact) = invoke(&extra(&f, &ranged), || false);
+    assert_eq!(code, EXIT_OK);
+    assert_eq!(exact.get("relation").text(), "identical");
+    assert_eq!(exact.get("spans").array()[0].get("after").get("start").number(), 4);
+}
+
+#[test]
+fn paired_member_flags_reject_partial_selections_and_listing_options_before_io() {
+    let f = Fixture::new(); // No archives exist: all errors must originate at admission.
+    for flags in [
+        vec!["--before-member", "old"],
+        vec!["--after-member", "new"],
+        vec!["--before-member", "old", "--after-member", "new", "--directory", "src"],
+        vec!["--before-member", "old", "--after-member", "new", "--limit", "0"],
+        vec!["--before-member", "old", "--after-member", "new", "--skip-changes", "1"],
+    ] {
+        let (code, error) = invoke(&extra(&f, &flags), || false);
+        assert_eq!(code, EXIT_ERROR); assert_eq!(error.get("error").get("code").text(), "SNAPSHOT_DIFF_PAIR_OPTIONS");
+    }
+}

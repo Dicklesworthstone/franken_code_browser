@@ -2935,3 +2935,18 @@ archive digests, the member digests and absolute original-byte offsets. Exit
 0 means the selected bytes are equal, 1 means different, and 3 means the
 requested detail is partial. Bytes elsewhere in the two files do not affect
 the selected-range relation.
+
+When a file has moved, choose one exact member path from each archive. This
+compares their captured original bytes independently of the ordinary
+added/removed path listing. Use `--before-member-hex` or `--after-member-hex`
+for a native path containing non-UTF-8 bytes. Each response identifies both
+archive digests, both member paths, and both content digests.
+
+```sh
+fcb snapshot diff before.fcbs after.fcbs \
+  --before-member src/old_parser.rs --after-member crates/parser/src/lib.rs --json
+```
+
+Add `--before-range START..END` and `--after-range START..END` to compare a
+passage that has moved within the file. Selecting two paths records a user
+choice and makes no historical rename claim.
