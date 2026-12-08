@@ -157,7 +157,7 @@ struct AtlasProjectStartup {
                 guard Self.validRoot(value) else { return .invalidRoot }
                 namedRoot = value
             } else if argument == "-fcb.file-hex" || argument == "-fcb.relative-file-hex"
-                        || argument == "-fcb.line" || argument == "-fcb.column" || argument == "-fcb.file-bytes" {
+                        || argument == "-fcb.line" || argument == "-fcb.column" || argument == "-fcb.offset" || argument == "-fcb.file-bytes" {
                 // Filename decoding and capture authority belong exclusively to
                 // AtlasStartupFileRequest. Its value is never a project path.
                 guard index < arguments.count else { return .invalidRoot }

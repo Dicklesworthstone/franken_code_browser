@@ -76,6 +76,16 @@ import Foundation
         require(outcome(argv("x") + [String(repeating: "a", count: 32_768), String(repeating: "b", count: 32_768)]) == .invalid, "total byte bound")
     }
     static func requestedLinesPreserveFullWidthIdentity() {
+        for offset in [UInt64(0), 9_007_199_254_740_993, .max] {
+            let args = argv("main.rs") + ["-fcb.offset", String(offset)]
+            require(outcome(args) == .observe(path: "main.rs", line: nil, offset: offset),
+                "Offsets always use direct range access, including small files")
+            require(outcome(args, permitted: false) == .grantRequired, "An offset cannot grant file access")
+            for other in [["-fcb.offset", "0"], ["-fcb.line", "1"], ["-fcb.column", "1"]] {
+                require(outcome(args + other) == .invalid, "Ambiguous startup coordinates must be rejected")
+            }
+        }
+        require(outcome(argv("main.rs") + ["-fcb.offset", "01"]) == .invalid, "Noncanonical offset")
         let location = argv("main.rs") + ["-fcb.column", String(UInt64.max), "-fcb.line", "20"]
         require(outcome(location) == .open(path: "main.rs", line: 20, column: .max),
             "retained reader receives the exact column regardless of argument order")

@@ -11,6 +11,7 @@ use fcb_app::args::{self, Command, MAX_ARGUMENTS, MAX_ARGUMENT_BYTES, MAX_SINGLE
 const PROJECT_MARKER: &str = "Contents/Resources/fcb-launch-project-v1";
 const FILE_MARKER: &str = "Contents/Resources/fcb-launch-file-v1";
 const LINE_MARKER: &str = "Contents/Resources/fcb-launch-line-v1";
+const OFFSET_MARKER: &str = "Contents/Resources/fcb-launch-offset-v1";
 const COLUMN_MARKER: &str = "Contents/Resources/fcb-launch-column-v1";
 const RELATIVE_FILE_MARKER: &str = "Contents/Resources/fcb-launch-relative-file-v1";
 const PICKER_MARKER: &str = "Contents/Resources/fcb-launch-picker-v1";
@@ -20,7 +21,7 @@ const NATIVE_EXECUTABLE: &str = "Contents/MacOS/FrankenCodeBrowser";
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Failure {
     Options, Path, Source, File, Line, Special, Symlink, Bundle, MissingBundle,
-    Column, RootGrant, OutsideRoot, ScopedBundle, DocumentPath, Canceled, Spawn,
+    Column, Offset, RootGrant, OutsideRoot, ScopedBundle, DocumentPath, Canceled, Spawn,
 }
 impl Failure {
     fn code(self) -> &'static str {
@@ -30,6 +31,7 @@ impl Failure {
             Self::Source => "CLI_SOURCE_IO",
             Self::File => "CLI_NATIVE_FILE_OPEN_UNAVAILABLE",
             Self::Line => "CLI_NATIVE_LINE_OPEN_UNAVAILABLE",
+            Self::Offset => "CLI_NATIVE_OFFSET_OPEN_UNAVAILABLE",
             Self::Column => "CLI_NATIVE_COLUMN_OPEN_UNAVAILABLE",
             Self::Special => "CLI_SPECIAL_OBJECT_REFUSED",
             Self::Symlink => "CLI_SYMLINK_REFUSED",
@@ -45,10 +47,11 @@ impl Failure {
     }
     fn message(self) -> &'static str {
         match self {
-            Self::Options => "GUI launch accepts a project directory or regular file, with --root DIR and --line N [--column M] on open FILE; use read or open --json for other reader options.",
+            Self::Options => "GUI launch accepts a project directory or regular file, with --root DIR and either --offset N or --line N [--column M] on open FILE; use read or open --json for other reader options.",
             Self::Path => "Native launch needs a bounded, NUL-free UTF-8 source path and an absolute .app bundle path.",
             Self::Source => "The selected source or its parent directory could not be inspected.",
             Self::File => "This app does not support native file startup. Rebuild it with scripts/build_macos_app.sh, or use fcb read FILE.",
+            Self::Offset => "This app cannot open an original byte offset. Use a current direct-download build or fcb read FILE --offset N.",
             Self::Column => "This app cannot open a file at a requested column. Use a current direct-download build or fcb read FILE --line N --column M.",
             Self::Line => "This app does not support native line startup. Rebuild it with scripts/build_macos_app.sh, or use fcb read FILE --line N.",
             Self::Special => "Native opening accepts directories or regular files, never devices, pipes or sockets.",
@@ -66,10 +69,10 @@ impl Failure {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum BundleMode { ProjectArgument, ProjectAndFileArgument, ProjectFileAndLineArgument, ProjectRelativeFileArgument { columns: bool }, NativePicker, NativeDocuments }
+enum BundleMode { ProjectArgument, ProjectAndFileArgument, ProjectFileAndLineArgument, ProjectRelativeFileArgument { columns: bool, offsets: bool }, NativePicker, NativeDocuments }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct LaunchRequest { path: Option<PathBuf>, root: Option<PathBuf>, line: Option<u64>, column: Option<u64> }
+struct LaunchRequest { path: Option<PathBuf>, root: Option<PathBuf>, line: Option<u64>, column: Option<u64>, offset: Option<u64> }
 
 /// None means the existing headless parser/service owns the request, including
 /// all malformed requests and machine-readable output. Never reinterpret them.
@@ -87,6 +90,7 @@ fn request(arguments: &[OsString]) -> Option<Result<LaunchRequest, Failure>> {
     let mut filtered = Vec::with_capacity(arguments.len());
     let mut line = None;
     let mut column = None;
+    let mut offset = None;
     let mut root = None;
     let mut positional_only = false;
     let mut cursor = 0;
@@ -98,6 +102,10 @@ fn request(arguments: &[OsString]) -> Option<Result<LaunchRequest, Failure>> {
             let value = arguments.get(cursor)?;
             if root.is_some() || value.is_empty() || value.as_encoded_bytes().starts_with(b"-") { return None; }
             root = Some(PathBuf::from(value)); cursor += 1;
+        } else if open_option && argument == "--offset" {
+            if offset.is_some() { return None; }
+            offset = Some(args::decimal(arguments.get(cursor)?.to_str()?).ok()?);
+            cursor += 1;
         } else if open_option && (argument == "--line" || argument == "--column") {
             let field = if argument == "--line" { &mut line } else { &mut column };
             if field.is_some() { return None; }
@@ -108,7 +116,7 @@ fn request(arguments: &[OsString]) -> Option<Result<LaunchRequest, Failure>> {
             filtered.push(argument.clone());
         }
     }
-    if column.is_some() && line.is_none() { return None; }
+    if (column.is_some() && line.is_none()) || (offset.is_some() && line.is_some()) { return None; }
     let parsed = args::parse(&filtered).ok()?;
     if parsed.json || !matches!(parsed.command, Command::Launch | Command::Open) { return None; }
     // The general reader parser also accepts options on `open`. They cannot be
@@ -121,7 +129,7 @@ fn request(arguments: &[OsString]) -> Option<Result<LaunchRequest, Failure>> {
             return Some(Err(Failure::Options));
         }
     }
-    Some(Ok(LaunchRequest { path: parsed.file, root, line, column }))
+    Some(Ok(LaunchRequest { path: parsed.file, root, line, column, offset }))
 }
 
 fn bounded_path(path: &Path) -> bool {
@@ -175,10 +183,10 @@ fn choose_bundle(
     inspect(&path).map(|mode| (path, mode))
 }
 
-fn marker_mode(project: bool, picker: bool, file: bool, line: bool, document: bool, relative_file: bool, columns: bool) -> Result<BundleMode, Failure> {
-    if columns && !relative_file { return Err(Failure::Bundle); }
+fn marker_mode(project: bool, picker: bool, file: bool, line: bool, document: bool, relative_file: bool, columns: bool, offsets: bool) -> Result<BundleMode, Failure> {
+    if (columns || offsets) && !relative_file { return Err(Failure::Bundle); }
     if relative_file {
-        return if project && file && line && !picker && !document { Ok(BundleMode::ProjectRelativeFileArgument { columns }) }
+        return if project && file && line && !picker && !document { Ok(BundleMode::ProjectRelativeFileArgument { columns, offsets }) }
             else { Err(Failure::Bundle) };
     }
     match (project, picker, file, line, document) {
@@ -308,12 +316,18 @@ fn relative_path_hex(name: &OsStr) -> Result<String, Failure> {
     Ok(hex)
 }
 
-fn open_file_arguments(bundle: &Path, mode: BundleMode, root: &Path, name: &OsStr, observed_bytes: u64, line: Option<u64>, column: Option<u64>)
+fn open_file_arguments(bundle: &Path, mode: BundleMode, root: &Path, name: &OsStr, observed_bytes: u64, line: Option<u64>, column: Option<u64>, offset: Option<u64>)
     -> Result<Vec<OsString>, Failure>
 {
+    if offset.is_some() {
+        if line.is_some() || column.is_some() { return Err(Failure::Options); }
+        if !matches!(mode, BundleMode::ProjectRelativeFileArgument { offsets: true, .. }) {
+            return Err(Failure::Offset);
+        }
+    }
     if let Some(column) = column {
         if column == 0 || line.is_none() { return Err(Failure::Options); }
-        if !matches!(mode, BundleMode::ProjectRelativeFileArgument { columns: true }) {
+        if !matches!(mode, BundleMode::ProjectRelativeFileArgument { columns: true, .. }) {
             return Err(Failure::Column);
         }
     }
@@ -346,6 +360,10 @@ fn open_file_arguments(bundle: &Path, mode: BundleMode, root: &Path, name: &OsSt
     if let Some(column) = column {
         arguments.push("-fcb.column".into());
         arguments.push(column.to_string().into());
+    }
+    if let Some(offset) = offset {
+        arguments.push("-fcb.offset".into());
+        arguments.push(offset.to_string().into());
     }
     Ok(arguments)
 }
@@ -391,7 +409,7 @@ mod native {
         // source-sized file. This is a compatibility contract, not code signing.
         let marker = |name: &str| fs::symlink_metadata(path.join(name))
             .is_ok_and(|entry| entry.is_file() && entry.len() == 0);
-        marker_mode(marker(PROJECT_MARKER), marker(PICKER_MARKER), marker(FILE_MARKER), marker(LINE_MARKER), marker(DOCUMENT_MARKER), marker(RELATIVE_FILE_MARKER), marker(COLUMN_MARKER))
+        marker_mode(marker(PROJECT_MARKER), marker(PICKER_MARKER), marker(FILE_MARKER), marker(LINE_MARKER), marker(DOCUMENT_MARKER), marker(RELATIVE_FILE_MARKER), marker(COLUMN_MARKER), marker(OFFSET_MARKER))
     }
 
     fn prepare(request: &LaunchRequest) -> Result<Vec<OsString>, Failure> {
@@ -417,7 +435,7 @@ mod native {
                 return Ok((root, Some((name, metadata.len()))));
             }
             if !metadata.is_dir() { return Err(Failure::Special); }
-            if request.line.is_some() || request.root.is_some() { return Err(Failure::Options); }
+            if request.line.is_some() || request.offset.is_some() || request.root.is_some() { return Err(Failure::Options); }
             Ok((path, None))
         }).transpose()?;
         let explicit = std::env::var_os("FCB_APP_BUNDLE").map(PathBuf::from);
@@ -426,7 +444,7 @@ mod native {
         let (bundle, mode) = choose_bundle(explicit.as_deref(), executable.as_deref(), home.as_deref(), inspect_bundle)?;
         if request.root.is_some() { admit_project_root(mode)?; }
         match target {
-            Some((root, Some((name, bytes)))) => open_file_arguments(&bundle, mode, &root, &name, bytes, request.line, request.column),
+            Some((root, Some((name, bytes)))) => open_file_arguments(&bundle, mode, &root, &name, bytes, request.line, request.column, request.offset),
             Some((root, None)) => open_arguments(&bundle, mode, Some(&root)),
             None => open_arguments(&bundle, mode, None),
         }
@@ -492,7 +510,7 @@ mod tests {
     use super::*;
     fn args(values: &[&str]) -> Vec<OsString> { values.iter().map(OsString::from).collect() }
     fn launch(path: Option<&str>, line: Option<u64>) -> Option<Result<LaunchRequest, Failure>> {
-        Some(Ok(LaunchRequest { path: path.map(PathBuf::from), root: None, line, column: None }))
+        Some(Ok(LaunchRequest { path: path.map(PathBuf::from), root: None, line, column: None, offset: None }))
     }
     #[test]
     fn headless_and_invalid_requests_never_enter_native_launch() {
@@ -514,10 +532,34 @@ mod tests {
     #[test]
     fn reader_options_are_not_silently_discarded() {
         for values in [&["open", "root", "--bytes", "65536"][..],
-            &["open", "root", "--offset", "0"], &["open", "--stdin"],
+            &["open", "--stdin"],
             &["open", "root", "--encoding", "auto"]] {
             assert_eq!(request(&args(values)), Some(Err(Failure::Options)), "{values:?}");
         }
+    }
+    #[test]
+    fn native_offset_opens_original_bytes_without_losing_precision() {
+        let offset = 9_007_199_254_740_993u64;
+        for number in [0, offset] {
+            let value = number.to_string();
+            let parsed = request(&args(&["open", "--offset", &value, "--", "-example.bin"])).unwrap().unwrap();
+            assert_eq!((parsed.path, parsed.offset), (Some(PathBuf::from("-example.bin")), Some(number)));
+        }
+        for argv in [&["open", "example.bin", "--offset", "1", "--line", "2"][..],
+            &["open", "example.bin", "--column", "1", "--offset", "0"],
+            &["open", "example.bin", "--offset", "01"], &["open", "example.bin", "--offset", "0", "--offset", "2"],
+            &["open", "example.bin", "--offset", "0", "--json"], &["read", "example.bin", "--offset", "0"]] {
+            assert_eq!(request(&args(argv)), None, "{argv:?}");
+        }
+        let mode = marker_mode(true, false, true, true, false, true, true, true).unwrap();
+        let launch = |mode| open_file_arguments(Path::new("/App.app"), mode, Path::new("/repo"),
+            OsStr::new("sub/data.bin"), offset + 1, None, None, Some(offset));
+        let arguments = launch(mode).unwrap();
+        assert_eq!(&arguments[arguments.len() - 2..], &args(&["-fcb.offset", "9007199254740993"]));
+        for older in [BundleMode::NativeDocuments, BundleMode::ProjectRelativeFileArgument { columns: true, offsets: false }] {
+            assert_eq!(launch(older), Err(Failure::Offset));
+        }
+        assert_eq!(marker_mode(false, true, false, false, true, false, false, true), Err(Failure::Bundle));
     }
     #[test]
     fn native_line_requests_are_exact_bounded_and_leave_machine_output_headless() {
@@ -548,7 +590,7 @@ mod tests {
     fn a_native_column_requires_a_line_and_a_supporting_app() {
         let args_with_column = args(&["open", "src/main.rs", "--column", "9", "--line", "120"]);
         assert_eq!(request(&args_with_column), Some(Ok(LaunchRequest {
-            path: Some("src/main.rs".into()), root: None, line: Some(120), column: Some(9),
+            path: Some("src/main.rs".into()), root: None, line: Some(120), column: Some(9), offset: None,
         })));
         for invalid in [
             &["open", "main.rs", "--column", "2"][..],
@@ -559,24 +601,24 @@ mod tests {
         let app = Path::new("/Browser.app");
         let root = Path::new("/project");
         let file = OsStr::new("src/main.rs");
-        let mode = marker_mode(true, false, true, true, false, true, true).unwrap();
-        let handoff = open_file_arguments(app, mode, root, file, 123, Some(120), Some(u64::MAX)).unwrap();
+        let mode = marker_mode(true, false, true, true, false, true, true, false).unwrap();
+        let handoff = open_file_arguments(app, mode, root, file, 123, Some(120), Some(u64::MAX), None).unwrap();
         assert_eq!(&handoff[handoff.len()-4..], &args(&["-fcb.line", "120", "-fcb.column", "18446744073709551615"]));
-        for older in [BundleMode::NativeDocuments, BundleMode::ProjectRelativeFileArgument { columns: false }] {
-            assert_eq!(open_file_arguments(app, older, root, file, 123, Some(120), Some(9)), Err(Failure::Column));
+        for older in [BundleMode::NativeDocuments, BundleMode::ProjectRelativeFileArgument { columns: false, offsets: false }] {
+            assert_eq!(open_file_arguments(app, older, root, file, 123, Some(120), Some(9), None), Err(Failure::Column));
         }
-        assert_eq!(marker_mode(false, true, false, false, true, false, true), Err(Failure::Bundle));
+        assert_eq!(marker_mode(false, true, false, false, true, false, true, false), Err(Failure::Bundle));
     }
     #[test]
     fn explicit_project_and_line_select_one_file_without_changing_machine_dispatch() {
         for argv in [["open", "sub/a.rs", "--root", ".", "--line", "7"],
             ["open", "--root", ".", "--line", "7", "sub/a.rs"]] {
             assert_eq!(request(&args(&argv)), Some(Ok(LaunchRequest {
-                path: Some("sub/a.rs".into()), root: Some(".".into()), line: Some(7), column: None,
+                path: Some("sub/a.rs".into()), root: Some(".".into()), line: Some(7), column: None, offset: None,
             })));
         }
         assert_eq!(request(&args(&["open", "--root", ".", "--", "--json"])),
-            Some(Ok(LaunchRequest { path: Some("--json".into()), root: Some(".".into()), line: None, column: None })));
+            Some(Ok(LaunchRequest { path: Some("--json".into()), root: Some(".".into()), line: None, column: None, offset: None })));
         for argv in [&["open", "file", "--root"][..], &["open", "--root", "."],
             &["open", "file", "--root", ".", "--root", "/other"], &["open", "file", "--root", ".", "--json"],
             &["open", "file", "--root", "--line", "1"], &["read", "file", "--root", "."]] {
@@ -620,7 +662,7 @@ mod tests {
         for mode in [BundleMode::NativePicker, BundleMode::NativeDocuments] {
             assert_eq!(admit_project_root(mode), Err(Failure::RootGrant));
         }
-        assert_eq!(admit_project_root(BundleMode::ProjectRelativeFileArgument { columns: false }), Ok(()));
+        assert_eq!(admit_project_root(BundleMode::ProjectRelativeFileArgument { columns: false, offsets: false }), Ok(()));
     }
 
     #[test]
@@ -628,17 +670,17 @@ mod tests {
         let app = Path::new("/Browser.app");
         let project = Path::new("/repo");
         let file = OsStr::new("src/-a.rs");
-        let argv = open_file_arguments(app, BundleMode::ProjectRelativeFileArgument { columns: false }, project, file, 81, Some(7), None).unwrap();
+        let argv = open_file_arguments(app, BundleMode::ProjectRelativeFileArgument { columns: false, offsets: false }, project, file, 81, Some(7), None, None).unwrap();
         assert_eq!(argv, args(&["-n", "-a", "/Browser.app", "--args", "-fcb.root", "/repo",
             "-fcb.relative-file-hex", "7372632f2d612e7273", "-fcb.file-bytes", "81", "-fcb.line", "7"]));
-        assert_eq!(open_file_arguments(app, BundleMode::ProjectFileAndLineArgument, project, file, 81, None, None),
+        assert_eq!(open_file_arguments(app, BundleMode::ProjectFileAndLineArgument, project, file, 81, None, None, None),
             Err(Failure::ScopedBundle));
         for mask in 0..32u8 {
             let [project, picker, file, line, document] = [1, 2, 4, 8, 16].map(|bit| mask & bit != 0);
             let expected = if project && file && line && !picker && !document {
-                Ok(BundleMode::ProjectRelativeFileArgument { columns: false })
+                Ok(BundleMode::ProjectRelativeFileArgument { columns: false, offsets: false })
             } else { Err(Failure::Bundle) };
-            assert_eq!(marker_mode(project, picker, file, line, document, true, false), expected);
+            assert_eq!(marker_mode(project, picker, file, line, document, true, false, false), expected);
         }
     }
 
@@ -688,10 +730,10 @@ mod tests {
     }
     #[test]
     fn bundle_markers_distinguish_direct_access_from_sandbox_grants() {
-        assert_eq!(marker_mode(true, false, false, false, false, false, false), Ok(BundleMode::ProjectArgument));
-        assert_eq!(marker_mode(false, true, false, false, false, false, false), Ok(BundleMode::NativePicker));
-        assert_eq!(marker_mode(false, false, false, false, false, false, false), Err(Failure::Bundle));
-        assert_eq!(marker_mode(true, true, false, false, false, false, false), Err(Failure::Bundle));
+        assert_eq!(marker_mode(true, false, false, false, false, false, false, false), Ok(BundleMode::ProjectArgument));
+        assert_eq!(marker_mode(false, true, false, false, false, false, false, false), Ok(BundleMode::NativePicker));
+        assert_eq!(marker_mode(false, false, false, false, false, false, false, false), Err(Failure::Bundle));
+        assert_eq!(marker_mode(true, true, false, false, false, false, false, false), Err(Failure::Bundle));
         assert_eq!(open_arguments(Path::new("/App.app"), BundleMode::NativePicker, Some(Path::new("/repo"))),
             Err(Failure::RootGrant));
         assert!(open_arguments(Path::new("/App.app"), BundleMode::NativePicker, None).is_ok());
@@ -713,7 +755,7 @@ mod tests {
             ("/work//./資料///", "/work/資料"),
             ("/./", "/"),
         ] {
-            let arguments = open_arguments(app, BundleMode::ProjectRelativeFileArgument { columns: false }, Some(Path::new(input))).unwrap();
+            let arguments = open_arguments(app, BundleMode::ProjectRelativeFileArgument { columns: false, offsets: false }, Some(Path::new(input))).unwrap();
             assert_eq!(arguments, args(&["-n", "-a", "/Browser.app", "--args", "-fcb.root", expected]));
         }
     }
@@ -747,7 +789,7 @@ mod tests {
     #[test]
     fn file_launch_preserves_the_exact_native_name_as_one_hex_argument() {
         let (root, name) = file_target(Path::new("/work/My Project/é.rs")).unwrap();
-        let arguments = open_file_arguments(Path::new("/My App.app"), BundleMode::ProjectAndFileArgument, &root, &name, 123, None, None).unwrap();
+        let arguments = open_file_arguments(Path::new("/My App.app"), BundleMode::ProjectAndFileArgument, &root, &name, 123, None, None, None).unwrap();
         assert_eq!(arguments, args(&["-n", "-a", "/My App.app", "--args", "-fcb.root",
             "/work/My Project", "-fcb.file-hex", "c3a92e7273", "-fcb.file-bytes", "123"]));
         assert_ne!(relative_path_hex(OsStr::new("é.rs")).unwrap(), relative_path_hex(OsStr::new("e\u{301}.rs")).unwrap());
@@ -758,7 +800,7 @@ mod tests {
             ("a\nb", "610a62"), ("a\tb", "610962"), ("a\\b", "615c62"), ("a\"b", "612262")] {
             assert_eq!(relative_path_hex(OsStr::new(name)).unwrap(), expected);
             let arguments = open_file_arguments(Path::new("/App.app"), BundleMode::ProjectAndFileArgument,
-                Path::new("/repo"), OsStr::new(name), 123, None, None).unwrap();
+                Path::new("/repo"), OsStr::new(name), 123, None, None, None).unwrap();
             assert_eq!(arguments.len(), 10);
             assert_eq!(arguments[7], OsStr::new(expected));
         }
@@ -775,10 +817,10 @@ mod tests {
                 (false, true, false, false) => Ok(BundleMode::NativePicker),
                 _ => Err(Failure::Bundle),
             };
-            assert_eq!(marker_mode(project, picker, file, line, false, false, false), legacy);
+            assert_eq!(marker_mode(project, picker, file, line, false, false, false, false), legacy);
             let with_document = if legacy == Ok(BundleMode::NativePicker) { Ok(BundleMode::NativeDocuments) }
                 else { Err(Failure::Bundle) };
-            assert_eq!(marker_mode(project, picker, file, line, true, false, false), with_document);
+            assert_eq!(marker_mode(project, picker, file, line, true, false, false, false), with_document);
         }
         assert!(open_arguments(Path::new("/App.app"), BundleMode::ProjectAndFileArgument, None).is_ok());
         assert!(open_arguments(Path::new("/App.app"), BundleMode::ProjectAndFileArgument, Some(Path::new("/repo"))).is_ok());
@@ -791,31 +833,31 @@ mod tests {
         assert_eq!(open_arguments(app, mode, Some(Path::new("/My Project/."))).unwrap(),
             args(&["-a", "/My Browser.app", "/My Project"]));
         let folder = Path::new("/My Project");
-        assert_eq!(open_file_arguments(app, mode, folder, OsStr::new("-notes 資料.rs"), 123, None, None).unwrap(),
+        assert_eq!(open_file_arguments(app, mode, folder, OsStr::new("-notes 資料.rs"), 123, None, None, None).unwrap(),
             args(&["-a", "/My Browser.app", "/My Project/-notes 資料.rs"]));
-        assert_eq!(open_file_arguments(app, mode, folder, OsStr::new("notes.rs"), 123, Some(7), None), Err(Failure::Line));
-        assert_eq!(open_file_arguments(app, mode, folder, OsStr::new("../sibling"), 123, None, None), Err(Failure::Path));
-        assert_eq!(open_file_arguments(app, mode, folder, OsStr::new("a\nb"), 123, None, None), Err(Failure::DocumentPath));
+        assert_eq!(open_file_arguments(app, mode, folder, OsStr::new("notes.rs"), 123, Some(7), None, None), Err(Failure::Line));
+        assert_eq!(open_file_arguments(app, mode, folder, OsStr::new("../sibling"), 123, None, None, None), Err(Failure::Path));
+        assert_eq!(open_file_arguments(app, mode, folder, OsStr::new("a\nb"), 123, None, None, None), Err(Failure::DocumentPath));
     }
     #[test]
     fn old_bundles_and_sandboxed_bundles_do_not_silently_drop_file_selection() {
         assert_eq!(open_file_arguments(Path::new("/App.app"), BundleMode::ProjectArgument,
-            Path::new("/repo"), OsStr::new("main.rs"), 123, None, None), Err(Failure::File));
+            Path::new("/repo"), OsStr::new("main.rs"), 123, None, None, None), Err(Failure::File));
         assert_eq!(open_file_arguments(Path::new("/App.app"), BundleMode::NativePicker,
-            Path::new("/repo"), OsStr::new("main.rs"), 123, None, None), Err(Failure::RootGrant));
+            Path::new("/repo"), OsStr::new("main.rs"), 123, None, None, None), Err(Failure::RootGrant));
     }
     #[test]
     fn line_handoff_requires_a_matching_bundle_and_preserves_full_width_values() {
         let arguments = open_file_arguments(Path::new("/App.app"), BundleMode::ProjectFileAndLineArgument,
-            Path::new("/repo"), OsStr::new("-fcb.line"), 123, Some(u64::MAX), None).unwrap();
+            Path::new("/repo"), OsStr::new("-fcb.line"), 123, Some(u64::MAX), None, None).unwrap();
         assert_eq!(arguments, args(&["-n", "-a", "/App.app", "--args", "-fcb.root", "/repo",
             "-fcb.file-hex", "2d6663622e6c696e65", "-fcb.file-bytes", "123", "-fcb.line", "18446744073709551615"]));
         assert_eq!(open_file_arguments(Path::new("/App.app"), BundleMode::ProjectAndFileArgument,
-            Path::new("/repo"), OsStr::new("main.rs"), 123, Some(120), None), Err(Failure::Line));
+            Path::new("/repo"), OsStr::new("main.rs"), 123, Some(120), None, None), Err(Failure::Line));
         assert_eq!(open_file_arguments(Path::new("/App.app"), BundleMode::ProjectFileAndLineArgument,
-            Path::new("/repo"), OsStr::new("main.rs"), 123, Some(0), None), Err(Failure::Options));
+            Path::new("/repo"), OsStr::new("main.rs"), 123, Some(0), None, None), Err(Failure::Options));
         assert_eq!(open_file_arguments(Path::new("/App.app"), BundleMode::NativePicker,
-            Path::new("/repo"), OsStr::new("main.rs"), 123, Some(120), None), Err(Failure::RootGrant));
+            Path::new("/repo"), OsStr::new("main.rs"), 123, Some(120), None, None), Err(Failure::RootGrant));
     }
     #[test]
     fn file_argument_validation_rejects_traversal_and_preserves_size_limits() {

@@ -350,7 +350,7 @@ struct AtlasProjectCatalog: Sendable {
 /// the retained reader still admits the actual file under this exact root.
 struct AtlasStartupFileRequest {
     enum Outcome: Equatable {
-        case none, open(path: String, line: UInt64?, column: UInt64 = 1), observe(path: String, line: UInt64?, column: UInt64 = 1)
+        case none, open(path: String, line: UInt64?, column: UInt64 = 1), observe(path: String, line: UInt64?, column: UInt64 = 1, offset: UInt64? = nil)
         case invalid, differentRoot, grantRequired
         var message: String? {
             switch self {
@@ -361,7 +361,7 @@ struct AtlasStartupFileRequest {
             }
         }
     }
-    private enum Pending { case none, invalid, file(root: String, path: String, line: UInt64?, column: UInt64, observedBytes: UInt64?) }
+    private enum Pending { case none, invalid, file(root: String, path: String, line: UInt64?, column: UInt64, offset: UInt64?, observedBytes: UInt64?) }
     private var pending: Pending
 
     init(arguments: [String]) { pending = Self.parse(arguments) }
@@ -374,9 +374,10 @@ struct AtlasStartupFileRequest {
         switch request {
         case .none: return .none
         case .invalid: return .invalid
-        case .file(let root, let path, let line, let column, let observedBytes):
+        case .file(let root, let path, let line, let column, let offset, let observedBytes):
             guard permitsProjectArguments else { return .grantRequired }
             guard currentRoot?.utf8.elementsEqual(root.utf8) == true else { return .differentRoot }
+            if let offset { return .observe(path: path, line: nil, offset: offset) }
             if let observedBytes, observedBytes > captureLimit { return .observe(path: path, line: line, column: column) }
             return .open(path: path, line: line, column: column)
         }
@@ -384,7 +385,7 @@ struct AtlasStartupFileRequest {
 
     private static func parse(_ arguments: [String]) -> Pending {
         // Never read UserDefaults: a saved filename cannot authorize startup.
-        guard arguments.dropFirst().contains(where: { $0 == "-fcb.file-hex" || $0 == "-fcb.relative-file-hex" || $0 == "-fcb.line" || $0 == "-fcb.column" || $0 == "-fcb.file-bytes" }) else { return .none }
+        guard arguments.dropFirst().contains(where: { $0 == "-fcb.file-hex" || $0 == "-fcb.relative-file-hex" || $0 == "-fcb.line" || $0 == "-fcb.column" || $0 == "-fcb.offset" || $0 == "-fcb.file-bytes" }) else { return .none }
         guard arguments.count <= 64 else { return .invalid }
         var total = 0
         for argument in arguments.dropFirst() {
@@ -392,12 +393,12 @@ struct AtlasStartupFileRequest {
             guard count <= 32_768, count <= 65_536 - total else { return .invalid }
             total += count
         }
-        var root: String?, hex: String?, line: UInt64?, column: UInt64?, observedBytes: UInt64?
+        var root: String?, hex: String?, line: UInt64?, column: UInt64?, offset: UInt64?, observedBytes: UInt64?
         var relative = false
         var i = 1
         while i < arguments.count {
             let key = arguments[i]; i += 1
-            if key != "-fcb.root" && key != "-fcb.file-hex" && key != "-fcb.relative-file-hex" && key != "-fcb.line" && key != "-fcb.column" && key != "-fcb.file-bytes" { continue }
+            if key != "-fcb.root" && key != "-fcb.file-hex" && key != "-fcb.relative-file-hex" && key != "-fcb.line" && key != "-fcb.column" && key != "-fcb.offset" && key != "-fcb.file-bytes" { continue }
             guard i < arguments.count else { return .invalid }
             let value = arguments[i]; i += 1
             if key == "-fcb.root" {
@@ -406,6 +407,9 @@ struct AtlasStartupFileRequest {
                 guard hex == nil else { return .invalid }
                 hex = value
                 relative = key == "-fcb.relative-file-hex"
+            } else if key == "-fcb.offset" {
+                guard offset == nil, let number = UInt64(value), String(number) == value else { return .invalid }
+                offset = number
             } else if key == "-fcb.file-bytes" {
                 guard observedBytes == nil, let number = UInt64(value), String(number) == value else { return .invalid }
                 observedBytes = number
@@ -420,7 +424,7 @@ struct AtlasStartupFileRequest {
                 }
             }
         }
-        guard column == nil || line != nil, let root, root.hasPrefix("/"), root.utf8.count <= 16_384, !root.utf8.contains(0),
+        guard offset == nil || line == nil, column == nil || line != nil, let root, root.hasPrefix("/"), root.utf8.count <= 16_384, !root.utf8.contains(0),
               let hex, !hex.isEmpty, hex.utf8.count.isMultiple(of: 2) else { return .invalid }
         func nibble(_ byte: UInt8) -> UInt8? {
             switch byte { case 48...57: return byte - 48; case 97...102: return byte - 87; default: return nil }
@@ -439,7 +443,7 @@ struct AtlasStartupFileRequest {
             guard root.utf8.count + (root.hasSuffix("/") ? 0 : 1) + raw.count <= 16_384,
                   raw.split(separator: 47).count <= 256 else { return .invalid }
         }
-        return .file(root: root, path: path, line: line, column: column ?? 1, observedBytes: observedBytes)
+        return .file(root: root, path: path, line: line, column: column ?? 1, offset: offset, observedBytes: observedBytes)
     }
 }
 

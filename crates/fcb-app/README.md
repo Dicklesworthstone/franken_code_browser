@@ -290,7 +290,7 @@ an incomplete created destination or a complete artifact awaiting attachment.
 Core, host, C-boundary and stdio regression cases are authored. Their compilation
 and execution remain pending the independent strict-RCH verification lane.
 
-## Native file and line startup on macOS
+## Native file, line and byte-offset startup on macOS
 
 ```sh
 fcb open /absolute/path/to/main.rs --line 120 --column 9
@@ -305,6 +305,12 @@ marker. Tabs count as one scalar. For UTF-16 or UTF-8 columns, use the headless 
 uses the existing headless line reader and does not launch a window. Native
 `--line` and `--column` apply to a regular file. Other reader options require `read` or
 `open --json`.
+
+To inspect an original byte offset from a search result or diagnostic, use
+`fcb open FILE --offset 1048576`. The direct-download app opens its hex view
+on a bounded observation beginning at that zero-based offset, even for small
+files. It reads the current file without scanning preceding lines. This route
+requires the `fcb-launch-offset-v1` marker and also accepts `--root DIR`.
 
 In the direct-download app, the file's immediate parent is the default project.
 Use `fcb open crates/parser/src/lib.rs --root . --line 120` to open that file

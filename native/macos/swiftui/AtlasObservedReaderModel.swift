@@ -120,17 +120,19 @@ struct AtlasObservedReaderByteSelection: Equatable, Identifiable, Sendable {
     let source: AtlasObservedReaderSource
     let model: AtlasObservedReaderModel
     let id: UUID
+    let initialOffset: UInt64?
     private let initialLocation: (line: UInt64, column: UInt64)?
     private var started = false
     private var retired = false
     init(source: AtlasObservedReaderSource, transport: AtlasObservedReaderTransport,
-         initialLocation: (line: UInt64, column: UInt64)? = nil) {
+         initialLocation: (line: UInt64, column: UInt64)? = nil, initialOffset: UInt64? = nil) {
+        self.initialOffset = initialOffset
         self.initialLocation = initialLocation
         self.source = source; id = source.id; model = AtlasObservedReaderModel(transport: transport)
     }
     func start() {
         guard !started, !retired else { return }
-        started = true; model.open(source, at: initialLocation)
+        started = true; model.open(source, at: initialLocation, offset: initialOffset)
     }
     /// File intake publishes this presentation only after the first bounded
     /// observation succeeds. Ordinary view appearance must not open it again.
@@ -780,7 +782,7 @@ private final class AtlasObservedReaderSession: @unchecked Sendable {
         }
     }
 
-    func open(_ source: AtlasObservedReaderSource, at location: (line: UInt64, column: UInt64)? = nil) {
+    func open(_ source: AtlasObservedReaderSource, at location: (line: UInt64, column: UInt64)? = nil, offset: UInt64? = nil) {
         guard !exporting else { return }
         close()
         authority = source; closed = false
@@ -788,7 +790,7 @@ private final class AtlasObservedReaderSession: @unchecked Sendable {
             lineInput = String(location.line); columnInput = String(location.column)
             columnKind = .unicodeScalar
         }
-        startOpen(seeking: location == nil ? nil : (try? positionRequest()))
+        startOpen(seeking: location == nil ? nil : (try? positionRequest()), offset: offset ?? 0)
     }
 
     /// Initialize a fresh file-only range reader transactionally for native
@@ -817,10 +819,10 @@ private final class AtlasObservedReaderSession: @unchecked Sendable {
     /// observation and history until the candidate's first range validates.
     func reopenCurrentFile() { startOpen(seeking: nil) }
 
-    private func startOpen(seeking position: AtlasObservedReaderPositionRequest?) {
+    private func startOpen(seeking position: AtlasObservedReaderPositionRequest?, offset: UInt64 = 0) {
         guard canReopen else { return }
         let opening: Opening
-        do { opening = try prepareOpen() }
+        do { opening = try prepareOpen(offset: offset) }
         catch { notice = message(error); return }
         task = Task {
             do {
@@ -842,16 +844,16 @@ private final class AtlasObservedReaderSession: @unchecked Sendable {
         }
     }
 
-    private func prepareOpen() throws -> Opening {
+    private func prepareOpen(offset: UInt64 = 0) throws -> Opening {
         guard canReopen, let authority else { throw AtlasObservedReaderError.unavailable }
         revokeSearch()
         let request: AtlasObservedReaderRequest
         if let match = authority.currentMatch {
             guard match.input == authority.input else { throw AtlasObservedReaderError.invalidInput }
             request = try match.request(); encoding = match.encoding
-        } else { request = try AtlasObservedReaderRequest(offset: 0, bytes: pageBytes, encoding: encoding) }
+        } else { request = try AtlasObservedReaderRequest(offset: offset, bytes: pageBytes, encoding: encoding) }
         let candidate = try AtlasObservedReaderSession(transport: transport, access: authority.access)
-        let (ticket, flag) = begin("Opening the current pathname and observing its first bounded range…")
+        let (ticket, flag) = begin("Opening the current pathname and observing bytes from offset \(request.offset)…")
         pendingSession = candidate
         return Opening(candidate: candidate, input: authority.input, request: request,
             currentMatch: authority.currentMatch, ticket: ticket, flag: flag)

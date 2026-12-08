@@ -3195,14 +3195,14 @@ private struct AtlasPreparedProjectRefresh: Sendable {
         switch outcome {
         case .open(let path, let line, let column):
             openWorkspaceReader(path, initialLine: line, initialColumn: column, startup: ticket)
-        case .observe(let path, let line, let column):
+        case .observe(let path, let line, let column, let offset):
             guard let input = try? AtlasObservedReaderInput(root: root, relativePath: Array(path.utf8)) else {
                 status = "The startup path could not be admitted by the range reader."
                 return
             }
             let source = AtlasObservedReaderSource(input: input, project: ticket.project, access: nil)
             observedReader = AtlasObservedReaderPresentation(source: source, transport: .native,
-                initialLocation: line.map { (line: $0, column: column) })
+                initialLocation: line.map { (line: $0, column: column) }, initialOffset: offset)
         default:
             if let message = outcome.message { status = message }
         }

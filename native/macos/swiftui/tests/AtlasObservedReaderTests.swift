@@ -34,6 +34,7 @@ import Foundation
         try await tailNavigation()
         try await lineNavigation()
         try await lineEditsAndCancellation()
+        try await quickOpenOffset()
         try await quickOpenLocation()
         try await positionNavigation()
         try await positionEditsAndCancellation()
@@ -595,6 +596,22 @@ import Foundation
             handle: 41, input: input, position: malformedRequest)
         check(replacement.positionNavigation?.originalOffset == 66 && replacement.positionSelection == nil,
             "Replacement decoding retains the authoritative original point without inventing native byte correspondence")
+    }
+
+    @MainActor private static func quickOpenOffset() async throws {
+        let input = try AtlasObservedReaderInput(root: "/repo", relativePath: Array("large.log".utf8))
+        let offset: UInt64 = (1 << 32) + 7
+        let probe = ObservedReaderProbe()
+        let reader = AtlasObservedReaderPresentation(source: source(input), transport: probe.transport, initialOffset: offset)
+        reader.model.pageBytes = 4
+        reader.start()
+        await wait("Byte-offset startup did not settle") { !reader.model.busy && reader.model.page != nil }
+        check(reader.model.page?.observation.request.offset == offset && reader.model.offsetInput == String(offset),
+            "The first accepted observation starts at the original offset")
+        reader.start()
+        check(probe.windowOffsets == [offset] && probe.requestedPositions.isEmpty && !reader.model.canBack,
+            "Offset startup must issue one range read without a prefix or a line scan")
+        reader.close()
     }
 
     @MainActor private static func quickOpenLocation() async throws {

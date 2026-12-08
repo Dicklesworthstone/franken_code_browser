@@ -49,6 +49,7 @@ extension AtlasObservedReaderModel {
         self.searchProject = searchProject
         self.desk = desk
         _model = State(initialValue: presentation.model)
+        _showsHex = State(initialValue: presentation.initialOffset != nil)
     }
 
     var body: some View {
