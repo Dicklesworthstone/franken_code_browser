@@ -22,6 +22,9 @@ final class IndexedFixture: @unchecked Sendable {
         var expressionPrimary = "x"
         var expressionExcluded = 0
         var expressionWorkBytes: UInt64 = 8192
+        var regexText = "x"
+        var regexOriginalHex = "78"
+        var regexBaseOffset = 0
         // Explicit scripted scope receipts; this fixture does no file matching.
         var scopedEligible: Int? = nil
         var scopedCaptured: Int? = nil
@@ -47,6 +50,7 @@ final class IndexedFixture: @unchecked Sendable {
         var countAllMatches = false
         var resultOffset: UInt64?
         var expression: String?
+        var regex = false
         var structureMode: AtlasSearchMode?
         var nameMode: AtlasSearchNameMode = .contains
         var discoveryPolicyReceipt: String?
@@ -159,6 +163,16 @@ final class IndexedFixture: @unchecked Sendable {
         return transport
     }
 
+    var regexTransport: AtlasIndexedSearchTransport {
+        var transport = windowTransport
+        transport.regexQueryBegin = { h, g, index, pattern, scope, pathScope, skip in
+            precondition(index == 1)
+            return try self.response("query-begin", h, generation: g, needle: pattern,
+                scope: scope, pathScope: pathScope, countAllMatches: true, resultOffset: skip, regex: true)
+        }
+        return transport
+    }
+
     var structuralTransport: AtlasIndexedSearchTransport {
         var transport = self.transport
         transport.structureQueryBegin = { h, g, index, mode, nameMode, needle, scope, pathScope in
@@ -209,6 +223,7 @@ final class IndexedFixture: @unchecked Sendable {
                           countAllMatches: Bool = false,
                           resultOffset: UInt64? = nil,
                           expression: String? = nil,
+                          regex: Bool = false,
                           structureMode: AtlasSearchMode? = nil,
                           nameMode: AtlasSearchNameMode = .contains,
                           discoveryPolicy: AtlasDiscoveryPolicy? = nil,
@@ -247,6 +262,8 @@ final class IndexedFixture: @unchecked Sendable {
             s.resultOffset = resultOffset
             if let resultOffset { events.append("query-window:\(resultOffset)") }
             s.expression = expression
+            s.regex = regex
+            if regex { events.append("query-regex:\(needle)") }
             s.structureMode = structureMode; s.nameMode = nameMode
             if let structureMode { events.append("query-structure:\(structureMode.rawValue):\(nameMode.rawValue)") }
             if let expression {
@@ -345,7 +362,7 @@ final class IndexedFixture: @unchecked Sendable {
             let pending = eligible - expressionExcluded - available - unavailable
             precondition(eligible <= c.files && available <= captured && unavailable <= captureUnavailable && pending >= 0)
             let examined = min(s.queryStep, available)
-            let scanned = s.caseSensitive && s.structureMode == nil ? min(1, examined) : examined
+            let scanned = s.caseSensitive && s.structureMode == nil && !s.regex ? min(1, examined) : examined
             let skipped = max(0, examined - scanned)
             let configuredCount = examined > 0 ? (scoped ? c.scopedHitCount ?? c.hitCount : c.hitCount) : 0
             let observed = examined > 0 ? (c.countedMatches ?? UInt64(configuredCount)) : 0
@@ -353,7 +370,7 @@ final class IndexedFixture: @unchecked Sendable {
             let windowMatches: Int
             if let offset = s.resultOffset {
                 matches = s.countAllMatches ? observed : min(observed, offset + 1001)
-                windowMatches = Int(min(1000, matches - min(offset, matches)))
+                windowMatches = Int(min(s.regex ? AtlasSearchRegex.windowCapacity : 1000, matches - min(offset, matches)))
             } else {
                 windowMatches = configuredCount
                 matches = s.countAllMatches && examined > 0 ? observed : UInt64(windowMatches)
@@ -373,16 +390,23 @@ final class IndexedFixture: @unchecked Sendable {
             if first < end {
                 for n in first..<end {
                     let name = s.structureMode == .occurrences && !s.caseSensitive ? c.insensitiveText : s.needle
-                    let width = s.structureMode == .occurrences && c.encoding.hasPrefix("utf16")
+                    let width = s.regex ? c.regexOriginalHex.utf8.count / 2
+                        : s.structureMode == .occurrences && c.encoding.hasPrefix("utf16")
                         ? name.utf16.count * 2 : (s.structureMode != nil ? name.utf8.count
                         : (s.caseSensitive ? (s.expression == nil ? 1 : s.needle.utf8.count) : c.insensitiveRangeBytes))
                     let position = Int(s.resultOffset ?? 0) + n + metadataOmitted
-                    let range: [String: String] = ["start": String(position * 2), "end": String(position * 2 + width)]
+                    let byteStart = s.regex ? c.regexBaseOffset + position * max(2, width) : position * 2
+                    let range: [String: String] = ["start": String(byteStart), "end": String(byteStart + width)]
                     let path: [String: String] = ["encoding": "unix-bytes", "hex": c.pathHex, "display": "a.rs"]
                     var row: [String: Any] = ["hit_id": String(n + 1), "file_id": String(c.fileID), "source_revision": "1",
                         "capture_sha256": c.digest, "capture_byte_length": String(c.captureBytes), "original_range": range, "path": path]
                     if !s.caseSensitive && s.structureMode == nil { row["matched_text"] = c.insensitiveText }
                     else if s.expression != nil { row["matched_text"] = s.needle }
+                    if s.regex {
+                        row["matched_text"] = c.regexText
+                        row["original_hex"] = c.regexOriginalHex
+                        row["source_occurrence_id"] = String(position + 1)
+                    }
                     if let mode = s.structureMode {
                         var structure: [String: Any] = ["name": name,
                             "kind": mode == .headings ? "heading" : (mode == .occurrences ? "identifier-occurrence" : "function"),
@@ -455,6 +479,21 @@ final class IndexedFixture: @unchecked Sendable {
                 value["expression_scope_files"] = String(eligible - expressionExcluded)
                 value["eligible_captured_files"] = String(available)
                 value["scoped_capture_unavailable_files"] = String(unavailable)
+            }
+            if s.regex {
+                let inspected = scanned == 0 ? 0 : c.captureBytes + (scanned - 1) * 100
+                value["command"] = phase == "query-begin" ? "begin-indexed-regex" : (phase == "page" ? "page" : "step")
+                value["mode"] = "decoded-text-regex"; value["search_strategy"] = "retained-capture-regex"
+                value["requested_mode"] = "regex"; value["realized_mode"] = "decoded-text-regex"
+                value["query_syntax"] = "fcb-bounded-regex/1"; value["match_policy"] = "leftmost-longest-nonoverlapping"
+                value["transition_limit"] = String(AtlasSearchRegex.transitionLimit)
+                value["transitions"] = String(scanned * 20); value["scanned_input_bytes"] = String(inspected)
+                value["max_regex_source_bytes"] = String(AtlasSearchRegex.sourceByteLimit)
+                value["max_match_witness_bytes"] = String(AtlasSearchRegex.witnessByteLimit)
+                value["worker_step_policy"] = "one-complete-capture"
+                value["max_verification_step_bytes"] = String(AtlasSearchRegex.sourceByteLimit)
+                value["max_member_transitions"] = "67108864"; value["work_limited"] = false
+                value["fallback_files"] = String(scanned); value["verification_source_bytes"] = String(inspected)
             }
             if scoped {
                 value["search_scope"] = s.scope.wireKind

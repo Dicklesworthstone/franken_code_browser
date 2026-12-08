@@ -52,6 +52,11 @@ private func indexedCountedExpressionQueryBegin(_ h: UInt64, _ g: UInt64, _ inde
     _ text: UnsafePointer<CChar>?, _ extensions: UnsafePointer<CChar>?, _ filenames: UnsafePointer<CChar>?,
     _ pathKind: UInt64, _ path: UnsafePointer<CChar>?, _ caseSensitive: UInt64,
     _ hits: UInt64, _ bytes: UInt64) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("fcb_atlas_search_indexed_begin_regex")
+private func indexedRegexQueryBegin(_ h: UInt64, _ g: UInt64, _ index: UInt64,
+    _ pattern: UnsafePointer<CChar>?, _ extensions: UnsafePointer<CChar>?, _ filenames: UnsafePointer<CChar>?,
+    _ pathKind: UInt64, _ path: UnsafePointer<CChar>?, _ skip: UInt64,
+    _ hits: UInt64, _ bytes: UInt64, _ transitions: UInt64) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("fcb_atlas_search_indexed_begin_window")
 private func indexedWindowQueryBegin(_ h: UInt64, _ g: UInt64, _ index: UInt64,
     _ text: UnsafePointer<CChar>?, _ extensions: UnsafePointer<CChar>?, _ filenames: UnsafePointer<CChar>?,
@@ -151,6 +156,19 @@ extension AtlasIndexedSearchTransport {
                 try pathScope.withCString { kind, path in
                     try take(indexedCountedExpressionQueryBegin(h, g, index, text, extensions, filenames,
                         kind, path, caseSensitive ? 1 : 0, 1000, AtlasSearchExpression.scanLimit))
+                }
+            }
+        }
+    }, regexQueryBegin: { h, g, index, pattern, scope, pathScope, skip in
+        guard AtlasSearchRegex.validPattern(pattern), skip <= 32 * 1024 * 1024 else {
+            throw AtlasSearchError.invalidRequest
+        }
+        return try pattern.withCString { text in
+            try scope.withCStrings { extensions, filenames in
+                try pathScope.withCString { kind, path in
+                    try take(indexedRegexQueryBegin(h, g, index, text, extensions, filenames,
+                        kind, path, skip, AtlasSearchRegex.windowCapacity, 32 * 1024 * 1024,
+                        AtlasSearchRegex.transitionLimit))
                 }
             }
         }

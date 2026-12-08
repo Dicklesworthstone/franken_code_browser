@@ -28,6 +28,10 @@ struct AtlasIndexedSearchTransport: Sendable {
     /// Explicit count requests never fall back to a row-limited query.
     var countedQueryBegin: (@Sendable (UInt64, UInt64, UInt64, String, AtlasSearchFileScope, AtlasSearchPathScope, Bool) throws -> String?)? = nil
     var countedExpressionQueryBegin: (@Sendable (UInt64, UInt64, UInt64, String, AtlasSearchFileScope, AtlasSearchPathScope, Bool) throws -> String?)? = nil
+    /// Regex scans the same retained captures without using literal postings.
+    /// Always counts completed members and retains a bounded result window.
+    var regexQueryBegin: (@Sendable (UInt64, UInt64, UInt64, String, AtlasSearchFileScope,
+        AtlasSearchPathScope, UInt64) throws -> String?)? = nil
     /// Structural extraction borrows this same index's immutable captures.
     /// Missing capability must refuse before discovery or source capture.
     var structureQueryBegin: (@Sendable (UInt64, UInt64, UInt64, AtlasSearchMode, AtlasSearchNameMode,
@@ -172,7 +176,9 @@ final class AtlasIndexedSearch: @unchecked Sendable {
 
     func runScoped(input: AtlasSearchInput, cancellation: AtlasSearchCancellation,
                    access: AtlasSearchAccessLease, progress: @Sendable (AtlasSearchReport) -> Void) throws -> AtlasSearchReport {
-        guard input.mode != .regex else { throw AtlasSearchError.unsupportedRegexRoute }
+        if input.mode == .regex {
+            guard transport.regexQueryBegin != nil else { throw AtlasSearchError.unsupportedRegexRoute }
+        }
         let root = input.root, query = input.query, scope = input.fileScope, pathScope = input.pathScope
         guard input.catalogScope.isWorkspace || transport.hasPolicyOpener(for: input.catalogScope) else {
             throw AtlasSearchError.unsupportedCatalogScope
@@ -180,7 +186,8 @@ final class AtlasIndexedSearch: @unchecked Sendable {
         guard input.discoveryPolicy == .repositoryRules || transport.hasPolicyOpener(for: input.catalogScope) else {
             throw AtlasSearchError.unsupportedDiscoveryPolicy
         }
-        let usesWindows = input.mode.isTextual ? transport.windowQueryBegin != nil
+        let usesWindows = input.mode == .regex ? transport.regexQueryBegin != nil
+            : input.mode.isTextual ? transport.windowQueryBegin != nil
             : (transport.matchingStructureWindowQueryBegin != nil
                 || (input.caseSensitive && transport.structureWindowQueryBegin != nil))
         let resultOffset: UInt64? = usesWindows ? (input.resultWindow?.offset ?? 0) : nil
@@ -192,7 +199,9 @@ final class AtlasIndexedSearch: @unchecked Sendable {
                 throw AtlasSearchError.invalidRequest
             }
         }
-        if !input.mode.isTextual {
+        if input.mode == .regex {
+            guard input.caseSensitive, countAllMatches else { throw AtlasSearchError.invalidRequest }
+        } else if !input.mode.isTextual {
             guard input.caseSensitive || transport.matchingStructureQueryBegin != nil
                 || transport.matchingStructureWindowQueryBegin != nil else { throw AtlasSearchError.unsupportedMatching }
             guard usesWindows || transport.matchingStructureQueryBegin != nil
@@ -241,6 +250,10 @@ final class AtlasIndexedSearch: @unchecked Sendable {
             let basis = session.basis, owner = session.owner
             try check(cancellation)
             let began = try owner.call { handle -> String? in
+                if input.mode == .regex {
+                    guard let regex = transport.regexQueryBegin else { throw AtlasSearchError.unsupportedRegexRoute }
+                    return try regex(handle, generation, basis.index, query, scope, pathScope, resultOffset ?? 0)
+                }
                 if !input.mode.isTextual {
                     if let window = transport.matchingStructureWindowQueryBegin {
                         return try window(handle, generation, basis.index, input.mode, input.nameMode,
@@ -287,7 +300,7 @@ final class AtlasIndexedSearch: @unchecked Sendable {
                 basis: basis, generation: generation, needle: query, scope: scope, pathScope: pathScope,
                 caseSensitive: input.caseSensitive, mode: input.mode, nameMode: input.nameMode,
                 countAllMatches: countAllMatches, resultOffset: resultOffset,
-                command: !input.mode.isTextual ? "begin-indexed-structure"
+                command: input.mode == .regex ? "begin-indexed-regex" : !input.mode.isTextual ? "begin-indexed-structure"
                     : (input.mode == .expression ? "begin-indexed-expression" : "begin-indexed"))
             var result = AtlasIndexedAccumulator()
             var lastPublished = -Double.infinity
@@ -334,7 +347,7 @@ final class AtlasIndexedSearch: @unchecked Sendable {
                     caseSensitive: input.caseSensitive, visibleMissingFiles: state.visibleMissing,
                     expression: state.expression, discoveryPolicy: input.discoveryPolicy,
                     catalogScope: basis.catalogReceipt.scope, discoveryCoverage: basis.catalogReceipt.discoveryCoverage,
-                    resultWindow: window)
+                    resultWindow: window, regex: state.regex)
                 try check(cancellation)
                 if !state.running { return report }
                 let now = ProcessInfo.processInfo.systemUptime

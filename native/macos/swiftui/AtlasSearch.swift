@@ -569,7 +569,7 @@ enum AtlasSearchError: Error, Sendable {
         case .unsupportedDiscoveryPolicy: return "This search connection cannot include ignored and generated files. Reconnect to search the selected discovery scope."
         case .invalidCatalogScope: return "Choose a project-relative file or folder of at most 2,048 original path bytes, with no empty or dot components and at most 32 file or 31 folder components."
         case .unsupportedCatalogScope: return "This search connection cannot discover the selected file or folder independently. Reconnect before searching this scope."
-        case .unsupportedRegexRoute: return "Regex searches complete captured project files. Captured-index and large-file streaming search do not support this mode. Choose the project Regex search to keep the submitted pattern intact."
+        case .unsupportedRegexRoute: return "This search route does not provide Regex. Use a current project search or captured-index host with Regex support. Large-file streaming requires a different search mode."
         case .unavailable: return "Search unavailable. The project could not be read or the search exceeded its limits."
         case .invalidResponse: return "Search response could not be read. Results are unavailable, not an empty match set."
         case .query(let code):

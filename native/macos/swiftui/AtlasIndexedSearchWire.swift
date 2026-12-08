@@ -22,6 +22,7 @@ struct AtlasIndexWire: Decodable {
         do {
             if let failure = AtlasSearchExpression.queryFailure(in: data) { throw failure }
             if let failure = AtlasSearchOccurrencePolicy.queryFailure(in: data) { throw failure }
+            if let failure = AtlasSearchRegex.queryFailure(in: data) { throw failure }
             return try JSONDecoder().decode(Self.self, from: data)
         }
         catch let error as AtlasSearchError { throw error }
@@ -186,7 +187,20 @@ struct AtlasIndexedHit: Decodable, Sendable, Equatable {
               !pathHex.isEmpty, pathHex.utf8.count <= 32_768, pathHex.utf8.count.isMultiple(of: 2) else {
             throw AtlasIndexWire.invalid()
         }
-        if let actualText, !AtlasSearchText.validActualText(actualText) { throw AtlasIndexWire.invalid() }
+        let occurrence = try wire.optionalNumber("source_occurrence_id")
+        let originalHex = try wire.optionalText("original_hex")
+        let regex: AtlasSearchRegexMatch?
+        if let occurrence, let originalHex {
+            let witness = AtlasSearchRegexMatch(sourceOccurrence: occurrence, originalHex: originalHex)
+            guard witness.admits(text: actualText, start: start, end: end, capturedBytes: bytes) else {
+                throw AtlasIndexWire.invalid()
+            }
+            regex = witness
+        } else {
+            guard occurrence == nil, originalHex == nil else { throw AtlasIndexWire.invalid() }
+            if let actualText, !AtlasSearchText.validActualText(actualText) { throw AtlasIndexWire.invalid() }
+            regex = nil
+        }
         let structure = try AtlasIndexedStructure.decode(wire)
         let hex = Array(pathHex.utf8)
         func nibble(_ b: UInt8) throws -> UInt8 {
@@ -204,7 +218,7 @@ struct AtlasIndexedHit: Decodable, Sendable, Equatable {
                 capturedBytes: bytes, actualText: actualText)
         hit = SearchHit(id: Int(ordinal - 1), path: display, sourcePath: String(bytes: raw, encoding: .utf8),
             start: start, end: end, captureSHA256: digest, captureByteLength: bytes,
-            structure: structure, actualText: actualText, excerpt: excerpt, rawPath: raw)
+            structure: structure, actualText: actualText, excerpt: excerpt, rawPath: raw, regex: regex)
     }
     static func == (a: Self, b: Self) -> Bool {
         a.sameWitness(as: b) && a.hit.excerpt == b.hit.excerpt
@@ -215,6 +229,7 @@ struct AtlasIndexedHit: Decodable, Sendable, Equatable {
             && hit.captureSHA256 == other.hit.captureSHA256 && hit.captureByteLength == other.hit.captureByteLength
             && hit.path.utf8.elementsEqual(other.hit.path.utf8)
             && hit.structure == other.hit.structure
+            && hit.regex == other.hit.regex
             && AtlasSearchText.sameActualText(hit.actualText, other.hit.actualText)
     }
     func repeats(_ old: Self) -> Bool {
@@ -226,6 +241,7 @@ struct AtlasIndexedHit: Decodable, Sendable, Equatable {
             && other.pathBytes == rawPathBytes
             && hit.path.utf8.elementsEqual(other.path.utf8)
             && hit.structure == other.structure
+            && hit.regex == other.regex
             && AtlasSearchText.sameActualText(hit.actualText, other.actualText)
     }
 }
@@ -299,9 +315,11 @@ enum AtlasIndexedStructure {
                 "name_syntax", "unicode_normalization"]) else { throw AtlasIndexWire.invalid() }
         }
         if mode.isTextual {
-            guard try w.absent(["requested_mode", "realized_mode", "name_mode", "name_case", "evidence_level",
+            let forbidden = ["name_mode", "name_case", "evidence_level",
                 "semantic_complete", "completeness_basis", "structure_file_byte_limit", "unsupported_structure_files",
-                "extraction_limited_files", "structure_metadata_omitted", "structure_metadata_bytes"]) else {
+                "extraction_limited_files", "structure_metadata_omitted", "structure_metadata_bytes"]
+                + (mode == .regex ? [] : ["requested_mode", "realized_mode"])
+            guard try w.absent(forbidden) else {
                 throw AtlasIndexWire.invalid()
             }
             return nil
@@ -337,7 +355,8 @@ struct AtlasIndexedResultWindow: Equatable {
     let hasMore: Bool
     let next: UInt64?
 
-    init(_ w: AtlasIndexWire, expected: UInt64, matches: UInt64, retained: Int, structural: Bool) throws {
+    init(_ w: AtlasIndexWire, expected: UInt64, matches: UInt64, retained: Int, structural: Bool,
+         capacity: UInt64 = AtlasSearchResultWindow.capacity) throws {
         offset = try w.number("result_offset")
         skipped = try w.number("skipped_matches")
         hasMore = try w.flag("has_more_matches")
@@ -352,7 +371,7 @@ struct AtlasIndexedResultWindow: Equatable {
               w.fields.contains(AtlasIndexWire.Key("next_match_offset")),
               skipped == min(offset, matches),
               UInt64(retained) <= covered,
-              covered == min(AtlasSearchResultWindow.capacity, matches - skipped),
+              covered == min(capacity, matches - skipped),
               hasMore == (matches > end),
               next == (hasMore && covered > 0 ? end : nil) else { throw AtlasIndexWire.invalid() }
     }
@@ -365,6 +384,7 @@ struct AtlasIndexedQueryState: Equatable {
     let running, complete, truncated, countAllMatches, matchCountComplete: Bool
     let stop: String?
     let expression: AtlasSearchExpression?
+    let regex: AtlasSearchRegex?
     let structureCoverage: AtlasSearchStructureCoverage?
     let resultWindow: AtlasIndexedResultWindow?
 }
@@ -401,6 +421,8 @@ struct AtlasIndexedQueryPage {
         let primaryNeedle = try w.text("needle")
         let expression = try AtlasSearchExpression.Wire(index: w).admit(mode: mode,
             query: needle, needle: primaryNeedle, eligibleFiles: eligible)
+        let regex = try AtlasSearchRegex.Wire(index: w).admit(mode: mode, query: needle,
+            caseSensitive: w.optionalFlag("case_sensitive"), countAllMatches: w.optionalFlag("count_all_matches"))
         let expressionExcluded = expression?.excludedFiles ?? 0
         if expression != nil {
             guard let explicitCase = try w.optionalFlag("case_sensitive"), explicitCase == caseSensitive else {
@@ -428,7 +450,7 @@ struct AtlasIndexedQueryPage {
         let scanned = try w.count("scanned_files", upTo: captured)
         let unavailable = try w.count("unavailable_files", upTo: eligible)
         let pending = try w.count("pending_files", upTo: eligible)
-        let retained = try w.count("retained_hits", upTo: 1000)
+        let retained = try w.count("retained_hits", upTo: Int(mode.resultWindowCapacity))
         let step = try w.count("step_count", upTo: Self.maximumSteps)
         let skipped = try w.count("skipped_by_index", upTo: captured)
         let fallback = try w.count("fallback_files", upTo: scanned)
@@ -441,7 +463,7 @@ struct AtlasIndexedQueryPage {
         if hasWindow || resultOffset != nil {
             guard mode.isTextual || resultOffset != nil else { throw AtlasIndexWire.invalid() }
             resultWindow = try AtlasIndexedResultWindow(w, expected: resultOffset ?? 0,
-                matches: matches, retained: retained, structural: !mode.isTextual)
+                matches: matches, retained: retained, structural: !mode.isTextual, capacity: mode.resultWindowCapacity)
             guard matches <= basis.sourceBytes, truncated == (matches > UInt64(retained)) else { throw AtlasIndexWire.invalid() }
         } else { resultWindow = nil }
         let hasCountReceipt = w.fields.contains(AtlasIndexWire.Key("count_all_matches"))
@@ -463,7 +485,8 @@ struct AtlasIndexedQueryPage {
               expression != nil || primaryNeedle.utf8.elementsEqual(needle.utf8),
               try w.text("mode") == (mode == .text ? AtlasSearchText.wireMode(caseSensitive: caseSensitive) : mode.wireMode),
               try (w.optionalFlag("case_sensitive") ?? true) == caseSensitive,
-              try w.text("search_strategy") == (mode.isTextual ? "retained-ephemeral-index" : "retained-capture-structure"),
+              try w.text("search_strategy") == (mode == .regex ? "retained-capture-regex"
+                : mode.isTextual ? "retained-ephemeral-index" : "retained-capture-structure"),
               try w.flag("discovery_complete") == basis.discoveryComplete,
               try w.number("catalogued_files") == UInt64(basis.files),
               try w.number("displayed_hits") == UInt64(retained), try w.number("verified_files") == UInt64(scanned),
@@ -478,6 +501,12 @@ struct AtlasIndexedQueryPage {
         if mode.isTextual {
             guard examined == expressionExcluded + scanned + skipped + captureUnavailable,
                   unavailable <= captureUnavailable + scanned else { throw AtlasIndexWire.invalid() }
+            if let regex {
+                guard countAllMatches, resultWindow != nil, skipped == 0, fallback == scanned,
+                      regex.scannedInputBytes <= verification, !regex.workLimited || !complete else {
+                    throw AtlasIndexWire.invalid()
+                }
+            }
         } else {
             // Unsupported or oversized captures are examined without running
             // an extractor. They remain unavailable, never proven negatives.
@@ -493,9 +522,11 @@ struct AtlasIndexedQueryPage {
             nameMode: nameMode, scanned: scanned, examined: examined - captureUnavailable - skipped,
             unavailable: unavailable - captureUnavailable, retained: retained, matches: matches, window: resultWindow,
             caseSensitive: caseSensitive)
-        if let stop, !["all-files-examined", "file-limit", "source-byte-limit", "capture-scope", "match-limit", "verification-byte-limit"].contains(stop) {
+        if let stop, !["all-files-examined", "file-limit", "source-byte-limit", "capture-scope", "match-limit", "verification-byte-limit"].contains(stop)
+            && !(mode == .regex && stop == "verification-work-limit") {
             throw AtlasIndexWire.invalid()
         }
+        if stop == "verification-work-limit", regex?.workLimited != true { throw AtlasIndexWire.invalid() }
         if stop == "capture-scope" {
             guard pending > 0, basis.captureScope.excludedFiles > 0 else { throw AtlasIndexWire.invalid() }
         }
@@ -537,11 +568,15 @@ struct AtlasIndexedQueryPage {
             && basis.captureScope.fileScope.admitsRawPath($0.rawPathBytes)
             && basis.captureScope.pathScope.admitsRawPath($0.rawPathBytes)
             && basis.catalogReceipt.scope.containsFile($0.rawPathBytes)
-            && (mode.isTextual
-                ? ($0.hit.structure == nil && (expression == nil || $0.hit.actualText != nil)
+            && (mode == .regex
+                ? ($0.hit.structure == nil && $0.hit.regex != nil
+                    && ($0.hit.excerpt?.matchesSourceText($0.hit.actualText ?? "") != false))
+                : mode.isTextual
+                ? ($0.hit.structure == nil && $0.hit.regex == nil && (expression == nil || $0.hit.actualText != nil)
                     && AtlasSearchText.accepts(actualText: $0.hit.actualText, needle: primaryNeedle, caseSensitive: caseSensitive)
                     && ($0.hit.excerpt?.matchesSourceText($0.hit.actualText ?? primaryNeedle) != false))
-                : AtlasIndexedStructure.accepts($0.hit, mode: mode, needle: primaryNeedle, caseSensitive: caseSensitive)) }) else {
+                : ($0.hit.regex == nil && AtlasIndexedStructure.accepts($0.hit, mode: mode,
+                    needle: primaryNeedle, caseSensitive: caseSensitive))) }) else {
             throw AtlasIndexWire.invalid()
         }
         if let structureCoverage {
@@ -556,7 +591,7 @@ struct AtlasIndexedQueryPage {
             pending: pending, retained: retained, step: step, skipped: skipped, fallback: fallback,
             matches: matches, verificationBytes: verification, running: running, complete: complete,
             truncated: truncated, countAllMatches: countAllMatches, matchCountComplete: matchCountComplete,
-            stop: stop, expression: expression, structureCoverage: structureCoverage, resultWindow: resultWindow)
+            stop: stop, expression: expression, regex: regex, structureCoverage: structureCoverage, resultWindow: resultWindow)
     }
 }
 
@@ -587,6 +622,9 @@ struct AtlasIndexedAccumulator {
             if let expression = n.expression, let previous = p.expression {
                 guard expression.advances(previous) else { throw AtlasIndexWire.invalid() }
             } else if n.expression != nil || p.expression != nil { throw AtlasIndexWire.invalid() }
+            if let regex = n.regex, let previous = p.regex {
+                guard regex.advances(previous) else { throw AtlasIndexWire.invalid() }
+            } else if n.regex != nil || p.regex != nil { throw AtlasIndexWire.invalid() }
             if let coverage = n.structureCoverage, let previous = p.structureCoverage {
                 guard coverage.advances(previous) else { throw AtlasIndexWire.invalid() }
             } else if n.structureCoverage != nil || p.structureCoverage != nil { throw AtlasIndexWire.invalid() }
@@ -594,6 +632,9 @@ struct AtlasIndexedAccumulator {
             guard n.running, n.step == 0, n.retained == 0, n.matches == 0,
                   n.examined == n.captureUnavailable + (n.expression?.excludedFiles ?? 0), n.scanned == 0, n.skipped == 0,
                   n.verificationBytes == 0 else { throw AtlasIndexWire.invalid() }
+            if let regex = n.regex {
+                guard regex.transitions == 0, regex.scannedInputBytes == 0, !regex.workLimited else { throw AtlasIndexWire.invalid() }
+            }
             if let coverage = n.structureCoverage {
                 guard coverage.unsupportedFiles == 0, coverage.extractionLimitedFiles == 0,
                       coverage.metadataOmitted == 0, coverage.metadataBytes == 0 else { throw AtlasIndexWire.invalid() }
@@ -621,11 +662,16 @@ struct AtlasIndexedAccumulator {
                     guard previous.revision == row.revision, previous.pathHex == row.pathHex,
                           previous.hit.captureSHA256 == row.hit.captureSHA256,
                           previous.hit.captureByteLength == row.hit.captureByteLength else { throw AtlasIndexWire.invalid() }
+                    if let current = row.hit.regex, let earlier = previous.hit.regex {
+                        guard current.sourceOccurrence > earlier.sourceOccurrence,
+                              row.hit.start >= previous.hit.end else { throw AtlasIndexWire.invalid() }
+                    }
                 }
                 var charge: Int = row.pathHex.utf8.count + row.rawPathBytes.count
                 charge += 2 * row.hit.path.utf8.count
                 charge += row.hit.sourcePath?.utf8.count ?? 0
                 charge += 2 * (row.hit.actualText?.utf8.count ?? 0)
+                charge += 2 * (row.hit.regex?.originalHex.utf8.count ?? 0)
                 charge += 2 * (row.hit.structure?.metadataBytes ?? 0)
                 charge += 512
                 guard charge <= AtlasSearchRetention.witnessBytes - textBytes else { throw AtlasIndexWire.invalid() }
@@ -643,6 +689,18 @@ struct AtlasIndexedAccumulator {
                 textBytes += charge; byFile[row.file] = admitted; hits.append(admitted)
             }
         }
+    }
+}
+
+extension AtlasSearchRegex.Wire {
+    init(index wire: AtlasIndexWire) throws {
+        try self.init(requestedMode: wire.optionalText("requested_mode"), realizedMode: wire.optionalText("realized_mode"),
+            syntax: wire.optionalText("query_syntax"), matchPolicy: wire.optionalText("match_policy"),
+            transitionLimit: wire.optionalText("transition_limit"), transitions: wire.optionalText("transitions"),
+            scannedInputBytes: wire.optionalText("scanned_input_bytes"), sourceByteLimit: wire.optionalText("max_regex_source_bytes"),
+            witnessByteLimit: wire.optionalText("max_match_witness_bytes"), stepPolicy: wire.optionalText("worker_step_policy"),
+            stepByteLimit: wire.optionalText("max_verification_step_bytes"),
+            memberTransitionLimit: wire.optionalText("max_member_transitions"), workLimited: wire.optionalFlag("work_limited"))
     }
 }
 

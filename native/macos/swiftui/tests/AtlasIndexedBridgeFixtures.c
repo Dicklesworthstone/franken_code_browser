@@ -82,6 +82,20 @@ char *fcb_atlas_search_indexed_begin(uint64_t h, uint64_t g, uint64_t index, con
     assert(h == handle && g == 44 && index == 1 && !strcmp(needle, "exact text") && hits == 1000 && bytes == 32 * 1024 * 1024);
     ++calls; return result();
 }
+char *fcb_atlas_search_indexed_begin_regex(uint64_t h, uint64_t g, uint64_t index, const char *pattern,
+                                         const char *extensions, const char *filenames,
+                                         uint64_t path_kind, const char *path, uint64_t skip,
+                                         uint64_t hits, uint64_t bytes, uint64_t transitions) {
+    assert(h == handle && index == UINT64_C(9007199254740993) && pattern && !strcmp(pattern, "x|[0-9]+"));
+    assert(hits == 64 && bytes == 32 * 1024 * 1024 && transitions == UINT64_C(1073741824));
+    if (g == UINT64_C(9007199254740994)) {
+        assert(!extensions && !filenames && path_kind == 0 && !path && skip == 64);
+    } else {
+        assert(g == UINT64_C(9007199254740995) && extensions && !strcmp(extensions, "rs"));
+        assert(filenames && !filenames[0] && path_kind == 1 && path && !strcmp(path, "src") && skip == 128);
+    }
+    ++calls; return result();
+}
 char *fcb_atlas_search_indexed_begin_scoped(uint64_t h, uint64_t g, uint64_t index, const char *needle,
                                          const char *extensions, const char *filenames, uint64_t hits, uint64_t bytes) {
     assert(extensions && filenames);

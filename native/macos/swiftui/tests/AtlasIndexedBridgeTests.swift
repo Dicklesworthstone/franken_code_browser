@@ -130,6 +130,36 @@ import Foundation
         check(try t.expressionQueryBegin!(h, 53, 1, expression, AtlasSearchFileScope(extensions: ["rs"]),
             AtlasSearchPathScope(kind: .directory, path: "src"), false) != nil)
         check(live() == 0 && calls() == beforeExpressions + 2)
+        let beforeRegex = calls()
+        check(try t.regexQueryBegin!(h, 9_007_199_254_740_994, 9_007_199_254_740_993,
+            "x|[0-9]+", .all, .workspace, 64) != nil)
+        check(try t.regexQueryBegin!(h, 9_007_199_254_740_995, 9_007_199_254_740_993,
+            "x|[0-9]+", AtlasSearchFileScope(extensions: ["rs"]),
+            AtlasSearchPathScope(kind: .directory, path: "src"), 128) != nil)
+        check(calls() == beforeRegex + 2 && live() == 0)
+        for pattern in ["", String(repeating: "x", count: 1025), "x\0y"] {
+            do {
+                _ = try t.regexQueryBegin!(h, 9_007_199_254_740_994, 9_007_199_254_740_993,
+                    pattern, .all, .workspace, 64)
+                preconditionFailure("Invalid Regex pattern crossed the ABI")
+            } catch AtlasSearchError.invalidRequest { checks += 1 }
+        }
+        do {
+            _ = try t.regexQueryBegin!(h, 9_007_199_254_740_994, 9_007_199_254_740_993,
+                "x|[0-9]+", .all, .workspace, UInt64.max)
+            preconditionFailure("Unbounded Regex result window crossed the ABI")
+        } catch AtlasSearchError.invalidRequest { checks += 1 }
+        check(calls() == beforeRegex + 2 && live() == 0)
+        for bad: Int32 in [1, 2, 3] {
+            mode(bad)
+            do {
+                let result = try t.regexQueryBegin!(h, 9_007_199_254_740_994, 9_007_199_254_740_993,
+                    "x|[0-9]+", .all, .workspace, 64)
+                check(bad == 1 && result == nil)
+            } catch AtlasSearchError.invalidResponse { check(bad == 2 || bad == 3) }
+            check(live() == 0)
+        }
+        mode(0)
         let beforeExpandedCounts = calls()
         check(try t.countedQueryBegin!(h, 60, 1, "exact text", .all, .workspace, false) != nil)
         check(try t.countedExpressionQueryBegin!(h, 62, 1, expression, .all, .workspace, true) != nil)

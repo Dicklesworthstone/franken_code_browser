@@ -2050,6 +2050,15 @@ and discovery-policy controls retain their normal meaning. Every request uses
 the shared bounded Regex engine against complete captures; results arrive as
 individual files finish verification.
 
+Enable **Captured index** to capture the selected scope once and reuse its
+immutable bytes across new Regex patterns and result windows. These queries
+perform no source reads. **Refresh** builds a replacement index from the current
+scope and file contents; already opened readers keep their accepted captures.
+Every eligible capture is checked, including captures without literal-index
+postings. Arbitrary Regex patterns never use literal trigram exclusions. If a
+later scope includes files outside the original capture, or the capture omitted
+files, those gaps remain explicit partial coverage until a suitable refresh.
+
 The pattern language and occurrence policy match retained-reader Regex Find:
 case-sensitive Unicode scalars, groups, alternation, character classes and
 ranges, `*`, `+`, `?`, ASCII `\d`, `\w`, `\s` classes and their negations.
@@ -2086,7 +2095,8 @@ predecessor ordinal so variable witness sizes cannot skip backward or select a
 later match. Keyboard previous navigation selects that first predecessor row.
 Later windows perform no source I/O, and their counts and coverage remain those
 of the original query. Cancellation or refusal leaves the accepted window and
-reader available. Search again to include changed files.
+reader available. With **Captured index**, use **Refresh** to include changed
+files. Without it, a new search captures its selected sources again.
 
 Opening a match transfers the full retained source to an independent reader and
 replays the original pattern at that file's exact occurrence ordinal. The
@@ -2098,17 +2108,19 @@ so a published match can be verified by the reader's bounded engine.
 Activation requests just the selected witness, so a later oversized match
 outside the project result window cannot block opening an already admitted hit.
 
-**Captured index** and **Search large project files** are unavailable while
-Regex is selected. The project Regex query captures its selected sources for
-that query and its continuation windows; it does not use the literal index or
-silently hand the pattern to streaming Text search. Existing captured-index,
-observed-file and large-file-sheet modes keep their own explicit capabilities.
+**Search large project files** remains unavailable while Regex is selected.
+Workspace Regex operates on complete bounded captures. Observed-file and
+large-file-sheet modes retain their own explicit capabilities.
 
 The additive `fcb_atlas_search_begin_regex` ABI carries the complete selected
-scope and work budgets; its flags are reserved and zero. Native fixed-boundary
-regression sources cover scoped dispatch, shortened metadata pages, UTF-16/NUL
-witnesses, exact ordinal activation, retained continuation, invalid receipts,
-unsupported routes and cancellation. They are registered in
+scope and work budgets; its flags are reserved and zero.
+`fcb_atlas_search_indexed_begin_regex` additionally binds the accepted index
+generation and requested occurrence offset. Both use the shared matcher and
+exact reader-activation witnesses. Native fixed-boundary regression sources
+cover scoped dispatch, shortened metadata pages, UTF-16/NUL witnesses, exact
+ordinal activation, retained continuation, query changes without recapture,
+work-limited coverage, invalid receipts, unsupported routes and cancellation.
+They are registered in
 `swiftui/tests/test-progressive-search.sh`, `test-captured-search.sh` and
 `test-indexed-search.sh`. These Swift sources have not been compiled or executed
 in this session; independent native and physical-Mac qualification remain pending.

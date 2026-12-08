@@ -15,9 +15,14 @@ enum AtlasIndexedSource {
                   mode != .expression || candidate.actualText != nil,
                   mode != .occurrences || AtlasIndexedStructure.accepts(candidate, mode: mode, needle: needle,
                     caseSensitive: caseSensitive),
-                  !mode.isTextual || AtlasSearchText.accepts(actualText: candidate.actualText, needle: needle,
+                  !mode.isTextual || mode == .regex || AtlasSearchText.accepts(actualText: candidate.actualText, needle: needle,
                     caseSensitive: caseSensitive),
                   let rawPath = candidate.pathBytes, let bytes = candidate.captureByteLength else { return nil }
+            if mode == .regex {
+                guard caseSensitive, AtlasSearchRegex.validPattern(needle), let regex = candidate.regex,
+                      regex.admits(text: candidate.actualText, start: candidate.start, end: candidate.end,
+                        capturedBytes: bytes) else { return nil }
+            } else if candidate.regex != nil { return nil }
             let path = candidate.sourcePath ?? candidate.path
             let row = hits[candidate.id]
             let exactNeedle = mode == .occurrences ? (candidate.structure?.name ?? needle) : (candidate.actualText ?? needle)
@@ -30,7 +35,8 @@ enum AtlasIndexedSource {
                         return try validate(json, reader: reader, basis: basis, row: row)
                     }
                 }, mode: mode, caseSensitive: caseSensitive,
-                occurrenceQuery: mode == .occurrences ? needle : nil, rawPath: rawPath)
+                occurrenceQuery: mode == .occurrences ? needle : nil, rawPath: rawPath,
+                regexQuery: mode == .regex ? needle : nil, regex: candidate.regex)
         })
     }
     static func validate(_ json: String?, reader: UInt64, basis: AtlasIndexedBasis, row: AtlasIndexedHit) throws -> String {

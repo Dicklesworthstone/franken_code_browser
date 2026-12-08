@@ -518,6 +518,17 @@ survive canceled or failed replacements. See
 [later result windows](native/macos/README.md#later-result-windows-in-a-captured-index).
 Executable and physical-Mac verification remain pending.
 
+**Regex queries reuse the captured workspace.** Select **Regex** with
+**Captured index** to try new patterns against the same retained source bytes.
+Queries and later result windows perform no source reads; **Refresh** captures
+the current scope and file edits. Every eligible capture is checked with the
+shared bounded Regex engine. Each window retains up to 64 exact matches while
+counting all admitted occurrences, with original byte witnesses and per-file
+ordinals for reader activation. Missing captures and exhausted work budgets
+remain explicit partial coverage. See
+[workspace Regex search](native/macos/README.md#workspace-regex-search).
+Executable and physical-Mac verification remain pending.
+
 **Project relationships keep your reading place.** Documentation links and
 backlinks open exact captured sources. Their Markdown preview can follow local
 links through the retained inventory, with Back/Forward across three retained

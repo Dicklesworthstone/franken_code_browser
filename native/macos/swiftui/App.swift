@@ -695,7 +695,7 @@ private struct AtlasPreparedProjectRefresh: Sendable {
             && searchPresentation?.isCurrent(in: searchContext) == true
     }
 
-    private var wantsCapturedIndex: Bool { useCapturedIndex && searchMode != .regex }
+    private var wantsCapturedIndex: Bool { useCapturedIndex }
     private var effectiveSearchCaseSensitive: Bool { !searchMode.supportsCaseMatching || searchCaseSensitive }
     private var effectiveSearchCountAllMatches: Bool {
         searchMode == .regex || ((searchMode.isTextual || wantsCapturedIndex) && searchCountAllMatches)
@@ -1392,8 +1392,8 @@ private struct AtlasPreparedProjectRefresh: Sendable {
                 Toggle("Captured index", isOn: Binding(
                     get: { wantsCapturedIndex }, set: { useCapturedIndex = $0 }))
                     .toggleStyle(.checkbox)
-                    .disabled(loadingProject || searchMode == .regex)
-                    .help(searchMode == .regex ? "Captured-index search does not support Regex. Project Regex captures its selected files for this query and later result windows."
+                    .disabled(loadingProject)
+                    .help(searchMode == .regex ? "Capture the selected scope once, then run Regex queries over those retained bytes until Refresh. Every eligible capture is checked under the Regex work limits."
                         : "Capture the current file and location scope once, then search those retained bytes until Refresh.")
                 Spacer()
                 Button("Refresh", action: refreshCapturedSearch)
