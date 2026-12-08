@@ -39,8 +39,11 @@ In repositories, searches .md, .markdown, .mdown and .mkd (case-insensitive);\n\
 an explicitly selected file or archive member is read as Markdown.\n\
 Reference candidates: add --references --name IDENTIFIER to any scope above.\n\
 Options: --language rust|python|javascript|typescript|jsx|tsx|go|cpp|swift|java|csharp\n\
-         --encoding utf8|utf16le|utf16be --limit N --max-files N --max-bytes N\n\
+         --encoding utf8|utf16le|utf16be --limit N --skip-matches N --count-all --max-files N --max-bytes N\n\
          --include-excluded (workspace only)\n\
+--skip-matches skips matching occurrences across files before storing this page.\n\
+--count-all continues counting references after the page fills; outlines and headings\n\
+already count all admitted candidates. Repeat with the same source, query and budgets.\n\
 Lists declaration candidates from bounded outline recognition, NOT compiler definitions.\n\
 Default name matching is exact and case-sensitive. Omit --name to list the outline.\n\
 Named lexical parents qualify queries: module::function (Rust/C++) or Class.method.\n\
@@ -62,7 +65,7 @@ struct Settings {
     source: Option<PathBuf>, scope: Scope, name: Option<String>, mode: SymbolNameMode,
     language: Option<SymbolLanguage>, encoding: Option<DetectedEncoding>, member: Option<RawPath>,
     limit: usize, max_files: usize, max_bytes: u64, include_excluded: bool, json: bool, help: bool,
-    references: bool, headings: bool,
+    references: bool, headings: bool, skip_matches: u64, count_all: bool,
 }
 #[derive(Debug)]
 struct Failure { code: String, canceled: bool }
@@ -75,7 +78,7 @@ impl From<AppError> for Failure {
 }
 impl From<OutputError> for Failure { fn from(error: OutputError) -> Self { Self::new(error.code()) } }
 fn takes_value(flag: &str) -> bool {
-    matches!(flag, "--name" | "--match" | "--language" | "--encoding" | "--member" | "--member-hex" | "--limit" | "--max-files" | "--max-bytes")
+    matches!(flag, "--name" | "--match" | "--language" | "--encoding" | "--member" | "--member-hex" | "--limit" | "--max-files" | "--max-bytes" | "--skip-matches")
 }
 fn wants_json(args: &[OsString]) -> bool {
     let mut cursor = 0;
@@ -96,7 +99,7 @@ fn parse(args: &[OsString]) -> Result<Settings, Failure> {
     }
     let mut settings = Settings { source: None, scope: Scope::File, name: None, mode: SymbolNameMode::Exact,
         language: None, encoding: None, member: None, limit: 100, max_files: 4096, max_bytes: 8 * 1024 * 1024,
-        include_excluded: false, json: false, help: args.is_empty(), references: false, headings: false };
+        include_excluded: false, json: false, help: args.is_empty(), references: false, headings: false, skip_matches: 0, count_all: false };
     let mut seen = 0u32;
     let mut cursor = 0;
     let mut positional = false;
@@ -110,6 +113,7 @@ fn parse(args: &[OsString]) -> Result<Settings, Failure> {
                 "--language" => 16, "--encoding" => 32, "--member" | "--member-hex" => 64,
                 "--limit" => 128, "--max-files" => 256, "--max-bytes" => 512,
                 "--include-excluded" => 1024, "--help" | "-h" => 2048, "--references" => 4096, "--headings" => 8192,
+                "--skip-matches" => 16384, "--count-all" => 32768,
                 _ => return Err(Failure::new("CLI_UNKNOWN_OPTION")),
             };
             if seen & bit != 0 { return Err(Failure::new("CLI_DUPLICATE_OPTION")); }
@@ -117,6 +121,7 @@ fn parse(args: &[OsString]) -> Result<Settings, Failure> {
             match flag {
                 "--json" => { settings.json = true; continue; }
                 "--references" => { settings.references = true; continue; }
+                "--count-all" => { settings.count_all = true; continue; }
                 "--headings" => { settings.headings = true; continue; }
                 "--workspace" => { settings.scope = Scope::Workspace; continue; }
                 "--snapshot" => { settings.scope = Scope::Snapshot; continue; }
@@ -145,6 +150,7 @@ fn parse(args: &[OsString]) -> Result<Settings, Failure> {
                 _ => {
                     let n = decimal(text).map_err(|error| Failure::new(error.code()))?;
                     match flag {
+                        "--skip-matches" => settings.skip_matches = n,
                         "--limit" if n <= MAX_SYMBOL_ITEMS as u64 => settings.limit = n as usize,
                         "--max-files" if (1..=65_536).contains(&n) => settings.max_files = n as usize,
                         "--max-bytes" if n <= MAX_TOTAL_BYTES => settings.max_bytes = n,
@@ -234,7 +240,7 @@ struct Stats {
     known: usize, visited: usize, path_excluded: usize, analyzed: usize, unsupported: usize, unavailable: usize,
     refused: usize, limited: usize, unrecognized: usize, matches: usize, emitted: usize,
     analysis_bytes: u64, read_bytes: u64, read_calls: u64, validation_bytes: u64,
-    peak_source: usize, notices_omitted: usize,
+    peak_source: usize, notices_omitted: usize, qualification_omitted: bool,
 }
 struct RunState { stats: Stats, notices: Vec<Notice>, _lease: ResourceLease }
 impl RunState {
@@ -399,8 +405,7 @@ fn saved_workspace(settings: &Settings, source: &Path, state: &mut RunState, out
     budget: &ResourceBudget, canceled: &mut impl FnMut() -> bool) -> Result<bool, Failure> {
     let native = input::absolute(source)?;
     let (file, _) = input::open_regular(&native)?;
-    let limits = if settings.references || settings.headings { SnapshotLimits::paged() } else { SnapshotLimits::default() };
-    let mut archive = PagedSnapshot::open(file, owner(), limits, budget, allocation(202), &mut *canceled)
+    let mut archive = PagedSnapshot::open(file, owner(), SnapshotLimits::paged(), budget, allocation(202), &mut *canceled)
         .map_err(|error| if canceled() { Failure::canceled() } else { Failure::new(error.code()) })?;
     state.stats.validation_bytes = archive.directory().validation_stats().bytes_read;
     let chosen = settings.member.as_ref().map(|path| archive.directory().find_path(path.as_bytes())
@@ -465,7 +470,7 @@ fn analyze(settings: &Settings, request: CaptureRequest, path: &[u8], route: Ana
                 .map_err(symbol_query_failure)? { continue; }
         }
         state.stats.matches += 1;
-        if state.stats.emitted == settings.limit { continue; }
+        if state.stats.matches as u64 <= settings.skip_matches || state.stats.emitted == settings.limit { continue; }
         let qualified = symbols.qualified_name(candidate.id(), &mut *canceled).map_err(symbol_query_failure)?;
         let mut qualified_buffer = [0u8; 4096];
         let qualified_name = match qualified.as_ref() {
@@ -473,6 +478,7 @@ fn analyze(settings: &Settings, request: CaptureRequest, path: &[u8], route: Ana
         };
         if qualified_name.is_none() && settings.name.as_ref()
             .is_some_and(|name| !candidate.matches_name(name, settings.mode)) {
+            state.stats.qualification_omitted = true;
             state.notice(request.file(), path, "SYMBOL_QUALIFICATION_METADATA_LIMIT");
             continue;
         }
@@ -511,6 +517,10 @@ fn analyze(settings: &Settings, request: CaptureRequest, path: &[u8], route: Ana
 fn finish(settings: &Settings, discovery_complete: bool, state: RunState, out: &mut Output) -> Result<u8, Failure> {
     let stats = &state.stats;
     let truncated = stats.matches > stats.emitted;
+    let skipped = settings.skip_matches.min(stats.matches as u64);
+    let page_end = skipped + stats.emitted as u64;
+    let next_offset = (stats.emitted > 0 && page_end < stats.matches as u64 && !stats.qualification_omitted)
+        .then_some(page_end);
     let processing_complete = discovery_complete && stats.visited == stats.known && stats.unsupported == 0
         && stats.unavailable == 0 && stats.refused == 0 && stats.limited == 0;
     if settings.json {
@@ -518,9 +528,12 @@ fn finish(settings: &Settings, discovery_complete: bool, state: RunState, out: &
         out.literal(",\"discovery_complete\":")?; out.boolean(discovery_complete)?;
         out.literal(",\"processing_complete\":")?; out.boolean(processing_complete)?;
         out.literal(",\"listing_truncated\":")?; out.boolean(truncated)?;
+        out.literal(",\"skipped_matches\":")?; out.integer(skipped)?;
+        out.literal(",\"next_match_offset\":")?;
+        match next_offset { Some(offset) => out.integer(offset)?, None => out.literal("null")? }
+        out.literal(",\"candidate_count_complete\":")?; out.boolean(processing_complete)?;
         if settings.references {
             out.literal(",\"text_candidates_complete\":")?; out.boolean(processing_complete && !truncated)?;
-            out.literal(",\"candidate_count_complete\":")?; out.boolean(processing_complete)?;
         }
         if settings.headings {
             out.literal(",\"heading_count_complete\":")?; out.boolean(processing_complete)?;
@@ -549,6 +562,9 @@ fn finish(settings: &Settings, discovery_complete: bool, state: RunState, out: &
             out.path(&notice.path.to_path_buf())?; out.literal(" ")?; out.literal(notice.code)?; out.literal("\n")?;
         }
         out.literal(if processing_complete && !truncated { "Candidate processing finished.\n" } else { "PARTIAL candidate processing or listing.\n" })?;
+        if let Some(offset) = next_offset {
+            out.literal("Next page: repeat with --skip-matches ")?; out.literal(&offset.to_string())?; out.literal("\n")?;
+        }
         out.literal("Matching candidates seen: ")?; out.literal(&stats.matches.to_string())?;
         out.literal(if settings.headings { ".\n" } else if settings.references { ". These are text candidates, not compiler bindings.\n" }
             else { ". Absence is not proof that no compiler definition exists.\n" })?;

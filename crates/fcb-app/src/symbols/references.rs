@@ -15,8 +15,9 @@ pub(super) fn analyze(settings: &Settings, request: CaptureRequest, path: &[u8],
     // than converting a missing/invalid name into a complete negative result.
     let name = settings.name.as_deref().ok_or_else(|| Failure::new("REFERENCE_INVALID_NAME"))?;
     let capacity = settings.limit.saturating_sub(state.stats.emitted);
-    let references = match CapturedReferences::build(bytes, request, generation(), name,
-        settings.encoding, capacity, budget, allocation(204), &mut *canceled) {
+    let remaining_skip = settings.skip_matches.saturating_sub(state.stats.matches as u64);
+    let references = match CapturedReferences::build_window(bytes, request, generation(), name,
+        settings.encoding, capacity, remaining_skip, settings.count_all, budget, allocation(204), &mut *canceled) {
         Ok(references) => references,
         Err(ReferenceError::Canceled) => return Err(Failure::canceled()),
         Err(error) if matches!(error, ReferenceError::InvalidName | ReferenceError::InvalidLimits) =>
@@ -29,11 +30,10 @@ pub(super) fn analyze(settings: &Settings, request: CaptureRequest, path: &[u8],
     };
     state.stats.analyzed += 1;
     state.stats.analysis_bytes += bytes.len() as u64;
-    // Includes at most one unstored lookahead per file, never an invented total.
-    // Even with no remaining display capacity, an absent name is distinguished
-    // from another matching file by the engine's zero-capacity scan.
+    // The engine includes skipped occurrences in its count. In ordinary mode it
+    // stops at one lookahead. Count-all finishes without storing additional rows.
     state.stats.matches += references.total_matches_counted();
-    if references.output_limited() {
+    if !references.is_complete() {
         state.stats.limited += 1;
         state.notice(request.file(), path, "REFERENCE_ITEM_LIMIT");
     }

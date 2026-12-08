@@ -52,7 +52,7 @@ pub(super) fn analyze(settings: &Settings, request: CaptureRequest, path: &[u8],
             if !matches { continue; }
         }
         state.stats.matches += 1;
-        if state.stats.emitted >= settings.limit { continue; }
+        if state.stats.matches as u64 <= settings.skip_matches || state.stats.emitted >= settings.limit { continue; }
         let range = document.original_span(heading.source_span).map_err(|error| Failure::new(error.code()))?;
         if settings.json {
             if state.stats.emitted > 0 { out.literal(",")?; }

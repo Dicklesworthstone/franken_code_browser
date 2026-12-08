@@ -776,3 +776,58 @@ fn python_callback_defaults_and_soft_keywords_keep_exact_public_symbol_evidence(
     fs::rename(fixture.root(), fixture.0.join("moved-root")).unwrap();
     verify(fixture.saved_args());
 }
+
+#[test]
+fn counted_reference_pages_cross_file_boundaries_and_keep_exact_source_ranges() {
+    let fixture = Fixture::new();
+    fixture.file("a.rs", b"hit hit hit\n");
+    fixture.file("b.rs", &utf16("hit hit", false));
+    fixture.save();
+    for mut base in [fixture.workspace_args(), fixture.saved_args()] {
+        values(&mut base, &["--references", "--name", "hit", "--count-all"]);
+        let (_, all) = invoke(&base, || false);
+        let all = all.get("candidates").array();
+        assert_eq!(all.len(), 5);
+        for offset in [0, 2, 4, 5] {
+            let mut args = base.clone();
+            values(&mut args, &["--limit", "2", "--skip-matches", &offset.to_string()]);
+            let (_, page) = invoke(&args, || false);
+            assert!(page.get("candidate_count_complete").flag());
+            assert_eq!(page.get("stats").get("matching_candidates_seen").number(), 5);
+            assert_eq!(page.get("skipped_matches").number(), offset as u64);
+            let rows = page.get("candidates").array();
+            let expected = &all[offset..(offset + 2).min(all.len())];
+            assert_eq!(rows.len(), expected.len());
+            for (row, other) in rows.iter().zip(expected) {
+                assert_eq!(row.get("file_id").number(), other.get("file_id").number());
+                assert_eq!(row.get("original_range").get("start").number(),
+                    other.get("original_range").get("start").number());
+            }
+            if offset < 4 { assert_eq!(page.get("next_match_offset").number(), (offset + 2) as u64); }
+            else { assert!(matches!(page.get("next_match_offset"), Json::Null)); }
+        }
+        values(&mut base, &["--limit", "0"]);
+        let (_, count) = invoke(&base, || false);
+        assert_eq!(count.get("stats").get("matching_candidates_seen").number(), 5);
+        assert!(count.get("candidate_count_complete").flag());
+        assert!(count.get("candidates").array().is_empty());
+        assert!(matches!(count.get("next_match_offset"), Json::Null));
+    }
+}
+
+#[test]
+fn outline_and_heading_pages_skip_filtered_matches_in_original_order() {
+    let fixture = Fixture::new();
+    fixture.file("a.rs", b"fn one() {}\nfn skip() {}\nfn only() {}\nfn once() {}");
+    fixture.file("a.md", b"# one\n\n## skip\n\n## only\n\n## once\n");
+    for (path, headings) in [("a.rs", false), ("a.md", true)] {
+        let mut args = fixture.file_args(path);
+        if headings { values(&mut args, &["--headings"]); }
+        values(&mut args, &["--match", "prefix", "--name", "on", "--skip-matches", "1", "--limit", "1"]);
+        let (exit, page) = invoke(&args, || false);
+        assert_eq!(exit, EXIT_PARTIAL);
+        assert_eq!(page.get("candidates").array()[0].get("name").text(), "only");
+        assert_eq!(page.get("next_match_offset").number(), 2);
+        assert_eq!(page.get("stats").get("matching_candidates_seen").number(), 3);
+    }
+}
