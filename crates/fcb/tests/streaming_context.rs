@@ -293,3 +293,33 @@ fn context_admission_is_bounded_charged_and_released_with_the_report() {
         assert_eq!(budget.accounting().reserved(), baseline);
     }
 }
+
+#[test]
+fn pooled_context_charges_pending_suffixes_and_keeps_only_fitting_hits() {
+    let budget = budget();
+    let needle = StreamingNeedle::raw(owner(), b"a", &budget, allocation(1)).unwrap();
+    let mut source = vec![b'a'; 4096];
+    source.resize(8192, b'.');
+    let mut options = StreamReadOptions::new(generation());
+    options.max_matches = MAX_STREAM_RESULTS;
+    for after_bytes in [4095, 4096] {
+        let context = StreamContextOptions { before_bytes: 0, after_bytes };
+        let mut query = ReaderSearch::new_counting(source.as_slice(), request(), ByteLength::new(source.len() as u64),
+            &needle, options, &budget, allocation(2)).unwrap()
+            .with_pooled_context(context, &budget, allocation(3)).unwrap();
+        // Each hit reserves its full suffix, even when only its first byte is observed.
+        let step = StreamReadStep { max_bytes: 256, ..StreamReadStep::default() };
+        while query.state() == StreamReadState::Pending {
+            if let Err(error) = query.step(step, generation(), || false) {
+                assert_eq!(error, StreamReadError::ResourceDenied);
+            }
+        }
+        let (_, report) = query.finish().unwrap();
+        let expected = if after_bytes == 4095 { StreamReadState::Complete }
+            else { StreamReadState::Failed(StreamReadError::ResourceDenied) };
+        assert_eq!(report.state(), expected);
+        assert_eq!(report.hits().len(), fcb::search::MAX_STREAM_CONTEXT_BYTES / (1 + after_bytes));
+        assert_eq!(report.matches_seen(), report.hits().len() as u64);
+        verify(&report, &source, context);
+    }
+}

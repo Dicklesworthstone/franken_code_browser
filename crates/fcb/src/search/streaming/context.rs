@@ -62,6 +62,8 @@ pub(super) struct ContextCapture {
     observed_end: u64,
     entries: Vec<Entry>,
     maximum_entries: usize,
+    payload_limit: usize,
+    payload_used: usize,
     pending: usize,
     lease: ResourceLease,
 }
@@ -83,15 +85,16 @@ impl RetainedContexts {
 
 impl ContextCapture {
     fn new(owner: ArenaOwnerId, maximum_witness: usize, maximum_entries: usize,
-        options: StreamContextOptions, budget: &ResourceBudget, allocation: ResourceAllocationId)
-        -> Result<Self, StreamReadError> {
+        options: StreamContextOptions, pooled: bool, budget: &ResourceBudget,
+        allocation: ResourceAllocationId) -> Result<Self, StreamReadError> {
         if options.before_bytes > MAX_STREAM_CONTEXT_SIDE_BYTES || options.after_bytes > MAX_STREAM_CONTEXT_SIDE_BYTES {
             return Err(StreamReadError::InvalidLimits);
         }
         let per_hit = maximum_witness.checked_add(options.before_bytes)
             .and_then(|bytes| bytes.checked_add(options.after_bytes)).ok_or(StreamReadError::InvalidLimits)?;
         let output_bytes = per_hit.checked_mul(maximum_entries).ok_or(StreamReadError::InvalidLimits)?;
-        if output_bytes > MAX_STREAM_CONTEXT_BYTES { return Err(StreamReadError::InvalidLimits); }
+        if !pooled && output_bytes > MAX_STREAM_CONTEXT_BYTES { return Err(StreamReadError::InvalidLimits); }
+        let output_bytes = output_bytes.min(MAX_STREAM_CONTEXT_BYTES);
         // A match can begin in a previous input buffer. Identifier matches are
         // established by the following scalar (up to four original bytes).
         // Keep that lookahead plus a whole read block until matching consumes it.
@@ -110,7 +113,7 @@ impl ContextCapture {
         let mut ring = reserve(ring_bytes)?;
         ring.resize(ring_bytes, 0);
         Ok(Self { options, maximum_witness, ring, observed_end: 0,
-            entries: reserve(maximum_entries)?, maximum_entries, pending: 0, lease })
+            entries: reserve(maximum_entries)?, maximum_entries, payload_limit: output_bytes, payload_used: 0, pending: 0, lease })
     }
 
     /// Called once for successful new input, before any matching consumes it.
@@ -153,17 +156,21 @@ impl ContextCapture {
         if start < self.observed_end.saturating_sub(self.ring.len() as u64) {
             return Err(StreamReadError::InvalidRange);
         }
-        let mut bytes = reserve(usize::try_from(requested.len().get()).map_err(|_| StreamReadError::InvalidRange)?)?;
+        let capacity = usize::try_from(requested.len().get()).map_err(|_| StreamReadError::InvalidRange)?;
+        // Include pending suffixes now: later reads only fill reserved space.
+        if capacity > self.payload_limit - self.payload_used { return Err(StreamReadError::ResourceDenied); }
+        let mut bytes = reserve(capacity)?;
         let count = usize::try_from(retained_end - start).map_err(|_| StreamReadError::InvalidRange)?;
         let offset = (start % self.ring.len() as u64) as usize;
         let first = count.min(self.ring.len() - offset);
         bytes.extend_from_slice(&self.ring[offset..offset + first]);
         bytes.extend_from_slice(&self.ring[..count - first]);
+        self.payload_used += bytes.capacity();
         self.entries.push(Entry { requested, matched, bytes });
         Ok(())
     }
 
-    pub(super) fn clear(&mut self) { self.entries.clear(); self.pending = 0; }
+    pub(super) fn clear(&mut self) { self.entries.clear(); self.pending = 0; self.payload_used = 0; }
     pub(super) fn finish(self) -> RetainedContexts {
         RetainedContexts { options: self.options, entries: self.entries, _lease: self.lease }
     }
@@ -175,14 +182,29 @@ impl<'needle, R: Read> ReaderSearch<'needle, R> {
     /// and never requests extra reads to fill a suffix after a scan has stopped.
     /// Invalid text and unqualified expressions discard their contexts together
     /// with their candidate hits; literal cancellation preserves accepted bytes.
-    pub fn with_context(mut self, options: StreamContextOptions, budget: &ResourceBudget,
+    pub fn with_context(self, options: StreamContextOptions, budget: &ResourceBudget,
         allocation: ResourceAllocationId) -> Result<Self, StreamReadError> {
+        self.admit_context(options, false, budget, allocation)
+    }
+
+    /// Share the MAX_STREAM_CONTEXT_BYTES payload allowance across stored hits.
+    /// Each hit consumes its actual requested extent, including any following
+    /// bytes still to be read. A hit that cannot fit fails the scan with
+    /// `ResourceDenied` before its row or context is retained. Ring and row
+    /// storage are charged separately.
+    pub fn with_pooled_context(self, options: StreamContextOptions,
+        budget: &ResourceBudget, allocation: ResourceAllocationId) -> Result<Self, StreamReadError> {
+        self.admit_context(options, true, budget, allocation)
+    }
+
+    fn admit_context(mut self, options: StreamContextOptions, pooled: bool,
+        budget: &ResourceBudget, allocation: ResourceAllocationId) -> Result<Self, StreamReadError> {
         if self.context.is_some() || self.stats.read_calls != 0 || self.stats.bytes_read != 0
             || !self.hits.is_empty() || !matches!(self.state, StreamReadState::Pending | StreamReadState::Complete) {
             return Err(StreamReadError::InvalidLimits);
         }
         self.context = Some(ContextCapture::new(self.request.file().owner(), self.needle.max_witness_bytes,
-            self.options.max_matches, options, budget, allocation)?);
+            self.options.max_matches, options, pooled, budget, allocation)?);
         Ok(self)
     }
 }

@@ -109,6 +109,12 @@ impl<'needle> FileSearch<'needle> {
         allocation: ResourceAllocationId) -> Result<Self, FileSearchError> {
         Ok(Self { search: self.search.with_context(options, budget, allocation)?, before: self.before })
     }
+    /// Use a shared byte allowance for the original contexts observed in this
+    /// file. See [`ReaderSearch::with_pooled_context`] for exhaustion rules.
+    pub fn with_pooled_context(self, options: StreamContextOptions,
+        budget: &ResourceBudget, allocation: ResourceAllocationId) -> Result<Self, FileSearchError> {
+        Ok(Self { search: self.search.with_pooled_context(options, budget, allocation)?, before: self.before })
+    }
     pub fn state(&self) -> StreamReadState { self.search.state() }
     pub fn stats(&self) -> StreamReadStats { self.search.stats() }
     pub fn generation(&self) -> QueryGeneration { self.search.generation() }

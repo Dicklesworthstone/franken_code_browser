@@ -85,7 +85,7 @@ fn scan_with_progress<'needle, C: FnMut() -> bool, E: From<AppError>>(
     -> Result<FileSearchReport<'needle>, E> {
     let mut scan = FileSearch::new_page(file, request, needle, options, skip_matches,
         count_all, budget, allocation(41)).map_err(AppError::from)?
-        .with_context(StreamContextOptions { before_bytes: stream_context::BEFORE_BYTES,
+        .with_pooled_context(StreamContextOptions { before_bytes: stream_context::BEFORE_BYTES,
             after_bytes: stream_context::AFTER_BYTES }, budget, allocation(43)).map_err(AppError::from)?;
     while scan.state() == StreamReadState::Pending {
         // Read/decoder failures are retained terminal report states. No retry
