@@ -153,6 +153,13 @@ private final class AtlasSavedSession: @unchecked Sendable {
     private(set) var trailWriteReceipt: AtlasSavedTrailWriteReceipt?
     private(set) var trailEditRequest: AtlasSavedTrailEditRequest?
     private(set) var trailEditReceipt: AtlasSavedTrailEditReceipt?
+    private(set) var trailContextRequest: AtlasSavedTrailContextRequest?
+    private(set) var trailContextPlan: AtlasSavedTrailContextPlan?
+    private(set) var trailContextRowsAuthorized = false
+    private(set) var trailContextPreparing = false
+    private(set) var trailContextNotice = "Review nearby declarations and Markdown headings beside your exact selection."
+    private(set) var trailContextWriteRequest: AtlasSavedTrailContextWriteRequest?
+    private(set) var trailContextWriteReceipt: AtlasSavedTrailContextWriteReceipt?
     private(set) var trailWriteOutcomeKnown = true
     private(set) var trailWriteInProgress = false
     private(set) var trailWriteCancellationRequested = false
@@ -212,6 +219,7 @@ private final class AtlasSavedSession: @unchecked Sendable {
     @ObservationIgnored private var lastPathAttempt: UInt64 = 0
     @ObservationIgnored private var lastTrailAttempt: UInt64 = 0
     @ObservationIgnored private var lastTrailWriteAttempt: UInt64 = 0
+    @ObservationIgnored private var lastTrailContextAttempt: UInt64 = 0
     @ObservationIgnored private var lastTrailExportAttempt: UInt64 = 0
     @ObservationIgnored private var lastQueryAttempt: UInt64 = 0
     @ObservationIgnored private var lastExpressionAttempt: UInt64 = 0
@@ -251,7 +259,38 @@ private final class AtlasSavedSession: @unchecked Sendable {
         guard canEditTrail, let page = trailPage else { throw AtlasSavedError.unavailable }
         return try AtlasSavedTrailEditDraft(page: page, entry: entry, kind: kind)
     }
-    private var lastTrailWriteDestination: String? { trailWriteRequest?.destination ?? trailEditRequest?.destination }
+    private var lastTrailWriteDestination: String? {
+        trailWriteRequest?.destination ?? trailEditRequest?.destination ?? trailContextWriteRequest?.destination
+    }
+    var trailContextIsCurrent: Bool {
+        guard trailContextRowsAuthorized, info?.trailContextStateKnown == true, let plan = trailContextPlan else { return false }
+        return plan.identity == info?.identity && plan.generation == info?.trailContextGeneration
+    }
+    func canPrepareTrailContext(from source: AtlasSavedReaderCapture) -> Bool {
+        canAuthorTrail(from: source) && trails?.prepareContext != nil && trails?.contextPage != nil &&
+            trails?.writeContext != nil && info?.trailContextStateKnown == true &&
+            max(lastTrailContextAttempt, info?.lastTrailContextAttempt ?? 0) < UInt64.max
+    }
+    func canWriteTrailContext(from source: AtlasSavedReaderCapture) -> Bool {
+        canAuthorTrail(from: source) && trails?.writeContext != nil && trailContextIsCurrent
+    }
+    func trailContextDraft(from source: AtlasSavedReaderCapture) throws -> AtlasSavedTrailContextDraft {
+        guard canPrepareTrailContext(from: source) else { throw AtlasSavedError.unavailable }
+        return try AtlasSavedTrailContextDraft(source: source,
+            parent: trailIsCurrent ? trailPage.map(AtlasSavedTrailParent.init) : nil)
+    }
+    @discardableResult func previewTrailContext(_ candidate: AtlasSavedTrailContextCandidate,
+        plan: AtlasSavedTrailContextPlan, from source: AtlasSavedReaderCapture) -> Bool {
+        guard canWriteTrailContext(from: source), plan.generation == trailContextPlan?.generation,
+              plan.identity == info?.identity, plan.request.selection.member.matches(source.member),
+              source.reader.retainedCaptureSHA256 == plan.request.selection.member.digest,
+              source.reader.page?.identity.matches(plan.request.selection.readerIdentity) == true,
+              plan.candidates.contains(where: { $0.id == candidate.id && $0.range == candidate.range }),
+              source.reader.selectOriginalBytes(start: candidate.range.start, end: candidate.range.end) else { return false }
+        source.reader.offsetInput = String(candidate.range.contextStart)
+        source.reader.goToByte()
+        return true
+    }
     var canExportTrail: Bool {
         canOperate && trailIsCurrent && trails?.export != nil && trails?.exportReceipt != nil &&
             info?.trailExportStateKnown == true && max(lastTrailExportAttempt, info?.lastTrailExportAttempt ?? 0) < UInt64.max
@@ -684,6 +723,7 @@ private final class AtlasSavedSession: @unchecked Sendable {
             trailWriteNotice = Self.message(error); notice = trailWriteNotice; return nil
         }
         trailEditRequest = nil; trailEditReceipt = nil
+        trailContextWriteRequest = nil; trailContextWriteReceipt = nil
         trailWriteRequest = request; trailWriteReceipt = nil; trailWriteOutcomeKnown = false
         trailWriteInProgress = true; trailWriteCancellationRequested = false
         trailWriteNotice = "Verifying the selected archived source, then creating the new reading trail…"
@@ -715,6 +755,7 @@ private final class AtlasSavedSession: @unchecked Sendable {
         return request
     }
     func reloadTrailWriteReceipt() {
+        if trailContextWriteRequest != nil { reloadTrailContextWriteReceipt(); return }
         if trailEditRequest != nil { reloadTrailEditReceipt(); return }
         guard let request = trailWriteRequest else { return }
         perform { model, _ in
@@ -756,6 +797,189 @@ private final class AtlasSavedSession: @unchecked Sendable {
         }
     }
 
+    /// Preparation retains metadata in the host. Cancellation may race with
+    /// its publication, so only a fresh state read and page can restore rows.
+    @discardableResult func prepareTrailContext(from source: AtlasSavedReaderCapture,
+        selection: AtlasSavedTrailSelection) -> AtlasSavedTrailContextRequest? {
+        guard canPrepareTrailContext(from: source), let info, selection.identity == info.identity,
+              selection.member.matches(source.member),
+              source.reader.page?.identity.matches(selection.readerIdentity) == true else { return nil }
+        guard selection.range.end - selection.range.start <= 256 * 1024 else {
+            trailContextNotice = "The exact selection exceeds the 262,144-byte review allowance. Select a smaller range in the reader before building a contextual trail; this range has not been shortened."
+            notice = trailContextNotice; return nil
+        }
+        let request: AtlasSavedTrailContextRequest
+        do {
+            let previous = max(lastTrailContextAttempt, info.lastTrailContextAttempt)
+            guard previous < UInt64.max else { throw AtlasSavedError.unavailable }
+            request = try .init(selection: selection, generation: previous + 1)
+            lastTrailContextAttempt = request.generation
+        } catch {
+            trailContextNotice = Self.message(error); notice = trailContextNotice; return nil
+        }
+        trailContextRequest = request; trailContextRowsAuthorized = false; trailContextPreparing = true
+        trailContextNotice = "Verifying the captured member and collecting bounded source context…"
+        notice = trailContextNotice
+        perform { model, flag in
+            defer { model.trailContextPreparing = false }
+            guard let lease = model.session, model.info?.identity == request.identity,
+                  let prepare = model.trails?.prepareContext else { throw AtlasSavedError.unavailable }
+            do {
+                let plan = try await model.io.perform(cancellation: flag, keepingAlive: [lease]) {
+                    try AtlasSavedTrailContextPlan.decode(prepare(lease.handle, request, flag), request: request)
+                }
+                guard !model.closed, model.session === lease else { return }
+                try model.acceptTrailContext(plan, request: request)
+            } catch {
+                guard !model.closed, model.session === lease else { return }
+                if await model.reconcileTrailContext(lease, request: request) {
+                    model.trailContextNotice = "Recovered the accepted contextual plan. Review each optional visit before saving."
+                } else {
+                    model.trailContextRowsAuthorized = false
+                    model.trailContextNotice = "Context preparation is unconfirmed. Reload the plan or prepare again; displayed choices cannot be saved until their acceptance is verified."
+                }
+                model.notice = model.trailContextNotice
+            }
+        }
+        return request
+    }
+    func reloadTrailContext() {
+        guard let request = trailContextRequest else { return }
+        perform { model, _ in
+            guard let lease = model.session, model.info?.identity == request.identity else { throw AtlasSavedError.unavailable }
+            let recovered = await model.reconcileTrailContext(lease, request: request)
+            model.trailContextNotice = recovered ? "Reloaded the accepted contextual plan without rereading source."
+                : "The contextual plan is unconfirmed. Its displayed rows remain unavailable for writing."
+            model.notice = model.trailContextNotice
+        }
+    }
+    private func acceptTrailContext(_ plan: AtlasSavedTrailContextPlan, request: AtlasSavedTrailContextRequest) throws {
+        guard info?.identity == request.identity, trailContextRequest?.generation == request.generation,
+              plan.generation == request.generation, plan.identity == request.identity else { throw AtlasSavedError.invalidResponse }
+        trailContextPlan = plan; trailContextRowsAuthorized = true
+        lastTrailContextAttempt = max(lastTrailContextAttempt, plan.lastAttempt)
+        info?.lastTrailContextAttempt = max(info?.lastTrailContextAttempt ?? 0, plan.lastAttempt)
+        info?.trailContextGeneration = plan.generation
+        trailContextNotice = "Prepared \(plan.candidates.count) exact source candidates. The explicit selection is required; optional visits need your review."
+        notice = trailContextNotice
+    }
+    private func reconcileTrailContext(_ lease: AtlasSavedSession, request: AtlasSavedTrailContextRequest) async -> Bool {
+        trailContextRowsAuthorized = false
+        guard !closed, session === lease, let previous = info, previous.identity == request.identity,
+              trailContextRequest?.generation == request.generation, let page = trails?.contextPage else { return false }
+        do {
+            let current = try await io.perform(cancellation: AtlasSearchCancellation(), keepingAlive: [lease]) {
+                try AtlasSavedInfo.decode(lease.transport.run(lease.handle, .info), handle: lease.handle,
+                    expectedPath: previous.path.bytes, identity: previous.identity)
+            }
+            guard !closed, session === lease else { return false }
+            try acceptInfo(current, lease: lease)
+            guard current.trailContextStateKnown, current.trailContextGeneration == request.generation,
+                  current.lastTrailContextAttempt >= request.generation else { return false }
+            let plan = try await io.perform(cancellation: AtlasSearchCancellation(), keepingAlive: [lease]) {
+                try AtlasSavedTrailContextPlan.decode(page(lease.handle, request.generation), request: request, replay: true)
+            }
+            guard !closed, session === lease, plan.lastAttempt >= current.lastTrailContextAttempt else { return false }
+            try acceptTrailContext(plan, request: request); return true
+        } catch { return false }
+    }
+
+    @discardableResult func writeTrailContext(from source: AtlasSavedReaderCapture, plan: AtlasSavedTrailContextPlan,
+        selectedMask: UInt64, parent: AtlasSavedTrailParent?, title: String, rationale: String,
+        destination: String, accessLease: AnyObject?) -> AtlasSavedTrailContextWriteRequest? {
+        guard canWriteTrailContext(from: source), let info, plan.identity == info.identity,
+              plan.generation == trailContextPlan?.generation,
+              plan.request.selection.member.matches(source.member),
+              source.reader.page?.identity.matches(plan.request.selection.readerIdentity) == true else { return nil }
+        guard AtlasSavedIndexBuildRequest.validDestination(destination), Array(destination.utf8) != info.path.bytes,
+              trailPage?.path.bytes != Array(destination.utf8) else {
+            trailWriteNotice = "Choose a new trail filename distinct from the archive and attached trail. No write was started."
+            notice = trailWriteNotice; return nil
+        }
+        if let parent {
+            guard trailIsCurrent, let current = trailPage, parent.matches(current) else {
+                trailWriteNotice = "The attached trail changed. Choose New trail or reopen this review."
+                notice = trailWriteNotice; return nil
+            }
+        }
+        if !trailWriteOutcomeKnown, let prior = lastTrailWriteDestination, prior.utf8.elementsEqual(destination.utf8) {
+            trailWriteNotice = "A previous write to this destination is unconfirmed. Reload its receipt or choose a different filename."
+            notice = trailWriteNotice; return nil
+        }
+        let request: AtlasSavedTrailContextWriteRequest
+        do {
+            request = try .init(plan: plan, operation: nextTrailWriteOperation(), selectedMask: selectedMask,
+                parent: parent, title: title, rationale: rationale, destination: destination)
+        } catch { trailWriteNotice = Self.message(error); notice = trailWriteNotice; return nil }
+        trailWriteRequest = nil; trailWriteReceipt = nil; trailEditRequest = nil; trailEditReceipt = nil
+        trailContextWriteRequest = request; trailContextWriteReceipt = nil
+        trailWriteOutcomeKnown = false; trailWriteInProgress = true; trailWriteCancellationRequested = false
+        trailWriteNotice = "Reverifying the captured source and saving \(request.selected.count) reviewed visits…"
+        notice = trailWriteNotice
+        perform { model, flag in
+            defer { model.trailWriteInProgress = false }
+            guard let lease = model.session, model.info?.identity == request.identity,
+                  let write = model.trails?.writeContext else { throw AtlasSavedError.unavailable }
+            do {
+                let lifetime: [AnyObject] = [lease] + [accessLease].compactMap { $0 }
+                let receipt = try await model.io.perform(cancellation: flag, keepingAlive: lifetime) {
+                    try AtlasSavedTrailContextWriteReceipt.decode(write(lease.handle, request, flag), request: request)
+                }
+                guard !model.closed, model.session === lease else { return }
+                try model.acceptTrailContextWrite(receipt, request: request)
+            } catch {
+                guard !model.closed, model.session === lease else { return }
+                if await model.reconcileTrailContextWrite(lease, request: request) {
+                    model.trailWriteNotice = "Recovered the retained contextual write receipt. \(model.trailContextWriteReceipt!.message)"
+                } else {
+                    model.trailWriteNotice = "The contextual write outcome is unknown. The destination may contain a complete or incomplete file. Reload its receipt before another write; no publication was retried."
+                }
+                model.notice = model.trailWriteNotice
+            }
+        }
+        return request
+    }
+    private func reloadTrailContextWriteReceipt() {
+        guard let request = trailContextWriteRequest else { return }
+        perform { model, _ in
+            guard let lease = model.session, model.info?.identity == request.identity else { throw AtlasSavedError.unavailable }
+            if await model.reconcileTrailContextWrite(lease, request: request) {
+                model.trailWriteNotice = "Recovered the retained contextual write receipt. \(model.trailContextWriteReceipt!.message)"
+            } else {
+                model.trailWriteNotice = model.trailWriteOutcomeKnown
+                    ? "The receipt read failed. The previously verified write receipt remains available."
+                    : "The write outcome is still unknown. No write was retried; inspect the destination before choosing another filename."
+            }
+            model.notice = model.trailWriteNotice
+        }
+    }
+    private func acceptTrailContextWrite(_ receipt: AtlasSavedTrailContextWriteReceipt,
+        request: AtlasSavedTrailContextWriteRequest) throws {
+        guard info?.identity == request.identity, receipt.identity == request.identity,
+              receipt.operation == request.operation, trailContextWriteRequest?.operation == request.operation else {
+            throw AtlasSavedError.invalidResponse
+        }
+        trailContextWriteReceipt = receipt; trailWriteOutcomeKnown = true
+        lastTrailWriteAttempt = max(lastTrailWriteAttempt, request.operation)
+        info?.lastTrailWriteAttempt = max(info?.lastTrailWriteAttempt ?? 0, request.operation)
+        info?.lastTrailWriteOperation = request.operation
+        trailWriteNotice = receipt.message; notice = receipt.message
+    }
+    private func reconcileTrailContextWrite(_ lease: AtlasSavedSession, request: AtlasSavedTrailContextWriteRequest) async -> Bool {
+        guard !closed, session === lease, info?.identity == request.identity,
+              trailContextWriteRequest?.operation == request.operation, let lookup = trails?.writeReceipt else { return false }
+        do {
+            let receipt = try await io.perform(cancellation: AtlasSearchCancellation(), keepingAlive: [lease]) {
+                try AtlasSavedTrailContextWriteReceipt.decode(lookup(lease.handle, request.operation), request: request)
+            }
+            guard !closed, session === lease else { return false }
+            try acceptTrailContextWrite(receipt, request: request); return true
+        } catch {
+            trailWriteOutcomeKnown = trailContextWriteReceipt?.operation == request.operation
+            return false
+        }
+    }
+
     /// Edit the retained parent document in the host. No source reader or
     /// complete native inventory is needed, including unavailable/foreign visits.
     @discardableResult func editTrail(parent: AtlasSavedTrailParent, entry: AtlasSavedTrailEntry?,
@@ -781,6 +1005,7 @@ private final class AtlasSavedSession: @unchecked Sendable {
             trailWriteNotice = Self.message(error); notice = trailWriteNotice; return nil
         }
         trailWriteRequest = nil; trailWriteReceipt = nil
+        trailContextWriteRequest = nil; trailContextWriteReceipt = nil
         trailEditRequest = request; trailEditReceipt = nil; trailWriteOutcomeKnown = false
         trailWriteInProgress = true; trailWriteCancellationRequested = false
         trailWriteNotice = "Creating a new reading trail with the reviewed edit…"; notice = trailWriteNotice
@@ -1168,6 +1393,7 @@ private final class AtlasSavedSession: @unchecked Sendable {
         guard current.lastIndexAttempt >= (info?.lastIndexAttempt ?? 0),
               current.opening == info?.opening,
               current.lastCatalogWriteAttempt >= (info?.lastCatalogWriteAttempt ?? 0),
+              !current.trailContextStateKnown || current.lastTrailContextAttempt >= (info?.lastTrailContextAttempt ?? 0),
               !current.trailWriteStateKnown || current.lastTrailWriteAttempt >= (info?.lastTrailWriteAttempt ?? 0),
               !current.trailExportStateKnown || current.lastTrailExportAttempt >= (info?.lastTrailExportAttempt ?? 0),
               !current.indexBuildStateKnown || current.lastIndexBuildAttempt >= (info?.lastIndexBuildAttempt ?? 0) else {
@@ -1178,6 +1404,10 @@ private final class AtlasSavedSession: @unchecked Sendable {
         lastIndexBuildAttempt = max(lastIndexBuildAttempt, current.lastIndexBuildAttempt)
         lastCatalogWriteAttempt = max(lastCatalogWriteAttempt, current.lastCatalogWriteAttempt)
         lastTrailWriteAttempt = max(lastTrailWriteAttempt, current.lastTrailWriteAttempt)
+        lastTrailContextAttempt = max(lastTrailContextAttempt, current.lastTrailContextAttempt)
+        if !current.trailContextStateKnown || current.trailContextGeneration != trailContextPlan?.generation {
+            trailContextRowsAuthorized = false
+        }
         lastTrailExportAttempt = max(lastTrailExportAttempt, current.lastTrailExportAttempt)
     }
     private func reconcileIndex(_ lease: AtlasSavedSession) async -> Bool {
@@ -2473,6 +2703,9 @@ private final class AtlasSavedSession: @unchecked Sendable {
             trailWriteCancellationRequested = true
             trailWriteNotice = "Cancellation requested. Waiting for the writer to drain and report whether the new trail was created."
             notice = trailWriteNotice
+        } else if trailContextPreparing {
+            trailContextNotice = "Cancellation requested. Waiting for contextual extraction to drain and reconciling its accepted plan."
+            notice = trailContextNotice
         } else if trailExportInProgress {
             trailExportNotice = "Cancellation requested. Waiting for the source-pack writer to drain and report its actual destination effect."
             notice = trailExportNotice
@@ -2495,6 +2728,9 @@ private final class AtlasSavedSession: @unchecked Sendable {
         imports = nil; importGeneration = nil; importDirection = .all; lastImportAttempt = 0
         pathPage = nil; pathGeneration = nil; pathInput = ""; lastPathAttempt = 0
         trailPage = nil; trailGeneration = nil; selectedTrailItem = nil; lastTrailAttempt = 0; trailStateKnown = true
+        trailContextRequest = nil; trailContextPlan = nil; trailContextRowsAuthorized = false
+        trailContextPreparing = false; lastTrailContextAttempt = 0
+        trailContextNotice = "Review nearby declarations and Markdown headings beside your exact selection."
         clearTrailWrite()
         clearTrailExport()
         searchPage = nil; queryGeneration = nil; lastQueryAttempt = 0; searchInput = ""
@@ -2518,6 +2754,7 @@ private final class AtlasSavedSession: @unchecked Sendable {
     }
     private func clearTrailWrite() {
         trailWriteRequest = nil; trailWriteReceipt = nil; trailEditRequest = nil; trailEditReceipt = nil
+        trailContextWriteRequest = nil; trailContextWriteReceipt = nil
         trailWriteOutcomeKnown = true
         trailWriteInProgress = false; trailWriteCancellationRequested = false; lastTrailWriteAttempt = 0
         trailWriteNotice = "Save a new reading trail from an exact saved source range."

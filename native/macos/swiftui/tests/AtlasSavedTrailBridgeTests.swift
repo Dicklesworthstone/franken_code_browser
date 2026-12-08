@@ -163,6 +163,56 @@ import Foundation
         }
         precondition(count(11) == beforeEdits + 9 && count(4) == beforeEditFrees + 8,
             "every nonnull edit response must be freed exactly once")
+        let contextRequest = try AtlasSavedTrailContextRequest(selection: selection, generation: generation, maxCandidates: 32)
+        var contextObject = fixture.header(owner, "trail-context")
+        let contextRows: [[String: Any]] = (1...32).map { index in
+            let start = index == 1 ? UInt64(202) : UInt64(index - 2), end = index == 1 ? UInt64(208) : UInt64(index - 1)
+            return ["id": String(index), "required": index == 1,
+                "original_range": ["start": String(start), "end": String(end)], "reference_bytes": String(end - start),
+                "label": "Visit \(index)", "rationale": "Reviewed exact capture range.",
+                "evidence_level": index == 1 ? "explicit-user-selection" : "heuristic-outline-candidate",
+                "distance_bytes": index == 1 ? "0" : String(202 - end)]
+        }
+        contextObject.merge(["context_generation": String(generation), "accepted_trail_context_generation": String(generation),
+            "last_trail_context_attempt": String(generation), "member": "1", "file_id": "2", "source_revision": "2",
+            "path": fixture.path(member.path.bytes, member.path.display), "source_digest": member.digest!, "source_bytes": "209",
+            "selection": ["start": "202", "end": "208"], "max_candidates": "32", "max_source_bytes": "33554432",
+            "max_reference_bytes": "262144", "candidate_count": "32", "reference_bytes": "37", "source_verified": true,
+            "member_bytes_read": "209", "member_read_calls": "1", "retained_source_payload_bytes": "0",
+            "live_source_reopened": false, "archive_path_reopened": false, "semantic_complete": false,
+            "scope": "selected-saved-member", "readiness": "verified-capture", "selection_policy": "explicit-review-required",
+            "reference_byte_basis": "sum-of-original-ranges-including-overlap", "scalar_count": NSNull(), "token_count": NSNull(),
+            "extraction_status": "complete", "context_complete": true, "extracted_candidates": "31", "duplicate_ranges": "0",
+            "omitted_candidate_limit": "0", "omitted_label_limit": "0",
+            "omitted_categories": ["cross-source-relationships", "markdown-section-bodies"], "candidates": contextRows]) { _, new in new }
+        let contextPlan = try AtlasSavedTrailContextPlan.decode(fixture.encode(contextObject), request: contextRequest)
+        let contextNew = try AtlasSavedTrailContextWriteRequest(plan: contextPlan, operation: .max, selectedMask: 2_147_483_649,
+            parent: nil, title: title, rationale: rationale, destination: "/context-e\u{301}.fcbt")
+        let contextAppend = try AtlasSavedTrailContextWriteRequest(plan: contextPlan, operation: .max - 1, selectedMask: 2_147_483_649,
+            parent: parent, title: title, rationale: rationale, destination: contextNew.destination)
+        let beforeContextFrees = count(4)
+        mode(0)
+        precondition(transport.prepareContext!(owner, contextRequest, AtlasSearchCancellation()) == "{}")
+        precondition(transport.contextPage!(owner, generation) == "{}")
+        precondition(transport.writeContext!(owner, contextNew, AtlasSearchCancellation()) == "{}")
+        precondition(transport.writeContext!(owner, contextAppend, AtlasSearchCancellation()) == "{}")
+        precondition(count(12) == 1 && count(13) == 1 && count(14) == 2 && count(4) == beforeContextFrees + 4)
+        for invalidOwner in [UInt64(0), owner - 1] {
+            precondition(transport.prepareContext!(invalidOwner, contextRequest, AtlasSearchCancellation()) == nil)
+            precondition(transport.writeContext!(invalidOwner, contextNew, AtlasSearchCancellation()) == nil)
+        }
+        precondition(transport.prepareContext!(owner, contextRequest, canceled) == nil)
+        precondition(transport.writeContext!(owner, contextNew, canceled) == nil)
+        precondition(transport.contextPage!(0, generation) == nil && transport.contextPage!(owner, 0) == nil)
+        precondition(count(12) == 1 && count(13) == 1 && count(14) == 2)
+        for invalidMode in [Int32(1), 2, 3, 4] {
+            mode(invalidMode)
+            precondition(transport.prepareContext!(owner, contextRequest, AtlasSearchCancellation()) == nil)
+            precondition(transport.contextPage!(owner, generation) == nil)
+            precondition(transport.writeContext!(owner, contextNew, AtlasSearchCancellation()) == nil)
+        }
+        precondition(count(12) == 5 && count(13) == 5 && count(14) == 6 && count(4) == beforeContextFrees + 13,
+            "contextual transport lost response ownership or truncated its 32-bit review mask")
         print("Saved trail public-header ABI, full-width IDs, exact archive visits and edits, cancellation and response ownership fixtures passed")
     }
 }

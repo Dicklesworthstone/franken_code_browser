@@ -257,6 +257,7 @@ final class SavedTrailFixture: @unchecked Sendable {
         capture.reader.close(); later.reader.close(); point.reader.close(); model.close()
         try await AtlasSavedTrailArchiveReaderTests.run()
         try await AtlasSavedTrailAuthoringTests.run()
+        try await AtlasSavedTrailContextTests.run()
         try await AtlasSavedTrailExportTests.run()
         print("Saved trail wire, ordered navigation, exact ranges, uncertain replies and retained-reader fixtures passed")
     }

@@ -494,6 +494,21 @@ private final class AtlasSavedIndexRefreshAccess {
                         .controlSize(.small).disabled(!model.canOperate)
                 }
             }
+            if let request = model.trailContextWriteRequest {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Contextual trail destination: \(String(reflecting: request.destination))")
+                        .font(.caption).lineLimit(2).textSelection(.enabled)
+                    Text("\(request.selected.count) reviewed visits · \(request.addedReferenceBytes) reference bytes added")
+                        .font(.caption2).foregroundStyle(.secondary)
+                    Text(verbatim: model.trailWriteNotice).font(.caption)
+                        .foregroundStyle(model.trailWriteOutcomeKnown ? Color.secondary : Color.orange).textSelection(.enabled)
+                    if let digest = model.trailContextWriteReceipt?.digest {
+                        Text("Trail digest: \(digest)").font(.caption2.monospaced()).textSelection(.enabled)
+                    }
+                    Button("Reload write receipt", action: model.reloadTrailWriteReceipt)
+                        .controlSize(.small).disabled(!model.canOperate)
+                }
+            }
             if let page = model.trailPage {
                 VStack(alignment: .leading, spacing: 3) {
                     HStack {
@@ -2110,6 +2125,7 @@ private final class AtlasSavedIndexRefreshAccess {
     @State private var linkOperation = UUID()
     @State private var linkNotice = ""
     @State private var trailDraft: AtlasSavedTrailDraft?
+    @State private var trailContextDraft: AtlasSavedTrailContextDraft?
 
     init(capture: AtlasSavedReaderCapture, archive: AtlasSavedRepositoryModel, desk: AtlasReadingDeskModel,
          pins: AtlasPinnedReaders<AtlasPagedReaderModel>) {
@@ -2134,10 +2150,16 @@ private final class AtlasSavedIndexRefreshAccess {
                     }
                 }
                 Spacer()
-                Button("Add to reading trail…") {
-                    do { trailDraft = try archive.trailDraft(from: capture) }
-                    catch { linkNotice = (error as? AtlasSavedError)?.message ?? "This saved source cannot be added to a trail right now." }
-                }.disabled(linkTask != nil || !archive.canAuthorTrail(from: capture))
+                Menu("Reading trail") {
+                    Button("Add exact source range…") {
+                        do { trailDraft = try archive.trailDraft(from: capture) }
+                        catch { linkNotice = (error as? AtlasSavedError)?.message ?? "This source cannot be added to a trail right now." }
+                    }.disabled(!archive.canAuthorTrail(from: capture))
+                    Button("Build contextual trail…") {
+                        do { trailContextDraft = try archive.trailContextDraft(from: capture) }
+                        catch { linkNotice = (error as? AtlasSavedError)?.message ?? "Contextual trail preparation is unavailable." }
+                    }.disabled(!archive.canPrepareTrailContext(from: capture))
+                }.disabled(linkTask != nil)
                 Button(showsSavedSearch ? "Hide search" : "Search archive", action: toggleSavedSearch)
                     .disabled(!showsSavedSearch && (linkTask != nil || !archive.canSearchFromReader(capture)))
                 Button("Reading Desk") { showsDesk = true }
@@ -2248,6 +2270,7 @@ private final class AtlasSavedIndexRefreshAccess {
         .onAppear { pins.bind(root: pinGroup) }
         .sheet(isPresented: $showsDesk) { AtlasReadingDeskView(model: desk) }
         .sheet(item: $trailDraft) { draft in AtlasSavedTrailAuthoringView(model: archive, desk: desk, draft: draft) }
+        .sheet(item: $trailContextDraft) { draft in AtlasSavedTrailContextView(model: archive, desk: desk, draft: draft) }
         .onDisappear {
             linkOperation = UUID(); linkTask?.cancel(); linkTask = nil
             history.close()

@@ -5,10 +5,10 @@
 
 /* Header-checked marshaling and owned-response fixture. Real FCBT/archive
  * resolution and payload verification remain in the Rust service fixtures. */
-static uint64_t calls[12];
+static uint64_t calls[15];
 static int result_mode;
 void fixture_saved_trail_mode(int mode) { result_mode = mode; }
-uint64_t fixture_saved_trail_count(uint64_t index) { assert(index < 12); return calls[index]; }
+uint64_t fixture_saved_trail_count(uint64_t index) { assert(index < 15); return calls[index]; }
 static char *reply(void) {
     if (result_mode == 1) return NULL;
     if (result_mode == 2) {
@@ -137,4 +137,37 @@ char *fcb_saved_trail_edit_cancelable(uint64_t handle, uint64_t operation,
         assert(text && text_length == sizeof rationale && memcmp(text, rationale, sizeof rationale) == 0);
     } else { assert(text_length == 0); }
     calls[11]++; return reply();
+}
+
+char *fcb_saved_trail_context_prepare_cancelable(uint64_t handle, uint64_t generation,
+    uint64_t member, uint64_t start, uint64_t end, uint64_t candidates,
+    uint64_t source_bytes, uint64_t reference_bytes, int32_t (*poll)(void *), void *context) {
+    assert(handle == UINT64_MAX - 10 && generation == UINT64_MAX - 9 && member == 1);
+    assert(start == 202 && end == 208 && candidates == 32);
+    assert(source_bytes == 32 * 1024 * 1024 && reference_bytes == 256 * 1024);
+    assert(poll && context && poll(context) == 0);
+    calls[12]++; return reply();
+}
+char *fcb_saved_trail_context_page(uint64_t handle, uint64_t generation) {
+    assert(handle == UINT64_MAX - 10 && generation == UINT64_MAX - 9);
+    calls[13]++; return reply();
+}
+char *fcb_saved_trail_context_write_cancelable(uint64_t handle, uint64_t operation,
+    uint64_t generation, uint64_t mask, uint64_t parent_generation, const char *parent_digest,
+    const uint8_t *title, uint64_t title_bytes, const uint8_t *rationale, uint64_t rationale_bytes,
+    const char *destination, int32_t (*poll)(void *), void *context) {
+    assert(handle == UINT64_MAX - 10 && generation == UINT64_MAX - 9 && mask == UINT64_C(2147483649));
+    assert(operation == UINT64_MAX || operation == UINT64_MAX - 1);
+    assert(parent_digest && poll && context && poll(context) == 0);
+    if (operation == UINT64_MAX) { assert(parent_generation == 0 && parent_digest[0] == 0); }
+    else {
+        assert(parent_generation == UINT64_MAX - 9 && strlen(parent_digest) == 64);
+        for (size_t i = 0; i < 64; i++) assert(parent_digest[i] == 'a');
+    }
+    static const uint8_t expected_title[] = {'e', 0xcc, 0x81, 0, 'T'};
+    static const uint8_t expected_rationale[] = {'w', 'h', 'y', 0, 0xc3, 0xa9, '\n'};
+    assert(title && title_bytes == sizeof expected_title && memcmp(title, expected_title, sizeof expected_title) == 0);
+    assert(rationale && rationale_bytes == sizeof expected_rationale && memcmp(rationale, expected_rationale, sizeof expected_rationale) == 0);
+    assert(destination && strcmp(destination, "/context-e\xcc\x81.fcbt") == 0);
+    calls[14]++; return reply();
 }

@@ -1515,8 +1515,8 @@ remain pending the independent strict-RCH verification campaign.
 
 ### Creating and extending a trail in the native reader
 
-Open a captured member, search hit or trail entry, then choose **Add to reading
-trail…** in its saved reader. Choose **New trail** with a title, or **Append to
+Open a captured member, search hit or trail entry, then choose **Reading trail →
+Add exact source range…** in its saved reader. Choose **New trail** with a title, or **Append to
 attached trail**. The editor starts from the verified selected text or the
 source's exact match/trail range when available. **Use source range** also offers
 the current window, the complete member and a point bookmark. Original byte
@@ -1552,6 +1552,50 @@ offsets, not text columns. Trail files contain notes and references; the saved
 archive supplies the source. The native attachment, authoring, reader navigation
 and Desk handoff have host, C-boundary and Swift regression fixtures. Independent
 execution and physical-Mac qualification remain pending.
+
+### Building a contextual reading trail
+
+In an exact saved-source reader, choose **Reading trail → Build contextual trail…**.
+The draft freezes the current original-byte selection (or the current source range
+when no explicit selection exists). The shared Rust host verifies that captured
+member, then proposes nearby declaration ranges and qualified Markdown heading
+ranges from the existing extractors. The selected range is always first and
+required. Each optional visit shows its exact original range, label, evidence
+qualification and rationale; include only the visits you have reviewed.
+**Read this exact range** opens that visit in the retained source reader, with
+the exact original-byte range selected. Returning to the review preserves the
+draft's original selection and choices without reopening a live pathname.
+
+The native review admits up to 16 candidates, verifies one member of at most
+32 MiB, and allows 256 KiB of reviewed reference ranges. Optional extraction has
+its own smaller source/work limits, so a large or unsupported source can still
+retain its explicit selection with an honest extraction status. The review shows
+duplicate ranges, row/label omissions and unavailable contextual extraction.
+Cross-source relationships and full Markdown section bodies are explicitly
+omitted in this slice. Reference bytes count overlapping ranges separately;
+they are neither export bytes, Unicode-scalar counts nor token counts.
+
+**Save reviewed trail…** creates one new FCBT file containing the checked visits
+in their frozen order, or appends them after the unchanged attached parent in a
+new child file. The host re-verifies the member before publication. The required
+selection uses the user's rationale; optional visits retain their source-evidence
+qualification in their notes. Saved entries remain ordinary explicit selections,
+and the existing trail navigation, editing and source-pack export routes work
+with the result. A new file is opened only through **Open reading trail…**.
+
+Preparation and writing run off the interaction thread, including response
+decoding. A canceled or lost preparation reply requires fresh accepted-state
+metadata and a matching retained plan before row actions are enabled. A missing
+state field revokes that authority. Writes share the existing operation clock
+and recover their terminal receipt without replaying publication. The reviewed
+draft and destination outcome remain visible after a failed or uncertain write.
+
+`swiftui/tests/test-saved-trails.sh` includes the contextual draft/model/decoder
+suite and public-header C/Swift marshaling cases for the 32-bit candidate mask,
+full-width IDs, embedded NUL/Unicode rationale, cancellation and response ownership.
+These additions are code-first; batch verification and physical-Mac UI
+qualification remain pending. No tests or build compilations were executed by
+the implementation worker.
 
 ### Editing an attached reading trail
 

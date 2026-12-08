@@ -134,6 +134,9 @@ struct AtlasSavedInfo: Sendable {
     let trailGeneration: UInt64?
     let lastTrailAttempt: UInt64
     let trailStateKnown: Bool
+    var trailContextGeneration: UInt64?
+    var lastTrailContextAttempt: UInt64
+    let trailContextStateKnown: Bool
     var lastTrailWriteAttempt: UInt64
     var lastTrailWriteOperation: UInt64?
     let trailWriteStateKnown: Bool
@@ -175,6 +178,7 @@ struct AtlasSavedInfo: Sendable {
                     w.indexBuildAttempt == 0 && w.indexBuildOperation == nil &&
                     w.importGeneration == nil && w.importAttempt == 0 && w.pathGeneration == nil && w.pathAttempt == 0 &&
                     w.trailGeneration == nil && w.trailAttempt == 0 &&
+                    w.trailContextGeneration == nil && w.trailContextAttempt == 0 &&
                     w.trailWriteAttempt == 0 && w.trailWriteOperation == nil &&
                     w.trailExportAttempt == 0 && w.trailExportOperation == nil &&
                     catalog.lastAttempt == 0 && catalog.lastOperation == nil &&
@@ -187,6 +191,8 @@ struct AtlasSavedInfo: Sendable {
                 importGeneration: w.importGeneration, lastImportAttempt: w.importAttempt, importStateKnown: w.importKnown,
                 pathGeneration: w.pathGeneration, lastPathAttempt: w.pathAttempt, pathStateKnown: w.pathKnown,
                 trailGeneration: w.trailGeneration, lastTrailAttempt: w.trailAttempt, trailStateKnown: w.trailKnown,
+                trailContextGeneration: w.trailContextGeneration, lastTrailContextAttempt: w.trailContextAttempt,
+                trailContextStateKnown: w.trailContextKnown,
                 lastTrailWriteAttempt: w.trailWriteAttempt, lastTrailWriteOperation: w.trailWriteOperation,
                 trailWriteStateKnown: w.trailWriteKnown,
                 lastTrailExportAttempt: w.trailExportAttempt, lastTrailExportOperation: w.trailExportOperation,
@@ -222,6 +228,9 @@ struct AtlasSavedInfo: Sendable {
         let trailGeneration: UInt64?
         let trailAttempt: UInt64
         let trailKnown: Bool
+        let trailContextGeneration: UInt64?
+        let trailContextAttempt: UInt64
+        let trailContextKnown: Bool
         let trailWriteAttempt: UInt64
         let trailWriteOperation: UInt64?
         let trailWriteKnown: Bool
@@ -237,6 +246,7 @@ struct AtlasSavedInfo: Sendable {
                  accepted_import_generation, last_import_attempt,
                  accepted_path_generation, last_path_attempt,
                  accepted_trail_generation, last_trail_attempt,
+                 accepted_trail_context_generation, last_trail_context_attempt,
                  last_trail_write_attempt, last_trail_write_operation,
                  last_trail_export_attempt, last_trail_export_operation,
                  initial_archive_bytes_read, member_bytes_read, member_read_calls
@@ -310,6 +320,17 @@ struct AtlasSavedInfo: Sendable {
                 trailAttempt = try c.decode(AtlasSavedNumber.self, forKey: .last_trail_attempt).value
             } else { trailGeneration = nil; trailAttempt = 0 }
             guard trailGeneration == nil || trailGeneration! <= trailAttempt else { throw AtlasSavedError.invalidResponse }
+            trailContextKnown = c.contains(.accepted_trail_context_generation) && c.contains(.last_trail_context_attempt)
+            guard c.contains(.accepted_trail_context_generation) == c.contains(.last_trail_context_attempt) else {
+                throw AtlasSavedError.invalidResponse
+            }
+            if trailContextKnown {
+                trailContextGeneration = try generation(.accepted_trail_context_generation)
+                trailContextAttempt = try c.decode(AtlasSavedNumber.self, forKey: .last_trail_context_attempt).value
+            } else { trailContextGeneration = nil; trailContextAttempt = 0 }
+            guard trailContextGeneration == nil || trailContextGeneration! <= trailContextAttempt else {
+                throw AtlasSavedError.invalidResponse
+            }
             trailWriteKnown = c.contains(.last_trail_write_attempt) && c.contains(.last_trail_write_operation)
             guard c.contains(.last_trail_write_attempt) == c.contains(.last_trail_write_operation) else {
                 throw AtlasSavedError.invalidResponse
