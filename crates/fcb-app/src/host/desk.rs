@@ -12,7 +12,7 @@ use fcb::{ArenaOwnerId, ByteLength, ByteOffset, ByteRange, FileId, QueryGenerati
     SourceCapture, SourceRevision};
 use fcb::search::{QueryError, ReaderError, ReaderLimits, ReadingSeekState,
     ReadingTarget, ReadingWindowOptions, ResourceAllocationId, ResourceBudget, StreamReadError,
-    StreamingHit};
+    StreamingHit, ExtentQueryError};
 use fcb::source::RawPath;
 use fcb_core::ResourceLease;
 pub use fcb::ui::reading_panes::desk::{DeskChange, DeskCommand, DeskError, DeskLimits,
@@ -31,7 +31,7 @@ pub const MAX_DESK_COPY_BYTES: usize = 256 * 1024;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DeskSessionError {
     Desk(DeskError), Host(HostError), App(AppError), Reader(ReaderError),
-    Stream(StreamReadError), Query(QueryError), Output(OutputError), Observed(ObservedReaderError),
+    Stream(StreamReadError), Query(QueryError), ExtentQuery(ExtentQueryError), Output(OutputError), Observed(ObservedReaderError),
     MissingQuery, StaleQuery, MissingHit, NoMoreMatches, ExpressionScopeUnsupported,
 }
 impl std::fmt::Display for DeskSessionError {
@@ -41,6 +41,7 @@ impl std::fmt::Display for DeskSessionError {
             Self::App(e) => write!(f, "{e}"), Self::Reader(e) => write!(f, "{e}"),
             Self::Stream(e) => write!(f, "{e}"), Self::Output(e) => write!(f, "{e}"),
             Self::Observed(e) => write!(f, "{e}"), Self::Query(e) => write!(f, "{e}"),
+            Self::ExtentQuery(e) => write!(f, "{e}"),
             Self::MissingQuery => f.write_str("DESK_NO_QUERY"), Self::StaleQuery => f.write_str("DESK_STALE_QUERY"),
             Self::MissingHit => f.write_str("DESK_MISSING_HIT"),
             Self::NoMoreMatches => f.write_str("DESK_NO_MORE_MATCHES"),
@@ -55,13 +56,14 @@ impl From<AppError> for DeskSessionError { fn from(e: AppError) -> Self { Self::
 impl From<ReaderError> for DeskSessionError { fn from(e: ReaderError) -> Self { Self::Reader(e) } }
 impl From<StreamReadError> for DeskSessionError { fn from(e: StreamReadError) -> Self { Self::Stream(e) } }
 impl From<QueryError> for DeskSessionError { fn from(e: QueryError) -> Self { Self::Query(e) } }
+impl From<ExtentQueryError> for DeskSessionError { fn from(e: ExtentQueryError) -> Self { Self::ExtentQuery(e) } }
 impl From<OutputError> for DeskSessionError { fn from(e: OutputError) -> Self { Self::Output(e) } }
 impl From<ObservedReaderError> for DeskSessionError { fn from(e: ObservedReaderError) -> Self { Self::Observed(e) } }
 impl DeskSessionError {
     pub fn is_canceled(self) -> bool {
         match self {
             Self::Desk(DeskError::Canceled) | Self::Reader(ReaderError::Canceled)
-                | Self::Query(QueryError::Canceled) => true,
+                | Self::Query(QueryError::Canceled) | Self::ExtentQuery(ExtentQueryError::Canceled) => true,
             Self::App(e) | Self::Host(HostError::App(e)) => e.is_canceled(),
             Self::Observed(e) => e.is_canceled(),
             _ => false,
@@ -88,6 +90,8 @@ pub struct DeskSession {
     last_query_attempt: u64,
     open_query: Option<open_search::AcceptedOpenQuery>,
     last_open_query_attempt: u64,
+    passage_query: Option<passage_search::AcceptedPassageQuery>,
+    last_passage_query_attempt: u64,
     initial_source_bytes_read: u64,
     imports: [Option<imports::ImportLink>; 64],
     budget: ResourceBudget,
@@ -104,6 +108,7 @@ impl DeskSession {
         let desk = ReadingDesk::new(owner, limits, &budget, allocation(2)?)?;
         Ok(Self { desk, next_source: 1, next_allocation: 3, query: None,
             last_query_attempt: 0, open_query: None, last_open_query_attempt: 0,
+            passage_query: None, last_passage_query_attempt: 0,
             initial_source_bytes_read: 0, imports: [None; 64], budget, _lease: lease })
     }
     pub fn model(&self) -> &ReadingDesk { &self.desk }
@@ -164,6 +169,9 @@ impl DeskSession {
         out.literal(",\"capture_query_retains_sources\":")?; out.boolean(self.open_query.is_some())?;
         out.literal(",\"accepted_capture_query_generation\":")?; optional(&mut out, self.accepted_open_query())?;
         out.literal(",\"last_capture_query_attempt\":")?; out.integer(self.last_open_query_attempt)?;
+        out.literal(",\"passage_query_retains_sources\":")?; out.boolean(self.passage_query.is_some())?;
+        out.literal(",\"accepted_passage_query_generation\":")?; optional(&mut out, self.accepted_passage_query())?;
+        out.literal(",\"last_passage_query_attempt\":")?; out.integer(self.last_passage_query_attempt)?;
         out.literal(",\"active_pane\":")?; optional(&mut out, self.desk.active().map(DeskPaneId::get))?;
         out.literal(",\"can_go_back\":")?; out.boolean(self.desk.can_go_back())?;
         out.literal(",\"can_go_forward\":")?; out.boolean(self.desk.can_go_forward())?;
@@ -308,7 +316,9 @@ impl DeskSession {
         // Legal saved paths and personal text can expand when JSON-escaped.
         // At the maximum 64 observations/notes their conservative full state
         // bound remains below 16 MiB; reads keep the ordinary 8 MiB response cap.
-        let limit = if command == "state" { crate::output::MAX_ENCODED_BYTES } else { MAX_RESPONSE_BYTES };
+        let limit = if matches!(command, "state" | "find-passages" | "find-passages-next") {
+            crate::output::MAX_ENCODED_BYTES
+        } else { MAX_RESPONSE_BYTES };
         let mut out = Output::new(self.desk.owner(), limit, &self.budget, id)?;
         out.literal("{\"schema\":\"fcb.reading-desk/1\",\"status\":\"ok\",\"command\":")?; out.quoted(command)?;
         out.literal(",\"owner\":")?; out.integer(self.desk.owner().get())?;
@@ -379,3 +389,4 @@ pub mod reader;
 pub mod search;
 /// Search a frozen, deduplicated collection of the currently open desk captures.
 pub mod open_search;
+pub mod passage_search;

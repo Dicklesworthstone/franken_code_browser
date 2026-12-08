@@ -58,6 +58,11 @@ Commands (arguments separated by literal TABs, not spaces):\n\
   find-captures-text-hex QUERY_GEN MODE CASE COUNT START_AFTER LIMIT SCAN_BYTES UTF8_TEXT_HEX\n\
   find-captures-next ACCEPTED_QUERY_GEN NEW_QUERY_GEN\n\
   capture-hit QUERY_GEN ZERO_BASED_HIT | clear-capture-query ACCEPTED_QUERY_GEN\n\
+  find-passages QUERY_GEN CASE START_AFTER LIMIT SCAN_BYTES TEXT\n\
+  find-passages-text-hex QUERY_GEN CASE START_AFTER LIMIT SCAN_BYTES UTF8_TEXT_HEX\n\
+  find-passages-bytes QUERY_GEN START_AFTER LIMIT SCAN_BYTES ORIGINAL_BYTES_HEX\n\
+  find-passages-next ACCEPTED_QUERY_GEN NEW_QUERY_GEN\n\
+  passage-hit QUERY_GEN ZERO_BASED_HIT | clear-passage-query ACCEPTED_QUERY_GEN\n\
   bookmark PANE LABEL | recall BOOKMARK | forget BOOKMARK\n\
   annotate PANE LABEL BODY | annotate-hex PANE LABEL_UTF8_HEX BODY_UTF8_HEX\n\
   edit-bookmark BOOKMARK LABEL BODY | edit-bookmark-hex BOOKMARK LABEL_UTF8_HEX BODY_UTF8_HEX\n\
@@ -112,6 +117,16 @@ or no-progress pages cannot advance. Check has_more_matches and next_start_after
 Activation needs a current pane showing the same capture; closing or replacing\n\
 all its panes makes activation stale, while later pages retain the frozen scope.\n\
 Clear requires the CURRENT ACCEPTED generation, preserving its attempt high-water.\n\
+find-passages searches saved observed-passage selections, not whole files,\n\
+neighboring context or note text. Text explicitly excludes original-byte passages;\n\
+find-passages-bytes searches every selection's original bytes without decoding.\n\
+Each saved passage is a separate member, including overlapping selections. All\n\
+admitted matches are counted; LIMIT=0 requests counts only. SCAN_BYTES admits\n\
+whole matcher inputs: decoded UTF-8 for text, original bytes for byte search.\n\
+Later pages keep the accepted selections and query even after new passages join\n\
+the Desk. passage-hit reads an exact saved hit without mutation or source I/O;\n\
+edited/forgotten/restored passages cannot be opened through an old hit. Query\n\
+generations and clear are independent of pane and open-source Find.\n\
 Notes use the same exact anchors as bookmarks: 256-byte labels and 16 KiB UTF-8\n\
 bodies. Empty bodies are allowed; hex accepts multiline text, tabs and NUL.\n\
 Editing changes personal text only, preserving the capture and original range.\n\
@@ -255,6 +270,8 @@ pub(crate) fn run(arguments: &[OsString], stdin: &mut impl Read, stdout: &mut im
             match session.accepted_query() { Some(n) => output.integer(n)?, None => output.literal("null")? }
             output.literal(",\"accepted_capture_query_generation\":")?;
             match session.accepted_open_query() { Some(n) => output.integer(n)?, None => output.literal("null")? }
+            output.literal(",\"accepted_passage_query_generation\":")?;
+            match session.accepted_passage_query() { Some(n) => output.integer(n)?, None => output.literal("null")? }
             output.literal(",\"repository_token\":")?;
             match repository.token() { Some(n) => output.integer(n)?, None => output.literal("null")? }
             output.literal(",\"repository_query_generation\":")?;
@@ -522,6 +539,30 @@ fn execute(session: &mut DeskSession, attempt: u64, frame: &str,
             session.activate_open_capture_hit(expected, attempt, number(generation)?, count(index)?, &mut *canceled)?; None
         }
         ("clear-capture-query", [generation]) => return Ok((session.clear_open_capture_query(
+            expected, number(generation)?, &mut *canceled)?, false)),
+        ("find-passages" | "find-passages-text-hex", [generation, case, after, limit, bytes, text]) => {
+            let case_sensitive = match *case {
+                "sensitive" => true, "unicode-lowercase" => false,
+                _ => return Err(Failure::Protocol("DESK_FIND_CASE")),
+            };
+            let decoded;
+            let needle = if command == "find-passages-text-hex" {
+                decoded = String::from_utf8(hex(text, 1024)?).map_err(|_| Failure::Protocol("DESK_INVALID_TEXT"))?;
+                decoded.as_str()
+            } else { text };
+            return Ok((session.search_kept_passages(expected, number(generation)?, needle,
+                count(limit)?, number(bytes)?, number(after)?, case_sensitive, &mut *canceled)?, false));
+        }
+        ("find-passages-bytes", [generation, after, limit, bytes, encoded]) => {
+            let needle = hex(encoded, 1024)?;
+            return Ok((session.search_kept_passages_bytes(expected, number(generation)?, &needle,
+                count(limit)?, number(bytes)?, number(after)?, &mut *canceled)?, false));
+        }
+        ("find-passages-next", [accepted, generation]) => return Ok((session.next_kept_passage_matches(
+            expected, number(accepted)?, number(generation)?, &mut *canceled)?, false)),
+        ("passage-hit", [generation, index]) => return Ok((session.read_kept_passage_hit(
+            expected, number(generation)?, count(index)?, &mut *canceled)?, false)),
+        ("clear-passage-query", [generation]) => return Ok((session.clear_kept_passage_query(
             expected, number(generation)?, &mut *canceled)?, false)),
         ("focus", [p]) => Some(DeskCommand::Focus(pane(session, p)?)),
         ("pin" | "unpin", [p]) => Some(DeskCommand::Pin { pane: pane(session, p)?, pinned: command == "pin" }),

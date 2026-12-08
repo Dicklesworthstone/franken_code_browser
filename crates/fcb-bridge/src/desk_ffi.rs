@@ -125,12 +125,15 @@ fn capture_find_options(mode: u64, flags: u64, start_after: u64) -> Result<DeskF
         count_all_matches: flags & 2 != 0, start_after })
 }
 unsafe fn capture_query<'a>(query: *const u8, query_bytes: u64) -> Result<&'a str, AccessError> {
+    let bytes = unsafe { bounded_query_bytes(query, query_bytes) }?;
+    std::str::from_utf8(bytes).map_err(|_| AccessError::InvalidArgument)
+}
+unsafe fn bounded_query_bytes<'a>(query: *const u8, query_bytes: u64) -> Result<&'a [u8], AccessError> {
     let length = number(query_bytes)?;
     if !(1..=MAX_DESK_NEEDLE_BYTES).contains(&length) || query.is_null() {
         return Err(AccessError::InvalidArgument);
     }
-    let bytes = unsafe { std::slice::from_raw_parts(query, length) };
-    std::str::from_utf8(bytes).map_err(|_| AccessError::InvalidArgument)
+    Ok(unsafe { std::slice::from_raw_parts(query, length) })
 }
 /// Replay the accepted frozen scope under a fresh query generation. The core
 /// advances by the retained row count and keeps mode/options/budgets unchanged.
@@ -154,6 +157,74 @@ pub extern "C" fn fcb_desk_activate_capture_hit(handle: u64, expected: u64, atte
 pub extern "C" fn fcb_desk_clear_capture_query(handle: u64, expected: u64, generation: u64) -> *mut c_char {
     reply(|| answer(handle, |desks| desks.execute(handle,
         Command::ClearCaptureQuery { expected, generation }, || false)))
+}
+/// Find decoded text within the selected ranges of saved text passages. Scope,
+/// query and limits are frozen for later windows; every admitted member counts
+/// all occurrences. Original-byte passages are explicitly excluded from text.
+/// flags bit 0 selects Unicode lowercase matching; all other bits are invalid.
+/// # Safety
+/// query is 1..=1024 initialized readable UTF-8 bytes in one allocation, stable
+/// through return. NUL/newline are data. Invalid flags/limits/lengths are rejected
+/// before dereference. No foreign borrow survives the call. Free every non-null
+/// response exactly once with fcb_free_string, including errors.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fcb_desk_find_passages(handle: u64, expected: u64, generation: u64,
+    flags: u64, start_after: u64, max_matches: u64, max_scan_bytes: u64,
+    query: *const u8, query_bytes: u64) -> *mut c_char {
+    reply(|| answer(handle, |desks| {
+        if flags & !1 != 0 { return Err(AccessError::InvalidArgument); }
+        let max_matches = number(max_matches)?;
+        if max_matches > fcb_app::host::desk::MAX_DESK_MATCHES
+            || max_scan_bytes > fcb_app::host::desk::passage_search::MAX_PASSAGE_SCAN_BYTES {
+            return Err(AccessError::InvalidArgument);
+        }
+        let needle = unsafe { capture_query(query, query_bytes) }?;
+        desks.execute(handle, Command::FindPassages { expected, generation, needle,
+            max_matches, max_scan_bytes, start_after, case_sensitive: flags & 1 == 0 }, || false)
+    }))
+}
+/// Find exact original bytes within every saved passage's selected range.
+/// Text and byte passages are both eligible; no decoder is selected or inferred.
+/// # Safety
+/// query addresses query_bytes initialized readable bytes in one allocation,
+/// stable through return. Length must be 1..=1024; arbitrary bytes and NUL are
+/// data. Invalid limits/lengths reject before dereference. No foreign borrow
+/// escapes. Free every non-null response once with fcb_free_string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fcb_desk_find_passages_bytes(handle: u64, expected: u64, generation: u64,
+    start_after: u64, max_matches: u64, max_scan_bytes: u64,
+    query: *const u8, query_bytes: u64) -> *mut c_char {
+    reply(|| answer(handle, |desks| {
+        let max_matches = number(max_matches)?;
+        if max_matches > fcb_app::host::desk::MAX_DESK_MATCHES
+            || max_scan_bytes > fcb_app::host::desk::passage_search::MAX_PASSAGE_SCAN_BYTES {
+            return Err(AccessError::InvalidArgument);
+        }
+        let needle = unsafe { bounded_query_bytes(query, query_bytes) }?;
+        desks.execute(handle, Command::FindPassageBytes { expected, generation, needle,
+            max_matches, max_scan_bytes, start_after }, || false)
+    }))
+}
+/// Replay only the accepted frozen passage scope at its actual continuation.
+#[unsafe(no_mangle)]
+pub extern "C" fn fcb_desk_find_passages_next(handle: u64, expected: u64,
+    accepted_generation: u64, generation: u64) -> *mut c_char {
+    reply(|| answer(handle, |desks| desks.execute(handle,
+        Command::NextPassageMatches { expected, accepted_generation, generation }, || false)))
+}
+/// Read the exact accepted passage hit without changing Desk state. A forgotten
+/// or edited passage is stale; its source pathname is never reopened.
+#[unsafe(no_mangle)]
+pub extern "C" fn fcb_desk_read_passage_hit(handle: u64, expected: u64,
+    generation: u64, index: u64) -> *mut c_char {
+    reply(|| answer(handle, |desks| desks.execute(handle,
+        Command::ReadPassageHit { expected, generation, index: number(index)? }, || false)))
+}
+/// Clear only the current accepted passage query, preserving its high-water.
+#[unsafe(no_mangle)]
+pub extern "C" fn fcb_desk_clear_passage_query(handle: u64, expected: u64, generation: u64) -> *mut c_char {
+    reply(|| answer(handle, |desks| desks.execute(handle,
+        Command::ClearPassageQuery { expected, generation }, || false)))
 }
 /// Read-only bounded correspondence from a bookmark's retained capture to an
 /// explicit destination pane. The original pane need not remain open. No
@@ -389,3 +460,7 @@ mod observed_tests;
 #[cfg(all(test, unix))]
 #[path = "desk_capture_find_ffi_tests.rs"]
 mod capture_find_tests;
+
+#[cfg(all(test, unix))]
+#[path = "desk_passage_find_ffi_tests.rs"]
+mod passage_find_tests;

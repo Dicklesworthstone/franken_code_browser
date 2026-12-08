@@ -175,6 +175,45 @@ char *fcb_desk_activate_capture_hit(uint64_t handle, uint64_t expected,
 /* Clear requires the CURRENT ACCEPTED generation and leaves the attempt
  * high-water unchanged. A stale clear cannot release a newer query. */
 char *fcb_desk_clear_capture_query(uint64_t handle, uint64_t expected, uint64_t generation);
+/* Search saved observed-passage SELECTIONS, never unknown holes, neighboring
+ * retained context, whole files or personal-note text. Each saved passage is a
+ * separate member; overlapping saved selections keep separate occurrences.
+ * Text searches decoded text passages only and explicitly exclude byte passages.
+ * flags bit 0 selects Unicode lowercase; other bits are invalid. query is
+ * 1..1024 exact UTF-8 bytes, including NUL/newline, stable through return.
+ * Raw searches exact original bytes in every saved passage without decoding.
+ * Their query is 1..1024 arbitrary initialized readable bytes, not hex framing.
+ * Every query counts all admitted occurrences. max_matches is 0..4096; zero
+ * requests count-only. start_after skips occurrence ordinals. max_scan_bytes
+ * is 0..33554432 and bounds matcher input (decoded UTF-8 for text, original
+ * bytes for raw); whole members are admitted, never truncated into artificial
+ * EOF. Coverage, counts,
+ * exclusions and retained rows are separate. No call rereads a source path.
+ * Generations increase independently of pane and open-source Find. begin/next/
+ * read/clear leave the Desk model revision unchanged. Failed/canceled work
+ * preserves accepted results unless publication already completed: reconcile
+ * accepted_passage_query_generation and last_passage_query_attempt in desk_state
+ * after uncertain delivery. Every call belongs on the serialized worker and
+ * every non-null response is Desk JSON owned by fcb_free_string. */
+char *fcb_desk_find_passages(uint64_t handle, uint64_t expected, uint64_t generation,
+    uint64_t flags, uint64_t start_after, uint64_t max_matches, uint64_t max_scan_bytes,
+    const uint8_t *query, uint64_t query_bytes);
+char *fcb_desk_find_passages_bytes(uint64_t handle, uint64_t expected, uint64_t generation,
+    uint64_t start_after, uint64_t max_matches, uint64_t max_scan_bytes,
+    const uint8_t *query, uint64_t query_bytes);
+/* Continue the SAME frozen passage selections, query and limits under a fresh
+ * generation. Uses the actual returned row continuation. Count-only/no-more
+ * requests are refused. New notes/passages do not join an accepted scope. */
+char *fcb_desk_find_passages_next(uint64_t handle, uint64_t expected,
+    uint64_t accepted_generation, uint64_t generation);
+/* Read one zero-based hit from the exact accepted page. Checks passage identity
+ * and update sequence; edits/forget/restore cannot retarget an old result.
+ * Returns the ordinary observed-passage payload plus exact match evidence;
+ * no navigation or personal-state mutation occurs. */
+char *fcb_desk_read_passage_hit(uint64_t handle, uint64_t expected,
+    uint64_t generation, uint64_t index);
+/* Release only this accepted passage query, retaining its attempt high-water. */
+char *fcb_desk_clear_passage_query(uint64_t handle, uint64_t expected, uint64_t generation);
 /* Import exact retained reader bytes across owner domains without reopening a
  * path. Caller holds reader+native grant through return. start/end select the
  * original range. Repeated source identities reuse the receiving capture. */

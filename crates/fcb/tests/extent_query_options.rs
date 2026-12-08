@@ -180,6 +180,58 @@ fn partial_utf16_windows_keep_full_width_original_offsets_without_filling_holes(
 }
 
 #[test]
+fn later_text_windows_count_skipped_lowercase_occurrences_without_retaining_them() {
+    for kind in 0..4 {
+        let budget = budget();
+        let source = "İİK".repeat(1800);
+        let (bytes, encoding, _) = encoded(&source, kind);
+        let view = BrowserSession::new(owner()).open_extent(capture(&bytes, 0, bytes.len() as u64, 1, &budget, 1)).unwrap();
+        let text = view.decode(range(0, bytes.len() as u64), encoding, generation(1), &budget, allocation(2), || false).unwrap();
+        for skip in [0, 1, 3598, 3599, 3600, u64::MAX] {
+            let before = budget.accounting().reserved().get();
+            let mut query = ExtentQuery::text_page(&text, "i", options(2), skip,
+                matching(false, true), &budget, allocation(3)).unwrap();
+            let admitted = budget.accounting().reserved().get();
+            finish(&mut query, 7);
+            assert!(query.scope_complete()); assert_eq!(query.matches_seen(), 3600);
+            assert_eq!(query.page_start_after(), skip);
+            assert_eq!(query.skipped_matches(), skip.min(3600));
+            assert_eq!(query.hits().len(), (3600u64.saturating_sub(skip)).min(2) as usize);
+            assert_eq!(query.has_more_matches(), 3600u64.saturating_sub(skip) > 2);
+            for (i, hit) in query.hits().iter().enumerate() {
+                assert_eq!(hit.occurrence_id(), skip + i as u64 + 1);
+                assert_eq!(text.text_selection(hit.window_text_range().unwrap()).unwrap().text, "İ");
+                assert_eq!(hit.original_bytes().unwrap(), if kind < 2 { "İ".as_bytes() }
+                    else if kind == 2 { &[0x30, 0x01] } else { &[0x01, 0x30] });
+            }
+            assert_eq!(budget.accounting().reserved().get(), admitted);
+            drop(query); assert_eq!(budget.accounting().reserved().get(), before);
+        }
+    }
+}
+
+#[test]
+fn later_raw_windows_preserve_full_width_scope_and_count_only_without_overflow() {
+    let budget = budget(); let base = (1u64 << 54) + 7;
+    let bytes = b"outside\0\xff\0\xff\0\xffoutside";
+    let view = BrowserSession::new(owner()).open_extent(capture(bytes, base, base + 4096, 1, &budget, 1)).unwrap();
+    let selected = range(base + 7, base + 13);
+    for (skip, limit) in [(1, 1), (0, 0), (u64::MAX, 1)] {
+        let mut query = ExtentQuery::raw_page(&view, selected, b"\0\xff", options(limit), skip,
+            true, &budget, allocation(2)).unwrap();
+        finish(&mut query, 1);
+        assert_eq!(query.scope(), selected); assert!(query.scope_complete());
+        assert!(query.has_unsearched_source()); assert_eq!(query.matches_seen(), 3);
+        assert_eq!(query.scanned_input_bytes(), 6);
+        assert_eq!(query.skipped_matches(), skip.min(3));
+        if skip == 1 {
+            assert_eq!(query.hits()[0].occurrence_id(), 2);
+            assert_eq!(query.hits()[0].original_range(), range(base + 9, base + 11));
+        } else { assert!(query.hits().is_empty()); }
+    }
+}
+
+#[test]
 fn cancellation_and_stale_generation_cannot_deliver_a_pending_expansion() {
     let budget = budget();
     let view = BrowserSession::new(owner()).open_extent(capture("İ".as_bytes(), 0, 2, 1, &budget, 1)).unwrap();

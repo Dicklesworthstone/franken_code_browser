@@ -87,6 +87,13 @@ impl ReadingDesk {
         self.state.observations.iter().find(|o| o.id == id).map(Arc::as_ref)
             .ok_or(DeskError::MissingObservation)
     }
+    /// Pin an accepted observation's existing immutable backing and provenance.
+    /// The returned reference confers no current-path access. A host retaining a
+    /// collection admits its own bounded descriptors before cloning references.
+    pub fn retained_observation(&self, expected: u64, id: u64) -> Result<Arc<DeskObservation>, DeskError> {
+        self.validate(expected)?;
+        self.state.observations.iter().find(|o| o.id == id).cloned().ok_or(DeskError::MissingObservation)
+    }
     pub fn observed_passage(&self, expected: u64, id: u64) -> Result<&DeskObservedPassage, DeskError> {
         self.validate(expected)?;
         self.state.observed_passages.iter().find(|p| p.id == id).ok_or(DeskError::MissingPassage)

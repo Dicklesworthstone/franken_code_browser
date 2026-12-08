@@ -1306,9 +1306,12 @@ returns an explicit error without silently omitting it or replacing accepted
 results. JSON pages may return fewer rows than requested to fit the byte budget;
 consumers advance using the returned page range.
 
-This route uses direct capture scans. Prepared literal indexes and live
-large-file streaming do not currently implement Regex and are unavailable for
-this mode. Selecting Regex does not reinterpret it as a literal query.
+The direct route captures granted sources. An accepted captured index also
+supports Regex through `RetainedAtlasSearch::begin_indexed_regex_scoped` and
+`fcb_atlas_search_indexed_begin_regex`, verifying every eligible retained
+capture without source-path reads. It does not use literal grams to exclude
+Regex candidates. Live large-file streaming remains unavailable for Regex.
+Selecting Regex does not reinterpret it as a literal query.
 The shared `RegexAccumulator` provides cumulative limits and occurrence windows;
 `RegexQueryPlan` and `ManifestRegexQuery` provide leased, owner-checked queries
 over existing `SearchManifest` captures for reusable library and CLI consumers.
@@ -1692,6 +1695,89 @@ Rust hosts use `DeskSession::search_open_captures`,
 `clear_open_capture_query`. The corresponding C entrypoints are
 `fcb_desk_find_captures`, `fcb_desk_find_captures_next`,
 `fcb_desk_activate_capture_hit` and `fcb_desk_clear_capture_query`.
+
+## Find within the Reading Desk's kept passages
+
+`find-passages` searches the saved selections in the observed-passage collection,
+including checkpoint-restored evidence. It uses retained original bytes and
+does not open source paths. Neighboring decoder context, note labels/bodies and
+the unknown remainder of a file do not enter the search. Each saved passage is
+a separate scope member: overlapping selections retain their own occurrences
+and personal records.
+
+As with other Desk requests, prefix each command with the current expected model
+revision and separate fields with tabs:
+
+```text
+find-passages QUERY_GEN CASE START_AFTER LIMIT SCAN_BYTES TEXT
+find-passages-text-hex QUERY_GEN CASE START_AFTER LIMIT SCAN_BYTES UTF8_TEXT_HEX
+find-passages-bytes QUERY_GEN START_AFTER LIMIT SCAN_BYTES ORIGINAL_BYTES_HEX
+find-passages-next ACCEPTED_QUERY_GEN NEW_QUERY_GEN
+passage-hit QUERY_GEN ZERO_BASED_HIT
+clear-passage-query ACCEPTED_QUERY_GEN
+```
+
+`CASE` is `sensitive` or `unicode-lowercase`. Text matching is literal, includes
+overlaps and preserves maps back to UTF-8 or UTF-16 original bytes. Unicode
+lowercase does not perform normalization or full case folding. Text mode excludes
+passages whose saved kind is `original-bytes`, even when those bytes could decode
+successfully. Byte mode matches arbitrary original bytes in every selection,
+including BOMs, malformed text and split code units. Needles are 1–1,024 bytes;
+text hex framing allows embedded tabs, newlines and NUL while requiring valid
+UTF-8. Original-byte hex framing imposes no text interpretation.
+
+Every query counts all admitted occurrences. `LIMIT` is 0–4096; zero returns
+counts without navigable hits. `SCAN_BYTES` is 0–33,554,432 and measures matcher
+input: decoded UTF-8 in Text mode, original selection bytes in byte mode. Each
+whole member must fit the remaining allowance. A member that does not fit
+contributes neither prefix rows nor speculative counts; later eligible members
+remain unexamined. Unsupported text is reported and healthy later members can
+still be searched. Coverage records distinguish `complete`,
+`excluded-byte-passage`, `unsupported-text`, `scan-byte-limit` and `unexamined`.
+Exclusions are complete for the explicitly defined Text scope; unavailable or
+unexamined members make the count incomplete.
+
+An accepted query pins the original passage order, selections, notes and
+observation backing. `find-passages-next` replays that frozen scope under a fresh
+query generation, advancing by the actual retained row count. Added passages do
+not join it, and editing or forgetting a current record does not rewrite its
+pages. A new query deliberately captures the current saved collection. Count-only
+and exhausted pages have no continuation. Response limits may shorten a page;
+always follow the returned `next_start_after`. `search_complete`,
+`match_count_complete`, `rows_truncated`, `has_more_matches`, per-member coverage
+and counts remain separate. An otherwise complete result with omitted rows uses
+exit 3.
+
+Each hit carries a page-local `hit`, `passage_index`, one-based
+`scope_occurrence_id` and `passage_occurrence_id`, absolute `original_range` and
+exact `original_hex`. Text hits additionally carry the actual `matched_text` and
+a decoded UTF-8 `text_range` relative to the saved selection. Raw hits report
+those text fields as null. All integral values remain canonical decimal strings.
+The wire scope is `kept-passage-selections`; its occurrence basis is
+`passage-occurrences-in-frozen-order`.
+
+`passage-hit` validates the accepted query and current saved record before
+returning an ordinary observed-passage payload plus exact match evidence. It
+checks passage identity, selection, kind, update sequence, note contents and
+retained observation identity. Changed or forgotten records cannot receive old
+hits. Search, paging, reads and clear do not mutate the Desk revision, pane
+selection or history. Successful checkpoint replacement clears the query.
+
+Passage-query generations increase independently of pane and open-source Find.
+After an uncertain reply, reconcile `accepted_passage_query_generation` and
+`last_passage_query_attempt` in Desk state. The stdio envelope also carries the
+accepted passage generation. Clear requires the currently accepted generation
+and preserves the attempt high-water. Earlier accepted results survive failures
+and cancellation before publication.
+
+Rust hosts use `DeskSession::search_kept_passages`,
+`search_kept_passages_bytes`, `next_kept_passage_matches`,
+`read_kept_passage_hit` and `clear_kept_passage_query`. The C counterparts are
+`fcb_desk_find_passages`, `fcb_desk_find_passages_bytes`,
+`fcb_desk_find_passages_next`, `fcb_desk_read_passage_hit` and
+`fcb_desk_clear_passage_query`. C byte queries take a bounded binary buffer and
+length, not hexadecimal framing. Core, host, CLI, registry and C regression
+sources are included; independent batch execution remains pending.
 
 ## Search and count text in a live Reading Desk
 

@@ -242,6 +242,7 @@ pub struct ExtentQuery<'source, 'needle> {
     input: Input<'source>,
     cursor: Cursor<'needle>,
     options: ExtentQueryOptions,
+    skip_matches: u64,
     count_all_matches: bool,
     hits: Vec<ExtentMatch<'source>>,
     state: ExtentQueryState,
@@ -258,9 +259,16 @@ impl<'source, 'needle> ExtentQuery<'source, 'needle> {
     pub fn raw_with_counting(view: &'source ExtentView, scope: ByteRange, needle: &'needle [u8],
         options: ExtentQueryOptions, count_all_matches: bool,
         budget: &ResourceBudget, allocation: ResourceAllocationId) -> Result<Self, ExtentQueryError> {
+        Self::raw_page(view, scope, needle, options, 0, count_all_matches, budget, allocation)
+    }
+    /// Replay the same retained selection, skipping occurrence ordinals without
+    /// allocating their witnesses. Counts remain relative to the entire scope.
+    pub fn raw_page(view: &'source ExtentView, scope: ByteRange, needle: &'needle [u8],
+        options: ExtentQueryOptions, skip_matches: u64, count_all_matches: bool,
+        budget: &ResourceBudget, allocation: ResourceAllocationId) -> Result<Self, ExtentQueryError> {
         let bytes = view.raw_selection(scope)?;
         Self::new(Input::Raw { extent: view.extent(), bytes, scope }, needle, options,
-            ExtentTextOptions { case_sensitive: true, count_all_matches }, budget, allocation)
+            skip_matches, ExtentTextOptions { case_sensitive: true, count_all_matches }, budget, allocation)
     }
     /// Exact decoded-text mode. Malformed replacement windows can still be
     /// searched via the raw route; normalization is never silently approximated.
@@ -272,11 +280,19 @@ impl<'source, 'needle> ExtentQuery<'source, 'needle> {
     /// whole-file search. Every result maps back to its original source bytes.
     pub fn text_with_options(text: &'source ExtentText, needle: &'needle str, options: ExtentQueryOptions,
         matching: ExtentTextOptions, budget: &ResourceBudget, allocation: ResourceAllocationId) -> Result<Self, ExtentQueryError> {
+        Self::text_page(text, needle, options, 0, matching, budget, allocation)
+    }
+    /// Count and retain a later window within exactly this decoded selection.
+    /// Mapping and Unicode comparison are identical to the first window.
+    pub fn text_page(text: &'source ExtentText, needle: &'needle str, options: ExtentQueryOptions,
+        skip_matches: u64, matching: ExtentTextOptions, budget: &ResourceBudget,
+        allocation: ResourceAllocationId) -> Result<Self, ExtentQueryError> {
         if text.has_replacements() { return Err(ExtentQueryError::UnsupportedText); }
-        Self::new(Input::Text(text), needle.as_bytes(), options, matching, budget, allocation)
+        Self::new(Input::Text(text), needle.as_bytes(), options, skip_matches, matching, budget, allocation)
     }
     fn new(input: Input<'source>, needle: &'needle [u8], options: ExtentQueryOptions,
-        matching: ExtentTextOptions, budget: &ResourceBudget, allocation: ResourceAllocationId) -> Result<Self, ExtentQueryError> {
+        skip_matches: u64, matching: ExtentTextOptions, budget: &ResourceBudget,
+        allocation: ResourceAllocationId) -> Result<Self, ExtentQueryError> {
         if options.generation.owner() != input.extent().request().file().owner() { return Err(ExtentQueryError::OwnerMismatch); }
         if options.max_matches > MAX_EXTENT_MATCHES || needle.len() > MAX_STREAM_NEEDLE_BYTES { return Err(ExtentQueryError::InvalidLimits); }
         if needle.is_empty() { return Err(StreamError::EmptyNeedle.into()); }
@@ -307,7 +323,7 @@ impl<'source, 'needle> ExtentQuery<'source, 'needle> {
             Cursor::Lowercase(LowercaseCursor { cursor, next_scalar: 0, scanned: 0, pending: None, occurrences: 0 })
         } else { Cursor::Exact(ByteSearchCursor::new(needle)?) };
         let state = if input.bytes().is_empty() { ExtentQueryState::Finished } else { ExtentQueryState::Pending };
-        Ok(Self { input, cursor, options, count_all_matches: matching.count_all_matches,
+        Ok(Self { input, cursor, options, skip_matches, count_all_matches: matching.count_all_matches,
             hits, state, last_step_bytes: 0, _lease: lease })
     }
     pub fn scope(&self) -> ByteRange { self.input.scope() }
@@ -318,7 +334,12 @@ impl<'source, 'needle> ExtentQuery<'source, 'needle> {
     pub fn hits(&self) -> &[ExtentMatch<'source>] { &self.hits }
     pub fn matches_seen(&self) -> u64 { self.cursor.matches_seen() }
     /// Row truncation is independent of scope completion when counting all.
-    pub fn results_truncated(&self) -> bool { self.matches_seen() > self.hits.len() as u64 }
+    pub fn results_truncated(&self) -> bool {
+        self.matches_seen().saturating_sub(self.skip_matches) > self.hits.len() as u64
+    }
+    pub const fn page_start_after(&self) -> u64 { self.skip_matches }
+    pub fn skipped_matches(&self) -> u64 { self.skip_matches.min(self.matches_seen()) }
+    pub fn has_more_matches(&self) -> bool { self.results_truncated() }
     /// Counted in input_kind() units: raw bytes or local decoded UTF-8 bytes.
     pub fn scanned_input_bytes(&self) -> u64 { self.cursor.scanned_bytes() }
     pub fn last_step_bytes(&self) -> usize { self.last_step_bytes }
@@ -338,7 +359,7 @@ impl<'source, 'needle> ExtentQuery<'source, 'needle> {
         if canceled() { self.cancel(); return Err(ExtentQueryError::Canceled); }
         if let ExtentQueryState::Failed(error) = self.state { return Err(error); }
         if self.state != ExtentQueryState::Pending || max_input_bytes == 0 { return Ok(self.state); }
-        let hit_limit = if self.count_all_matches { BATCH_MATCHES }
+        let hit_limit = if self.count_all_matches || self.matches_seen() < self.skip_matches { BATCH_MATCHES }
             else { (self.options.max_matches - self.hits.len()).saturating_add(1).min(BATCH_MATCHES) };
         let batch = match self.cursor.step(&self.input, max_input_bytes, hit_limit) {
             Ok(batch) => batch,
@@ -346,6 +367,7 @@ impl<'source, 'needle> ExtentQuery<'source, 'needle> {
         };
         self.last_step_bytes = batch.consumed;
         for hit in batch.hits {
+            if hit.occurrence_id <= self.skip_matches { continue; }
             if self.hits.len() == self.options.max_matches {
                 if self.count_all_matches { continue; }
                 self.state = ExtentQueryState::Truncated;

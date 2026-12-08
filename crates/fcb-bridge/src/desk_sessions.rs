@@ -111,6 +111,13 @@ pub(super) enum Command<'a> {
     NextCaptureMatches { expected: u64, accepted_generation: u64, generation: u64 },
     ActivateCaptureHit { expected: u64, attempt: u64, generation: u64, index: usize },
     ClearCaptureQuery { expected: u64, generation: u64 },
+    FindPassages { expected: u64, generation: u64, needle: &'a str,
+        max_matches: usize, max_scan_bytes: u64, start_after: u64, case_sensitive: bool },
+    FindPassageBytes { expected: u64, generation: u64, needle: &'a [u8],
+        max_matches: usize, max_scan_bytes: u64, start_after: u64 },
+    NextPassageMatches { expected: u64, accepted_generation: u64, generation: u64 },
+    ReadPassageHit { expected: u64, generation: u64, index: usize },
+    ClearPassageQuery { expected: u64, generation: u64 },
     Restore { expected: u64, attempt: u64, path: &'a Path },
 }
 
@@ -204,6 +211,26 @@ impl DeskSessions {
                 }
                 Command::ClearCaptureQuery { expected, generation } => {
                     return Ok(desk.clear_open_capture_query(expected, generation, &mut *stop)?);
+                }
+                Command::FindPassages { expected, generation, needle, max_matches,
+                    max_scan_bytes, start_after, case_sensitive } => {
+                    return Ok(desk.search_kept_passages(expected, generation, needle,
+                        max_matches, max_scan_bytes, start_after, case_sensitive, &mut *stop)?);
+                }
+                Command::FindPassageBytes { expected, generation, needle, max_matches,
+                    max_scan_bytes, start_after } => {
+                    return Ok(desk.search_kept_passages_bytes(expected, generation, needle,
+                        max_matches, max_scan_bytes, start_after, &mut *stop)?);
+                }
+                Command::NextPassageMatches { expected, accepted_generation, generation } => {
+                    return Ok(desk.next_kept_passage_matches(expected, accepted_generation,
+                        generation, &mut *stop)?);
+                }
+                Command::ReadPassageHit { expected, generation, index } => {
+                    return Ok(desk.read_kept_passage_hit(expected, generation, index, &mut *stop)?);
+                }
+                Command::ClearPassageQuery { expected, generation } => {
+                    return Ok(desk.clear_kept_passage_query(expected, generation, &mut *stop)?);
                 }
                 Command::ObservedPassage { expected, passage } => {
                     return Ok(desk.observed_passage(expected, passage, &mut *stop)?);
@@ -512,3 +539,7 @@ mod annotation_tests;
 #[cfg(all(test, unix))]
 #[path = "desk_observed_sessions_tests.rs"]
 mod observed_tests;
+
+#[cfg(all(test, unix))]
+#[path = "desk_passage_find_sessions_tests.rs"]
+mod passage_find_tests;

@@ -138,6 +138,7 @@ impl DeskSession {
         self.next_source = self.next_source.max(restored.next_source_identity);
         self.query = None;
         self.open_query = None;
+        self.passage_query = None;
         Ok(restored.change)
     }
 
