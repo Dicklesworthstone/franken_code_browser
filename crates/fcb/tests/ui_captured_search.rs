@@ -9,7 +9,8 @@ use fcb::{ArenaOwnerId, BrowserSession, ByteLength, FcbError, FileId,
     SourceCapture, SourceProvider, SourceRevision};
 use fcb::search::{EphemeralIndex, IndexLimits, IndexedSearchReport, ManifestLimits,
     MembershipState, ParsedQuery, QueryGeneration, QueryOptions, ReaderError,
-    ReaderLimits, ReadingAnchor, ReadingSeekState, ResourceAllocationId,
+    ReaderLimits, ReadingAnchor, ReadingSeekState, ReadingTarget, ReadingWindowOptions, ResourceAllocationId,
+    SearchMode, UnicodeNormalization,
     ResourceBudget, SearchManifest, SearchManifestId, SourceReader};
 use fcb::ui::{CapturedSearchActivation, FocusTarget, ReadingPaneOpenError,
     SearchActivationError, SearchResultEntry, UiAction, UiCommand, UiReducer, UiState};
@@ -31,6 +32,12 @@ impl SourceProvider for ForbiddenProvider {
 fn with_fixture(raw: Vec<u8>, run: impl FnOnce(
     &SourceCapture, &IndexedSearchReport<'_>, &SourceReader<'_>, &mut UiState,
 )) {
+    with_query(raw, "needle", None, run);
+}
+
+fn with_query(raw: Vec<u8>, needle: &str, mode: Option<SearchMode>, run: impl FnOnce(
+    &SourceCapture, &IndexedSearchReport<'_>, &SourceReader<'_>, &mut UiState,
+)) {
     let calls = Arc::new(AtomicUsize::new(0));
     let session = BrowserSession::with_provider(owner(), Arc::new(ForbiddenProvider(Arc::clone(&calls))));
     let supplied = SourceCapture::from_bytes(owner(), file(1), revision(1), "src/main.rs", raw).unwrap();
@@ -41,10 +48,12 @@ fn with_fixture(raw: Vec<u8>, run: impl FnOnce(
     let budget = ResourceBudget::new(owner(), ByteLength::new(64 * 1024 * 1024)).unwrap();
     let index = EphemeralIndex::build(manifest, IndexLimits::default(), &budget, allocation(1), || false).unwrap();
     let mut state = UiState::new(owner());
-    UiReducer::reduce(&mut state, UiAction::SearchQueryChanged("needle".into()), 0);
+    UiReducer::reduce(&mut state, UiAction::SearchQueryChanged(needle.into()), 0);
     let generation = state.active_query_generation.unwrap();
-    let report = index.search(&ParsedQuery::parse("needle").unwrap(),
-        QueryOptions::new(generation).with_max_matches(16), &budget, allocation(2), || false).unwrap();
+    let mut options = QueryOptions::new(generation).with_max_matches(16);
+    if let Some(mode) = mode { options = options.with_mode(mode); }
+    let report = index.search(&ParsedQuery::parse(needle).unwrap(),
+        options, &budget, allocation(2), || false).unwrap();
     let rows = report.capture_results().matches.iter().map(|hit| SearchResultEntry {
         id: hit.occurrence_id, file_id: hit.file_id, path: "src/main.rs".into(),
         // Deliberately wrong: exact activation must use the resolved anchor.
@@ -205,5 +214,54 @@ fn far_hit_uses_resumable_reader_and_empty_scope_invalidates_delivery() {
         let before = state.clone();
         assert_eq!(UiReducer::activate_captured_search_result(state, &target, 1), Err(SearchActivationError::StaleQuery));
         assert_eq!(*state, before);
+    });
+}
+
+#[test]
+fn folded_occurrences_sharing_one_source_range_require_the_selected_occurrence() {
+    let mode = SearchMode::DecodedText { case_sensitive: false, normalization: UnicodeNormalization::CaseFold };
+    with_query("first\nß\nlast".as_bytes().to_vec(), "s", Some(mode), |source, report, reader, state| {
+        let hits = &report.capture_results().matches;
+        // The first s is in "first"; each folded s of ß then has a distinct identity.
+        assert_eq!(hits[1].original_byte_range, hits[2].original_byte_range);
+        let at = anchor(reader, report, 1);
+        assert_eq!(at.occurrence_id(), Some(hits[1].occurrence_id));
+        assert!(matches!(CapturedSearchActivation::from_report(source, report, 2, at),
+            Err(SearchActivationError::InvalidTarget)));
+
+        let budget = ResourceBudget::new(owner(), ByteLength::new(8 * 1024 * 1024)).unwrap();
+        let mut retained = fcb::search::reader::retained::RetainedSourceReader::new(source,
+            ReaderLimits::default(), &budget, [allocation(11), allocation(12)]).unwrap();
+        let mut seek = retained.seek_hit(&hits[2], report.generation(), &budget, allocation(13)).unwrap();
+        drop(retained);
+        while seek.state() == ReadingSeekState::Pending {
+            seek.step(1, report.generation(), || false).unwrap();
+        }
+        let ReadingSeekState::Ready(selected) = seek.state() else { panic!("unresolved occurrence") };
+        let selected = CapturedSearchActivation::from_report(source, report, 2, selected).unwrap();
+        for _ in 0..2 { UiReducer::reduce(state, UiAction::SelectNextSearchResult, 0); }
+        UiReducer::activate_captured_search_result(state, &selected, 1).unwrap();
+        assert_eq!(state.reading_panes.active_pane().unwrap().target_line, Some(2));
+    });
+}
+
+#[test]
+fn a_page_continuation_and_an_unqualified_range_cannot_activate_a_hit() {
+    with_fixture(b"needle\nother".to_vec(), |source, report, reader, _| {
+        let at = anchor(reader, report, 0);
+        let budget = ResourceBudget::new(owner(), ByteLength::new(8 * 1024 * 1024)).unwrap();
+        let page = reader.window(at, report.generation(), ReadingWindowOptions { max_bytes: 32, max_lines: 1 },
+            &budget, allocation(1), || false).unwrap();
+        let next = page.next_anchor().unwrap();
+        assert_eq!(next.line_number(), 2);
+        let range = at.selection().unwrap();
+        assert_eq!(next.selection(), Some(range));
+        let simple = reader.seek(ReadingTarget::Range(range), report.generation()).unwrap();
+        let ReadingSeekState::Ready(simple) = simple.state() else { panic!("expected offset zero") };
+        for other in [next, simple] {
+            assert!(matches!(CapturedSearchActivation::from_report(source, report, 0, other),
+                Err(SearchActivationError::InvalidTarget)));
+        }
+        assert!(CapturedSearchActivation::from_report(source, report, 0, at).is_ok());
     });
 }

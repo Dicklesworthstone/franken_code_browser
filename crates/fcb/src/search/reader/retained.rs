@@ -42,11 +42,27 @@ impl RetainedSourceReader {
     /// It can be stepped while this reader indexes, or after this reader drops.
     pub fn seek(&mut self, target: ReadingTarget, generation: QueryGeneration,
         budget: &ResourceBudget, allocation: ResourceAllocationId) -> Result<RetainedReadingSeek, ReaderError> {
+        self.start_seek(generation, budget, allocation, |reader| {
+            reader.seek(target, generation).map(SeekParts::take)
+        })
+    }
+    /// Resolve a query occurrence with an owned continuation that retains its
+    /// identity across worker steps and after the index has been released.
+    pub fn seek_hit(&mut self, hit: &SearchMatch, generation: QueryGeneration,
+        budget: &ResourceBudget, allocation: ResourceAllocationId) -> Result<RetainedReadingSeek, ReaderError> {
+        self.start_seek(generation, budget, allocation, |reader| {
+            reader.seek_hit(hit, generation).map(SeekParts::take)
+        })
+    }
+    fn start_seek(&mut self, generation: QueryGeneration, budget: &ResourceBudget,
+        allocation: ResourceAllocationId,
+        begin: impl FnOnce(&SourceReader<'_>) -> Result<SeekParts, ReaderError>)
+        -> Result<RetainedReadingSeek, ReaderError> {
         if generation.owner() != self.source.owner() { return Err(ReaderError::OwnerMismatch); }
         let charge = size_of::<RetainedReadingSeek>() + self.source.logical_path().len() + 128;
         let lease = budget.try_reserve_managed(self.source.owner(), allocation, ByteLength::new(charge as u64))
             .map_err(|_| ReaderError::ResourceDenied)?;
-        let state = SeekParts::take(self.borrowed().get().seek(target, generation)?);
+        let state = begin(self.borrowed().get())?;
         Ok(RetainedReadingSeek { source: self.source.clone(), state,
             _source_lease: self.source_lease.clone(), _lease: lease })
     }
@@ -146,18 +162,18 @@ impl Drop for ReaderBorrow<'_> {
 #[derive(Clone, Copy)]
 struct SeekParts {
     encoding: DetectedEncoding, target: ReadingTarget, target_byte: Option<usize>,
-    generation: QueryGeneration, cursor: Cursor, state: ReadingSeekState,
+    generation: QueryGeneration, occurrence_id: Option<u64>, cursor: Cursor, state: ReadingSeekState,
     scanned_bytes: u64, last_step_bytes: usize,
 }
 impl SeekParts {
     fn take(seek: ReadingSeek<'_>) -> Self {
         Self { encoding: seek.encoding, target: seek.target, target_byte: seek.target_byte,
-            generation: seek.generation, cursor: seek.cursor, state: seek.state,
+            generation: seek.generation, occurrence_id: seek.occurrence_id, cursor: seek.cursor, state: seek.state,
             scanned_bytes: seek.scanned_bytes, last_step_bytes: seek.last_step_bytes }
     }
     fn attach(self, source: &SourceCapture) -> ReadingSeek<'_> {
         ReadingSeek { source, encoding: self.encoding, target: self.target, target_byte: self.target_byte,
-            generation: self.generation, cursor: self.cursor, state: self.state,
+            generation: self.generation, occurrence_id: self.occurrence_id, cursor: self.cursor, state: self.state,
             scanned_bytes: self.scanned_bytes, last_step_bytes: self.last_step_bytes }
     }
 }

@@ -173,8 +173,10 @@ impl<'source> SourceReader<'source> {
             if let Some(next) = draft.next { cursor = next; }
         }
         if canceled() { return Err(ReaderError::Canceled); }
+        // A page continuation preserves the selection for display, but its
+        // position no longer identifies the resolved landing for a search row.
         let next = plan.next.map(|cursor| ReadingAnchor { offset: cursor.offset, line: cursor.line,
-            line_start: cursor.start, ..anchor });
+            line_start: cursor.start, occurrence_id: None, ..anchor });
         Ok(ReadingWindow { source: self.source, anchor, raw_range: raw_range(start, plan.end)?,
             next, rows, map, decoded_base, _lease: lease })
     }

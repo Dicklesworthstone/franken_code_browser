@@ -65,6 +65,7 @@ impl<'source> CapturedSearchActivation<'source> {
         let hit = report.capture_results().matches.get(hit_index).ok_or(SearchActivationError::MissingHit)?;
         anchor.validate_delivery(source, report.generation())?;
         if hit.file_id != source.file() || hit.revision != source.revision()
+            || anchor.occurrence_id() != Some(hit.occurrence_id)
             || anchor.selection() != Some(hit.original_byte_range)
             || hit.original_byte_range.is_empty()
             || hit.original_byte_range.end().get() > source.bytes().len() as u64 {

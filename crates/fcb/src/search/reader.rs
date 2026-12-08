@@ -78,6 +78,7 @@ pub struct ReadingAnchor {
     pub(super) line_start: usize,
     pub(super) offset: usize,
     pub(super) selection: Option<ByteRange>,
+    pub(super) occurrence_id: Option<u64>,
 }
 impl ReadingAnchor {
     pub const fn file(&self) -> FileId { self.file }
@@ -87,6 +88,8 @@ impl ReadingAnchor {
     pub const fn line_start(&self) -> ByteOffset { ByteOffset::new(self.line_start as u64) }
     pub const fn offset(&self) -> ByteOffset { ByteOffset::new(self.offset as u64) }
     pub const fn selection(&self) -> Option<ByteRange> { self.selection }
+    /// Present only at the resolved landing for this occurrence of the query.
+    pub const fn occurrence_id(&self) -> Option<u64> { self.occurrence_id }
     pub fn validate_delivery(&self, source: &SourceCapture, generation: QueryGeneration) -> Result<(), ReaderError> {
         if self.file.owner() != source.owner() || generation.owner() != source.owner() {
             return Err(ReaderError::OwnerMismatch);
@@ -209,6 +212,11 @@ impl<'source> SourceReader<'source> {
     /// No far-line scan occurs in this call. The returned request can outlive
     /// this index while the immutable source is retained by its host.
     pub fn seek(&self, target: ReadingTarget, generation: QueryGeneration) -> Result<ReadingSeek<'source>, ReaderError> {
+        self.start_seek(target, generation, None)
+    }
+
+    fn start_seek(&self, target: ReadingTarget, generation: QueryGeneration, occurrence_id: Option<u64>)
+        -> Result<ReadingSeek<'source>, ReaderError> {
         if generation.owner() != self.source.owner() { return Err(ReaderError::OwnerMismatch); }
         let byte = match target {
             ReadingTarget::Line(_) => None,
@@ -229,7 +237,7 @@ impl<'source> SourceReader<'source> {
         let mut cursor = self.checkpoints[count.saturating_sub(1)];
         if eligible(&self.cursor) { cursor = self.cursor; }
         let mut seek = ReadingSeek { source: self.source, encoding: self.encoding, target,
-            target_byte: offset, generation, cursor, state: ReadingSeekState::Pending,
+            target_byte: offset, generation, occurrence_id, cursor, state: ReadingSeekState::Pending,
             scanned_bytes: 0, last_step_bytes: 0 };
         seek.resolve_here();
         Ok(seek)
@@ -241,7 +249,7 @@ impl<'source> SourceReader<'source> {
             return Err(ReaderError::OwnerMismatch);
         }
         super::exact_hit_bytes(self.source, hit).map_err(|_| ReaderError::StaleSource)?;
-        self.seek(ReadingTarget::Range(hit.original_byte_range), generation)
+        self.start_seek(ReadingTarget::Range(hit.original_byte_range), generation, Some(hit.occurrence_id))
     }
 }
 
@@ -259,6 +267,7 @@ pub struct ReadingSeek<'source> {
     encoding: DetectedEncoding,
     target: ReadingTarget,
     target_byte: Option<usize>,
+    occurrence_id: Option<u64>,
     generation: QueryGeneration,
     cursor: Cursor,
     state: ReadingSeekState,
@@ -310,7 +319,7 @@ impl ReadingSeek<'_> {
     }
     fn anchor(&self, cursor: Cursor, offset: usize) -> ReadingAnchor {
         ReadingAnchor { file: self.source.file(), revision: self.source.revision(), generation: self.generation,
-            line: cursor.line, line_start: cursor.start, offset,
+            line: cursor.line, line_start: cursor.start, offset, occurrence_id: self.occurrence_id,
             selection: match self.target { ReadingTarget::Range(range) => Some(range), _ => None } }
     }
 }
