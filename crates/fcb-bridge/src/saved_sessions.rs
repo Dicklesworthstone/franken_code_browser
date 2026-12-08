@@ -11,6 +11,7 @@ use fcb_app::host::{HostResponse, saved_repository::{SavedRepositorySession, Sav
 use fcb_app::host::saved_repository::relationships::{SavedRelationshipError, RelationshipDirection, RelationshipSide};
 use fcb_app::host::saved_repository::imports::{SavedImportError, SavedImportDirection, SavedImportSide};
 use fcb_app::host::saved_repository::trail::{SavedTrailError, SavedTrailWriteRequest, SavedTrailEditRequest, SavedTrailExportRequest, SavedTrailArchiveRequest};
+use fcb_app::host::saved_repository::trail::context::SavedTrailContextWriteRequest;
 use fcb_app::host::saved_repository::paths::SavedPathOptions;
 use fcb_app::host::saved_repository::index_build::{SavedIndexBuildLimits, SavedIndexRefreshBase};
 use fcb_app::host::saved_repository::desk::SavedDeskError;
@@ -129,6 +130,9 @@ pub(super) enum Command<'a> {
     AttachTrail { generation: u64, path: &'a Path },
     TrailPage { generation: u64, start: usize, limit: usize },
     DetachTrail { generation: u64 },
+    PrepareTrailContext { generation: u64, member: usize, selection: fcb::ByteRange,
+        max_candidates: usize, max_source_bytes: u64, max_reference_bytes: u64 },
+    TrailContextPage { generation: u64 },
     TrailWriteReceipt { operation: u64 },
     TrailExportReceipt { operation: u64 },
 }
@@ -299,6 +303,12 @@ impl SavedSessions {
                 session.trail_page(generation, start, limit, &mut stop).map_err(AccessError::from),
             Command::DetachTrail { generation } =>
                 session.detach_trail(generation, &mut stop).map_err(AccessError::from),
+            Command::PrepareTrailContext { generation, member, selection, max_candidates,
+                max_source_bytes, max_reference_bytes } =>
+                session.prepare_trail_context(generation, member, selection, max_candidates,
+                    max_source_bytes, max_reference_bytes, &mut stop).map_err(AccessError::from),
+            Command::TrailContextPage { generation } =>
+                session.trail_context_page(generation, &mut stop).map_err(AccessError::from),
             Command::TrailWriteReceipt { operation } =>
                 session.trail_write_receipt(operation, &mut stop).map_err(AccessError::from),
             Command::TrailExportReceipt { operation } =>
@@ -386,6 +396,19 @@ impl SavedSessions {
         let session = state.as_mut().ok_or(AccessError::NotOpen)?;
         let mut stop = || cell.validate(epoch).is_err() || canceled();
         session.write_trail(request, &mut stop).map_err(AccessError::from)
+    }
+    /// A reviewed batch has the same single create-only publication boundary
+    /// and retained terminal receipt as an individual selection. A late cancel
+    /// cannot hide a filesystem effect from the caller that entered this work.
+    pub(super) fn write_trail_context(&self, handle: u64, request: SavedTrailContextWriteRequest<'_>,
+        mut canceled: impl FnMut() -> bool) -> Result<HostResponse, AccessError> {
+        let cell = self.get(handle)?;
+        let epoch = cell.epoch.load(Ordering::Acquire);
+        let mut state = lock(&cell.state)?;
+        cell.validate(epoch)?;
+        let session = state.as_mut().ok_or(AccessError::NotOpen)?;
+        let mut stop = || cell.validate(epoch).is_err() || canceled();
+        session.write_trail_context(request, &mut stop).map_err(AccessError::from)
     }
     /// Edits share create/append publication and retained receipt recovery.
     /// Keep a drained effect-bearing reply even if the handle was canceled.

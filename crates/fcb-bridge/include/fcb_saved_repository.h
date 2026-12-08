@@ -240,6 +240,57 @@ char *fcb_saved_trail_edit_cancelable(uint64_t handle, uint64_t operation,
 /* Recover the last admitted create, append or edit without source/output I/O. */
 char *fcb_saved_trail_write_receipt(uint64_t handle, uint64_t operation);
 
+/* Review source-specific context around an exact captured selection. Preparation
+ * verifies only the retained FCBS member, never a live source or archive path.
+ * A separate strictly increasing generation binds the frozen metadata report.
+ * Candidate IDs are dense 1..32; ID1 is the required explicit selection. Other
+ * rows are qualified declaration evidence or Markdown heading source spans,
+ * never compiler bindings or whole Markdown sections. Exact duplicate ranges
+ * are omitted within this review; existing saved visits are never deduplicated.
+ *
+ * max_candidates is 1..32. max_source_bytes bounds the member verification
+ * admission; max_reference_bytes independently bounds the reviewed sum of
+ * original-byte range lengths (overlaps count again). These are not final
+ * export bytes, Unicode scalar counts or token counts. See returned extraction
+ * status and omission counters before interpreting missing optional context.
+ * The saved session info exposes accepted_trail_context_generation and
+ * last_trail_context_attempt. Failed preparation preserves the old review;
+ * lost/late-canceled delivery is reconciled by info followed by context_page.
+ * context_page performs no source I/O and never regenerates candidates.
+ *
+ * Write selected rows once in frozen order. selected_mask bit(id-1) chooses a
+ * candidate; bit0 is required, unknown bits rejected. title/rationale follow
+ * the UTF-8 byte-counted write contract above. rationale belongs to ID1; other
+ * selected rows retain their qualified review rationale as ordinary explicit
+ * user selections. Parent checks, limits, create-only effects and receipt
+ * recovery are shared with trail_write/edit. A new immutable FCBT is produced,
+ * without automatic attachment or changes to the accepted review/readers.
+ * No generic evidence-ranking policy or cross-source context is claimed.
+ *
+ * Hold all borrowed inputs, optional nonblocking poll/context and explicit
+ * destination access until return. Null/malformed write output is uncertain:
+ * recover fcb_saved_trail_write_receipt for that operation, never replay it.
+ */
+char *fcb_saved_trail_context_prepare(uint64_t handle, uint64_t generation,
+    uint64_t member, uint64_t start, uint64_t end, uint64_t max_candidates,
+    uint64_t max_source_bytes, uint64_t max_reference_bytes);
+char *fcb_saved_trail_context_prepare_cancelable(uint64_t handle, uint64_t generation,
+    uint64_t member, uint64_t start, uint64_t end, uint64_t max_candidates,
+    uint64_t max_source_bytes, uint64_t max_reference_bytes,
+    int32_t (*poll)(void *), void *context);
+char *fcb_saved_trail_context_page(uint64_t handle, uint64_t generation);
+char *fcb_saved_trail_context_write(uint64_t handle, uint64_t operation,
+    uint64_t context_generation, uint64_t selected_mask,
+    uint64_t expected_trail_generation, const char *expected_trail_digest,
+    const uint8_t *title, uint64_t title_length,
+    const uint8_t *rationale, uint64_t rationale_length, const char *destination);
+char *fcb_saved_trail_context_write_cancelable(uint64_t handle, uint64_t operation,
+    uint64_t context_generation, uint64_t selected_mask,
+    uint64_t expected_trail_generation, const char *expected_trail_digest,
+    const uint8_t *title, uint64_t title_length,
+    const uint8_t *rationale, uint64_t rationale_length, const char *destination,
+    int32_t (*poll)(void *), void *context);
+
 /* Export the exact accepted FCBT generation/digest against this retained FCBS
  * descriptor only. No archive/trail/live source pathname is reopened. Other
  * archives, missing members and changed captures remain explicit unavailable

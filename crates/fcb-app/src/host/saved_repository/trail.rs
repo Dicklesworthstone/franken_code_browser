@@ -20,6 +20,9 @@ const MAX_READ_CALLS: usize = 131_072;
 /// Explicit immutable trail authoring and retained create-only write receipts.
 pub mod write;
 pub use write::{SavedTrailEditRequest, SavedTrailWriteParent, SavedTrailWriteRequest};
+/// Exact source-specific context proposals and reviewed immutable batch writes.
+pub mod context;
+pub use context::SavedTrailContextWriteRequest;
 /// Self-contained evidence export from the explicitly retained archive.
 pub mod export;
 pub use export::{SavedTrailExportLimits, SavedTrailExportRequest};
@@ -33,6 +36,8 @@ pub enum SavedTrailError {
     StaleGeneration, ReadFailed, FileChanged, ReadCallLimit,
     MissingWrite, StaleWrite, ParentMismatch, MissingExport, StaleExport,
     ExportValidationByteLimit, ExportDirectoryAdmission,
+    Context(fcb::search::trail::context::TrailContextError), MissingContext, StaleContext,
+    ContextSourceLimit, ContextSelectionLimit,
 }
 impl std::fmt::Display for SavedTrailError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -51,6 +56,11 @@ impl std::fmt::Display for SavedTrailError {
             Self::StaleExport => f.write_str("SAVED_TRAIL_STALE_EXPORT"),
             Self::ExportValidationByteLimit => f.write_str("TRAIL_EXPORT_VALIDATION_BYTE_LIMIT"),
             Self::ExportDirectoryAdmission => f.write_str("TRAIL_EXPORT_DIRECTORY_ADMISSION"),
+            Self::Context(error) => write!(f, "{error}"),
+            Self::MissingContext => f.write_str("SAVED_TRAIL_NO_CONTEXT"),
+            Self::StaleContext => f.write_str("SAVED_TRAIL_STALE_CONTEXT"),
+            Self::ContextSourceLimit => f.write_str("SAVED_TRAIL_CONTEXT_SOURCE_LIMIT"),
+            Self::ContextSelectionLimit => f.write_str("SAVED_TRAIL_CONTEXT_SELECTION_LIMIT"),
         }
     }
 }
@@ -61,10 +71,14 @@ impl From<TrailError> for SavedTrailError { fn from(error: TrailError) -> Self {
 impl From<AppError> for SavedTrailError { fn from(error: AppError) -> Self { Self::Saved(error.into()) } }
 impl From<OutputError> for SavedTrailError { fn from(error: OutputError) -> Self { Self::Saved(error.into()) } }
 impl From<ReaderSessionError> for SavedTrailError { fn from(error: ReaderSessionError) -> Self { Self::Saved(error.into()) } }
+impl From<fcb::search::trail::context::TrailContextError> for SavedTrailError {
+    fn from(error: fcb::search::trail::context::TrailContextError) -> Self { Self::Context(error) }
+}
 impl SavedTrailError {
     pub fn is_canceled(self) -> bool {
         match self {
             Self::Saved(error) => error.is_canceled(),
+            Self::Context(error) => error.is_canceled(),
             Self::Trail(TrailReadError::Format(TrailError::Canceled)
                 | TrailReadError::Archive(PagedSnapshotError::Canceled)
                 | TrailReadError::Capture(PagedSearchError::Canceled)

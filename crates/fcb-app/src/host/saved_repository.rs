@@ -162,6 +162,7 @@ pub struct SavedRepositorySession {
     imports: Option<imports::AcceptedImports>,
     paths: Option<paths::AcceptedPaths>,
     trail: Option<trail::AcceptedTrail>,
+    trail_context: Option<trail::context::AcceptedTrailContext>,
     trail_write: Option<trail::write::RetainedTrailWrite>,
     trail_export: Option<trail::export::RetainedTrailExport>,
     path: PathBuf,
@@ -176,6 +177,7 @@ pub struct SavedRepositorySession {
     last_import_attempt: u64,
     last_path_attempt: u64,
     last_trail_attempt: u64,
+    last_trail_context_attempt: u64,
     last_trail_write_attempt: u64,
     last_trail_export_attempt: u64,
     next_allocation: u64,
@@ -222,10 +224,10 @@ impl SavedRepositorySession {
         };
         check(&mut canceled)?;
         Ok(Self { archive, archive_limits: limits, catalog_open, catalog_write: None,
-            index: None, index_build: None, query: None, expression: None, structure: None, relationships: None, imports: None, paths: None, trail: None, trail_write: None, trail_export: None, path, last_query_attempt: 0,
+            index: None, index_build: None, query: None, expression: None, structure: None, relationships: None, imports: None, paths: None, trail: None, trail_context: None, trail_write: None, trail_export: None, path, last_query_attempt: 0,
             last_regex_attempt: 0, last_expression_attempt: 0, last_structure_attempt: 0,
             last_index_attempt: 0, last_index_build_attempt: 0, last_catalog_write_attempt: 0,
-            last_relationship_attempt: 0, last_import_attempt: 0, last_path_attempt: 0, last_trail_attempt: 0, last_trail_write_attempt: 0, last_trail_export_attempt: 0, next_allocation, budget, _lease: lease })
+            last_relationship_attempt: 0, last_import_attempt: 0, last_path_attempt: 0, last_trail_attempt: 0, last_trail_context_attempt: 0, last_trail_write_attempt: 0, last_trail_export_attempt: 0, next_allocation, budget, _lease: lease })
     }
     pub fn owner(&self) -> ArenaOwnerId { self.archive.directory().owner() }
     pub fn archive_digest(&self) -> Sha256Digest { self.archive.directory().digest() }
@@ -254,6 +256,8 @@ impl SavedRepositorySession {
         out.literal(",\"last_path_attempt\":")?; out.integer(self.last_path_attempt())?;
         out.literal(",\"accepted_trail_generation\":")?; optional(&mut out, self.trail_generation())?;
         out.literal(",\"last_trail_attempt\":")?; out.integer(self.last_trail_attempt())?;
+        out.literal(",\"accepted_trail_context_generation\":")?; optional(&mut out, self.trail_context_generation())?;
+        out.literal(",\"last_trail_context_attempt\":")?; out.integer(self.last_trail_context_attempt())?;
         out.literal(",\"last_trail_write_attempt\":")?; out.integer(self.last_trail_write_attempt())?;
         out.literal(",\"last_trail_write_operation\":")?; optional(&mut out, self.last_trail_write_operation())?;
         out.literal(",\"last_trail_export_attempt\":")?; out.integer(self.last_trail_export_attempt())?;

@@ -22,7 +22,7 @@ use crate::host::desk::persistence::{publish_new_bytes, CheckpointIoError, Check
 use crate::output::{Output, OutputError};
 use super::{SavedRepositorySession, SavedTrailError, check, optional};
 
-const MAX_RECEIPT_BYTES: usize = 256 * 1024;
+pub(super) const MAX_RECEIPT_BYTES: usize = 256 * 1024;
 
 /// The exact already accepted attachment reviewed by the author. A pathname is
 /// not a parent identity. Mixed-archive and unavailable visits are preserved.
@@ -112,6 +112,12 @@ impl RetainedTrailWrite {
 impl SavedRepositorySession {
     pub const fn last_trail_write_attempt(&self) -> u64 { self.last_trail_write_attempt }
     pub fn last_trail_write_operation(&self) -> Option<u64> { self.trail_write.as_ref().map(|r| r.operation) }
+    /// Actual retained filesystem effect for terminal transport handling. A
+    /// fresh operation with no admitted receipt has no effect authority here.
+    pub fn last_trail_write_effect(&self, operation: u64) -> Option<CheckpointSaveEffect> {
+        self.trail_write.as_ref().filter(|r| r.operation == operation).map(|r| r.effect)
+    }
+
 
     /// Verify one original-byte selection and create a NEW reference-only
     /// trail. Appends preserve every parent visit and rationale, including
@@ -234,7 +240,7 @@ impl SavedRepositorySession {
     /// All receipt/reply capacity is admitted before this function can create a
     /// destination, and its effect is retained before any fallible delivery.
     #[allow(clippy::too_many_arguments)]
-    fn publish_trail_write(&mut self, operation: u64, destination: &Path,
+    pub(super) fn publish_trail_write(&mut self, operation: u64, destination: &Path,
         built: Result<TrailBytes, SavedTrailError>, out: Output, reply: String,
         reply_lease: ResourceLease, canceled: &mut impl FnMut() -> bool)
         -> Result<HostResponse, SavedTrailError> {
@@ -276,7 +282,7 @@ impl SavedRepositorySession {
     }
 }
 
-fn reply_storage(owner: ArenaOwnerId, budget: &ResourceBudget, id: ResourceAllocationId)
+pub(super) fn reply_storage(owner: ArenaOwnerId, budget: &ResourceBudget, id: ResourceAllocationId)
     -> Result<(String, ResourceLease), SavedTrailError> {
     let lease = budget.try_reserve_managed(owner, id, ByteLength::new((MAX_RECEIPT_BYTES * 3 + 4096) as u64))
         .map_err(|_| AppError::Admission)?;
@@ -304,7 +310,7 @@ fn encode_prefix(session: &SavedRepositorySession, out: &mut Output, request: Sa
     encode_policy(out)
 }
 
-fn encode_receipt_identity(session: &SavedRepositorySession, out: &mut Output, command: &str,
+pub(super) fn encode_receipt_identity(session: &SavedRepositorySession, out: &mut Output, command: &str,
     operation: u64, destination: &Path) -> Result<(), OutputError> {
     out.literal("{\"schema\":\"fcb.saved-repository/1\",\"command\":")?; out.quoted(command)?;
     out.literal(",\"owner\":")?; out.integer(session.owner().get())?;
@@ -319,7 +325,7 @@ fn encode_receipt_identity(session: &SavedRepositorySession, out: &mut Output, c
     Ok(())
 }
 
-fn encode_parent(out: &mut Output, generation: Option<u64>, parent: Option<TrailView<'_>>)
+pub(super) fn encode_parent(out: &mut Output, generation: Option<u64>, parent: Option<TrailView<'_>>)
     -> Result<(), OutputError> {
     out.literal(",\"parent_generation\":")?; optional(out, generation)?;
     out.literal(",\"parent_digest\":")?;
@@ -376,7 +382,7 @@ fn edit_result<'a>(parent: TrailView<'a>, edit: TrailEdit<'a>) -> Result<(&'a st
     }
 }
 
-fn encode_policy(out: &mut Output) -> Result<(), OutputError> {
+pub(super) fn encode_policy(out: &mut Output) -> Result<(), OutputError> {
     for (key, value) in [("max_trail_bytes", MAX_TRAIL_BYTES as u64), ("max_trail_items", MAX_TRAIL_ITEMS as u64),
         ("max_title_bytes", MAX_TRAIL_TITLE_BYTES as u64), ("max_rationale_bytes", MAX_RATIONALE_BYTES as u64)] {
         out.literal(",")?; out.quoted(key)?; out.literal(":")?; out.integer(value)?;
@@ -384,7 +390,7 @@ fn encode_policy(out: &mut Output) -> Result<(), OutputError> {
     out.literal(",\"archive_path_reopened\":false,\"live_source_reopened\":false,\"source_payload_embedded\":false,\"trail_attached\":false,\"accepted_trail_unchanged\":true,\"accepted_query_unchanged\":true,\"source_derived_sensitive\":true,\"encrypted\":false,\"overwritten\":false,\"power_loss_qualified\":false,\"truncated\":false")
 }
 
-fn encode_artifact(out: &mut Output, artifact: Option<&TrailBytes>, items: u64, reference_bytes: u64, verified: bool,
+pub(super) fn encode_artifact(out: &mut Output, artifact: Option<&TrailBytes>, items: u64, reference_bytes: u64, verified: bool,
     member_bytes_read: u64, member_read_calls: u64) -> Result<(), SavedTrailError> {
     out.literal(",\"source_verified\":")?; out.boolean(verified)?;
     out.literal(",\"member_bytes_read\":")?; out.integer(member_bytes_read)?;

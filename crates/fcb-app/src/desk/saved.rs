@@ -13,11 +13,26 @@ use crate::host::saved_repository::imports::{SavedImportError, SavedImportDirect
 use crate::host::saved_repository::relationships::{SavedRelationshipError, RelationshipDirection, RelationshipSide};
 use crate::host::saved_repository::paths::{SavedPathOptions, PathCase, PathMatchMode, MAX_SAVED_PATH_QUERY_BYTES};
 use crate::host::saved_repository::structure::{StructureMode, SymbolNameMode};
+pub(super) use crate::host::saved_repository::trail::SavedTrailError;
+use crate::host::desk::persistence::CheckpointSaveEffect;
 use fcb::search::expression::ExpressionError;
+
+mod trail_context;
 
 pub(super) const SAVED_HELP: &str = "\nOffline FCBS repositories (not FCBK reading-desk checkpoints):\n\
   saved-open ARCHIVE | saved-open-hex ARCHIVE_PATH_HEX\n\
   saved-info TOKEN | saved-members TOKEN FIRST_MEMBER COUNT\n\
+  saved-trail-context TOKEN CONTEXT_GEN MEMBER START END LIMIT SOURCE_BYTES REFERENCE_BYTES\n\
+  saved-trail-context-page TOKEN CONTEXT_GEN\n\
+  saved-trail-context-write TOKEN OP CONTEXT_GEN MASK PARENT_GEN PARENT_DIGEST TITLE_HEX NOTE_HEX DESTINATION_HEX\n\
+  saved-trail-attach TOKEN TRAIL_GEN TRAIL_PATH_HEX\n\
+  saved-trail-page TOKEN TRAIL_GEN OFFSET COUNT | saved-trail-detach TOKEN NEW_TRAIL_GEN\n\
+  saved-trail-write-receipt TOKEN OP\n\
+  Context rows are exact same-capture suggestions, never compiler bindings or whole Markdown sections.\n\
+  Review IDs1..32; MASK is decimal with bit(ID-1) selected and bit0 required.\n\
+  New trail: PARENT_GEN=0, PARENT_DIGEST=-. Append: accepted generation and digest.\n\
+  UTF8 title/note hex may be empty; destination and attachment hex preserve native paths.\n\
+  Writes create a NEW immutable FCBT; recover an uncertain operation receipt, never replay it.\n\
   saved-find TOKEN QUERY_GEN LIMIT TEXT\n\
   saved-find-text-hex TOKEN QUERY_GEN LIMIT UTF8_TEXT_HEX\n\
   saved-find-window TOKEN QUERY_GEN LIMIT CASE COUNT SKIP_MATCHES TEXT\n\
@@ -170,9 +185,12 @@ pub(super) struct SavedCommands {
     current: Option<(u64, SavedRepositorySession)>,
     expression: Option<SavedExpression>,
     last_expression_attempt: u64,
+    effect: CheckpointSaveEffect,
 }
 impl SavedCommands {
-    pub(super) fn new() -> Self { Self { current: None, expression: None, last_expression_attempt: 0 } }
+    pub(super) fn new() -> Self { Self { current: None, expression: None, last_expression_attempt: 0,
+        effect: CheckpointSaveEffect::None } }
+    pub(super) fn effect(&self) -> CheckpointSaveEffect { self.effect }
     pub(super) fn encode_state(&self, out: &mut Output) -> Result<(), OutputError> {
         for (key, value) in [("saved_token", self.current.as_ref().map(|(token, _)| *token)),
             ("saved_owner", self.current.as_ref().map(|(_, s)| s.owner().get())),
@@ -185,6 +203,11 @@ impl SavedCommands {
             ("saved_relationship_generation", self.current.as_ref().and_then(|(_, s)| s.relationship_generation())),
             ("saved_import_generation", self.current.as_ref().and_then(|(_, s)| s.import_generation())),
             ("last_saved_import_attempt", self.current.as_ref().map(|(_, s)| s.last_import_attempt())),
+            ("saved_trail_generation", self.current.as_ref().and_then(|(_, s)| s.trail_generation())),
+            ("saved_trail_context_generation", self.current.as_ref().and_then(|(_, s)| s.trail_context_generation())),
+            ("last_saved_trail_context_attempt", self.current.as_ref().map(|(_, s)| s.last_trail_context_attempt())),
+            ("last_saved_trail_write_attempt", self.current.as_ref().map(|(_, s)| s.last_trail_write_attempt())),
+            ("last_saved_trail_write_operation", self.current.as_ref().and_then(|(_, s)| s.last_trail_write_operation())),
             ("saved_expression_generation", self.expression.as_ref().map(SavedExpression::generation)),
             ("last_saved_expression_attempt", self.current.as_ref().map(|_| self.last_expression_attempt))] {
             out.literal(",")?; out.quoted(key)?; out.literal(":")?;
@@ -207,6 +230,8 @@ impl SavedCommands {
     }
     pub(super) fn execute(&mut self, desk: &mut DeskSession, expected: u64, attempt: u64,
         command: &str, args: &[&str], canceled: &mut impl FnMut() -> bool) -> Result<HostResponse, Failure> {
+        self.effect = CheckpointSaveEffect::None;
+        if command.starts_with("saved-trail-") { return self.execute_trail(command, args, canceled); }
         match (command, args) {
             ("saved-open" | "saved-open-hex", [path]) => {
                 let path = if command == "saved-open-hex" { raw_path(path)? } else { PathBuf::from(*path) };

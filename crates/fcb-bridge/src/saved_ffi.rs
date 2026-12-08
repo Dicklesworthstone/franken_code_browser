@@ -34,6 +34,9 @@ mod trail;
 #[path = "saved_trail_write_ffi.rs"]
 mod trail_write;
 
+#[path = "saved_trail_context_ffi.rs"]
+mod trail_context;
+
 #[path = "saved_trail_export_ffi.rs"]
 mod trail_export;
 

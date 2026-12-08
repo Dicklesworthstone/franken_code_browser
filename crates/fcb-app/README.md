@@ -211,6 +211,85 @@ for the native picker and pending independent verification.
 On macOS, human `fcb open` and bare `fcb` can hand off to an installed native app.
 This CLI lane does not claim completion of all FCB-057 acceptance criteria.
 
+## Build a reviewed contextual reading trail
+
+An open saved repository can now propose exact source ranges around a selected
+passage and save the reviewed subset in one immutable FCBT. The explicit
+selection is always first. Optional rows reuse the existing declaration
+extractors or qualified FrankenMarkdown heading source spans. They show their
+evidence label, rationale, original-byte range and distance from the selection.
+Declaration suggestions are heuristic; heading spans do not include section
+bodies. This first scope is one captured member, with cross-source relationships
+and Markdown section bodies explicitly listed as omitted categories.
+
+The Rust host exposes `prepare_trail_context`, `trail_context_page`, and
+`write_trail_context`. The C host exposes the corresponding
+`fcb_saved_trail_context_prepare`, `fcb_saved_trail_context_page`, and
+`fcb_saved_trail_context_write` functions, with cancelable prepare/write forms.
+The persistent `fcb desk --stdio` interface uses the same implementation:
+
+| Command | Arguments after the command |
+|---|---|
+| `saved-trail-context` | `TOKEN CONTEXT_GEN MEMBER START END LIMIT SOURCE_BYTES REFERENCE_BYTES` |
+| `saved-trail-context-page` | `TOKEN CONTEXT_GEN` |
+| `saved-trail-context-write` | `TOKEN OP CONTEXT_GEN MASK PARENT_GEN PARENT_DIGEST TITLE_HEX NOTE_HEX DESTINATION_HEX` |
+| `saved-trail-attach` | `TOKEN TRAIL_GEN TRAIL_PATH_HEX` |
+| `saved-trail-page` | `TOKEN TRAIL_GEN OFFSET COUNT` |
+| `saved-trail-detach` | `TOKEN NEW_TRAIL_GEN` |
+| `saved-trail-write-receipt` | `TOKEN OP` |
+
+Every stdio frame starts with the accepted Desk revision and uses actual TAB
+separators and an LF terminator. Obtain `TOKEN` from `saved-open` or
+`saved-open-hex`. These trail commands do not change the Desk revision.
+Member ordinals and page offsets start at zero; proposal candidate IDs start at
+one. `MASK` is unsigned decimal: bit `ID - 1` chooses that candidate. Candidate
+1 is required, so `1` saves only the explicit selection and `5` saves candidates
+1 and 3, if candidate 3 exists. Unknown bits are rejected. The saved order is
+the frozen proposal order, independent of the order in which checkboxes were
+chosen. No proposed range is silently added or discarded during a write.
+
+For a new trail, use parent generation `0` and digest `-`. To append, first
+attach the exact parent, then supply its accepted generation, digest and
+unchanged title. Every previous visit and note survives, including repeated
+ranges and references to other archives. Only the new proposal deduplicates
+exactly equal ranges; overlapping ranges remain separate. The chosen ranges
+become ordinary explicit user selections in the existing FCBT format. The note
+applies to candidate 1; optional chosen rows retain their qualified rationale.
+
+Title and note fields are hexadecimal UTF-8, including embedded NUL, tabs and
+newlines; empty fields represent empty text. Destination and attachment fields
+are hexadecimal native paths. The explicit destination must be new. Saving
+neither overwrites nor automatically attaches an artifact. Existing trail
+inspection, navigation and bounded source-pack export work with the result.
+
+Preparation admits 1–32 rows and verifies at most the caller's source allowance,
+up to 32 MiB. Optional extractors keep their own smaller bounds: a source limit,
+unsupported encoding/language or extraction limit preserves the selected range
+with an explicit status. `context_complete` describes the admitted optional
+inventory, not compiler semantics or whole-project evidence. Row and label
+omissions are counted separately. The proposal retains metadata only, and page
+recovery reads no source payload.
+
+`REFERENCE_BYTES` is the allowed sum of chosen original-byte range lengths,
+up to 64 MiB. Overlap counts again. The mandatory selection must fit before
+preparation; the full checked subset must fit before writing. The sum of all
+proposed ranges may exceed this allowance. These counts are separate from
+encoded FCBT bytes and the final source pack's encoded-byte/Unicode-scalar
+limits. No scalar or token count is invented for arbitrary raw-byte selections.
+
+Each preparation consumes a fresh context generation. Failed replacement
+preserves the accepted proposal; `saved-info` reports its accepted generation
+and last attempt. Reconcile an uncertain preparation with fresh info followed
+by `saved-trail-context-page`. Each write uses the existing strictly increasing
+trail operation clock and re-verifies the original archive descriptor once.
+Path replacement cannot rebind the review to live or replacement bytes.
+Recover an uncertain write with `saved-trail-write-receipt`; never replay it.
+The terminal filesystem effect remains visible through cancellation, including
+an incomplete created destination or a complete artifact awaiting attachment.
+
+Core, host, C-boundary and stdio regression cases are authored. Their compilation
+and execution remain pending the independent strict-RCH verification lane.
+
 ## Native file and line startup on macOS
 
 ```sh

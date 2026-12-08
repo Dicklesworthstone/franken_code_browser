@@ -11,7 +11,7 @@ use fcb::search::trail::TrailEdit;
 use fcb_app::host::saved_repository::trail::{SavedTrailWriteParent, SavedTrailWriteRequest, SavedTrailEditRequest};
 use super::{AccessError, Command, answer, c_char, cstr, number, pin, reply};
 
-unsafe fn bounded_text<'a>(pointer: *const u8, length: u64, limit: usize) -> Result<&'a str, AccessError> {
+pub(super) unsafe fn bounded_text<'a>(pointer: *const u8, length: u64, limit: usize) -> Result<&'a str, AccessError> {
     let length = number(length)?;
     if length > limit || (length != 0 && pointer.is_null()) { return Err(AccessError::InvalidArgument); }
     let bytes = if length == 0 { &[] } else { unsafe { std::slice::from_raw_parts(pointer, length) } };

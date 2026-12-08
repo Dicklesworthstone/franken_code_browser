@@ -150,7 +150,7 @@ Ordinary command errors preserve the session; responses expose accepted state.\n
 #[derive(Debug)]
 enum Failure { Command(DeskSessionError), Checkpoint(CheckpointIoError), Repository(repository::DeskRepositoryError),
     Document(document::DeskDocumentError), Comparison(comparison::DeskComparisonError),
-    Saved(saved::SavedDeskError), Code(code::DeskCodeError), Reading(reading::DeskReadingError), Protocol(&'static str), Io, Canceled }
+    Saved(saved::SavedDeskError), Trail(saved::SavedTrailError), Code(code::DeskCodeError), Reading(reading::DeskReadingError), Protocol(&'static str), Io, Canceled }
 impl From<DeskSessionError> for Failure { fn from(e: DeskSessionError) -> Self { Self::Command(e) } }
 impl From<DeskError> for Failure { fn from(e: DeskError) -> Self { Self::Command(e.into()) } }
 impl From<CheckpointIoError> for Failure { fn from(e: CheckpointIoError) -> Self { Self::Checkpoint(e) } }
@@ -158,20 +158,21 @@ impl From<repository::DeskRepositoryError> for Failure { fn from(e: repository::
 impl From<document::DeskDocumentError> for Failure { fn from(e: document::DeskDocumentError) -> Self { Self::Document(e) } }
 impl From<comparison::DeskComparisonError> for Failure { fn from(e: comparison::DeskComparisonError) -> Self { Self::Comparison(e) } }
 impl From<saved::SavedDeskError> for Failure { fn from(e: saved::SavedDeskError) -> Self { Self::Saved(e) } }
+impl From<saved::SavedTrailError> for Failure { fn from(e: saved::SavedTrailError) -> Self { Self::Trail(e) } }
 impl From<code::DeskCodeError> for Failure { fn from(e: code::DeskCodeError) -> Self { Self::Code(e) } }
 impl From<reading::DeskReadingError> for Failure { fn from(e: reading::DeskReadingError) -> Self { Self::Reading(e) } }
 impl Failure {
     fn code(&self) -> String {
         match self { Self::Command(e) => e.to_string(), Self::Checkpoint(e) => e.code(), Self::Repository(e) => e.to_string(),
             Self::Document(e) => e.to_string(), Self::Comparison(e) => e.to_string(),
-            Self::Saved(e) => e.to_string(), Self::Code(e) => e.to_string(), Self::Reading(e) => e.to_string(), Self::Protocol(code) => (*code).into(),
+            Self::Saved(e) => e.to_string(), Self::Trail(e) => e.to_string(), Self::Code(e) => e.to_string(), Self::Reading(e) => e.to_string(), Self::Protocol(code) => (*code).into(),
             Self::Io => "DESK_INPUT_IO".into(), Self::Canceled => "DESK_CANCELED".into() }
     }
     fn canceled(&self) -> bool {
         match self { Self::Canceled => true, Self::Command(e) => e.is_canceled(),
             Self::Checkpoint(e) => e.is_canceled(), Self::Repository(e) => e.is_canceled(),
             Self::Document(e) => e.is_canceled(), Self::Comparison(e) => e.is_canceled(),
-            Self::Saved(e) => e.is_canceled(), Self::Code(e) => e.is_canceled(), Self::Reading(e) => e.is_canceled(), _ => false }
+            Self::Saved(e) => e.is_canceled(), Self::Trail(e) => e.is_canceled(), Self::Code(e) => e.is_canceled(), Self::Reading(e) => e.is_canceled(), _ => false }
     }
 }
 
@@ -385,7 +386,7 @@ fn execute(session: &mut DeskSession, attempt: u64, frame: &str,
         | "repo-begin-expression" | "repo-begin-expression-text-hex"
         | "repo-begin-indexed-matching" | "repo-begin-indexed-matching-text-hex"
         | "repo-begin-indexed-expression" | "repo-begin-indexed-expression-text-hex" => 12,
-        "find-page" | "find-page-text-hex" => 11,
+        "find-page" | "find-page-text-hex" | "saved-trail-context-write" => 11,
         "find-captures" | "find-captures-text-hex" => 10,
         _ => 10,
     };
@@ -400,7 +401,9 @@ fn execute(session: &mut DeskSession, attempt: u64, frame: &str,
         return Ok((comparisons.execute(session, expected, attempt, command, args, &mut *canceled)?, false));
     }
     if command.starts_with("saved-") {
-        return Ok((saved.execute(session, expected, attempt, command, args, &mut *canceled)?, false));
+        let result = saved.execute(session, expected, attempt, command, args, &mut *canceled);
+        *effect = saved.effect();
+        return Ok((result?, false));
     }
     if command.starts_with("code-") {
         return Ok((code.execute(session, expected, attempt, command, args, &mut *canceled)?, false));
