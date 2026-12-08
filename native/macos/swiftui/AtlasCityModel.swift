@@ -206,6 +206,7 @@ enum AtlasCityMotion: Sendable, Equatable {
     private var height = 0.0
     private var backing = 0.0
     private var base: AtlasCityFrame?
+    private var baseDisplay: UInt64 = 0
     private var awaitingPresentation: UInt64?
     private var actual: AtlasCityReceipt?
     private var accepted: AtlasCityReceipt?
@@ -437,7 +438,10 @@ enum AtlasCityMotion: Sendable, Equatable {
         let generation = generation, width = width, height = height, display = display
         let command: AtlasCityCommand
         if let base {
-            if base.width != width || base.height != height {
+            // A change in backing scale invalidates the drawable even when its
+            // logical size stays constant. Always resize that base first, then
+            // replay the user's waiting gesture after the new display receipt.
+            if baseDisplay != display || base.width != width || base.height != height {
                 command = .resize(generation, base.generation, width, height)
                 if motion != .resize { pendingMotion = motion }
             } else {
@@ -470,7 +474,7 @@ enum AtlasCityMotion: Sendable, Equatable {
             do {
                 let candidate = try await worker.view(command, scene: scene, generation: generation, width: width, height: height)
                 guard let self, self.operation == ticket, !self.closed else { return }
-                self.base = candidate
+                self.base = candidate; self.baseDisplay = display
                 if self.display == display && self.width == width && self.height == height {
                     // An input request can be encoded before its actual display
                     // callback reaches main. Fence the old camera immediately.

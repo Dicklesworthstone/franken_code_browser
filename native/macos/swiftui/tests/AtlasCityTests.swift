@@ -11,6 +11,7 @@ private final class CityFixture: @unchecked Sendable {
     private var camera = AtlasCityCamera(center_x: 150, center_y: 50, scale: 1, yaw: 0, tilt: 0.7)
     private var acknowledged: (generation: UInt64, frame: UInt64, display: UInt64) = (0, 0, 0)
     private var blockedGeneration: UInt64?
+    private var blockedPresentation: UInt64?
     private var blockedOpen = false
     let gate = DispatchSemaphore(value: 0)
     let lostOpen: Bool, lostPresent: Bool, wrongOwner: Bool
@@ -24,6 +25,7 @@ private final class CityFixture: @unchecked Sendable {
             presents: presents, picks: picks, closes: closes)
     }
     func holdView(_ generation: UInt64) { lock.lock(); blockedGeneration = generation; lock.unlock() }
+    func holdPresentation(_ generation: UInt64) { lock.lock(); blockedPresentation = generation; lock.unlock() }
     func holdOpen() { lock.lock(); blockedOpen = true; lock.unlock() }
     var transport: AtlasCityTransport {
         AtlasCityTransport(create: { [self] in
@@ -45,7 +47,9 @@ private final class CityFixture: @unchecked Sendable {
                 return Self.scene(owner: wrongOwner ? handle + 1 : handle)
             case .present(let generation, let frame, let display):
                 lock.lock(); presents += 1; let ordinal = presents
+                let block = blockedPresentation == generation
                 acknowledged = (generation, frame, display); lock.unlock()
+                if block { precondition(gate.wait(timeout: .now() + 5) == .success, "presentation gate deadline") }
                 if lostPresent && ordinal == 1 { return nil }
                 return Self.present(owner: handle, generation: generation, frame: frame, display: display)
             case .pick(let frame, let display, _, _):
@@ -154,12 +158,13 @@ private final class CityFixture: @unchecked Sendable {
         try wireIdentityAndRefusal()
         try await lostReplyRecoveryAndAcceptedSelection()
         try await focusAndBackFollowDisplayedBuildings()
+        try await resizedFocusSurvivesQueuedGesture()
         try await delayedOldStyleAcknowledgmentCannotRestorePicking()
         try await resizeAndCloseFenceLateWork()
         try await canceledOpenRetiresItsSceneAdmission()
         try await globalSceneAdmissionAndRetry()
         try await wrongOwnerCannotPublish()
-        print("City: 8 wire/worker/model regression scenarios passed. No GPU pixels or physical-Mac qualification claimed.")
+        print("City: 9 wire/worker/model regression scenarios passed. No GPU pixels or physical-Mac qualification claimed.")
     }
 
     static func wireIdentityAndRefusal() throws {
@@ -244,6 +249,33 @@ private final class CityFixture: @unchecked Sendable {
         try await acknowledge(model!, frame: 5)
         precondition(model?.frame?.camera == origin && model?.focusedIndex == nil && model?.canGoBack == false)
         precondition(opened.count == 1)
+        try await finish(&model)
+    }
+
+    static func resizedFocusSurvivesQueuedGesture() async throws {
+        let fixture = CityFixture()
+        var model: AtlasCityModel? = make(fixture)
+        try await until { model?.frame?.generation == 1 && model?.busy == false }
+        try await acknowledge(model!, frame: 1)
+        let origin = model!.frame!.camera
+        model?.focusAdjacent(1)
+        try await until { model?.frame?.generation == 2 && model?.busy == false }
+        fixture.holdPresentation(2)
+        model!.presented(.init(view: model!.frame!, frame: 2, display: model!.display))
+        try await until { fixture.counts.presents == 2 }
+        model?.resize(width: 300, height: 100, backing: 2)
+        model?.move(.pan(10, 0))
+        fixture.gate.signal()
+        try await until { model?.frame?.generation == 3 && model?.busy == false }
+        precondition(model?.focusedIndex == nil && model?.canGoBack == false)
+        model!.presented(.init(view: model!.frame!, frame: 3, display: model!.display))
+        try await until { model?.frame?.generation == 4 && model?.busy == false }
+        try await acknowledge(model!, frame: 4)
+        precondition(model?.focusedFile?.id == 91 && model?.canGoBack == true)
+        model?.move(.back)
+        try await until { model?.frame?.generation == 5 && model?.busy == false }
+        try await acknowledge(model!, frame: 5)
+        precondition(model?.frame?.camera == origin && model?.focusedIndex == nil && model?.canGoBack == false)
         try await finish(&model)
     }
 
