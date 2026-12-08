@@ -502,6 +502,23 @@ enum AtlasReaderCurrentComparisonScope: Equatable, Sendable {
 
     enum MatchingBracketAction { case jump, selectBlock }
 
+    private enum BracketOrigin {
+        case selected(AtlasReaderTextSelection, TextSelectionIntent)
+        case caret(CaretIntent)
+    }
+
+    var bracketCaretID: UUID? {
+        guard !busy, !pinning, !documentPreview.busy, !hasTextSelectionIntent,
+              textSelectionTask == nil, coordinator.supportsTextSelection,
+              coordinator.supportsMatchingDelimiter else { return nil }
+        return caretIntent?.id
+    }
+
+    @discardableResult func useMatchingBracket(_ action: MatchingBracketAction, caretID: UUID) -> Bool {
+        guard bracketCaretID == caretID, let caret = caretIntent else { return false }
+        return useMatchingBracket(action, from: .caret(caret))
+    }
+
     @discardableResult func goToMatchingBracket(selectionID: UUID) -> Bool {
         useMatchingBracket(.jump, selectionID: selectionID)
     }
@@ -511,12 +528,29 @@ enum AtlasReaderCurrentComparisonScope: Equatable, Sendable {
     @discardableResult func useMatchingBracket(_ action: MatchingBracketAction, selectionID: UUID) -> Bool {
         guard canGoToMatchingBracket, let selection = searchableSelection,
               selection.id == selectionID, let intent = textSelectionIntent else { return false }
+        return useMatchingBracket(action, from: .selected(selection, intent))
+    }
+
+    private func useMatchingBracket(_ action: MatchingBracketAction, from origin: BracketOrigin) -> Bool {
         let ticket = begin(delimiter: true)
         notice = "Finding the matching bracket in retained source…"
         task = Task {
             do {
+                let selection: AtlasReaderTextSelection
+                switch origin {
+                case .selected(let selected, _): selection = selected
+                case .caret(let caret):
+                    let candidate = try await coordinator.bracketAtCaret(page: caret.page, location: caret.location)
+                    guard acceptsDelimiter(ticket: ticket, origin: origin) else { throw AtlasReaderError.canceled }
+                    guard let candidate, candidate.matchingBracket != nil else {
+                        notice = "Place the cursor immediately before or after a bracket on this page."
+                        finish(ticket)
+                        return
+                    }
+                    selection = candidate
+                }
                 let result = try await coordinator.matchingDelimiter(selection: selection)
-                guard acceptsDelimiter(ticket: ticket, selection: selection, intent: intent),
+                guard acceptsDelimiter(ticket: ticket, origin: origin),
                       result.selectionID == selection.id else { throw AtlasReaderError.canceled }
                 guard let range = result.matchingRange else {
                     notice = result.notice
@@ -526,7 +560,7 @@ enum AtlasReaderCurrentComparisonScope: Equatable, Sendable {
                 let request = AtlasReaderRequest.window(offset: range.start - min(range.start, 256),
                     bytes: AtlasReaderLimits.pageBytes)
                 let next = try await coordinator.read(request)
-                guard acceptsDelimiter(ticket: ticket, selection: selection, intent: intent),
+                guard acceptsDelimiter(ticket: ticket, origin: origin),
                       next.identity.matches(selection.identity) else { throw AtlasReaderError.canceled }
                 let mapping = Task.detached(priority: .userInitiated) {
                     try Task.checkCancellation()
@@ -534,7 +568,7 @@ enum AtlasReaderCurrentComparisonScope: Equatable, Sendable {
                 }
                 let destination = try await withTaskCancellationHandler(operation: { try await mapping.value },
                     onCancel: { mapping.cancel() })
-                guard acceptsDelimiter(ticket: ticket, selection: selection, intent: intent),
+                guard acceptsDelimiter(ticket: ticket, origin: origin),
                       let nativeRange = destination.nativeRange else { throw AtlasReaderError.canceled }
 
                 switch action {
@@ -569,13 +603,20 @@ enum AtlasReaderCurrentComparisonScope: Equatable, Sendable {
         notice = "Bracket navigation canceled because the selection changed."
     }
 
-    private func acceptsDelimiter(ticket: UUID, selection: AtlasReaderTextSelection,
-                                  intent: TextSelectionIntent) -> Bool {
-        !Task.isCancelled && busy && delimiterWork && operation == ticket
-            && textSelection?.id == selection.id && textSelectionIntent?.id == intent.id
-            && source === intent.source && navigation == intent.navigation
-            && page?.identity.matches(selection.identity) == true
-            && page?.start == selection.pageStart && page?.end == selection.pageEnd
+    private func acceptsDelimiter(ticket: UUID, origin: BracketOrigin) -> Bool {
+        guard !Task.isCancelled, busy, delimiterWork, operation == ticket, let page else { return false }
+        switch origin {
+        case .selected(let selection, let intent):
+            return textSelection?.id == selection.id && textSelectionIntent?.id == intent.id
+                && source === intent.source && navigation == intent.navigation
+                && page.identity.matches(selection.identity)
+                && page.start == selection.pageStart && page.end == selection.pageEnd
+        case .caret(let caret):
+            return caretIntent?.id == caret.id && !hasTextSelectionIntent
+                && source === caret.source && navigation == caret.navigation
+                && page.identity.matches(caret.page.identity)
+                && page.start == caret.page.start && page.end == caret.page.end
+        }
     }
     var canFindSelectedDeclarations: Bool {
         canBuildOutline && searchableSelection?.searchText(maximumUTF8Bytes: 256) != nil
@@ -595,6 +636,7 @@ enum AtlasReaderCurrentComparisonScope: Equatable, Sendable {
         if let old = caretIntent, old.source === source, old.navigation == navigation,
            old.location == location { return }
         if identifierWork { cancel() }
+        if caretIntent != nil { cancelDelimiterForSelectionChange() }
         caretIntent = location.flatMap { at in
             guard at >= 0, at != NSNotFound else { return nil }
             return CaretIntent(source: source, navigation: navigation, page: page, location: at)

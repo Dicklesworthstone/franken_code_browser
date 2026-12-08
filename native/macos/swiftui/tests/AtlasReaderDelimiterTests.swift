@@ -186,6 +186,8 @@ private final class BracketFixture: @unchecked Sendable {
         try sourceLimitAdmission()
         await navigatesAcrossPagesAndBack()
         await selectsMatchedBlockAcrossPages()
+        choosesCompleteBracketBesideCaret()
+        await matchesFromCaretAndRejectsStaleActions()
         await navigatesBeyondFormerLimitAndPreservesAcceptedSelection()
         await refusalsPreserveSelectionAndHistory()
         await cancellationAndStaleDelivery()
@@ -296,6 +298,58 @@ private final class BracketFixture: @unchecked Sendable {
         check(fixture.calls.opened == 1, "back navigation reread disk")
     }
 
+    private static func choosesCompleteBracketBesideCaret() {
+        let text = "🦀()x["
+        let expected: [(Int, Int?)] = [(-1, nil), (0, nil), (1, nil), (2, 2), (3, 3),
+                                       (4, 3), (5, 5), (6, 5), (7, nil), (NSNotFound, nil)]
+        for (caret, index) in expected {
+            let range = AtlasReaderTextSelection.bracketRange(at: caret, in: text)
+            check(range == index.map { NSRange(location: $0, length: 1) },
+                  "caret lookup chose the wrong UTF-16 character at \(caret)")
+        }
+        check(AtlasReaderTextSelection.bracketRange(at: 0, in: "(\u{301}") == nil,
+              "caret lookup split a composed character")
+        check(AtlasReaderTextSelection.bracketRange(at: 0, in: "") == nil, "empty page yielded a bracket")
+    }
+
+    private static func matchesFromCaretAndRejectsStaleActions() async {
+        let fixture = BracketFixture(), model = await open(fixture)
+        defer { model.close() }
+        let source = model.source!, navigation = model.navigation
+        model.updateCaret(source: source, navigation: navigation, location: 0)
+        let stale = model.bracketCaretID!
+        model.updateCaret(source: source, navigation: navigation, location: 2)
+        check(!model.useMatchingBracket(.jump, caretID: stale), "old cursor action used a newer position")
+        check(model.useMatchingBracket(.jump, caretID: model.bracketCaretID!), "plain-text cursor action did not start")
+        await wait("plain-text cursor action did not finish") { !model.busy }
+        check(model.notice.contains("before or after") && fixture.calls.matches == 0 && !model.canGoBack,
+              "cursor on plain text invoked the lexical matcher or navigated")
+
+        model.updateCaret(source: source, navigation: navigation, location: 1)
+        fixture.blockMatch()
+        check(model.useMatchingBracket(.selectBlock, caretID: model.bracketCaretID!), "cursor block action refused")
+        await wait("cursor action did not enter matching") { fixture.calls.blocked == 1 }
+        model.updateCaret(source: source, navigation: navigation, location: 2)
+        fixture.gate.signal()
+        await wait("stale cursor action did not drain") { fixture.calls.matchReturns == 1 && !model.busy }
+        check(model.currentByteSelection == nil && !model.canGoBack && model.navigation == navigation,
+              "late result from a previous cursor changed the reader")
+
+        model.updateCaret(source: source, navigation: navigation, location: 0)
+        check(model.useMatchingBracket(.jump, caretID: model.bracketCaretID!), "cursor jump refused")
+        await wait("cursor jump did not reach and select the distant mate") {
+            !model.busy && model.textSelection?.originalStart == 70_001
+        }
+        let farPage = model.navigation, farSource = model.source!
+        model.updateTextSelection(source: farSource, navigation: farPage, range: nil)
+        model.updateCaret(source: farSource, navigation: farPage, location: 257)
+        check(model.useMatchingBracket(.selectBlock, caretID: model.bracketCaretID!), "end-of-file cursor action refused")
+        await wait("cursor block selection did not finish") { !model.busy }
+        check(model.currentByteSelection?.start == 0 && model.currentByteSelection?.end == UInt64(fixture.raw.count)
+              && model.navigation == farPage && model.canGoBack && fixture.calls.opened == 1,
+              "cursor block omitted a bracket, moved the page or reopened the source")
+    }
+
     private static func selectsMatchedBlockAcrossPages() async {
         let fixture = BracketFixture(), model = await open(fixture)
         defer { model.close() }
@@ -310,7 +364,8 @@ private final class BracketFixture: @unchecked Sendable {
         check(model.useMatchingBracket(.selectBlock, selectionID: opening), "block selection refused")
         await wait("cross-page selection did not finish") { !model.busy }
         check(model.currentByteSelection?.start == 0 && model.currentByteSelection?.end == UInt64(fixture.raw.count)
-              && model.currentByteSelection!.identity.matches(model.page!.identity),
+              && model.currentByteSelection!.identity.matches(model.page!.identity)
+              && model.selectedOriginalRange?.start == 0 && model.selectedOriginalRange?.end == UInt64(fixture.raw.count),
               "cross-page selection omitted a delimiter or lost capture identity")
         check(model.source === source && model.navigation == navigation && !model.canGoBack
               && model.textSelection == nil && model.nativeSelectionRange == nil && fixture.calls.opened == 1,

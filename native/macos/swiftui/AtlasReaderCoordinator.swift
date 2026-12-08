@@ -668,6 +668,20 @@ private final class AtlasReaderSession: @unchecked Sendable {
     /// UTF-16 coordinates are converted and resolved on the worker. No mapping,
     /// byte materialization or foreign call runs on the AppKit callback.
     func resolveTextSelection(page: AtlasReaderPage, range: NSRange) async throws -> AtlasReaderTextSelection {
+        guard let selection = try await resolveTextSelection(page: page, choosingRange: { range }) else {
+            throw AtlasReaderError.invalidInput
+        }
+        return selection
+    }
+
+    func bracketAtCaret(page: AtlasReaderPage, location: Int) async throws -> AtlasReaderTextSelection? {
+        try await resolveTextSelection(page: page, choosingRange: {
+            AtlasReaderTextSelection.bracketRange(at: location, in: page.text)
+        })
+    }
+
+    private func resolveTextSelection(page: AtlasReaderPage,
+        choosingRange: @escaping @Sendable () -> NSRange?) async throws -> AtlasReaderTextSelection? {
         try Task.checkCancellation()
         guard let source = session, let original = info,
               page.identity.matches(original.identity),
@@ -677,7 +691,8 @@ private final class AtlasReaderSession: @unchecked Sendable {
         operation = ticket; cancellation = flag; activeTextSelection = ticket
         do {
             let result = try await withTaskCancellationHandler(operation: {
-                try await io.perform(cancellation: flag, keepingAlive: [source]) {
+                try await io.perform(cancellation: flag, keepingAlive: [source]) { () throws -> AtlasReaderTextSelection? in
+                    guard let range = choosingRange() else { return nil }
                     let request = try AtlasReaderTextSelectionRequest(page: page, nativeRange: range)
                     guard !flag.isCanceled else { throw AtlasReaderError.canceled }
                     let json = selection.resolve(source.handle, page.start, page.end,

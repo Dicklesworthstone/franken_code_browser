@@ -104,17 +104,7 @@ struct AtlasReaderTextSelection: Sendable, Identifiable {
               nativeRange.length == 1, utf8Start < utf8End, utf8End - utf8Start == 1,
               originalStart >= pageStart, originalStart < originalEnd,
               originalEnd <= pageEnd, pageEnd <= identity.capturedBytes,
-              let byte = text.utf8.first else { return nil }
-        let partner: String
-        switch byte {
-        case 40: partner = ")"
-        case 41: partner = "("
-        case 91: partner = "]"
-        case 93: partner = "["
-        case 123: partner = "}"
-        case 125: partner = "{"
-        default: return nil
-        }
+              let byte = text.utf8.first, let partner = Self.bracketPartner(for: byte) else { return nil }
         let hex = String(format: "%02x", byte)
         let expected: String
         switch identity.encoding {
@@ -130,6 +120,34 @@ struct AtlasReaderTextSelection: Sendable, Identifiable {
         guard originalEnd - originalStart == UInt64(expected.utf8.count / 2),
               originalHex == expected else { return nil }
         return partner
+    }
+
+    private static func bracketPartner(for byte: UInt8) -> String? {
+        switch byte {
+        case 40: return ")"
+        case 41: return "("
+        case 91: return "]"
+        case 93: return "["
+        case 123: return "}"
+        case 125: return "{"
+        default: return nil
+        }
+    }
+
+    /// AppKit insertion offsets are UTF-16. Prefer the bracket after the
+    /// insertion point when two touch, then try the preceding character.
+    /// This chooses a visible character only. Rust verifies its source bytes
+    /// and lexical context before authorizing a match.
+    static func bracketRange(at location: Int, in text: String) -> NSRange? {
+        let native = text as NSString
+        guard location >= 0, location <= native.length else { return nil }
+        for index in [location, location - 1] where index >= 0 && index < native.length {
+            let range = NSRange(location: index, length: 1)
+            if let byte = UInt8(exactly: native.character(at: index)),
+               bracketPartner(for: byte) != nil,
+               native.rangeOfComposedCharacterSequence(at: index) == range { return range }
+        }
+        return nil
     }
 
     static func decode(_ json: String?, request: AtlasReaderTextSelectionRequest,

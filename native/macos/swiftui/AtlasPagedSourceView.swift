@@ -507,7 +507,7 @@ import AppKit
                             .help("Select one parenthesis, square bracket, or brace. Uses lexical structure across the complete retained source and skips comments and strings; the result is a candidate, without compiler semantics.")
                         Button("Select matched block") { model.useMatchingBracket(.selectBlock, selectionID: selected.id) }
                             .disabled(!model.canGoToMatchingBracket)
-                            .help("Select the original bytes between the two brackets, including both ends, even across pages. Keep or export the complete block.")
+                            .help("Select the original bytes between the two brackets, including both ends, even across pages. Export uses the selected byte range. Keep accepts passages up to 256 KiB.")
                         Menu("Search selection") {
                             Button("Find text in this file") { model.findSelectedText(selectionID: selected.id) }
                                 .disabled(!model.canFindSelectedText)
@@ -842,6 +842,17 @@ import AppKit
                             showsReferences = true
                         })
                     }
+                if !showsHex {
+                    let caretID = model.bracketCaretID
+                    Menu("Brackets at cursor") {
+                        if let caretID {
+                            Button("Go to matching bracket") { model.useMatchingBracket(.jump, caretID: caretID) }
+                            Button("Select matched block") { model.useMatchingBracket(.selectBlock, caretID: caretID) }
+                        }
+                    }
+                    .disabled(caretID == nil)
+                    .help("Place the cursor beside a visible bracket to jump to its mate or select the complete block across pages. When two brackets touch, the bracket after the cursor takes priority.")
+                }
                 if findDeclarations != nil || searchProject != nil {
                     Menu("Search at cursor") {
                         if let findDeclarations {
