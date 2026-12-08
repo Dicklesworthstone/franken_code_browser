@@ -77,6 +77,18 @@ pub extern "C" fn fcb_reader_document_display_font(handle: u64, generation: u64,
         Command::DocumentDisplayFont { generation, index: number(font_index)?,
             offset: number(offset)?, count: number(count)? }, || false)))
 }
+/// Copy a cluster-bounded selection in one retained Styled text run. These
+/// UTF-8 offsets are local to the display item, never logical-flow or source
+/// offsets. Materialization uses the same cancellable reader worker as layout.
+#[unsafe(no_mangle)]
+pub extern "C" fn fcb_reader_document_display_copy(handle: u64, generation: u64,
+    width_points: u64, item_index: u64, start: u64, end: u64, mode: u8) -> *mut c_char {
+    reply(|| answer(handle, |readers| readers.execute(handle,
+        Command::DocumentDisplayCopy { generation,
+            width_points: u32::try_from(width_points).map_err(|_| AccessError::InvalidArgument)?,
+            item_index: number(item_index)?, start: number(start)?, end: number(end)?,
+            mode: copy_mode(mode)? }, || false)))
+}
 /// Explicit current-root authorization for optional local images. Source path
 /// labels never become authority: the safe host verifies the selected source
 /// under this root against the retained capture before admitting image reads.

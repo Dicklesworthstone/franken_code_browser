@@ -120,6 +120,30 @@ char *fcb_reader_document_display_from_source(uint64_t handle, uint64_t generati
 char *fcb_reader_document_display_font(uint64_t handle, uint64_t generation,
     uint64_t font_index, uint64_t offset, uint64_t count);
 
+/* Materialize a nonempty selection from ONE Styled text item on the reader
+ * worker. start/end are half-open UTF-8 byte offsets within that item's text,
+ * at the exact cluster boundaries delivered by display_page. They are neither
+ * logical document rendered offsets nor original Markdown offsets. Width must
+ * equal the immutable accepted width for this document generation. Non-text
+ * items, cluster interiors, stale identities and out-of-range inputs fail.
+ *
+ * mode 0: exact selected rendered text (copy_domain "styled-run-utf8"). This
+ * remains available when the source map is unqualified. mode 1: exact original
+ * bytes of the explicitly enclosing Markdown block as original_hex. mode 2:
+ * decoded enclosing Markdown text plus original_hex. Modes 1/2 require qualified
+ * enclosing-block provenance; they never claim inline/glyph-exact source text.
+ * Cross-item selections are not supported: drawing order does not establish
+ * textual reading order or authorize invented separators. All modes are bounded
+ * by the retained-reader copy limits and preserve the existing capture/layout.
+ *
+ * The receipt echoes generation, width, item_index, display_text_range and
+ * display_utf16_range with selection_scope "single-display-text-run". Validate
+ * these against the still-accepted native selection before clipboard publication.
+ * This call returns an owned response; it never changes the system clipboard.
+ */
+char *fcb_reader_document_display_copy(uint64_t handle, uint64_t generation,
+    uint64_t width_points, uint64_t item_index, uint64_t start, uint64_t end, uint8_t mode);
+
 /* Optional CURRENT local-image access, separate from retained Markdown layout.
  * root is a current host-granted absolute UTF-8 folder, NUL-terminated, 1..16384
  * bytes. source_relative is 1..16384 raw native path bytes, without NUL; this is

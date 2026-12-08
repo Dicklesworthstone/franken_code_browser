@@ -8,7 +8,8 @@
 use fcb::document::{DisplayItem, DisplayRect};
 use fcb::document::native_display::{NativeDocumentDisplay, NativeDisplayError,
     MAX_DISPLAY_FONT_CHUNK, MAX_DISPLAY_PAGE_ITEMS};
-use super::{check, HostResponse, Output, ReaderSession, ReaderSessionError, EXIT_OK};
+use super::{check, DocumentCopyMode, HostResponse, Output, ReaderSession, ReaderSessionError,
+    EXIT_OK, MAX_READER_WINDOW_BYTES};
 
 impl From<NativeDisplayError> for ReaderSessionError {
     fn from(error: NativeDisplayError) -> Self { Self::DocumentDisplay(error) }
@@ -93,6 +94,53 @@ impl ReaderSession {
         self.finish_output(out, EXIT_OK, &mut canceled)
     }
 
+    /// Explicit bounded copy data for complete clusters in ONE accepted display
+    /// run. `start`/`end` address that item's shaped text, never the separately
+    /// prepared logical document's rendered offsets. Source modes copy only the
+    /// explicitly enclosing original block, and rendered copy remains available
+    /// when that block's provenance is unqualified. No clipboard is written.
+    pub fn copy_document_display_selection(&mut self, generation: u64, width_points: u32,
+        item_index: usize, start: usize, end: usize, mode: DocumentCopyMode,
+        mut canceled: impl FnMut() -> bool) -> Result<HostResponse, ReaderSessionError> {
+        check(&mut canceled)?;
+        self.display_snapshot(generation)?;
+        let mut out = self.output("document-display-copy")?;
+        let display = self.display_snapshot(generation)?;
+        let selection = display.text_selection(width_points, item_index, start..end, &mut canceled)?;
+        out.literal(",\"document_generation\":")?; out.integer(generation)?;
+        out.literal(",\"display_width_points\":")?; out.integer(u64::from(width_points))?;
+        out.literal(",\"item_index\":")?; out.integer(item_index as u64)?;
+        out.literal(",\"display_text_range\":")?; run_range(&mut out, &selection.text_range)?;
+        out.literal(",\"display_utf16_range\":")?; run_range(&mut out, &selection.utf16_range)?;
+        out.literal(",\"selection_scope\":\"single-display-text-run\",\"source_mapping\":\"enclosing-ast-blocks-not-glyph-exact\",\"enclosing_original_range\":")?;
+        match selection.enclosing_markdown {
+            Some(enclosing) => out.range(enclosing.original_range)?,
+            None => out.literal("null")?,
+        }
+        match mode {
+            DocumentCopyMode::RenderedText => {
+                out.literal(",\"copy_domain\":\"styled-run-utf8\",\"text\":")?;
+                out.quoted(selection.rendered_text)?;
+            }
+            DocumentCopyMode::EnclosingMarkdown | DocumentCopyMode::EnclosingMarkdownText => {
+                let enclosing = selection.enclosing_markdown.ok_or(NativeDisplayError::InvalidOutput)?;
+                if enclosing.original_bytes.len() > MAX_READER_WINDOW_BYTES
+                    || (mode == DocumentCopyMode::EnclosingMarkdownText && enclosing.decoded_text.len() > MAX_READER_WINDOW_BYTES) {
+                    return Err(ReaderSessionError::InvalidLimits);
+                }
+                if mode == DocumentCopyMode::EnclosingMarkdownText {
+                    out.literal(",\"copy_domain\":\"enclosing-markdown-text\",\"text\":")?;
+                    out.quoted(enclosing.decoded_text)?;
+                } else {
+                    out.literal(",\"copy_domain\":\"enclosing-original-markdown\"")?;
+                }
+                out.literal(",\"original_hex\":")?; out.hex(enclosing.original_bytes)?;
+            }
+        }
+        out.literal("}\n")?;
+        self.finish_output(out, EXIT_OK, &mut canceled)
+    }
+
     pub(super) fn display_snapshot(&self, generation: u64) -> Result<&NativeDocumentDisplay, ReaderSessionError> {
         self.document_snapshot(generation)?;
         let display = self.document_display.as_ref().ok_or(NativeDisplayError::MissingDisplay)?;
@@ -104,7 +152,7 @@ impl ReaderSession {
 fn summary(out: &mut Output, display: &NativeDocumentDisplay) -> Result<(), ReaderSessionError> {
     out.literal(",\"document_generation\":")?; out.integer(display.generation().get())?;
     out.literal(",\"display_width_points\":")?; out.integer(display.width_points() as u64)?;
-    out.literal(",\"rendering\":\"bundled-frankenmarkdown-display\",\"native_shaped\":false,\"glyph_shaped\":true,\"source_mapping\":\"enclosing-ast-blocks-not-glyph-exact\",\"source_ranges_qualified\":")?;
+    out.literal(",\"rendering\":\"bundled-frankenmarkdown-display\",\"native_shaped\":false,\"glyph_shaped\":true,\"selection_scope\":\"single-display-text-run\",\"source_mapping\":\"enclosing-ast-blocks-not-glyph-exact\",\"source_ranges_qualified\":")?;
     out.boolean(display.source_ranges_qualified())?;
     out.literal(",\"total_display_items\":")?; out.integer(display.display().items().len() as u64)?;
     out.literal(",\"total_glyphs\":")?; out.integer(display.glyph_count() as u64)?;
@@ -142,6 +190,19 @@ fn encode_page(out: &mut Output, display: &NativeDocumentDisplay, first: usize, 
                 out.literal(",\"kind\":\"text\",\"text\":")?; out.quoted(&text.text)?;
                 out.literal(",\"color_role\":")?; out.quoted(&text.color_role)?;
                 out.literal(",\"font_size\":")?; real(out, text.font_size)?;
+                out.literal(",\"text_direction\":\"left-to-right\",\"text_advance\":")?; real(out, run.total_advance)?;
+                out.literal(",\"clusters\":[")?;
+                for (number, cluster) in run.clusters.iter().enumerate() {
+                    if number.is_multiple_of(256) { check(canceled)?; }
+                    if number != 0 { out.literal(",")?; }
+                    out.literal("{\"utf8_range\":")?; run_range(out, &cluster.byte_range)?;
+                    out.literal(",\"utf16_range\":")?; run_range(out, &cluster.utf16_range)?;
+                    out.literal(",\"glyph_range\":")?; run_range(out, &cluster.glyph_range)?;
+                    out.literal(",\"x_start\":")?; real(out, cluster.x_start)?;
+                    out.literal(",\"x_end\":")?; real(out, cluster.x_end)?;
+                    out.literal("}")?;
+                }
+                out.literal("]")?;
                 out.literal(",\"glyphs\":[")?;
                 let mut x = 0.0; let mut y = 0.0;
                 for (number, glyph) in run.glyphs.iter().enumerate() {
@@ -185,6 +246,13 @@ fn encode_page(out: &mut Output, display: &NativeDocumentDisplay, first: usize, 
         Some(start) => out.integer(start as u64)?,
         None => out.literal("null")?,
     }
+    Ok(())
+}
+
+fn run_range(out: &mut Output, range: &std::ops::Range<usize>) -> Result<(), ReaderSessionError> {
+    out.literal("{\"start\":")?; out.integer(range.start as u64)?;
+    out.literal(",\"end\":")?; out.integer(range.end as u64)?;
+    out.literal("}")?;
     Ok(())
 }
 

@@ -16,6 +16,9 @@ use franken_markdown::fonts::BundledFlowFonts;
 use franken_markdown::text::{Direction, FontId};
 use crate::reader::{DocumentReadError, DocumentReader, DocumentSourceEncoding};
 
+mod selection;
+pub use selection::{NativeDisplayEnclosingMarkdown, NativeDisplayTextSelection};
+
 pub const MAX_DISPLAY_SOURCE_BYTES: usize = crate::reader::MAX_DOCUMENT_SOURCE_BYTES;
 pub const MAX_DISPLAY_ITEMS: usize = 16_384;
 pub const MAX_DISPLAY_GLYPHS: usize = 524_288;
@@ -28,6 +31,9 @@ const ORDINARY_DISPLAY_GLYPHS: usize = 131_072;
 pub const MAX_DISPLAY_RUN_GLYPHS: usize = 4096;
 pub const MAX_DISPLAY_PAGE_ITEMS: usize = 128;
 pub const MAX_DISPLAY_PAGE_GLYPHS: usize = 16_384;
+/// Leaves room for the independent glyph/cluster geometry in a bounded packet,
+/// even when every text byte needs JSON escaping. Runs are never split.
+pub const MAX_DISPLAY_PAGE_TEXT_BYTES: usize = 128 * 1024;
 pub const MAX_DISPLAY_FONT_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_DISPLAY_FONT_CHUNK: usize = 64 * 1024;
 const MAX_DISPLAY_TEXT_BYTES: usize = 1024 * 1024;
@@ -263,15 +269,16 @@ impl NativeDocumentDisplay {
 
     fn page_item_count<'a>(items: impl Iterator<Item = &'a DisplayItem>) -> Result<usize, NativeDisplayError> {
         let mut glyphs = 0;
+        let mut text_bytes = 0;
         let mut admitted = 0;
         for item in items {
-            let count = match item { DisplayItem::Text(text) => text.font_run.as_ref()
-                .ok_or(NativeDisplayError::InvalidOutput)?.glyphs.len(), _ => 0 };
-            if count > MAX_DISPLAY_PAGE_GLYPHS - glyphs {
+            let (count, bytes) = match item { DisplayItem::Text(text) => (text.font_run.as_ref()
+                .ok_or(NativeDisplayError::InvalidOutput)?.glyphs.len(), text.text.len()), _ => (0, 0) };
+            if count > MAX_DISPLAY_PAGE_GLYPHS - glyphs || bytes > MAX_DISPLAY_PAGE_TEXT_BYTES - text_bytes {
                 if admitted == 0 { return Err(NativeDisplayError::EngineLimit); }
                 break;
             }
-            glyphs += count; admitted += 1;
+            glyphs += count; text_bytes += bytes; admitted += 1;
         }
         Ok(admitted)
     }
@@ -342,6 +349,7 @@ impl NativeDocumentDisplay {
                         || text.text.len() > 16 * 1024 || run.glyphs.len() > MAX_DISPLAY_RUN_GLYPHS {
                         return Err(NativeDisplayError::InvalidOutput);
                     }
+                    selection::validate_clusters(run, canceled)?;
                     text_bytes = text_bytes.checked_add(text.text.len()).ok_or(NativeDisplayError::EngineLimit)?;
                     self.glyph_count = self.glyph_count.checked_add(run.glyphs.len())
                         .ok_or(NativeDisplayError::EngineLimit)?;

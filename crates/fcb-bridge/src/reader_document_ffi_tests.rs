@@ -18,6 +18,7 @@ fn all_document_entrypoint_types_and_public_header_names_agree() {
     let _: extern "C" fn(u64, u64, u64, u64) -> *mut c_char = fcb_reader_document_display_page;
     let _: extern "C" fn(u64, u64, u64, u64) -> *mut c_char = fcb_reader_document_display_from_source;
     let _: extern "C" fn(u64, u64, u64, u64, u64) -> *mut c_char = fcb_reader_document_display_font;
+    let _: extern "C" fn(u64, u64, u64, u64, u64, u64, u8) -> *mut c_char = fcb_reader_document_display_copy;
     let _: unsafe extern "C" fn(u64, u64, *const c_char, *const u8, u64) -> *mut c_char = fcb_reader_document_images_authorize;
     let _: extern "C" fn(u64, u64, u64, u64) -> *mut c_char = fcb_reader_document_image_prepare;
     let _: extern "C" fn(u64, u64, u64, u64, u64, u64) -> *mut c_char = fcb_reader_document_image_chunk;
@@ -33,7 +34,7 @@ fn all_document_entrypoint_types_and_public_header_names_agree() {
     let header = include_str!("../include/fcb_reader_document.h");
     for name in ["fcb_reader_document(", "fcb_reader_document_window(", "fcb_reader_document_find(", "fcb_reader_document_headings(",
         "fcb_reader_document_display(", "fcb_reader_document_display_page(", "fcb_reader_document_display_font(",
-        "fcb_reader_document_display_from_source(",
+        "fcb_reader_document_display_from_source(", "fcb_reader_document_display_copy(",
         "fcb_reader_document_images_authorize(", "fcb_reader_document_image_prepare(", "fcb_reader_document_image_chunk(",
         "fcb_reader_document_links_prepare(", "fcb_reader_document_links(", "fcb_reader_document_link(",
         "fcb_reader_document_heading(", "fcb_reader_document_from_source(", "fcb_reader_document_source(",
@@ -65,6 +66,8 @@ fn unknown_handles_null_slugs_and_wide_offsets_return_owned_error_strings() {
         fcb_reader_document_display_page(u64::MAX, 1, u64::MAX, 1),
         fcb_reader_document_display_from_source(u64::MAX, 1, u64::MAX, 1),
         fcb_reader_document_display_font(u64::MAX, 1, u64::MAX, u64::MAX, 1),
+        fcb_reader_document_display_copy(u64::MAX, 1, u64::MAX, 0, 0, 1, 0),
+        fcb_reader_document_display_copy(u64::MAX, 1, 640, u64::MAX, 0, u64::MAX, 255),
         fcb_reader_document_headings(u64::MAX, 1, 0, 1),
         fcb_reader_document_links_prepare(u64::MAX, 1, u64::MAX),
         fcb_reader_document_links(u64::MAX, 1, u64::MAX, 1),
@@ -170,6 +173,68 @@ fn rich_display_and_exact_font_chunks_use_retained_c_handle_authority() {
     let source = take(crate::reader_ffi::fcb_reader_window(handle.0, 0, 4096));
     assert!(source.contains("# Native"));
     assert!(font.contains("\"font_hex\":"), "owned buffers survive display retirement");
+}
+
+#[test]
+fn styled_selection_copy_uses_run_clusters_and_preserves_explicit_source_domains() {
+    let _guard = crate::reader_ffi::FFI_TEST_LOCK.lock().unwrap();
+    struct OpenReader(u64);
+    impl Drop for OpenReader { fn drop(&mut self) { crate::reader_ffi::fcb_reader_close(self.0); } }
+    // The same displayed text comes from different captured byte encodings.
+    // The rendered selection stays UTF-8 while Markdown keeps the original BOM
+    // and byte order in its source coordinates, never in run-local coordinates.
+    for utf16 in [false, true] {
+        let handle = OpenReader(crate::reader_ffi::fcb_reader_create());
+        assert_ne!(handle.0, 0);
+        let text = "# Café\n";
+        let bytes = if utf16 {
+            let mut bytes = vec![0xff, 0xfe];
+            for unit in text.encode_utf16() { bytes.extend_from_slice(&unit.to_le_bytes()); }
+            bytes
+        } else { text.as_bytes().to_vec() };
+        crate::reader_ffi::registry().unwrap().supply(handle.0, &bytes).unwrap();
+        let missing = take(fcb_reader_document_display_copy(handle.0, 1, 640, 0, 0, 1, 0));
+        assert!(missing.contains("\"status\":\"error\""), "{missing}");
+        take(fcb_reader_document(handle.0, 1, 80, 65536, 8192, 8192, 4096));
+        let display = take(fcb_reader_document_display(handle.0, 1, 640));
+        let row = display.split("{\"item_index\":").skip(1)
+            .find(|row| row.contains("\"kind\":\"text\",\"text\":\"Café\""))
+            .expect("upstream heading text run");
+        let item: u64 = row.trim_start_matches('"').split('"').next().unwrap().parse().unwrap();
+        assert!(row.contains("\"clusters\":["), "native selection requires the upstream cluster packet");
+        let copied = take(fcb_reader_document_display_copy(handle.0, 1, 640, item, 3, 5, 0));
+        for field in ["\"command\":\"document-display-copy\"", "\"copy_domain\":\"styled-run-utf8\"",
+            "\"text\":\"é\"", "\"display_text_range\":{\"start\":\"3\",\"end\":\"5\"}",
+            "\"display_utf16_range\":{\"start\":\"3\",\"end\":\"4\"}",
+            "\"selection_scope\":\"single-display-text-run\"", "\"additional_source_bytes_read\":\"0\""] {
+            assert!(copied.contains(field), "missing {field}: {copied}");
+        }
+        assert!(!copied.contains("\"rendered_utf8_range\":"), "Styled offsets cannot masquerade as logical-flow offsets");
+        let markdown = take(fcb_reader_document_display_copy(handle.0, 1, 640, item, 3, 5, 2));
+        assert!(markdown.contains("\"copy_domain\":\"enclosing-markdown-text\""), "{markdown}");
+        assert!(markdown.contains("\"text\":\"# Café"), "source copy must retain heading markup: {markdown}");
+        let original = take(fcb_reader_document_display_copy(handle.0, 1, 640, item, 3, 5, 1));
+        assert!(original.contains("\"copy_domain\":\"enclosing-original-markdown\""), "{original}");
+        let prefix = if utf16 { "23002000430061006600e900" } else { "2320436166c3a9" };
+        assert!(original.contains(&format!("\"original_hex\":\"{prefix}")), "{original}");
+        assert!(!original.contains("\"text\":"), "byte mode cannot pretend encoded bytes are UTF-8");
+        for invalid in [
+            fcb_reader_document_display_copy(handle.0, 1, 640, item, 4, 5, 0), // inside é
+            fcb_reader_document_display_copy(handle.0, 1, 640, item, 3, 3, 0),
+            fcb_reader_document_display_copy(handle.0, 1, 640, item, 0, u64::MAX, 0),
+            fcb_reader_document_display_copy(handle.0, 1, 640, u64::MAX, 0, 1, 0),
+            fcb_reader_document_display_copy(handle.0, 1, 320, item, 3, 5, 0),
+            fcb_reader_document_display_copy(handle.0, 2, 640, item, 3, 5, 0),
+            fcb_reader_document_display_copy(handle.0, 1, u64::MAX, item, 3, 5, 0),
+            fcb_reader_document_display_copy(handle.0, 1, 640, item, 3, 5, 3),
+        ] { assert!(take(invalid).contains("\"status\":\"error\"")); }
+        let again = take(fcb_reader_document_display_copy(handle.0, 1, 640, item, 3, 5, 0));
+        assert!(again.contains("\"text\":\"é\""), "refused copy changed accepted layout");
+        take(fcb_reader_document_clear(handle.0, 2));
+        let stale = take(fcb_reader_document_display_copy(handle.0, 1, 640, item, 3, 5, 0));
+        assert!(stale.contains("\"status\":\"error\""));
+        assert!(copied.contains("\"text\":\"é\""), "owned receipt survives layout retirement");
+    }
 }
 
 
