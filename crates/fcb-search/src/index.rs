@@ -453,6 +453,12 @@ fn utf16_probe_supported(needle: &str, mode: SearchMode) -> bool {
 // must occur in the file if this term occurs; incidental unaligned grams
 // merely admit extra candidates. A single BMP scalar uses a two-byte probe.
 fn utf16_prefix_present(segment: &Segment, keys: &[u32], needle: &str, encoding: DetectedEncoding, mode: SearchMode) -> bool {
+    let (prefix, len) = utf16_gram_prefix(needle, encoding);
+    if len == 2 { return contains_short(segment, keys, &prefix[..2], mode); }
+    prefix[..len].windows(3).all(|triple| contains_gram(keys, triple, mode))
+}
+
+fn utf16_gram_prefix(needle: &str, encoding: DetectedEncoding) -> ([u8; 8], usize) {
     let mut prefix = [0u8; 8];
     let mut len = 0;
     for unit in needle.encode_utf16().take(4) {
@@ -461,8 +467,7 @@ fn utf16_prefix_present(segment: &Segment, keys: &[u32], needle: &str, encoding:
         prefix[len..len + 2].copy_from_slice(&bytes);
         len += 2;
     }
-    if len == 2 { return contains_short(segment, keys, &prefix[..2], mode); }
-    prefix[..len].windows(3).all(|triple| contains_gram(keys, triple, mode))
+    (prefix, len)
 }
 
 // Scalar lowercase never deletes a scalar. If every non-ASCII scalar emits

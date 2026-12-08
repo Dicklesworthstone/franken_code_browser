@@ -252,3 +252,64 @@ fn incrementally_built_candidates_match_borrowed_queries_without_a_global_rebuil
     assert_eq!(report.scan_attempts(), 5);
     ReferenceScanOracle::verify_oracle_match(report.capture_results(), &oracle).unwrap();
 }
+
+#[test]
+fn sparse_mixed_utf16_workspace_skips_to_first_hit_in_one_document_quantum() {
+    fn encode(text: &str, little: bool) -> Vec<u8> {
+        std::iter::once(0xfeff).chain(text.encode_utf16())
+            .flat_map(|u| if little { u.to_le_bytes() } else { u.to_be_bytes() }).collect()
+    }
+    let captures: Vec<_> = (1..=1024).map(|file| {
+        let text = if file >= 1022 { "🦀ZEBRA" } else { "ordinary contents" };
+        if file == 1024 { capture(file, text.as_bytes()) }
+        else { capture(file, &encode(text, file % 2 == 0)) }
+    }).collect();
+    let documents = documents(&captures);
+    let budget = budget();
+    let index = index(&documents, IndexLimits::default(), &budget);
+    for (needle, mode) in [
+        ("🦀", SearchMode::default()),
+        ("ZEBRA", SearchMode::default()),
+        ("zebra", SearchMode::DecodedText { case_sensitive: false, normalization: UnicodeNormalization::Exact }),
+    ] {
+        let query = ParsedQuery::parse(needle).unwrap();
+        let options = options().with_mode(mode);
+        let oracle = ReferenceScanOracle::scan_collection(&documents, &query, &options).unwrap();
+        let mut cursor = IndexedQuery::new(&index, &query, options, &budget, allocation(2)).unwrap();
+        let gap = cursor.step(1, generation(), || false).unwrap();
+        assert_eq!(gap.examined_files(), 1021, "{needle}: cursor should jump over unrelated UTF-16 files");
+        assert_eq!(gap.scan_attempts(), 0);
+        let report = cursor.run_to_completion(|| false).unwrap();
+        assert!(report.is_complete());
+        assert_eq!(report.scan_attempts(), 3);
+        ReferenceScanOracle::verify_oracle_match(report.capture_results(), &oracle).unwrap();
+    }
+}
+
+#[test]
+fn wide_fallbacks_preserve_unicode_contributors_short_terms_and_decoder_failures() {
+    let captures = [
+        capture(1, &utf16("Kelvin Straße 猫")),
+        capture(2, &utf16("KELVIN 猫")),
+        capture(3, &[0xff, 0xfe, 0x00, 0xd8]), // unpaired high surrogate
+        capture(4, b"unrelated source"),
+    ];
+    let documents = documents(&captures);
+    let budget = budget();
+    let index = index(&documents, IndexLimits::default(), &budget);
+    let lower = SearchMode::DecodedText { case_sensitive: false, normalization: UnicodeNormalization::Exact };
+    let fold = SearchMode::DecodedText { case_sensitive: false, normalization: UnicodeNormalization::CaseFold };
+    for (needle, options) in [
+        ("kelvin", options().with_mode(lower)),
+        ("STRASSE", options().with_mode(fold)),
+        ("猫", options()), // a UTF-8 trigram, but only two UTF-16 bytes
+        ("absent", options().with_encoding(fcb_source::DetectedEncoding::Utf8 { has_bom: false })),
+    ] {
+        let query = ParsedQuery::parse(needle).unwrap();
+        let oracle = ReferenceScanOracle::scan_collection(&documents, &query, &options).unwrap();
+        let report = index.search_counting(&query, options, &budget, allocation(2), || false).unwrap();
+        ReferenceScanOracle::verify_oracle_match(report.capture_results(), &oracle).unwrap();
+        assert_eq!(report.capture_results().unsupported_files, oracle.unsupported_files);
+        assert!(!report.is_complete(), "malformed input requires incomplete coverage");
+    }
+}

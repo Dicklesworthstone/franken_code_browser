@@ -8,7 +8,7 @@
 
 use std::{cmp::Ordering, collections::{BinaryHeap, binary_heap::PeekMut}, mem::size_of};
 use super::{IndexError, Segment, SegmentCoverage, any_gram_variant, ascii_variants,
-    compatible_needle};
+    compatible_needle, utf16_gram_prefix};
 use crate::{ParsedQuery, QueryOptions, SearchMode, UnicodeNormalization};
 use fcb_source::DetectedEncoding;
 
@@ -17,7 +17,10 @@ const RUN_LEN: usize = 4096;
 // remain searchable through the ordinary segment probe and exact verifier.
 const MAX_POSTINGS: usize = 2 * 1024 * 1024;
 const NONE: u32 = u32::MAX;
-const FALLBACK_CLASSES: usize = 4;
+// UTF-8 lists retain their prefix ordering. Validated UTF-16 members have two
+// disjoint lists, with the unsafe-for-ASCII-lowercase class first.
+const WIDE_START: usize = 4;
+const FALLBACK_CLASSES: usize = WIDE_START + 2;
 pub(crate) const MAX_CANDIDATE_ADVANCE_WORK: usize = RUN_LEN;
 
 #[derive(Clone, Copy, Debug)]
@@ -74,9 +77,10 @@ impl CandidateIndex {
             }
         }
         // Disjoint classes keep fallback retention to one entry per document.
-        // UTF-16/malformed captures must still reach the existing encoding-aware
-        // segment probe, even when a UTF-8 spelling is absent from the postings.
-        let class = if !covered { Some(0) } else if !segment.utf8 { Some(1) }
+        let class = if !covered { Some(0) }
+            else if segment.valid_utf16.is_some() {
+                Some(WIDE_START + usize::from(segment.lowercase_ascii_from_ascii))
+            } else if !segment.utf8 { Some(1) }
             else if !segment.lowercase_ascii_from_ascii { Some(2) }
             else if !segment.ascii { Some(3) } else { None };
         if let Some(class) = class {
@@ -132,16 +136,36 @@ impl CandidateIndex {
             .chain(query.conjunction_terms.iter().map(String::as_str)).take(crate::MAX_QUERY_TOKENS) {
             let bytes = term.as_bytes();
             if bytes.len() < 3 || !compatible_needle(bytes, options.mode) { continue; }
+            // A missing UTF-8 spelling does not rule out an encoded match.
+            // Probe one necessary gram in each byte order only when the BOM
+            // and scalar proof agree with the query. One BMP unit has no such
+            // trigram and must keep the UTF-16 member-by-member fallback.
+            let mut wide_fallbacks = if options.mode == SearchMode::RawBytes { 0 } else { 2 };
+            let mut wide_prefixes = None;
+            if options.declared_encoding.is_none()
+                && let SearchMode::DecodedText { case_sensitive, normalization: UnicodeNormalization::Exact } = options.mode
+                && self.lists[WIDE_START..].iter().any(|list| list.count != 0)
+            {
+                let (little, len) = utf16_gram_prefix(term, DetectedEncoding::Utf16Le);
+                if len >= 3 {
+                    let (big, _) = utf16_gram_prefix(term, DetectedEncoding::Utf16Be);
+                    wide_prefixes = Some((little, big, len));
+                    wide_fallbacks = usize::from(!case_sensitive);
+                }
+            }
             let last = bytes.len() - 3;
-            for offset in [0, last / 2, last] {
+            for (sample, offset) in [0, last / 2, last].into_iter().enumerate() {
                 if canceled() { return Err(IndexError::Canceled); }
-                let mut plan = CandidatePlan { keys: [0; 8], key_count: 0, ranges: 0,
-                    posting_count: 0, fallback_classes, documents: 0, source_bytes: 0 };
-                any_gram_variant(&bytes[offset..offset + 3], ascii_variants(options.mode), |key| {
-                    plan.keys[plan.key_count] = key;
-                    plan.key_count += 1;
-                    false
-                });
+                let mut plan = CandidatePlan { keys: [0; 24], key_count: 0, ranges: 0,
+                    posting_count: 0, fallback_classes, wide_fallbacks, documents: 0, source_bytes: 0 };
+                let insensitive = ascii_variants(options.mode);
+                plan.add_gram(&bytes[offset..offset + 3], insensitive);
+                if let Some((little, big, len)) = &wide_prefixes {
+                    let last = len - 3;
+                    let offset = [0, last / 2, last][sample];
+                    plan.add_gram(&little[offset..offset + 3], insensitive);
+                    plan.add_gram(&big[offset..offset + 3], insensitive);
+                }
                 for run in self.postings.chunks(RUN_LEN) {
                     if canceled() { return Err(IndexError::Canceled); }
                     for &key in &plan.keys[..plan.key_count] {
@@ -150,18 +174,18 @@ impl CandidateIndex {
                         plan.posting_count += end - start;
                     }
                 }
-                if best.as_ref().is_none_or(|previous| plan.posting_count < previous.posting_count) {
+                let fallback_count: usize = plan.fallbacks(self).map(|list| list.count).sum();
+                plan.documents = plan.posting_count.saturating_add(fallback_count);
+                if best.as_ref().is_none_or(|previous| plan.documents < previous.documents) {
                     best = Some(plan);
                 }
-                if best.as_ref().is_some_and(|plan| plan.posting_count == 0) { break; }
+                if plan.posting_count == 0 { break; }
             }
-            if best.as_ref().is_some_and(|plan| plan.posting_count == 0) { break; }
+            if best.as_ref().is_some_and(|plan| plan.documents == 0) { break; }
         }
         if let Some(plan) = &mut best {
-            let fallback_count: usize = self.lists[..fallback_classes].iter().map(|list| list.count).sum();
-            plan.documents = plan.posting_count.saturating_add(fallback_count).min(self.documents);
-            plan.source_bytes = (plan.documents as u64).saturating_mul(self.largest_capture).min(self.source_bytes);
-            plan.ranges += self.lists[..fallback_classes].iter().filter(|list| list.head != NONE).count();
+            plan.source_bytes = self.source_bytes_bound(plan.documents);
+            plan.ranges += plan.fallbacks(self).filter(|list| list.head != NONE).count();
         }
         Ok(best)
     }
@@ -173,15 +197,32 @@ fn equal_range(run: &[u64], key: u32) -> (usize, usize) {
 }
 #[derive(Clone, Copy)]
 pub(crate) struct CandidatePlan {
-    keys: [u32; 8],
+    // At most eight ASCII case variants for each of three encodings.
+    keys: [u32; 24],
     key_count: usize,
     ranges: usize,
     posting_count: usize,
     fallback_classes: usize,
+    wide_fallbacks: usize,
     documents: usize,
     source_bytes: u64,
 }
 impl CandidatePlan {
+    fn fallbacks(self, index: &CandidateIndex) -> impl Iterator<Item = &FallbackList> {
+        index.lists[..self.fallback_classes].iter()
+            .chain(&index.lists[WIDE_START..WIDE_START + self.wide_fallbacks])
+    }
+
+    fn add_gram(&mut self, bytes: &[u8], insensitive: bool) {
+        any_gram_variant(bytes, insensitive, |key| {
+            if !self.keys[..self.key_count].contains(&key) {
+                self.keys[self.key_count] = key;
+                self.key_count += 1;
+            }
+            false
+        });
+    }
+
     pub(crate) fn allocation_bytes(self) -> Result<usize, IndexError> {
         self.ranges.checked_mul(size_of::<Head>()).ok_or(IndexError::LimitExceeded)
     }
@@ -218,7 +259,7 @@ impl CandidateCursor {
                 }
             }
         }
-        for list in &index.lists[..plan.fallback_classes] {
+        for list in plan.fallbacks(index) {
             if list.head != NONE {
                 heads.push(Head { ordinal: index.fallback[list.head as usize].ordinal,
                     position: list.head as usize, end: 0, fallback: true });
