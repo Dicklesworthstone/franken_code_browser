@@ -37,6 +37,8 @@ extension AtlasObservedReaderModel {
     @State private var showsReadingDesk = false
     @State private var keptPassageRequested = false
     @State private var readerCommands = AtlasReaderCommands()
+    @State private var exporter = AtlasObservedReaderExportModel(transport: .native)
+    @State private var exportTarget: AtlasObservedReaderExportTarget?
     @Environment(\.dismiss) private var dismiss
 
     init(presentation: AtlasObservedReaderPresentation, showsCloseButton: Bool = true,
@@ -54,6 +56,9 @@ extension AtlasObservedReaderModel {
             HStack {
                 Label("Observed Range Reader", systemImage: "doc.text.viewfinder").font(.headline)
                 Spacer()
+                Button("Export byte range…") { exportTarget = model.freshExportTarget() }
+                    .disabled(model.freshExportTarget() == nil || exporter.busy)
+                    .help("Read an explicit range up to 4 GiB from the opened file into a new destination, with a separate observation and write receipt.")
                 if let desk {
                     Button("Reading desk…") { showsReadingDesk = true }.disabled(desk.closed)
                 }
@@ -89,8 +94,8 @@ extension AtlasObservedReaderModel {
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
-            controls
-            searchControls
+            controls.disabled(model.exporting)
+            searchControls.disabled(model.exporting)
             Divider()
             if let page = model.page {
                 let observation = page.observation
@@ -260,9 +265,12 @@ extension AtlasObservedReaderModel {
         }
         .padding(14).frame(minWidth: 880, idealWidth: 1120, minHeight: 740, idealHeight: 900)
         .onAppear { presentation.start() }
-        .onDisappear { readerPresentation = UUID(); presentation.close() }
+        .onDisappear { readerPresentation = UUID(); exporter.cancel(); presentation.close() }
         .sheet(isPresented: $showsReadingDesk) {
             if let desk { AtlasReadingDeskView(model: desk) }
+        }
+        .sheet(item: $exportTarget) { target in
+            AtlasObservedReaderExportView(reader: model, exporter: exporter, target: target)
         }
         .onChange(of: model.navigation) { _, _ in copyNotice = "" }
         .onChange(of: model.currentByteSelection?.id) { _, _ in copyNotice = "" }

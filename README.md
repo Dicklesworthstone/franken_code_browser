@@ -227,6 +227,14 @@ opened file and keeps the point's surrounding bytes from that same pass, with
 explicit scan and selection limits, cancellation, and retained history. See [line navigation in large files](native/macos/README.md#line-navigation-in-large-files).
 This source addition likewise awaits executable and physical-Mac qualification.
 
+The Observed Range Reader also offers **Export byte range…** for ranges spanning
+many windows. Choose original-byte offsets and a new destination to stream up to
+**4 GiB** from the already opened file with a fixed **64 KiB** buffer. This makes
+a fresh observation; the result reports source consistency, exact written bytes
+and their SHA-256, including partial or complete output after cancellation.
+See [large-file range export](native/macos/README.md#exporting-a-fresh-range-from-a-large-file).
+The host, C and native regression sources await executable qualification.
+
 > [!IMPORTANT]
 > This repository contains the Rust engine, C ABI bridge, headless `fcb` source tools, and the
 > SwiftUI/Metal app under [`native/macos/`](native/macos/). A single checkout can build the app and

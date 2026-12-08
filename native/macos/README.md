@@ -4156,8 +4156,9 @@ the complete retained reader capture can be up to **32 MiB**.
 Export uses the accepted immutable capture, even if its original pathname has
 changed. It preserves the exact encoding, BOM, line endings, NULs and malformed
 bytes, without decoding, reopening source or constructing a second complete
-payload. An empty range creates an empty file. This action belongs to the
-complete retained reader; large-file observations remain bounded observations.
+payload. An empty range creates an empty file. For large live files, the separate
+[fresh-range export](#exporting-a-fresh-range-from-a-large-file) reads a new
+observed sequence from the already opened file.
 
 Choose a new destination in the native Save panel. Existing destinations are
 never replaced. If the reader, navigation or selected range changes while the
@@ -4176,6 +4177,52 @@ Regression cases cover original encodings and ranges, exports larger than the
 clipboard budget, existing destinations, changed live source, stale selections,
 cancellation and retained-session lifetimes. These code-first additions await
 independent strict-RCH executable and physical-Mac verification.
+
+## Exporting a fresh range from a large file
+
+In the **Observed Range Reader**, choose **Export byte range…**. The sheet seeds
+the range from the current byte selection, resolved text selection or page, and
+accepts an explicit zero-based start and exclusive end. Ranges may span many
+reader windows and begin beyond 4 GiB; each export admits at most **4 GiB** of
+original bytes. **Whole observed length** fills the endpoints when the last
+observed length fits that allowance. The writer checks the current descriptor
+length, so the old length is a hint rather than a limit on newly appended bytes.
+
+This action makes a **new observation** by reading the already opened file
+again. Earlier retained windows, Find witnesses and kept passages remain separate
+evidence. Replacing the source pathname does not retarget its open descriptor;
+explicitly reopen the current source to follow a replacement. The export keeps
+exact BOM bytes, NULs, malformed input, partial Unicode units and line endings
+without decoding. An empty range creates an empty file.
+
+Choose a new destination in the native Save panel. Source and range intent are
+revalidated after the panel returns. Existing destinations are preserved.
+Navigation, search and selection operations pause while the writer owns the
+reader; cancellation and close remain available. The complete source session
+and destination grant stay alive until the worker returns its terminal result.
+
+The result distinguishes no creation, an incomplete destination, all requested
+bytes written, file synchronization and parent-directory synchronization. It
+reports actual source bytes read, bytes written and read/write calls. The shown
+SHA-256 identifies exactly the prefix successfully written, including partial
+output. Fresh before/after metadata determines an explicit consistency result;
+matching metadata is a non-atomic observation, not a snapshot guarantee. Changed
+or unavailable metadata can be reported alongside a complete written file.
+
+The host reserves a reusable **64 KiB** buffer and terminal-response capacity
+before creating the destination, with independent **1,048,576-call** read and
+write limits. Cancellation is checked between bounded operations; an active
+filesystem syscall may still block. A canceled operation can leave partial or
+complete output, and the result preserves those effects. Missing or malformed
+delivery is uncertain and never triggers an automatic retry. Inspect the named
+destination before explicitly choosing a new filename.
+
+Host, registry, C and native regression sources cover full-width offsets,
+cross-window ranges, source mutation, descriptor replacement, partial writes,
+resource limits, no overwrite, cancellation, lost replies and grant lifetimes.
+The native cases are wired through `swiftui/tests/test-observed-reader-export.sh`.
+These additions remain code-first; executable and physical-Mac qualification are
+pending.
 
 ## Exact source locations
 
