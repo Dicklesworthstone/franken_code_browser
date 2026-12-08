@@ -41,6 +41,15 @@ import AppKit
             if let page = model.page {
                 acceptedSummary(page)
                 pageControls(page)
+                if let marked = model.markedBefore {
+                    HStack(spacing: 10) {
+                        Text("Before member").font(.caption.weight(.semibold))
+                        Text(verbatim: marked.path.display).font(.system(.caption, design: .monospaced))
+                            .textSelection(.enabled)
+                        Spacer()
+                        Button("Clear") { model.clearMarkedBefore() }.disabled(!canRead)
+                    }.padding(.horizontal, 14).padding(.bottom, 8)
+                }
                 Divider()
                 changeList(page)
             } else {
@@ -177,6 +186,15 @@ import AppKit
                         Button("Compare file") { open(row, page: page, side: nil) }
                             .disabled(!canRead || !row.canOpen(.before) || !row.canOpen(.after))
                             .accessibilityLabel("Compare exact before and after sources for \(row.path.display)")
+                        Menu("Pair files") {
+                            Button("Use as before member") { model.markBefore(row, from: page) }
+                                .disabled(!row.canOpen(.before))
+                            Button("Compare with marked before member") {
+                                guard let marked = model.markedBefore else { return }
+                                open(row, page: page, side: nil, beforeMember: marked)
+                            }.disabled(model.markedBefore == nil || !row.canOpen(.after))
+                        }.fixedSize().disabled(!canRead)
+                            .accessibilityLabel("Pair archived members for \(row.path.display)")
                     }
                     Text(sideDescription(row, side: .before) + "  ·  " + sideDescription(row, side: .after))
                         .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
@@ -235,7 +253,7 @@ import AppKit
     }
 
     private func open(_ row: AtlasSnapshotComparisonRow, page: AtlasSnapshotComparisonPage,
-                      side: AtlasSnapshotComparisonSide?) {
+                      side: AtlasSnapshotComparisonSide?, beforeMember: AtlasSnapshotComparisonRow? = nil) {
         guard canRead else { return }
         let ticket = UUID()
         readerTicket = ticket
@@ -245,7 +263,7 @@ import AppKit
             var after: AtlasSnapshotComparisonReaderCapture?
             do {
                 if side == nil || side == .before {
-                    before = try await model.open(row, from: page, side: .before,
+                    before = try await model.open(beforeMember ?? row, from: page, side: .before,
                         readerTransport: .native, search: .native, outline: .native, document: .native)
                 }
                 try Task.checkCancellation()
@@ -257,8 +275,7 @@ import AppKit
                     before?.reader.close(); after?.reader.close()
                     return
                 }
-                selection = AtlasSnapshotComparisonSelection(path: row.path.display,
-                    beforeArchive: page.identity.before.path.display,
+                selection = AtlasSnapshotComparisonSelection(beforeArchive: page.identity.before.path.display,
                     afterArchive: page.identity.after.path.display, before: before, after: after)
                 readerTask = nil
             } catch {
@@ -338,14 +355,13 @@ import AppKit
 
 @MainActor private final class AtlasSnapshotComparisonSelection: Identifiable {
     let id = UUID()
-    let path: String
     let beforeArchive: String
     let afterArchive: String
     let before: AtlasSnapshotComparisonReaderCapture?
     let after: AtlasSnapshotComparisonReaderCapture?
-    init(path: String, beforeArchive: String, afterArchive: String,
+    init(beforeArchive: String, afterArchive: String,
          before: AtlasSnapshotComparisonReaderCapture?, after: AtlasSnapshotComparisonReaderCapture?) {
-        self.path = path; self.beforeArchive = beforeArchive; self.afterArchive = afterArchive
+        self.beforeArchive = beforeArchive; self.afterArchive = afterArchive
         self.before = before; self.after = after
     }
     func close() {
@@ -363,8 +379,8 @@ import AppKit
     var body: some View {
         Group {
             if let before = selection.before, let after = selection.after {
-                AtlasReaderComparisonView(beforeLabel: selection.beforeArchive + " · " + selection.path,
-                    afterLabel: selection.afterArchive + " · " + selection.path,
+                AtlasReaderComparisonView(beforeLabel: selection.beforeArchive + " · " + before.path.display,
+                    afterLabel: selection.afterArchive + " · " + after.path.display,
                     before: before.reader, after: after.reader,
                     title: "Compare saved file",
                     roleExplanation: "Before and after are the exact members from the selected saved captures. The ranges below use original bytes.",
@@ -373,7 +389,7 @@ import AppKit
                 VStack(spacing: 0) {
                     HStack {
                         VStack(alignment: .leading, spacing: 4) {
-                            Text(verbatim: selection.path).font(.headline).textSelection(.enabled)
+                            Text(verbatim: capture.path.display).font(.headline).textSelection(.enabled)
                             Text(capture.evidenceLabel).font(.caption).foregroundStyle(.secondary)
                         }
                         Spacer()

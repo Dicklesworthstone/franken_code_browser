@@ -23,7 +23,43 @@ import Foundation
         catch {}
     }
 
+    @MainActor private static func compareDifferentMembers() async throws {
+        let fixture = SnapshotComparisonFixture(), model = AtlasSnapshotComparisonModel(transport: fixture.transport)
+        defer { model.close() }
+        model.open(before: "/before.fcbs", after: "/after.fcbs", beforeAccess: nil, afterAccess: nil)
+        await waitFor { !model.busy }
+        model.setFilter(.removed); await waitFor { !model.busy }
+        let removed = model.page!, old = removed.rows[0]
+        model.markBefore(old, from: removed)
+        precondition(model.markedBefore == old && fixture.log.allSatisfy { $0 != "open-reader" })
+        model.setFilter(.added); await waitFor { !model.busy }
+        let added = model.page!, new = added.rows[0]
+        model.markBefore(new, from: added)
+        precondition(model.markedBefore == old && new.path.bytes != old.path.bytes)
+        let before = try await model.open(old, from: added, side: .before, readerTransport: fixture.readerTransport)
+        defer { before.reader.close() }
+        let after = try await model.open(new, from: added, side: .after, readerTransport: fixture.readerTransport)
+        defer { after.reader.close() }
+        precondition(before.reader.page?.identity.pathBytes == old.path.bytes && before.reader.page?.text == "old\n")
+        precondition(after.reader.page?.identity.pathBytes == new.path.bytes && after.reader.page?.text == "new\n")
+        precondition(before.owner == after.owner && before.generation == after.generation)
+        model.clearMarkedBefore()
+        do {
+            _ = try await model.open(old, from: added, side: .before, readerTransport: fixture.readerTransport)
+            preconditionFailure("Clearing the mark must revoke off-page row selection")
+        } catch AtlasSnapshotComparisonError.invalidInput {}
+        model.markBefore(old, from: removed)
+        precondition(model.markedBefore == nil, "A stale page cannot mark a row")
+        model.setFilter(.removed); await waitFor { !model.busy }
+        model.markBefore(old, from: model.page!)
+        precondition(model.markedBefore == old)
+        model.open(before: "/replacement.fcbs", after: "/next.fcbs", beforeAccess: nil, afterAccess: nil)
+        await waitFor { !model.busy }
+        precondition(model.page?.identity.owner != before.owner && model.markedBefore == nil)
+    }
+
     @MainActor static func main() async throws {
+        try await compareDifferentMembers()
         let identity = try info().identity
         let valid = SnapshotComparisonFixture.page(owner: owner)
         let page = try decode(valid, identity: identity)

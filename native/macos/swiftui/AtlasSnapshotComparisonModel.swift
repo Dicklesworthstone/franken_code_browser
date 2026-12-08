@@ -39,6 +39,8 @@ private final class AtlasSnapshotComparisonSession: @unchecked Sendable {
 @Observable @MainActor final class AtlasSnapshotComparisonModel {
     private(set) var info: AtlasSnapshotComparisonInfo?
     private(set) var page: AtlasSnapshotComparisonPage?
+    // Only metadata from this accepted session is held across filters and pages.
+    private(set) var markedBefore: AtlasSnapshotComparisonRow?
     private(set) var progress: AtlasSnapshotComparisonProgress?
     private(set) var filter: AtlasSnapshotComparisonFilter = .differences
     private(set) var busy = false
@@ -117,6 +119,7 @@ private final class AtlasSnapshotComparisonSession: @unchecked Sendable {
                 try model.accept(flag)
                 guard model.pending === candidate else { throw AtlasSnapshotComparisonError.canceled }
                 model.session = candidate; model.pending = nil
+                model.markedBefore = nil
                 model.info = current.info; model.page = current; model.filter = requestedFilter
                 model.progress = nil; model.notice = current.summary
             } catch {
@@ -164,11 +167,23 @@ private final class AtlasSnapshotComparisonSession: @unchecked Sendable {
         }
     }
 
+    func markBefore(_ row: AtlasSnapshotComparisonRow, from page: AtlasSnapshotComparisonPage) {
+        guard canOperate, let accepted = self.page, accepted.id == page.id,
+              accepted.rows.contains(row), row.canOpen(.before) else { return }
+        markedBefore = row
+    }
+
+    func clearMarkedBefore() {
+        guard canOperate else { return }
+        markedBefore = nil
+    }
+
     func open(_ row: AtlasSnapshotComparisonRow, from page: AtlasSnapshotComparisonPage,
         side: AtlasSnapshotComparisonSide, readerTransport: AtlasReaderTransport,
         search: AtlasReaderSearchTransport? = nil, outline: AtlasReaderOutlineTransport? = nil,
         document: AtlasReaderDocumentTransport? = nil) async throws -> AtlasSnapshotComparisonReaderCapture {
-        guard canOperate, let accepted = self.page, accepted.id == page.id, accepted.rows.contains(row),
+        guard canOperate, let accepted = self.page, accepted.id == page.id,
+              accepted.rows.contains(row) || (side == .before && markedBefore == row),
               let session, let info, info.identity == page.identity, row.canOpen(side),
               let domain = transport.readerDomain, readerTransport.comparison?.domain == domain else {
             throw AtlasSnapshotComparisonError.invalidInput
@@ -217,7 +232,7 @@ private final class AtlasSnapshotComparisonSession: @unchecked Sendable {
     }
     func close() {
         guard !closed else { return }
-        closed = true; cancel(); page = nil; info = nil; progress = nil
+        closed = true; cancel(); markedBefore = nil; page = nil; info = nil; progress = nil
         if !busy { session = nil; pending = nil }
     }
     private func accept(_ flag: AtlasSearchCancellation) throws {
