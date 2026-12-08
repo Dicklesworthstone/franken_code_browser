@@ -602,6 +602,16 @@ inventories keep their 256 KiB limit, and atlas parcels keep their smaller
 profile. Parser complexity and layout limits can still require fallback.
 Executable and physical-Mac verification remain pending.
 
+**Styled Markdown supports direct text selection and copy.** Drag within a
+displayed text run, extend the selection with Shift-arrow, or use Command-A
+to select that run and Command-C to copy its reading text. Selection uses the
+shared engine's cluster boundaries, preserving ligatures and Unicode offsets.
+**Copy enclosing Markdown block** is a separate action that includes the source
+markup. Both actions validate the accepted capture, page and layout before
+publishing to the clipboard. Selection across styled runs still requires an
+upstream reading-order association; this slice does not join separate runs.
+Regression sources are included; executable and physical-Mac verification are pending.
+
 **Find in a Markdown preview searches the rendered document.** Literal phrases can
 cross emphasis or link markup, with a complete match count and Previous/Next navigation
 through bounded result pages. Each match opens its logical text context using the retained

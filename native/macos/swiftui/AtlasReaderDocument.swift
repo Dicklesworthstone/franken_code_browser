@@ -28,6 +28,8 @@ struct AtlasReaderDocumentTransport: Sendable {
     var savedImages: AtlasSavedDocumentImageProvider? = nil
     /// Optional exact literal Find over the retained rendered UTF-8 document.
     var find: (@Sendable (UInt64, UInt64, String, UInt64, UInt64) -> String?)? = nil
+    /// Exact cluster-bounded selection in one retained Styled display run.
+    var displayCopy: (@Sendable (UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt8) -> String?)? = nil
 }
 
 /// Archive identity is independent of native paths and current-root grants.
@@ -437,6 +439,7 @@ enum AtlasReaderDocumentRequest: Sendable {
     case prepareDisplay(width: UInt64)
     case displayPage(first: UInt64)
     case displayFromSource(offset: UInt64)
+    case displayCopy(AtlasDocumentDisplaySelectionTarget, AtlasReaderDocumentCopyMode)
     var command: String {
         switch self {
         case .prepare: "document-prepare"
@@ -454,6 +457,7 @@ enum AtlasReaderDocumentRequest: Sendable {
         case .prepareDisplay: "document-display-prepare"
         case .displayPage: "document-display-page"
         case .displayFromSource: "document-display-from-source"
+        case .displayCopy: "document-display-copy"
         }
     }
 }
@@ -468,6 +472,7 @@ enum AtlasReaderDocumentResult: Sendable {
     case links(AtlasReaderDocumentLinks)
     case link(AtlasReaderDocumentLinkActivation)
     case display(AtlasDocumentDisplayPage, fonts: [AtlasDocumentDisplayFont]?)
+    case displayCopy(AtlasDocumentDisplayCopy)
 }
 
 /// Immutable worker descriptor. Only native marshaling and validation happen
@@ -557,6 +562,11 @@ struct AtlasReaderDocumentJob: Sendable {
                 previous: displayInventory)
             if canceled() { throw AtlasReaderError.canceled }
             return .display(try loadImages(page, transport: transport, canceled: canceled), fonts: nil)
+        case .displayCopy(let target, let mode):
+            guard let copy = transport.displayCopy, let displayInventory,
+                  displayInventory.matches(target.inventory) else { throw AtlasReaderError.unavailable }
+            json = copy(handle, generation, target.inventory.width, target.itemIndex,
+                target.rendered.start, target.rendered.end, mode.rawValue)
         }
         if canceled() { throw AtlasReaderError.canceled }
         return try decode(json)
@@ -677,6 +687,9 @@ struct AtlasReaderDocumentJob: Sendable {
     }
 
     func decode(_ json: String?) throws -> AtlasReaderDocumentResult {
+        if case .displayCopy(let target, let mode) = request {
+            return .displayCopy(try AtlasDocumentDisplayWire.copy(json, target: target, mode: mode))
+        }
         let data = try AtlasReaderWire.admit(json, handle: info.identity.owner)
         do {
             let wire = try JSONDecoder().decode(AtlasReaderDocumentWire.self, from: data)
@@ -725,7 +738,7 @@ struct AtlasReaderDocumentJob: Sendable {
             case .links(let first): return .links(try wire.links(basis, first: first))
             case .link(let target): return .link(try wire.link(basis, target: target))
             case .source, .copy: throw AtlasReaderError.invalidResponse
-            case .prepareDisplay, .displayPage, .displayFromSource: throw AtlasReaderError.invalidResponse
+            case .prepareDisplay, .displayPage, .displayFromSource, .displayCopy: throw AtlasReaderError.invalidResponse
             }
         } catch let error as AtlasReaderError { throw error }
         catch { throw AtlasReaderError.invalidResponse }
@@ -743,6 +756,7 @@ struct AtlasReaderDocumentJob: Sendable {
     private(set) var links: AtlasReaderDocumentLinks?
     private(set) var matches: AtlasReaderDocumentMatches?
     private(set) var displayInventory: AtlasDocumentDisplayInventory?
+    private var displayPage: AtlasDocumentDisplayPage?
 
     func admit(_ request: AtlasReaderDocumentRequest, info: AtlasReaderInfo) throws -> AtlasReaderDocumentJob {
         let next: UInt64
@@ -793,6 +807,12 @@ struct AtlasReaderDocumentJob: Sendable {
             case .displayFromSource(let offset):
                 guard let displayInventory, displayInventory.document.matches(inventory),
                       displayInventory.qualifiedSources, inventory.admitsOriginalOffset(offset) else { throw AtlasReaderError.invalidInput }
+            case .displayCopy(let target, let mode):
+                guard displayInventory?.matches(target.inventory) == true,
+                      displayPage?.selectionTarget(itemIndex: target.itemIndex, range: target.rendered) == target,
+                      mode == .renderedText || (target.inventory.qualifiedSources && target.enclosingOriginal != nil) else {
+                    throw AtlasReaderError.invalidInput
+                }
             case .prepareLinks:
                 guard info.identity.capturedBytes <= AtlasReaderDocumentLimits.linkSourceBytes else {
                     throw AtlasReaderError.invalidInput
@@ -856,11 +876,21 @@ struct AtlasReaderDocumentJob: Sendable {
             guard inventory?.matches(page.inventory.document) == true else { throw AtlasReaderError.canceled }
             if let previous = displayInventory, !previous.matches(page.inventory) { throw AtlasReaderError.invalidResponse }
             displayInventory = page.inventory
+            // Authority retains only the bounded text packet. Decoded image
+            // ownership stays with presentation and its off-thread retirement.
+            displayPage = .init(id: page.id, inventory: page.inventory, first: page.first,
+                items: page.items, next: page.next, previous: page.previous)
+        case .displayCopy(let copy):
+            guard case .displayCopy(let target, let mode) = job.request,
+                  target == copy.target, mode == copy.mode,
+                  displayPage?.selectionTarget(itemIndex: target.itemIndex, range: target.rendered) == target else {
+                throw AtlasReaderError.canceled
+            }
         }
         active = nil
     }
     func abandon(_ job: AtlasReaderDocumentJob) { if active == job.id { active = nil } }
-    func revoke() { active = nil; inventory = nil; page = nil; headings = nil; links = nil; matches = nil; displayInventory = nil }
+    func revoke() { active = nil; inventory = nil; page = nil; headings = nil; links = nil; matches = nil; displayInventory = nil; displayPage = nil }
     func close() { revoke(); generation = 0 }
 }
 

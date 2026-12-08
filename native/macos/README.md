@@ -3823,10 +3823,28 @@ inside a surrogate pair cannot become an approximate source selection. The same
 rules apply to live projects, saved archives, Reading Desk and CLI document views.
 
 In Text preview, the copy menu on a mapped row offers **Copy enclosing Markdown**.
-In Styled preview, select a mapped element and choose **Copy region → Markdown text**.
-Both copy the engine-selected source block, including its markup and captured line
-endings. **Copy rendered row** gives the displayed row. The separate hex action
-preserves every original byte, including UTF-16 byte order.
+In Styled preview, drag within one displayed text run to select reading text.
+**Command-C** or **Copy selection → Copy selected reading text** copies those
+exact rendered characters. **Shift-Left/Right** extends by the supplied shaping
+clusters, **Command-A** selects the current run, and **Up/Down** moves focus to
+another displayed run. Double-click selects the run. The context menu and
+accessibility actions offer the same reading-text copy.
+
+**Copy enclosing Markdown block** is a separate action. It copies the
+engine-selected source block, including its markup and captured line endings,
+even when the rendered selection is smaller. **Copy region → Markdown text**
+and Text preview's **Copy rendered row** remain available. The separate hex
+action preserves every original byte, including UTF-16 byte order.
+
+Styled selection uses FrankenMarkdown's retained UTF-8/UTF-16 cluster ranges
+and caret advances, rather than glyph ink bounds or a native reshaping pass.
+It remains within one run: the display list records drawing order, so FCB does
+not guess separators or reading order across style fragments and wrapped runs.
+Rendered copy works even when the original source map is unqualified; source
+copy requires a qualified enclosing block. Paging, reflow and capture retirement
+invalidate old selection targets. Copy materialization runs on the reader worker
+and validates the matching page, capture, generation, width, item and selected
+ranges before publication. A newer clipboard change cancels that publication.
 
 Styled pages draw FrankenMarkdown's shaped glyph IDs and positions using the
 exact bundled font bytes supplied by the retained reader. Headings, prose,
@@ -3849,11 +3867,13 @@ old row actions are disabled. **From source page**, or the next source navigatio
 with Follow source enabled, can retry against the retained layout without reflow.
 An unqualified styled source map keeps the accepted pages in place and explains
 that Text is required for navigation. Closing or replacing the capture withdraws
-pending anchors and old page authority. Click a mapped element, use **Show source**,
-or use its accessibility action to inspect that block; split mode also navigates the
+pending anchors and old page authority. Use **Show source**, the context menu,
+Return on a focused text run, or its accessibility action to inspect that block; split mode also navigates the
 source pane. This correspondence is at block granularity. It does not claim
-glyph-exact or inline-exact source spans. Text selection and verified copy
-remain available in Text and in the source reader.
+glyph-exact or inline-exact source spans. Text and source reader selection remain
+available. The Styled selection regression sources cover cluster boundaries,
+UTF-16, generated text, source-copy distinctions and stale-page refusal; executable
+verification and physical-Mac keyboard, pointer and accessibility qualification are pending.
 
 In the preview's **Links** list, **Open in browser** explicitly sends a verified
 HTTP or HTTPS destination to your configured default browser. The row shows the

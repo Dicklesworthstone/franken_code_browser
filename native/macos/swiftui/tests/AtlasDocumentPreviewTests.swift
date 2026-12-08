@@ -115,6 +115,9 @@ import Foundation
         case .displayFromSource(let offset):
             let first = offset == identity.capturedBytes ? totalDisplayItems : min(totalDisplayItems, (max(3, offset) - 3) / 16)
             return .display(display(first: first), fonts: nil)
+        case .displayCopy(let target, let mode):
+            guard mode == .renderedText else { throw AtlasReaderError.invalidInput }
+            return .displayCopy(.init(target: target, mode: mode, value: target.selectedText))
         case .prepare: throw AtlasReaderError.invalidInput
         }
     }

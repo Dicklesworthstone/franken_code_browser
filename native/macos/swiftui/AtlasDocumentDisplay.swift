@@ -18,6 +18,7 @@ enum AtlasDocumentDisplayLimits {
     static let items: UInt64 = 16_384
     static let pageGlyphs = 16_384
     static let runGlyphs = 4096
+    static let runTextBytes = 16 * 1024
     static let fonts = 6
     static let fontBytes: UInt64 = 8 * 1024 * 1024
     static let fontChunk: UInt64 = 64 * 1024
@@ -90,6 +91,91 @@ struct AtlasDocumentDisplayGlyph: Sendable {
     let x, y: Double
 }
 
+/// Coordinates are supplied by FrankenMarkdown's OwnedTextRun. A cluster may
+/// contain several scalars or glyphs; the host never derives carets from ink.
+struct AtlasDocumentDisplayCluster: Decodable, Equatable, Sendable {
+    let utf8_range, utf16_range, glyph_range: AtlasDocumentByteRange
+    let x_start, x_end: Double
+}
+
+struct AtlasDocumentDisplayTextMap: Equatable, Sendable {
+    let advance: Double
+    let clusters: [AtlasDocumentDisplayCluster]
+
+    init(text: String, glyphCount: Int, direction: String, advance: Double,
+         clusters: [AtlasDocumentDisplayCluster]) throws {
+        guard direction == "left-to-right", text.utf8.count <= AtlasDocumentDisplayLimits.runTextBytes,
+              clusters.count <= AtlasDocumentDisplayLimits.runGlyphs,
+              advance.isFinite, (0...8192).contains(advance),
+              text.isEmpty == clusters.isEmpty, glyphCount == 0 || !clusters.isEmpty else {
+            throw AtlasReaderError.invalidResponse
+        }
+        var byte: UInt64 = 0, utf16: UInt64 = 0, glyph: UInt64 = 0
+        var x = 0.0
+        var scalar = text.unicodeScalars.startIndex
+        for cluster in clusters {
+            guard cluster.utf8_range.start == byte, cluster.utf16_range.start == utf16,
+                  cluster.glyph_range.start == glyph,
+                  cluster.utf8_range.valid(upTo: UInt64(text.utf8.count), nonempty: true),
+                  cluster.utf16_range.start < cluster.utf16_range.end,
+                  cluster.glyph_range.valid(upTo: UInt64(glyphCount), nonempty: true),
+                  cluster.x_start.isFinite, cluster.x_end.isFinite,
+                  abs(cluster.x_start - x) <= 0.05,
+                  cluster.x_start >= 0, cluster.x_end >= cluster.x_start,
+                  cluster.x_end <= advance + 0.05 else { throw AtlasReaderError.invalidResponse }
+            // Verify both declared text coordinate systems in one bounded pass.
+            // Swift Character boundaries would incorrectly split/merge some
+            // shaping clusters, so only the supplied boundaries become carets.
+            while byte < cluster.utf8_range.end, scalar < text.unicodeScalars.endIndex {
+                let value = text.unicodeScalars[scalar].value
+                byte += value <= 0x7f ? 1 : value <= 0x7ff ? 2 : value <= 0xffff ? 3 : 4
+                utf16 += value <= 0xffff ? 1 : 2
+                scalar = text.unicodeScalars.index(after: scalar)
+            }
+            guard byte == cluster.utf8_range.end, utf16 == cluster.utf16_range.end else {
+                throw AtlasReaderError.invalidResponse
+            }
+            glyph = cluster.glyph_range.end; x = cluster.x_end
+        }
+        guard byte == UInt64(text.utf8.count), glyph == UInt64(glyphCount),
+              abs(x - advance) <= 0.05 else { throw AtlasReaderError.invalidResponse }
+        self.advance = advance; self.clusters = clusters
+    }
+
+    var end: UInt64 { clusters.last?.utf8_range.end ?? 0 }
+    func utf16(at byte: UInt64) -> UInt64? {
+        if byte == 0 { return 0 }
+        return clusters.first { $0.utf8_range.end == byte }?.utf16_range.end
+    }
+    func x(at byte: UInt64) -> Double? {
+        if byte == 0 { return 0 }
+        return clusters.first { $0.utf8_range.end == byte }?.x_end
+    }
+    /// The nearest of the upstream cluster's declared edge carets. No scalar
+    /// interpolation is permitted inside a ligature or combining sequence.
+    func caret(nearest x: Double) -> UInt64 {
+        guard x.isFinite, x > 0 else { return 0 }
+        for cluster in clusters where x <= cluster.x_end {
+            return x < (cluster.x_start + cluster.x_end) / 2
+                ? cluster.utf8_range.start : cluster.utf8_range.end
+        }
+        return end
+    }
+    func adjacent(to byte: UInt64, forward: Bool) -> UInt64 {
+        if forward { return clusters.first { $0.utf8_range.end > byte }?.utf8_range.end ?? end }
+        return clusters.last { $0.utf8_range.start < byte }?.utf8_range.start ?? 0
+    }
+    func rects(for range: AtlasDocumentByteRange, in bounds: AtlasDocumentDisplayRect) -> [AtlasDocumentDisplayRect] {
+        guard range.valid(upTo: end, nonempty: true), utf16(at: range.start) != nil,
+              utf16(at: range.end) != nil else { return [] }
+        return clusters.compactMap { cluster in
+            guard cluster.utf8_range.start < range.end, range.start < cluster.utf8_range.end else { return nil }
+            return .init(x: bounds.x + cluster.x_start, y: bounds.y,
+                width: cluster.x_end - cluster.x_start, height: bounds.height)
+        }
+    }
+}
+
 struct AtlasDocumentDisplayItem: Identifiable, Sendable {
     enum Content: Sendable {
         case text(String, role: String, size: Double, glyphs: [AtlasDocumentDisplayGlyph])
@@ -102,10 +188,12 @@ struct AtlasDocumentDisplayItem: Identifiable, Sendable {
     let original: AtlasDocumentByteRange?
     let content: Content
     let imageReference: AtlasDocumentDisplayImageReference?
+    let textMap: AtlasDocumentDisplayTextMap?
     init(id: UInt64, bounds: AtlasDocumentDisplayRect, original: AtlasDocumentByteRange?,
-         content: Content, imageReference: AtlasDocumentDisplayImageReference? = nil) {
+         content: Content, imageReference: AtlasDocumentDisplayImageReference? = nil,
+         textMap: AtlasDocumentDisplayTextMap? = nil) {
         self.id = id; self.bounds = bounds; self.original = original
-        self.content = content; self.imageReference = imageReference
+        self.content = content; self.imageReference = imageReference; self.textMap = textMap
     }
     var readingText: String? {
         switch content {
@@ -114,6 +202,40 @@ struct AtlasDocumentDisplayItem: Identifiable, Sendable {
         case .vector, .anchor: nil
         }
     }
+}
+
+/// An immutable selection in exactly one displayed run, not a logical-flow or
+/// original-source range. Its page token is retired by paging and reflow.
+struct AtlasDocumentDisplaySelectionTarget: Equatable, Sendable {
+    let pageID: UUID
+    let inventory: AtlasDocumentDisplayInventory
+    let itemIndex: UInt64
+    let text: String
+    let rendered, utf16: AtlasDocumentByteRange
+    let enclosingOriginal: AtlasDocumentByteRange?
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.pageID == rhs.pageID && lhs.inventory.matches(rhs.inventory)
+            && lhs.itemIndex == rhs.itemIndex && lhs.text.utf8.elementsEqual(rhs.text.utf8)
+            && lhs.rendered == rhs.rendered && lhs.utf16 == rhs.utf16
+            && lhs.enclosingOriginal == rhs.enclosingOriginal
+    }
+    var selectedText: String {
+        String(decoding: text.utf8.dropFirst(Int(rendered.start)).prefix(Int(rendered.length)), as: UTF8.self)
+    }
+}
+
+struct AtlasDocumentDisplaySelection: Equatable, Sendable {
+    let itemIndex: UInt64
+    var anchor: UInt64
+    var focus: UInt64
+    var range: AtlasDocumentByteRange { .init(start: min(anchor, focus), end: max(anchor, focus)) }
+}
+
+struct AtlasDocumentDisplayCopy: Sendable {
+    let target: AtlasDocumentDisplaySelectionTarget
+    let mode: AtlasReaderDocumentCopyMode
+    let value: String
 }
 
 struct AtlasDocumentDisplayPage: Sendable {
@@ -150,6 +272,15 @@ struct AtlasDocumentDisplayPage: Sendable {
     /// overlap vertically when many items occupy the same table/paragraph.
     var top: Double { items.map(\.bounds.y).min() ?? inventory.bounds.y }
     var bottom: Double { items.map(\.bounds.maxY).max() ?? top }
+    func selectionTarget(itemIndex: UInt64, range: AtlasDocumentByteRange? = nil) -> AtlasDocumentDisplaySelectionTarget? {
+        guard let item = items.first(where: { $0.id == itemIndex }), let map = item.textMap,
+              case .text(let text, _, _, _) = item.content else { return nil }
+        let range = range ?? .init(start: 0, end: map.end)
+        guard range.valid(upTo: map.end, nonempty: true),
+              let start = map.utf16(at: range.start), let end = map.utf16(at: range.end) else { return nil }
+        return .init(pageID: id, inventory: inventory, itemIndex: itemIndex, text: text,
+            rendered: range, utf16: .init(start: start, end: end), enclosingOriginal: item.original)
+    }
     var imageTargets: [AtlasDocumentDisplayImageTarget] { items.compactMap(imageTarget) }
     func imageTarget(_ item: AtlasDocumentDisplayItem) -> AtlasDocumentDisplayImageTarget? {
         guard inventory.qualifiedSources, case .image = item.content, let reference = item.imageReference,
@@ -654,6 +785,7 @@ enum AtlasDocumentDisplayWire {
     private struct Item: Decodable {
         let fields: KeyedDecodingContainer<Key>
         let glyphs: [Glyph]
+        let clusters: [AtlasDocumentDisplayCluster]?
         init(from decoder: Decoder) throws {
             fields = try decoder.container(keyedBy: Key.self)
             if fields.contains(Key("glyphs")) {
@@ -668,10 +800,22 @@ enum AtlasDocumentDisplayWire {
                 }
                 self.glyphs = glyphs
             } else { glyphs = [] }
+            if fields.contains(Key("clusters")) {
+                var c = try fields.nestedUnkeyedContainer(forKey: Key("clusters"))
+                if let count = c.count, count > AtlasDocumentDisplayLimits.runGlyphs {
+                    throw AtlasReaderError.invalidResponse
+                }
+                var clusters: [AtlasDocumentDisplayCluster] = []
+                while !c.isAtEnd {
+                    guard clusters.count < AtlasDocumentDisplayLimits.runGlyphs else { throw AtlasReaderError.invalidResponse }
+                    clusters.append(try c.decode(AtlasDocumentDisplayCluster.self))
+                }
+                self.clusters = clusters
+            } else { clusters = nil }
         }
         func text(_ key: String) throws -> String { try fields.decode(String.self, forKey: Key(key)) }
         func value(index: UInt64, inventory: AtlasDocumentDisplayInventory,
-                   glyphCount: inout Int, textBytes: inout Int) throws -> AtlasDocumentDisplayItem {
+                   requireClusters: Bool, glyphCount: inout Int, textBytes: inout Int) throws -> AtlasDocumentDisplayItem {
             let bounds = try fields.decode(AtlasDocumentDisplayRect.self, forKey: Key("bounds"))
             let original = try fields.decodeIfPresent(AtlasDocumentByteRange.self, forKey: Key("enclosing_original_range"))
             guard AtlasReaderWire.integer(try text("item_index")) == index, bounds.valid,
@@ -686,12 +830,17 @@ enum AtlasDocumentDisplayWire {
             let kind = try text("kind")
             let content: AtlasDocumentDisplayItem.Content
             var imageReference: AtlasDocumentDisplayImageReference?
+            var textMap: AtlasDocumentDisplayTextMap?
+            let hasTextMap = clusters != nil || fields.contains(Key("text_direction")) || fields.contains(Key("text_advance"))
+            guard kind == "text" || !hasTextMap else { throw AtlasReaderError.invalidResponse }
             switch kind {
             case "text":
                 let text = try self.text("text"), role = try self.text("color_role")
                 let size = try fields.decode(Double.self, forKey: Key("font_size"))
                 textBytes += text.utf8.count; glyphCount += glyphs.count
-                guard textBytes <= 256 * 1024, glyphCount <= AtlasDocumentDisplayLimits.pageGlyphs,
+                guard text.utf8.count <= AtlasDocumentDisplayLimits.runTextBytes,
+                      textBytes <= (requireClusters ? 128 : 256) * 1024,
+                      glyphCount <= AtlasDocumentDisplayLimits.pageGlyphs,
                       size.isFinite, (1...256).contains(size), role.utf8.count <= 64,
                       text.isEmpty || !glyphs.isEmpty else { throw AtlasReaderError.invalidResponse }
                 let glyphs = try glyphs.map { glyph -> AtlasDocumentDisplayGlyph in
@@ -703,6 +852,11 @@ enum AtlasDocumentDisplayWire {
                         throw AtlasReaderError.invalidResponse
                     }
                     return .init(id: exact, font: font, x: glyph.x, y: glyph.y)
+                }
+                if hasTextMap || requireClusters {
+                    guard let clusters else { throw AtlasReaderError.invalidResponse }
+                    textMap = try .init(text: text, glyphCount: glyphs.count, direction: self.text("text_direction"),
+                        advance: fields.decode(Double.self, forKey: Key("text_advance")), clusters: clusters)
                 }
                 content = .text(text, role: role, size: size, glyphs: glyphs)
             case "vector":
@@ -733,7 +887,7 @@ enum AtlasDocumentDisplayWire {
             default: throw AtlasReaderError.invalidResponse
             }
             return .init(id: index, bounds: bounds, original: original, content: content,
-                imageReference: imageReference)
+                imageReference: imageReference, textMap: textMap)
         }
     }
     static func page(_ json: String?, document: AtlasReaderDocumentInventory,
@@ -745,6 +899,10 @@ enum AtlasDocumentDisplayWire {
             let w = try JSONDecoder().decode(Fields.self, from: data)
             try w.validate(document, command: command)
             let inventory = try w.inventory(document)
+            let selectionEnabled = w.values.contains(Key("selection_scope"))
+            if selectionEnabled, try w.text("selection_scope") != "single-display-text-run" {
+                throw AtlasReaderError.invalidResponse
+            }
             let first = try w.number("first_display_item")
             guard width == nil || width == inventory.width,
                   previous == nil || previous!.matches(inventory),
@@ -770,7 +928,7 @@ enum AtlasDocumentDisplayWire {
                 // prevents accumulating 128 maximum-size glyph arrays first.
                 let row = try rows.decode(Item.self)
                 items.append(try row.value(index: first + UInt64(items.count), inventory: inventory,
-                    glyphCount: &glyphCount, textBytes: &textBytes))
+                    requireClusters: selectionEnabled, glyphCount: &glyphCount, textBytes: &textBytes))
             }
             let remaining = inventory.totalItems - first
             guard UInt64(items.count) <= remaining, remaining == 0 || !items.isEmpty else {
@@ -801,6 +959,57 @@ enum AtlasDocumentDisplayWire {
                 }
             }
             return .init(id: UUID(), inventory: inventory, first: first, items: items, next: next, previous: predecessor)
+        } catch let error as AtlasReaderError { throw error }
+        catch { throw AtlasReaderError.invalidResponse }
+    }
+    static func copy(_ json: String?, target: AtlasDocumentDisplaySelectionTarget,
+                     mode: AtlasReaderDocumentCopyMode) throws -> AtlasDocumentDisplayCopy {
+        do {
+            let document = target.inventory.document
+            let w = try JSONDecoder().decode(Fields.self,
+                from: AtlasReaderWire.admit(json, handle: document.identity.owner))
+            guard try w.header.identity(handle: document.identity.owner).matches(document.identity),
+                  w.header.command == "document-display-copy",
+                  try w.number("document_generation") == document.generation,
+                  try w.number("display_width_points") == target.inventory.width,
+                  try w.number("item_index") == target.itemIndex,
+                  try w.text("selection_scope") == "single-display-text-run",
+                  try w.text("source_mapping") == "enclosing-ast-blocks-not-glyph-exact",
+                  try w.values.decode(AtlasDocumentByteRange.self, forKey: Key("display_text_range")) == target.rendered,
+                  try w.values.decode(AtlasDocumentByteRange.self, forKey: Key("display_utf16_range")) == target.utf16,
+                  w.values.contains(Key("enclosing_original_range")),
+                  try w.values.decodeIfPresent(AtlasDocumentByteRange.self,
+                    forKey: Key("enclosing_original_range")) == target.enclosingOriginal else {
+                throw AtlasReaderError.invalidResponse
+            }
+            let value: String
+            switch mode {
+            case .renderedText:
+                value = try w.text("text")
+                guard try w.text("copy_domain") == "styled-run-utf8",
+                      !w.values.contains(Key("original_hex")),
+                      value.utf8.elementsEqual(target.selectedText.utf8) else { throw AtlasReaderError.invalidResponse }
+            case .enclosingMarkdown, .enclosingMarkdownText:
+                guard let original = target.enclosingOriginal,
+                      target.inventory.qualifiedSources, document.admitsOriginal(original),
+                      original.length <= AtlasReaderLimits.maximumPageBytes else { throw AtlasReaderError.invalidResponse }
+                let hex = try w.text("original_hex")
+                guard AtlasReaderWire.validHex(hex, bytes: original.length) else { throw AtlasReaderError.invalidResponse }
+                if mode == .enclosingMarkdown {
+                    guard try w.text("copy_domain") == "enclosing-original-markdown",
+                          !w.values.contains(Key("text")) else { throw AtlasReaderError.invalidResponse }
+                    value = hex
+                } else {
+                    value = try w.text("text")
+                    guard try w.text("copy_domain") == "enclosing-markdown-text",
+                          UInt64(value.utf8.count) <= AtlasReaderDocumentLimits.sourceBytes,
+                          try AtlasReaderPosition.verifiesSourceOffset(text: value, utf8Offset: 0,
+                              utf16Offset: 0, originalHex: hex, visibleStart: original.start,
+                              originalOffset: original.start, encoding: document.identity.encoding,
+                              hasReplacements: false) else { throw AtlasReaderError.invalidResponse }
+                }
+            }
+            return .init(target: target, mode: mode, value: value)
         } catch let error as AtlasReaderError { throw error }
         catch { throw AtlasReaderError.invalidResponse }
     }

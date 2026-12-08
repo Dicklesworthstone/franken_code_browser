@@ -34,6 +34,9 @@ private func fcb_reader_document_display_page(_ handle: UInt64, _ generation: UI
 private func fcb_reader_document_display_font(_ handle: UInt64, _ generation: UInt64, _ font: UInt64, _ offset: UInt64, _ count: UInt64) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("fcb_reader_document_display_from_source")
 private func fcb_reader_document_display_from_source(_ handle: UInt64, _ generation: UInt64, _ offset: UInt64, _ count: UInt64) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("fcb_reader_document_display_copy")
+private func fcb_reader_document_display_copy(_ handle: UInt64, _ generation: UInt64, _ width: UInt64,
+    _ item: UInt64, _ start: UInt64, _ end: UInt64, _ mode: UInt8) -> UnsafeMutablePointer<CChar>?
 
 @_silgen_name("fcb_reader_document_images_authorize")
 private func fcb_reader_document_images_authorize(_ handle: UInt64, _ generation: UInt64,
@@ -77,7 +80,7 @@ extension AtlasReaderDocumentTransport {
     imageChunk: { take(fcb_reader_document_image_chunk($0, $1, $2, $3, $4, $5)) },
     find: { handle, generation, needle, first, count in
         needle.withCString { take(fcb_reader_document_find(handle, generation, $0, first, count)) }
-    })
+    }, displayCopy: { take(fcb_reader_document_display_copy($0, $1, $2, $3, $4, $5, $6)) })
 
     private static func take(_ pointer: UnsafeMutablePointer<CChar>?) -> String? {
         guard let pointer else { return nil }

@@ -461,7 +461,157 @@ import CryptoKit
         }
     }
 
-    static func main() throws {
+    static func selectableWire() -> [String: Any] {
+        // Three upstream cluster boundaries: a ligature, a combining sequence,
+        // and a supplementary scalar. Glyph count is intentionally unrelated
+        // to either the UTF-8 or native UTF-16 length.
+        var w = wire(), row = item(glyphs: [glyph(), glyph(), glyph()])
+        row["text"] = "ffi" + "e\u{301}" + "😀"
+        row["text_direction"] = "left-to-right"; row["text_advance"] = 36
+        func cluster(_ a: Int, _ b: Int, _ u: Int, _ v: Int, _ g: Int, _ x: Int, _ y: Int) -> [String: Any] {
+            ["utf8_range": ["start": String(a), "end": String(b)],
+             "utf16_range": ["start": String(u), "end": String(v)],
+             "glyph_range": ["start": String(g), "end": String(g + 1)], "x_start": x, "x_end": y]
+        }
+        row["clusters"] = [cluster(0, 3, 0, 3, 0, 0, 12), cluster(3, 6, 3, 5, 1, 12, 22), cluster(6, 10, 5, 7, 2, 22, 36)]
+        w["selection_scope"] = "single-display-text-run"; w["display_items"] = [row]
+        return w
+    }
+    static func selectionReceipt(_ target: AtlasDocumentDisplaySelectionTarget) -> [String: Any] {
+        var w = wire()
+        w["command"] = "document-display-copy"; w["selection_scope"] = "single-display-text-run"
+        w["item_index"] = String(target.itemIndex); w["display_width_points"] = String(target.inventory.width)
+        w["document_generation"] = String(target.inventory.document.generation)
+        w["display_text_range"] = ["start": String(target.rendered.start), "end": String(target.rendered.end)]
+        w["display_utf16_range"] = ["start": String(target.utf16.start), "end": String(target.utf16.end)]
+        if let original = target.enclosingOriginal {
+            w["enclosing_original_range"] = ["start": String(original.start), "end": String(original.end)]
+        } else { w["enclosing_original_range"] = NSNull() }
+        w["copy_domain"] = "styled-run-utf8"; w["text"] = target.selectedText
+        for key in ["display_items", "display_bounds", "fonts", "rendering", "native_shaped", "glyph_shaped"] { w.removeValue(forKey: key) }
+        return w
+    }
+    static func selectionCases() throws {
+        let legacy = try decode(wire())
+        precondition(legacy.selectionTarget(itemIndex: 0) == nil, "Legacy glyph quads cannot invent text boundaries")
+        let page = try decode(selectableWire()), map = page.items[0].textMap!
+        precondition(map.caret(nearest: 5) == 0 && map.caret(nearest: 7) == 3)
+        precondition(map.caret(nearest: 15) == 3 && map.caret(nearest: 20) == 6)
+        precondition(map.adjacent(to: 0, forward: true) == 3 && map.adjacent(to: 6, forward: false) == 3)
+        precondition(map.utf16(at: 1) == nil && map.utf16(at: 4) == nil && map.utf16(at: 8) == nil)
+        precondition(page.selectionTarget(itemIndex: 0, range: .init(start: 1, end: 3)) == nil)
+        precondition(page.selectionTarget(itemIndex: 0, range: .init(start: 3, end: 3)) == nil)
+        let target = page.selectionTarget(itemIndex: 0, range: .init(start: 3, end: 10))!
+        precondition(target.selectedText.utf8.elementsEqual("e\u{301}😀".utf8))
+        precondition(target.utf16 == .init(start: 3, end: 7))
+        let rects = map.rects(for: target.rendered, in: page.items[0].bounds)
+        precondition(rects.count == 2 && rects[0].x == 12 && rects[0].width == 10 && rects[1].width == 14)
+        let copied = try AtlasDocumentDisplayWire.copy(json(selectionReceipt(target)), target: target, mode: .renderedText)
+        precondition(copied.target == target && copied.value.utf8.elementsEqual(target.selectedText.utf8))
+        for (field, value) in [
+            ("item_index", "1"), ("display_width_points", "201"), ("owner", "8"),
+            ("document_generation", "6"), ("copy_domain", "rendered-text-utf8"),
+            ("selection_scope", "whole-document"), ("text", "é😀"), ("original_hex", "")
+        ] {
+            var w = selectionReceipt(target); w[field] = value
+            do { _ = try AtlasDocumentDisplayWire.copy(json(w), target: target, mode: .renderedText)
+                preconditionFailure("Styled copy accepted \(field)")
+            } catch AtlasReaderError.invalidResponse { }
+        }
+        for field in ["display_text_range", "display_utf16_range", "enclosing_original_range"] {
+            var w = selectionReceipt(target); w[field] = ["start": "0", "end": "10"]
+            do { _ = try AtlasDocumentDisplayWire.copy(json(w), target: target, mode: .renderedText)
+                preconditionFailure("Styled copy accepted a different \(field)")
+            } catch AtlasReaderError.invalidResponse { }
+        }
+        for field in ["text_direction", "text_advance", "clusters"] {
+            var w = selectableWire(), row = (w["display_items"] as! [[String: Any]])[0]
+            row.removeValue(forKey: field); w["display_items"] = [row]; rejects(w, "missing \(field)")
+        }
+        for field in ["utf8_range", "utf16_range", "glyph_range"] {
+            var w = selectableWire(), row = (w["display_items"] as! [[String: Any]])[0]
+            var clusters = row["clusters"] as! [[String: Any]]
+            clusters[1][field] = ["start": "3", "end": "5"]
+            row["clusters"] = clusters; w["display_items"] = [row]
+            // The valid middle UTF-16 range is deliberately changed separately.
+            if field == "utf16_range" {
+                clusters[1][field] = ["start": "3", "end": "4"]
+                row["clusters"] = clusters; w["display_items"] = [row]
+            }
+            rejects(w, "forged \(field)")
+        }
+        do {
+            var w = selectableWire(), row = (w["display_items"] as! [[String: Any]])[0]
+            row["text_direction"] = "right-to-left"; w["display_items"] = [row]
+            rejects(w, "unqualified direction")
+            row["text_direction"] = "left-to-right"; row["text_advance"] = 35; w["display_items"] = [row]
+            rejects(w, "inconsistent run advance")
+        }
+        do {
+            var w = selectableWire(), row = (w["display_items"] as! [[String: Any]])[0]
+            row["enclosing_original_range"] = NSNull(); w["display_items"] = [row]
+            w["source_ranges_qualified"] = false
+            let generated = try decode(w).selectionTarget(itemIndex: 0)!
+            _ = try AtlasDocumentDisplayWire.copy(json(selectionReceipt(generated)), target: generated, mode: .renderedText)
+            var forged = selectionReceipt(generated)
+            forged["copy_domain"] = "enclosing-markdown-text"; forged["original_hex"] = ""
+            do { _ = try AtlasDocumentDisplayWire.copy(json(forged), target: generated, mode: .enclosingMarkdownText)
+                preconditionFailure("Generated text invented enclosing Markdown")
+            } catch AtlasReaderError.invalidResponse { }
+        }
+        do {
+            // The enclosing-source action is independent of the selected run
+            // substring and preserves the capture's exact decoded text.
+            var w = selectionReceipt(target)
+            let source = "# " + String(repeating: "x", count: 17) + "\n"
+            w["copy_domain"] = "enclosing-markdown-text"; w["text"] = source
+            w["original_hex"] = source.utf8.map { String(format: "%02x", $0) }.joined()
+            let copy = try AtlasDocumentDisplayWire.copy(json(w), target: target, mode: .enclosingMarkdownText)
+            precondition(copy.value == source)
+            w["text"] = target.selectedText
+            do { _ = try AtlasDocumentDisplayWire.copy(json(w), target: target, mode: .enclosingMarkdownText)
+                preconditionFailure("Selected reading text masqueraded as original Markdown")
+            } catch AtlasReaderError.invalidResponse { }
+        }
+    }
+    @MainActor static func selectionAdmission() throws {
+        let state = AtlasReaderDocumentState()
+        let info = AtlasReaderInfo(identity: document.identity, origin: "host-supplied", captureSHA256: nil)
+        let prepare = try state.admit(.prepare(width: document.width), info: info)
+        let logical = AtlasReaderDocumentInventory(identity: document.identity, generation: prepare.generation,
+            width: document.width, totalLines: 0, totalHeadings: 0, renderedBytes: 0, sourceBase: 0)
+        let logicalPage = AtlasReaderDocumentPage(id: UUID(), inventory: logical, first: 0, lines: [], next: nil,
+            wholeDocumentVisible: true)
+        let headings = AtlasReaderDocumentHeadings(id: UUID(), inventory: logical, first: 0, rows: [], next: nil)
+        try state.accept(.prepared(logicalPage, headings), job: prepare)
+        let display = try state.admit(.prepareDisplay(width: 200), info: info)
+        var w = selectableWire(); w["document_generation"] = String(prepare.generation)
+        let page = try AtlasDocumentDisplayWire.page(json(w), document: logical,
+            command: "document-display-prepare", first: 0, width: 200)
+        try state.accept(.display(page, fonts: nil), job: display)
+        let target = page.selectionTarget(itemIndex: 0)!
+        let copy = try state.admit(.displayCopy(target, .renderedText), info: info)
+        let result = try copy.decode(json(selectionReceipt(target)))
+        try state.accept(result, job: copy)
+        let stale = try state.admit(.displayCopy(target, .renderedText), info: info)
+        let pageJob = try state.admit(.displayPage(first: 0), info: info)
+        let replacement = AtlasDocumentDisplayPage(id: UUID(), inventory: page.inventory,
+            first: 0, items: page.items, next: nil)
+        try state.accept(.display(replacement, fonts: nil), job: pageJob)
+        do { try state.accept(result, job: stale); preconditionFailure("Replaced page published stale copy") }
+        catch AtlasReaderError.canceled { }
+        do { _ = try state.admit(.displayCopy(target, .renderedText), info: info)
+            preconditionFailure("Old page token admitted selection after paging")
+        } catch AtlasReaderError.invalidInput { }
+        state.revoke()
+        do { _ = try state.admit(.displayCopy(replacement.selectionTarget(itemIndex: 0)!, .renderedText), info: info)
+            preconditionFailure("Revoked document admitted selection copy")
+        } catch AtlasReaderError.unavailable { }
+    }
+
+    @MainActor static func main() throws {
+        try selectionCases()
+        try selectionAdmission()
         try expandedInventoryPages()
         try utf16Documents()
         try savedImageReceipts()

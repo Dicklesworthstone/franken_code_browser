@@ -1006,6 +1006,28 @@ struct AtlasDocumentWheelPaging {
             }
         }
     }
+    func copyDisplaySelection(_ target: AtlasDocumentDisplaySelectionTarget,
+                              mode: AtlasReaderDocumentCopyMode, deliver: @escaping Clipboard) {
+        guard canNavigate, showsStyled,
+              displayPage?.selectionTarget(itemIndex: target.itemIndex, range: target.rendered) == target,
+              mode == .renderedText || (target.inventory.qualifiedSources && target.enclosingOriginal != nil) else { return }
+        perform(.displayCopy(target, mode), notice: "Preparing selected text…") { model, result in
+            guard case .displayCopy(let copy) = result, copy.target == target, copy.mode == mode,
+                  model.showsStyled,
+                  model.displayPage?.selectionTarget(itemIndex: target.itemIndex, range: target.rendered) == target else {
+                throw AtlasReaderError.invalidResponse
+            }
+            let ticket = model.operation
+            let success = deliver(copy.value)
+            guard model.operation == ticket else { return }
+            guard success else { model.notice = "Clipboard changed or could not be written. Select Copy again to retry."; return }
+            switch mode {
+            case .renderedText: model.notice = "Copied selected reading text."
+            case .enclosingMarkdown: model.notice = "Copied enclosing original Markdown bytes as hex."
+            case .enclosingMarkdownText: model.notice = "Copied enclosing Markdown block."
+            }
+        }
+    }
     func allows(_ target: AtlasReaderDocumentTarget) -> Bool {
         canNavigate && page?.target(at: target.line.id) == target
     }

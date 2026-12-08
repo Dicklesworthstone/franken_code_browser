@@ -3,8 +3,8 @@ import AppKit
 import CoreText
 
 /// Native drawing of the supplied glyph IDs. The engine owns all wrapping,
-/// shaping, layout and source correspondence. Text mode remains the native text
-/// selection route; this surface selects qualified enclosing source blocks.
+/// shaping, layout and source correspondence. Selection is bounded to one
+/// displayed run and uses its supplied cluster carets, including ligatures.
 @MainActor struct AtlasDocumentDisplayView: View {
     let page: AtlasDocumentDisplayPage
     let fonts: [AtlasDocumentDisplayFont]
@@ -14,16 +14,34 @@ import CoreText
     var arrival: AtlasDocumentPageTurn?
     var findBlock: AtlasDocumentByteRange?
     var turnPage: ((AtlasDocumentPageTurn) -> Bool)?
+    let copySelection: (AtlasDocumentDisplaySelectionTarget, AtlasReaderDocumentCopyMode) -> Void
     let openSource: (AtlasDocumentDisplayItem) -> Void
+    @State private var selected: AtlasDocumentDisplaySelectionTarget?
     @AtlasAppearance private var appearance
+
+    private var currentSelection: AtlasDocumentDisplaySelectionTarget? {
+        guard let selected,
+              page.selectionTarget(itemIndex: selected.itemIndex, range: selected.rendered) == selected else { return nil }
+        return selected
+    }
 
     var body: some View {
         VStack(spacing: 0) {
             HStack {
-                Text(findBlock == nil ? "Click an element to show its captured Markdown block."
+                Text(findBlock == nil ? "Drag to select within one text run. ⌘A selects that run; ⌘C copies reading text."
                     : "Marked elements belong to the Markdown block containing this match.")
                     .font(.caption).foregroundStyle(.secondary)
                 Spacer()
+                Menu("Copy selection") {
+                    if let target = currentSelection {
+                        Button("Copy selected reading text") { copySelection(target, .renderedText) }
+                        if target.enclosingOriginal != nil {
+                            Button("Copy enclosing Markdown block") { copySelection(target, .enclosingMarkdownText) }
+                        }
+                    }
+                }
+                .disabled(!enabled || currentSelection == nil)
+                .accessibilityHint("Copies selected text from one displayed run. Markdown copy includes the entire enclosing block.")
                 Menu("Show source") {
                     ForEach(page.items.filter { $0.original != nil && $0.readingText != nil }) { item in
                         Button(String((item.readingText ?? "").prefix(90))) { openSource(item) }
@@ -34,24 +52,40 @@ import CoreText
             }.padding(8)
             DisplayScrollCanvas(page: page, fonts: fonts, palette: appearance,
                 enabled: enabled, canPrevious: canPrevious, canNext: canNext,
-                arrival: arrival, findBlock: findBlock, turnPage: turnPage, openSource: openSource)
+                arrival: arrival, findBlock: findBlock, turnPage: turnPage,
+                selectionChanged: { selected = $0 }, copySelection: copySelection, openSource: openSource)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .accessibilityRepresentation {
                     VStack(alignment: .leading) {
+                        if let selection = currentSelection {
+                            Text(verbatim: selection.selectedText).accessibilityLabel("Selected reading text")
+                            Button("Copy selected reading text") { copySelection(selection, .renderedText) }
+                                .disabled(!enabled)
+                        }
                         ForEach(page.items) { item in
                             if let text = item.readingText {
+                                if let target = page.selectionTarget(itemIndex: item.id) {
+                                    Text(verbatim: text)
+                                    Button("Copy this text run") { copySelection(target, .renderedText) }
+                                        .disabled(!enabled).accessibilityHint("Copies the complete displayed text run")
+                                    if target.enclosingOriginal != nil {
+                                        Button("Copy enclosing Markdown block") { copySelection(target, .enclosingMarkdownText) }
+                                            .disabled(!enabled)
+                                    }
+                                }
                                 if item.original != nil {
-                                    Button(text) { openSource(item) }
+                                    Button("Show Markdown: " + String(text.prefix(90))) { openSource(item) }
                                         .disabled(!enabled)
                                         .accessibilityHint(item.original == findBlock
                                             ? "In the block containing the selected Find match. Shows the enclosing Markdown."
                                             : "Shows the enclosing captured Markdown")
-                                } else { Text(verbatim: text) }
+                                } else if item.textMap == nil { Text(verbatim: text) }
                             }
                         }
                     }
                 }
         }
+        .onChange(of: page.id) { _ in selected = nil }
     }
 }
 
@@ -64,6 +98,8 @@ import CoreText
     let arrival: AtlasDocumentPageTurn?
     let findBlock: AtlasDocumentByteRange?
     let turnPage: ((AtlasDocumentPageTurn) -> Bool)?
+    let selectionChanged: (AtlasDocumentDisplaySelectionTarget?) -> Void
+    let copySelection: (AtlasDocumentDisplaySelectionTarget, AtlasReaderDocumentCopyMode) -> Void
     let openSource: (AtlasDocumentDisplayItem) -> Void
 
     func makeNSView(context: Context) -> DocumentScrollView {
@@ -81,7 +117,8 @@ import CoreText
         scroll.canNext = canNext && enabled
         scroll.turnPage = turnPage
         scroll.canvas.install(page, fonts: fonts, palette: palette, enabled: enabled,
-            findBlock: findBlock, openSource: openSource)
+            findBlock: findBlock, selectionChanged: selectionChanged, copySelection: copySelection,
+            openSource: openSource)
         scroll.installGeometry(page, arrival: arrival)
     }
 }
@@ -156,20 +193,30 @@ import CoreText
     private var drawings: [Drawing] = []
     private var palette = AtlasAppearancePalette.light
     private var enabled = false
-    private var selection: UInt64?
+    private var selection: AtlasDocumentDisplaySelection?
+    private var dragging = false
     private var findBlock: AtlasDocumentByteRange?
     private var openSource: ((AtlasDocumentDisplayItem) -> Void)?
+    private var selectionChanged: ((AtlasDocumentDisplaySelectionTarget?) -> Void)?
+    private var copySelection: ((AtlasDocumentDisplaySelectionTarget, AtlasReaderDocumentCopyMode) -> Void)?
     override var isFlipped: Bool { true }
     override var isOpaque: Bool { true }
+    override var acceptsFirstResponder: Bool { true }
 
     func install(_ page: AtlasDocumentDisplayPage, fonts: [AtlasDocumentDisplayFont],
                  palette: AtlasAppearancePalette, enabled: Bool, findBlock: AtlasDocumentByteRange?,
+                 selectionChanged: @escaping (AtlasDocumentDisplaySelectionTarget?) -> Void,
+                 copySelection: @escaping (AtlasDocumentDisplaySelectionTarget, AtlasReaderDocumentCopyMode) -> Void,
                  openSource: @escaping (AtlasDocumentDisplayItem) -> Void) {
         self.findBlock = findBlock
-        let changed = self.page?.id != page.id || self.page?.imageRevision != page.imageRevision
+        let newPage = self.page?.id != page.id
+        let changed = newPage || self.page?.imageRevision != page.imageRevision
         self.page = page; self.palette = palette; self.enabled = enabled; self.openSource = openSource
+        self.selectionChanged = selectionChanged; self.copySelection = copySelection
+        if newPage { selection = nil; dragging = false }
+        if !enabled { dragging = false }
         if changed {
-            selection = nil; drawings = []
+            drawings = []
             var nativeFonts: [FontKey: CTFont] = [:]
             func font(_ index: UInt64, size: Double) -> CTFont? {
                 let key = FontKey(index: index, size: size)
@@ -221,6 +268,7 @@ import CoreText
                 }
             }
         }
+        window?.invalidateCursorRects(for: self)
         needsDisplay = true
     }
 
@@ -230,6 +278,10 @@ import CoreText
         context.fill(bounds)
         context.saveGState()
         context.translateBy(x: 16 - page.inventory.bounds.x, y: 16 - page.top)
+        if let selection, let item = selectedItem, let map = item.textMap {
+            context.setFillColor(palette.selection.nsColor.withAlphaComponent(palette.increasedContrast ? 0.5 : 0.28).cgColor)
+            for box in map.rects(for: selection.range, in: item.bounds) { context.fill(rectangle(box)) }
+        }
         for drawing in drawings {
             switch drawing {
             case .glyphs(let run):
@@ -272,10 +324,13 @@ import CoreText
                     width: palette.increasedContrast ? 4 : 2, height: max(2, item.bounds.height)))
             }
         }
-        if let selection, let item = page.items.first(where: { $0.id == selection }) {
+        if let selection, let item = selectedItem, let map = item.textMap,
+           selection.anchor == selection.focus, let x = map.x(at: selection.focus), window?.firstResponder === self {
             context.setStrokeColor(palette.selection.cgColor)
             context.setLineWidth(palette.increasedContrast ? 2 : 1)
-            context.stroke(rectangle(item.bounds).insetBy(dx: -2, dy: -2))
+            context.move(to: CGPoint(x: item.bounds.x + x, y: item.bounds.y))
+            context.addLine(to: CGPoint(x: item.bounds.x + x, y: item.bounds.maxY))
+            context.strokePath()
         }
         context.restoreGState()
     }
@@ -311,14 +366,153 @@ import CoreText
         context.strokePath()
         context.restoreGState()
     }
-    override func mouseUp(with event: NSEvent) {
-        guard enabled, let page else { return }
+    private var selectedItem: AtlasDocumentDisplayItem? {
+        guard let selection else { return nil }
+        return page?.items.first { $0.id == selection.itemIndex }
+    }
+    private var target: AtlasDocumentDisplaySelectionTarget? {
+        guard let selection else { return nil }
+        return page?.selectionTarget(itemIndex: selection.itemIndex, range: selection.range)
+    }
+    private func publishSelection() {
+        needsDisplay = true
+        selectionChanged?(target)
+    }
+    private func documentPoint(_ event: NSEvent) -> CGPoint? {
+        guard let page else { return nil }
         let point = convert(event.locationInWindow, from: nil)
-        let sourcePoint = CGPoint(x: point.x - 16 + page.inventory.bounds.x, y: point.y - 16 + page.top)
-        guard let item = page.items.reversed().first(where: {
-            $0.original != nil && $0.readingText != nil && rectangle($0.bounds).contains(sourcePoint)
-        }) else { return }
-        selection = item.id; needsDisplay = true
+        return CGPoint(x: point.x - 16 + page.inventory.bounds.x, y: point.y - 16 + page.top)
+    }
+    private func textItem(at point: CGPoint) -> AtlasDocumentDisplayItem? {
+        page?.items.reversed().first { $0.textMap != nil && rectangle($0.bounds).contains(point) }
+    }
+    override func becomeFirstResponder() -> Bool {
+        if selection == nil, let item = page?.items.first(where: { ($0.textMap?.end ?? 0) > 0 }) {
+            selection = .init(itemIndex: item.id, anchor: 0, focus: 0)
+        }
+        needsDisplay = true
+        return true
+    }
+    override func resignFirstResponder() -> Bool { needsDisplay = true; return true }
+    override func resetCursorRects() {
+        guard enabled, let page else { return }
+        for item in page.items where item.textMap != nil {
+            addCursorRect(rectangle(item.bounds).offsetBy(dx: 16 - page.inventory.bounds.x, dy: 16 - page.top), cursor: .iBeam)
+        }
+    }
+    override func mouseDown(with event: NSEvent) {
+        guard enabled, let point = documentPoint(event) else { return }
+        window?.makeFirstResponder(self)
+        guard let item = textItem(at: point), let map = item.textMap else {
+            selection = nil; publishSelection()
+            if let item = page?.items.reversed().first(where: {
+                $0.original != nil && $0.readingText != nil && rectangle($0.bounds).contains(point)
+            }) { openSource?(item) }
+            return
+        }
+        let caret = map.caret(nearest: point.x - item.bounds.x)
+        if event.clickCount > 1 {
+            selection = .init(itemIndex: item.id, anchor: 0, focus: map.end)
+        } else if event.modifierFlags.contains(.shift), var previous = selection, previous.itemIndex == item.id {
+            previous.focus = caret; selection = previous
+        } else { selection = .init(itemIndex: item.id, anchor: caret, focus: caret) }
+        dragging = event.clickCount == 1
+        publishSelection()
+    }
+    override func mouseDragged(with event: NSEvent) {
+        guard enabled, dragging, var selection, let item = selectedItem, let map = item.textMap,
+              let point = documentPoint(event) else { return }
+        selection.focus = point.y < item.bounds.y ? 0 : point.y > item.bounds.maxY ? map.end
+            : map.caret(nearest: point.x - item.bounds.x)
+        self.selection = selection
+        publishSelection()
+        autoscroll(with: event)
+    }
+    override func mouseUp(with event: NSEvent) { dragging = false }
+
+    @objc(copy:) private func copyReadingText(_ sender: Any?) {
+        guard enabled, let target else { return }
+        copySelection?(target, .renderedText)
+    }
+    @objc private func copyMarkdownBlock(_ sender: Any?) {
+        guard enabled, let target, target.enclosingOriginal != nil else { return }
+        copySelection?(target, .enclosingMarkdownText)
+    }
+    @objc private func showMarkdownBlock(_ sender: Any?) {
+        guard enabled, let item = selectedItem, item.original != nil else { return }
         openSource?(item)
+    }
+    @objc(selectAll:) private func selectCurrentRun(_ sender: Any?) {
+        guard enabled, let item = selectedItem ?? page?.items.first(where: { ($0.textMap?.end ?? 0) > 0 }),
+              let map = item.textMap else { return }
+        selection = .init(itemIndex: item.id, anchor: 0, focus: map.end)
+        publishSelection()
+    }
+    override func menu(for event: NSEvent) -> NSMenu? {
+        guard enabled, let point = documentPoint(event), let item = textItem(at: point), let map = item.textMap else { return nil }
+        window?.makeFirstResponder(self)
+        if selection?.itemIndex != item.id || target == nil {
+            selection = .init(itemIndex: item.id, anchor: 0, focus: map.end)
+            publishSelection()
+        }
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        func add(_ title: String, _ action: Selector, enabled: Bool = true) {
+            let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
+            item.target = self; item.isEnabled = enabled; menu.addItem(item)
+        }
+        add("Copy selected reading text", #selector(copyReadingText(_:)), enabled: target != nil)
+        add("Select this text run", #selector(selectCurrentRun(_:)))
+        if item.original != nil {
+            menu.addItem(.separator())
+            add("Copy enclosing Markdown block", #selector(copyMarkdownBlock(_:)), enabled: target != nil)
+            add("Show enclosing Markdown block", #selector(showMarkdownBlock(_:)))
+        }
+        return menu
+    }
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        guard window?.firstResponder === self, enabled, event.modifierFlags.contains(.command),
+              !event.modifierFlags.contains(.control), !event.modifierFlags.contains(.option) else {
+            return super.performKeyEquivalent(with: event)
+        }
+        switch event.charactersIgnoringModifiers?.lowercased() {
+        case "c": copyReadingText(nil); return true
+        case "a": selectCurrentRun(nil); return true
+        default: return super.performKeyEquivalent(with: event)
+        }
+    }
+    override func keyDown(with event: NSEvent) {
+        guard enabled, var selection, let item = selectedItem, let map = item.textMap,
+              event.modifierFlags.intersection([.control, .option]).isEmpty else {
+            super.keyDown(with: event); return
+        }
+        let extending = event.modifierFlags.contains(.shift)
+        switch event.keyCode {
+        case 123, 124, 115, 119:
+            let forward = event.keyCode == 124 || event.keyCode == 119
+            if event.modifierFlags.contains(.command) || event.keyCode == 115 || event.keyCode == 119 {
+                selection.focus = forward ? map.end : 0
+            } else if !extending, selection.anchor != selection.focus {
+                selection.focus = forward ? selection.range.end : selection.range.start
+            } else { selection.focus = map.adjacent(to: selection.focus, forward: forward) }
+            if !extending { selection.anchor = selection.focus }
+            self.selection = selection
+        case 125, 126:
+            // Move focus between displayed runs; extending a selection never
+            // invents joins or source mappings across separate runs.
+            guard !extending, let page else { return }
+            let runs = page.items.filter { ($0.textMap?.end ?? 0) > 0 }
+            guard let index = runs.firstIndex(where: { $0.id == item.id }) else { return }
+            let next = event.keyCode == 125 ? index + 1 : index - 1
+            guard runs.indices.contains(next) else { return }
+            self.selection = .init(itemIndex: runs[next].id, anchor: 0, focus: 0)
+        case 36: showMarkdownBlock(nil); return
+        case 53: self.selection = nil
+        default: super.keyDown(with: event); return
+        }
+        publishSelection()
+        if let item = selectedItem, let page {
+            scrollToVisible(rectangle(item.bounds).offsetBy(dx: 16 - page.inventory.bounds.x, dy: 16 - page.top))
+        }
     }
 }

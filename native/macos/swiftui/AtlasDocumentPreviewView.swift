@@ -171,7 +171,7 @@ import AppKit
             AtlasDocumentDisplayView(page: page, fonts: model.displayFonts, enabled: model.canNavigate,
                 canPrevious: model.canDisplayBack, canNext: model.canDisplayNext,
                 arrival: model.wheelArrival(for: page.id), findBlock: model.styledFindBlock(on: page),
-                turnPage: { model.turnDisplayPage($0, from: page.id) }) { item in
+                turnPage: { model.turnDisplayPage($0, from: page.id) }, copySelection: copyDisplaySelection) { item in
                 model.showDisplaySource(item, pageID: page.id, navigate: embedded ? openSource : nil)
             }
         } else if let page = model.page {
@@ -412,6 +412,18 @@ import AppKit
         model.copy(target, mode: mode) { text in
             NSPasteboard.general.clearContents()
             return NSPasteboard.general.setString(text, forType: .string)
+        }
+    }
+    private func copyDisplaySelection(_ target: AtlasDocumentDisplaySelectionTarget,
+                                      mode: AtlasReaderDocumentCopyMode) {
+        let pasteboard = NSPasteboard.general
+        let changeCount = pasteboard.changeCount
+        model.copyDisplaySelection(target, mode: mode) { text in
+            // An asynchronous copy cannot overwrite a newer clipboard change.
+            // No rollback is attempted after native publication begins.
+            guard pasteboard.changeCount == changeCount else { return false }
+            pasteboard.clearContents()
+            return pasteboard.setString(text, forType: .string)
         }
     }
 }
