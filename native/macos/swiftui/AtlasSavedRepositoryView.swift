@@ -1354,22 +1354,29 @@ private final class AtlasSavedIndexRefreshAccess {
             })) {
                 ForEach(AtlasSavedDirection.allCases) { direction in
                     Text(direction.label).tag(direction)
-                        .disabled(direction != .all && model.selectedMember == nil)
+                        .disabled((direction != .all && model.selectedMember == nil)
+                            || (direction.isGraph && (!model.documentationGraphAvailable || model.selectedMember?.captured != true)))
                 }
             }.pickerStyle(.segmented).disabled(!model.canOperate || model.relationshipGeneration == nil)
             if model.direction != .all, let member = model.selectedMember {
-                Text("\(model.direction == .incoming ? "Links to" : "Links from") \(member.path.display)")
+                Text("\(model.direction.selectionLabel) \(member.path.display)")
                     .font(.caption).lineLimit(2).textSelection(.enabled)
             }
-            if let page = model.relationships {
+            if let path = model.documentationPath, model.documentationPathIsCurrent {
+                documentationPathPanel(path)
+            } else if model.documentationPathPending {
+                ProgressView("Finding a captured documentation path…").frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if let page = model.relationships {
                 coverage(page)
                 Divider()
                 if page.links.isEmpty {
                     VStack(alignment: .leading, spacing: 8) {
                         Text("No matching retained links.").font(.headline)
-                        Text(page.complete
-                            ? "No matching destinations were found in the Markdown documents parsed from this saved manifest."
-                            : "Coverage is partial. An empty result cannot establish that a member has no links or backlinks.")
+                        Text(page.direction.isGraph
+                            ? "No matching captured links occur in this projection. Unavailable destinations and unparsed documents can contain additional routes."
+                            : (page.complete
+                                ? "No matching destinations were found in the Markdown documents parsed from this saved manifest."
+                                : "Coverage is partial. An empty result cannot establish that a member has no links or backlinks."))
                             .font(.callout).foregroundStyle(.secondary)
                     }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading).padding(.top, 10)
                 } else {
@@ -1381,8 +1388,8 @@ private final class AtlasSavedIndexRefreshAccess {
                 }
                 HStack {
                     Button("Previous links") {
-                        model.loadRelationships(direction: page.direction, start: page.start >= 64 ? page.start - 64 : 0)
-                    }.disabled(!model.canOperate || page.start == 0)
+                        if let previous = model.previousRelationshipStart { model.loadRelationships(direction: page.direction, start: previous) }
+                    }.disabled(!model.canOperate || model.previousRelationshipStart == nil)
                     Spacer()
                     Text("\(page.start)..<\(page.start + UInt64(page.links.count)) of \(page.matching)")
                         .font(.caption).foregroundStyle(.secondary)
@@ -1395,14 +1402,14 @@ private final class AtlasSavedIndexRefreshAccess {
                 VStack(alignment: .leading, spacing: 10) {
                     Text(model.busy ? "Preparing saved relationship metadata…" : "Build documentation links to follow this saved repository.")
                         .font(.headline)
-                    Text("The build reads captured Markdown and resolves exact saved member names. Select a member to view its outgoing links or backlinks.")
+                    Text("The build reads captured Markdown and resolves exact saved member names. Select a member to view outgoing links and backlinks, or a captured member to follow linked descendants, link ancestors and cycles.")
                     Text("Each build admits up to 4,096 links and 32 MiB of Markdown source, with a 256 KiB limit per document. Omitted and unavailable documents are reported.")
                         .font(.caption).foregroundStyle(.secondary)
                 }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading).padding(.top, 12)
             }
         }.padding(.leading, 8)
     }
-    private func coverage(_ page: AtlasSavedRelationships) -> some View {
+    private func coverage(_ page: AtlasSavedRelationships, showGraph: Bool = true) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack {
                 Label(page.complete ? "Complete for the parsed saved manifest" : "Partial documentation coverage",
@@ -1425,6 +1432,15 @@ private final class AtlasSavedIndexRefreshAccess {
                         .font(.caption).foregroundStyle(.orange)
                 }
             }
+            if showGraph, let graph = page.graph {
+                Text("\(graph.reachable) other captured files · \(graph.edges) distinct captured edges · \(graph.omitted) retained links without captured destinations")
+                    .font(.caption)
+                Text(graph.hasCycle ? "The selected file belongs to a captured documentation cycle."
+                    : "No captured documentation cycle contains the selected file.")
+                    .font(.caption).foregroundStyle(.secondary)
+                Text("Markdown navigation only. Source-code imports are shown separately; omitted or unparsed documentation may change reachability.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
         }.textSelection(.enabled)
     }
     private func linkRow(_ link: AtlasSavedLink, in page: AtlasSavedRelationships) -> some View {
@@ -1442,9 +1458,17 @@ private final class AtlasSavedIndexRefreshAccess {
                 Text(link.targetNavigationDescription)
                     .font(.caption).foregroundStyle(.secondary)
             }
+            if let depth = link.graphDepth {
+                Text("Source document depth: \(depth) \(depth == 1 ? "hop" : "hops") \(page.direction == .dependents ? "to" : "from") the selected file")
+                    .font(.caption2).foregroundStyle(.secondary)
+            }
             HStack {
                 Text("Captured document evidence").font(.caption2).foregroundStyle(.secondary)
                 Spacer()
+                if page.direction.isGraph {
+                    Button("Explain path") { model.explainDocumentationLink(link, from: page) }
+                        .disabled(!model.relationshipsAreCurrent || !link.canOpenTarget)
+                }
                 Button("Read source document") { openLink(link, from: page, side: .evidence) }
                 Button(link.targetActionLabel) { openLink(link, from: page, side: .target) }
                     .disabled(!link.canOpenTarget)
@@ -1732,6 +1756,68 @@ private final class AtlasSavedIndexRefreshAccess {
     private func openLink(_ link: AtlasSavedLink, from page: AtlasSavedRelationships, side: AtlasSavedLinkSide) {
         launchReader {
             try await model.openLink(link, from: page, side: side, readerTransport: .native,
+                search: .native, outline: .native, document: .native)
+        }
+    }
+
+    private func documentationPathPanel(_ path: AtlasSavedDocumentPath) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("Documentation path").font(.headline)
+                Spacer()
+                Button("Back to links", action: model.dismissDocumentationPath)
+                    .disabled(!model.canOperate || readerTask != nil)
+            }
+            Text(verbatim: path.source.path.display + " → " + path.target.path.display)
+                .font(.caption.monospaced()).textSelection(.enabled)
+            coverage(path.parent, showGraph: false)
+            Text(path.summary).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+            if path.links.isEmpty {
+                ContentUnavailableView(path.found ? "Same captured file · zero hops" : "No captured documentation path",
+                    systemImage: "point.topleft.down.to.point.bottomright.curvepath",
+                    description: Text(path.found
+                        ? "A file reaches itself without following a link. Use Link cycle to inspect cycle evidence."
+                        : "No route connects these endpoints in the retained captured links. Unavailable destinations and unparsed documents can contain additional routes."))
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 10) {
+                        ForEach(Array(path.links.enumerated()), id: \.element.id) { position, link in
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("Hop \(path.start + UInt64(position) + 1) of \(path.hops ?? 0)").font(.caption.weight(.semibold))
+                                Text(verbatim: link.sourcePath.display + " → " + (link.targetPath?.display ?? ""))
+                                    .font(.caption.monospaced()).textSelection(.enabled)
+                                Text(verbatim: link.destination).font(.callout).textSelection(.enabled)
+                                Text("Captured document evidence · original bytes 0..<\(link.evidenceEnd)")
+                                    .font(.caption2).foregroundStyle(.secondary)
+                                if link.fragmentResolution != .none {
+                                    Text(link.targetNavigationDescription).font(.caption).foregroundStyle(.secondary)
+                                }
+                                HStack {
+                                    Button("Read source document") { openDocumentationPathStep(link, path: path, side: .evidence) }
+                                    Button(link.targetActionLabel) { openDocumentationPathStep(link, path: path, side: .target) }
+                                }.disabled(!model.canOperate || readerTask != nil)
+                            }.padding(10).frame(maxWidth: .infinity, alignment: .leading)
+                                .background(Color.primary.opacity(0.035)).clipShape(RoundedRectangle(cornerRadius: 7))
+                        }
+                    }
+                }.frame(maxHeight: .infinity)
+            }
+            HStack {
+                Button("Previous steps") {
+                    if let start = model.previousDocumentationPathStart { model.loadDocumentationPathPage(start: start) }
+                }.disabled(!model.canOperate || readerTask != nil || model.previousDocumentationPathStart == nil)
+                Spacer()
+                Text("\(path.start + UInt64(path.links.isEmpty ? 0 : 1))–\(path.start + UInt64(path.links.count)) of \(path.hops ?? 0)")
+                    .font(.caption)
+                Spacer()
+                Button("Next steps") { if let next = path.next { model.loadDocumentationPathPage(start: next) } }
+                    .disabled(!model.canOperate || readerTask != nil || path.next == nil)
+            }.controlSize(.small)
+        }
+    }
+    private func openDocumentationPathStep(_ link: AtlasSavedLink, path: AtlasSavedDocumentPath, side: AtlasSavedLinkSide) {
+        launchReader {
+            try await model.openDocumentationPathStep(link, from: path, side: side, readerTransport: .native,
                 search: .native, outline: .native, document: .native)
         }
     }

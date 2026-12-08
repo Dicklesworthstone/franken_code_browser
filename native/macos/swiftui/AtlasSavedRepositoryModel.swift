@@ -129,7 +129,24 @@ private final class AtlasSavedSession: @unchecked Sendable {
     private(set) var info: AtlasSavedInfo?
     private(set) var members: AtlasSavedMembers?
     private(set) var selectedMember: AtlasSavedMember?
-    private(set) var relationships: AtlasSavedRelationships?
+    private(set) var relationships: AtlasSavedRelationships? {
+        didSet {
+            clearDocumentPath()
+            if let oldValue, let relationships, oldValue.matchesInventory(relationships) { return }
+            relationshipPages.removeAll()
+        }
+    }
+    private var relationshipPages: [AtlasSavedRelationships] = []
+    var previousRelationshipStart: UInt64? { relationshipPages.last?.start }
+    private(set) var documentationPath: AtlasSavedDocumentPath?
+    private(set) var documentationPathPending = false
+    private var documentationPathPages: [AtlasSavedDocumentPath] = []
+    var previousDocumentationPathStart: UInt64? { documentationPathPages.last?.start }
+    var documentationGraphAvailable: Bool { transport.documentationGraph != nil }
+    var documentationPathIsCurrent: Bool {
+        guard !closed, relationshipsAreCurrent, let path = documentationPath, let relationships else { return false }
+        return relationships.id == path.parent.id && info?.identity == path.identity && relationshipGeneration == path.generation
+    }
     private(set) var direction: AtlasSavedDirection = .all
     private(set) var relationshipGeneration: UInt64?
     private(set) var imports: AtlasSavedImports? { didSet { clearImportPath() } }
@@ -313,6 +330,11 @@ private final class AtlasSavedSession: @unchecked Sendable {
         guard let imports, info?.identity == imports.identity, importGeneration == imports.generation,
               importDirection == imports.direction else { return false }
         return imports.direction == .all || imports.member == selectedMember?.id
+    }
+    var relationshipsAreCurrent: Bool {
+        guard let relationships, info?.identity == relationships.identity, relationshipGeneration == relationships.generation,
+              direction == relationships.direction else { return false }
+        return relationships.direction == .all || relationships.member == selectedMember?.id
     }
     var validSearchInput: Bool { searchMode == .hexBytes
         ? AtlasSavedSearchWire.rawNeedle(searchInput) != nil : AtlasSavedSearchWire.validNeedle(searchInput) }
@@ -1765,18 +1787,125 @@ private final class AtlasSavedSession: @unchecked Sendable {
         }
     }
     func loadRelationships(direction: AtlasSavedDirection, start: UInt64 = 0) {
-        guard let info, let generation = relationshipGeneration else { return }
+        guard canOperate, let info, let generation = relationshipGeneration else { return }
         let member = direction == .all ? nil : selectedMember?.id
-        guard direction == .all || member != nil else { return }
+        guard direction == .all || member != nil,
+              !direction.isGraph || (documentationGraphAvailable && selectedMember?.captured == true) else { return }
+        let previous = relationshipsAreCurrent ? relationships : nil
+        let sameScope = previous?.direction == direction && previous?.member == member
+        let prior = sameScope ? relationshipPages.last : nil
+        let forward = sameScope && previous?.next == start
+        let backward = sameScope && !forward && prior?.start == start
+        guard start == 0 || forward || backward else { return }
         perform { model, flag in
             guard let lease = model.session else { throw AtlasSavedError.unavailable }
-            let page = try AtlasSavedRelationships.decode(await model.run(lease,
-                .relationships(generation: generation, direction: direction, member: member, start: start, limit: 64), flag: flag),
+            let json: String?
+            if direction.isGraph, let member {
+                json = try await model.runDocumentGraph(lease,
+                    .page(generation: generation, direction: direction, member: member, start: start, limit: 64), flag: flag)
+            } else {
+                json = try await model.run(lease,
+                    .relationships(generation: generation, direction: direction, member: member, start: start, limit: 64), flag: flag)
+            }
+            let page = try AtlasSavedRelationships.decode(json,
                 identity: info.identity, generation: generation, direction: direction, member: member, start: start, limit: 64)
-            guard model.session === lease, !model.closed, model.relationshipGeneration == generation else { throw AtlasSavedError.canceled }
+            guard model.session === lease, !model.closed, !flag.isCanceled, model.relationshipGeneration == generation,
+                  direction == .all || model.selectedMember?.id == member else { throw AtlasSavedError.canceled }
+            if sameScope, let previous {
+                guard previous.matchesInventory(page), model.relationships?.id == previous.id else { throw AtlasSavedError.invalidResponse }
+                if forward {
+                    guard let last = previous.links.last, let first = page.links.first, last.id < first.id else {
+                        throw AtlasSavedError.invalidResponse
+                    }
+                } else if backward {
+                    guard let prior, page.start == prior.start, page.next == prior.next, page.links.count == prior.links.count,
+                          zip(page.links, prior.links).allSatisfy({ $0.0.matches($0.1) && $0.0.graphDepth == $0.1.graphDepth }) else {
+                        throw AtlasSavedError.invalidResponse
+                    }
+                }
+            }
             model.relationships = page; model.direction = direction
+            if forward, let previous { model.relationshipPages.append(previous) }
+            else if backward { model.relationshipPages.removeLast() }
+            else { model.relationshipPages.removeAll() }
             model.notice = "Showing \(page.links.count) of \(page.matching) matching saved links. Pagination does not read member payloads."
         }
+    }
+
+    func explainDocumentationLink(_ link: AtlasSavedLink, from parent: AtlasSavedRelationships) {
+        guard canOperate, documentationGraphAvailable, relationshipsAreCurrent, relationships?.id == parent.id,
+              parent.direction.isGraph, parent.links.contains(where: { $0.matches(link) }), link.canOpenTarget,
+              let selectedMember, selectedMember.id == parent.member,
+              let root = try? AtlasSavedDocumentPathFile(selectedMember),
+              let from = try? AtlasSavedDocumentPathFile(link, side: .evidence),
+              let to = try? AtlasSavedDocumentPathFile(link, side: .target) else { return }
+        let source = parent.direction == .dependents ? from : root
+        let target = parent.direction == .dependents ? root : to
+        documentationPathPending = true
+        perform { model, flag in
+            defer { model.documentationPathPending = false }
+            guard let lease = model.session else { throw AtlasSavedError.unavailable }
+            model.notice = "Finding the shortest path through captured documentation links…"
+            let result = try AtlasSavedDocumentPath.decode(await model.runDocumentGraph(lease,
+                .path(generation: parent.generation, source: source.member, target: target.member, start: 0, limit: 64), flag: flag),
+                parent: parent, source: source, target: target)
+            guard !model.closed, !flag.isCanceled, model.session === lease,
+                  model.relationshipsAreCurrent, model.relationships?.id == parent.id else { throw AtlasSavedError.canceled }
+            model.documentationPathPages.removeAll()
+            model.documentationPath = result; model.notice = result.summary
+        }
+    }
+    func loadDocumentationPathPage(start: UInt64) {
+        guard canOperate, documentationPathIsCurrent, let current = documentationPath else { return }
+        let prior = documentationPathPages.last, forward = current.next == start
+        guard forward || prior?.start == start else { return }
+        documentationPathPending = true
+        perform { model, flag in
+            defer { model.documentationPathPending = false }
+            guard let lease = model.session else { throw AtlasSavedError.unavailable }
+            let result = try AtlasSavedDocumentPath.decode(await model.runDocumentGraph(lease,
+                .path(generation: current.generation, source: current.source.member, target: current.target.member,
+                    start: start, limit: 64), flag: flag),
+                parent: current.parent, source: current.source, target: current.target, start: start)
+            guard !model.closed, !flag.isCanceled, model.session === lease, model.relationshipsAreCurrent,
+                  model.relationships?.id == current.parent.id, result.matchesRoute(current) else { throw AtlasSavedError.invalidResponse }
+            if forward {
+                try current.validateContinuation(result)
+                for visited in model.documentationPathPages {
+                    guard Set(visited.links.map(\.id)).isDisjoint(with: result.links.map(\.id)),
+                          Set(visited.links.map(\.sourceMember)).isDisjoint(with: result.links.flatMap { [$0.sourceMember, $0.targetMember!] }) else {
+                        throw AtlasSavedError.invalidResponse
+                    }
+                }
+                model.documentationPathPages.append(current)
+            } else {
+                guard let prior, result.start == prior.start, result.next == prior.next, result.links.count == prior.links.count,
+                      zip(result.links, prior.links).allSatisfy({ $0.0.matches($0.1) }) else { throw AtlasSavedError.invalidResponse }
+                model.documentationPathPages.removeLast()
+            }
+            model.documentationPath = result; model.notice = result.summary
+        }
+    }
+    func dismissDocumentationPath() {
+        guard canOperate else { return }
+        clearDocumentPath()
+    }
+    private func clearDocumentPath() {
+        documentationPath = nil; documentationPathPending = false; documentationPathPages.removeAll()
+    }
+    func openDocumentationPathStep(_ link: AtlasSavedLink, from path: AtlasSavedDocumentPath, side: AtlasSavedLinkSide,
+        readerTransport: AtlasReaderTransport, search: AtlasReaderSearchTransport? = nil,
+        outline: AtlasReaderOutlineTransport? = nil, document: AtlasReaderDocumentTransport? = nil) async throws -> AtlasSavedReaderCapture {
+        guard canOperate, documentationPathIsCurrent, documentationPath?.id == path.id,
+              path.links.contains(where: { $0.matches(link) }), side == .evidence || link.canOpenTarget,
+              let ordinal = side == .evidence ? link.sourceMember : link.targetMember else { throw AtlasSavedError.invalidInput }
+        let capture = try await openReader(saved: path.identity, ordinal: ordinal, expected: nil,
+            origin: .relationship(generation: path.generation, link: link, side: side), readerTransport: readerTransport,
+            search: search, outline: outline, document: document)
+        guard documentationPathIsCurrent, documentationPath?.id == path.id else {
+            capture.reader.close(); throw AtlasSavedError.canceled
+        }
+        return capture
     }
     func reloadRelationships() {
         perform { model, _ in
@@ -2549,7 +2678,8 @@ private final class AtlasSavedSession: @unchecked Sendable {
     func openLink(_ link: AtlasSavedLink, from page: AtlasSavedRelationships, side: AtlasSavedLinkSide, readerTransport: AtlasReaderTransport,
         search: AtlasReaderSearchTransport? = nil, outline: AtlasReaderOutlineTransport? = nil,
         document: AtlasReaderDocumentTransport? = nil) async throws -> AtlasSavedReaderCapture {
-        guard let relationships, info?.identity == page.identity, relationships.identity == page.identity,
+        guard relationshipsAreCurrent, let relationships, relationships.id == page.id,
+              info?.identity == page.identity, relationships.identity == page.identity,
               relationshipGeneration == page.generation, relationships.generation == page.generation,
               relationships.start == page.start, relationships.direction == page.direction, relationships.member == page.member,
               page.links.contains(where: { $0.matches(link) }),
@@ -2689,6 +2819,7 @@ private final class AtlasSavedSession: @unchecked Sendable {
 
     func cancel() {
         importPathPending = false
+        documentationPathPending = false
         guard busy else { return }
         cancellation?.cancel(); session?.cancel(); pending?.cancel()
         if catalogWriteInProgress {
@@ -2767,6 +2898,11 @@ private final class AtlasSavedSession: @unchecked Sendable {
     private func run(_ lease: AtlasSavedSession, _ request: AtlasSavedRequest,
         flag: AtlasSearchCancellation) async throws -> String? {
         try await io.perform(cancellation: flag, keepingAlive: [lease]) { lease.transport.run(lease.handle, request) }
+    }
+    private func runDocumentGraph(_ lease: AtlasSavedSession, _ request: AtlasSavedDocumentGraphRequest,
+        flag: AtlasSearchCancellation) async throws -> String? {
+        guard let graph = lease.transport.documentationGraph else { throw AtlasSavedError.unavailable }
+        return try await io.perform(cancellation: flag, keepingAlive: [lease]) { graph(lease.handle, request) }
     }
     private func runTrail(_ lease: AtlasSavedSession, _ request: AtlasSavedTrailRequest,
         flag: AtlasSearchCancellation, access: AnyObject? = nil) async throws -> String? {

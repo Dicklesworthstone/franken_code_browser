@@ -1260,6 +1260,58 @@ archive routes, live and indexed structural search, retained C-bridge selection
 and copy, and strict native language admission. Independent executable and
 physical-Mac verification remain pending.
 
+## Following documentation chains in a saved repository
+
+Open an FCBS archive in **Saved Repository** and choose **Build links and
+backlinks** in **Documentation links**. Select a member on the left to inspect
+its **Outgoing** links or **Backlinks**. A member with captured source bytes
+also supports **Linked descendants**, **Link ancestors** and **Link cycle**.
+These views use the archive's accepted Markdown-link inventory and the same
+first-party graph kernel as live project navigation.
+
+Descendants follow captured destinations transitively; ancestors find captured
+documents that can reach the selected file. Each result retains its original
+link occurrence, whole-document evidence and minimum source-document depth.
+Ancestor depths count hops **to** the selected file; descendant depths count
+hops **from** it. **Link cycle** shows links in the selected file's strongly
+connected component when it belongs to a cycle, including a self-link. The
+cycle indicator describes the selected file's membership; an unrelated or
+downstream cycle does not change that answer.
+
+Choose **Explain path** on a graph row to follow a shortest directed chain.
+For ancestors, the chain runs from the row's source document to the selected
+file; for descendants and cycles, it runs from the selected file to the row's
+target. Each link costs one hop. Ties follow ascending file IDs and the first
+retained occurrence for parallel links. Hop order can therefore differ from
+the inventory's link-ID order. **Previous steps**, **Next steps** and **Back
+to links** preserve the originating graph page. Previous/next navigation uses
+actual returned page boundaries, including pages shortened by the response
+byte allowance.
+
+Every step offers the existing **Read source document** and captured-target
+actions. Source evidence opens the exact archived Markdown bytes; qualified
+heading and source-line destinations retain their original selections.
+Independent readers remain usable after closing the archive. Missing or
+uncaptured destinations cannot become path endpoints, including a same-member
+zero-hop request. A zero-hop path means the captured endpoints are identical;
+it does not establish a cycle.
+
+Graph and path requests read accepted metadata only. Their coverage summary
+keeps extraction limits, omitted destinations and incomplete discovery visible;
+an absent path applies only to that captured projection. Failed, lost or
+canceled query replies preserve the accepted page, while rebuilt inventories
+and changed roots retire stale paths. Documentation state remains separate
+from import state. Older injected transports retain direct links/backlinks and
+do not gain graph capability implicitly.
+
+Rust, C and stdio entrypoints are documented in
+[saved documentation chains](../../crates/fcb-app/README.md#follow-documentation-chains-in-a-saved-repository).
+Production and focused host, CLI, ABI and native regression sources are
+included. The native regression runner is
+`swiftui/tests/test-saved-document-graph.sh`; it exercises production wire,
+model and reader handoffs with an injected saved transport. Executable and
+physical-Mac verification remain pending under the code-first campaign.
+
 ## Following imports in a saved repository
 
 Open an FCBS archive in **Saved Repository**, choose **Imports**, and select

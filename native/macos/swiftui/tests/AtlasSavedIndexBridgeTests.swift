@@ -434,6 +434,41 @@ extension AtlasReaderTransport {
         mode(2)
         precondition(regex(owner, regexRequest(.archive)) == nil && count(6) == releasedRegex + 3)
 
-        print("AtlasSavedIndexBridgeTests: public-header signatures, raw byte/catalog/publication/refresh/import/path/matching/window requests, native bytes, full-width IDs and offsets, and buffer ownership passed")
+        mode(0)
+        let documentation = transport.documentationGraph!, releasedDocumentation = count(6)
+        for direction in [AtlasSavedDirection.dependencies, .dependents, .cycle] {
+            precondition(documentation(owner, .page(generation: generation, direction: direction,
+                member: 65_535, start: 4096, limit: 128)) == "{}")
+        }
+        let route = AtlasSavedDocumentGraphRequest.path(generation: generation, source: 65_535,
+            target: 0, start: 4096, limit: 128)
+        precondition(documentation(owner, route) == "{}" && count(36) == 3 && count(37) == 1
+            && count(6) == releasedDocumentation + 4)
+        let invalidDocumentation: [AtlasSavedDocumentGraphRequest] = [
+            .page(generation: 0, direction: .dependencies, member: 65_535, start: 4096, limit: 128),
+            .page(generation: generation, direction: .all, member: 65_535, start: 4096, limit: 128),
+            .page(generation: generation, direction: .incoming, member: 65_535, start: 4096, limit: 128),
+            .page(generation: generation, direction: .dependencies, member: 65_536, start: 4096, limit: 128),
+            .page(generation: generation, direction: .dependencies, member: 65_535, start: 4097, limit: 128),
+            .page(generation: generation, direction: .dependencies, member: 65_535, start: 4096, limit: 0),
+            .path(generation: 0, source: 65_535, target: 0, start: 4096, limit: 128),
+            .path(generation: generation, source: 65_536, target: 0, start: 4096, limit: 128),
+            .path(generation: generation, source: 65_535, target: 65_536, start: 4096, limit: 128),
+            .path(generation: generation, source: 65_535, target: 0, start: 4097, limit: 128),
+            .path(generation: generation, source: 65_535, target: 0, start: 4096, limit: 129)
+        ]
+        for request in invalidDocumentation { precondition(documentation(owner, request) == nil) }
+        precondition(documentation(0, route) == nil && count(36) == 3 && count(37) == 1
+            && count(6) == releasedDocumentation + 4, "Invalid documentation requests crossed the foreign boundary")
+        for invalid in [Int32(1), 2, 3, 4] {
+            mode(invalid)
+            precondition(documentation(owner, route) == nil)
+            precondition(documentation(owner, .page(generation: generation, direction: .dependencies,
+                member: 65_535, start: 4096, limit: 128)) == nil)
+        }
+        precondition(count(36) == 7 && count(37) == 5 && count(6) == releasedDocumentation + 10,
+            "Documentation graph/path responses must free each non-null buffer exactly once")
+
+        print("AtlasSavedIndexBridgeTests: public-header signatures, documentation graph/path and saved search requests, native bytes, full-width IDs and offsets, and buffer ownership passed")
     }
 }

@@ -510,10 +510,28 @@ struct AtlasSavedMembers: Sendable {
 }
 
 enum AtlasSavedDirection: String, CaseIterable, Identifiable, Sendable {
-    case all, outgoing, incoming
+    case all, outgoing, incoming, dependencies, dependents, cycle
     var id: String { rawValue }
-    var label: String { switch self { case .all: return "All links"; case .outgoing: return "Outgoing"; case .incoming: return "Backlinks" } }
-    var code: UInt64 { switch self { case .all: return 0; case .outgoing: return 1; case .incoming: return 2 } }
+    var isGraph: Bool { self == .dependencies || self == .dependents || self == .cycle }
+    var label: String {
+        switch self {
+        case .all: return "All links"; case .outgoing: return "Outgoing"; case .incoming: return "Backlinks"
+        case .dependencies: return "Linked descendants"; case .dependents: return "Link ancestors"; case .cycle: return "Link cycle"
+        }
+    }
+    var selectionLabel: String {
+        switch self {
+        case .all: return "All documentation links"; case .outgoing: return "Links from"; case .incoming: return "Links to"
+        case .dependencies: return "Documents reachable from"; case .dependents: return "Documents reaching"
+        case .cycle: return "Documentation cycle containing"
+        }
+    }
+    var code: UInt64 {
+        switch self {
+        case .all: return 0; case .outgoing: return 1; case .incoming: return 2
+        case .dependencies: return 3; case .dependents: return 4; case .cycle: return 5
+        }
+    }
 }
 enum AtlasSavedLinkSide: String, Sendable { case evidence, target; var code: UInt64 { self == .evidence ? 0 : 1 } }
 
@@ -562,6 +580,7 @@ struct AtlasSavedLink: Decodable, Sendable, Identifiable {
     let fragmentResolution: AtlasSavedFragmentResolution
     let fragmentSlug: String?
     let targetRange: AtlasSavedFragmentRange?
+    let graphDepth: UInt64?
     var fragmentUnresolved: Bool { ![.none, .documentStart, .resolved, .resolvedLines].contains(fragmentResolution) }
     var canOpenTarget: Bool { resolution == "captured" }
     var targetActionLabel: String {
@@ -612,13 +631,15 @@ struct AtlasSavedLink: Decodable, Sendable, Identifiable {
         targetRange = try c.decodeIfPresent(AtlasSavedFragmentRange.self, forKey: .target_range)
         sourceOccurrence = try c.decode(AtlasSavedNumber.self, forKey: .source_link_id).value
         blockIndex = try c.decode(AtlasSavedNumber.self, forKey: .block_index).value
+        graphDepth = try c.decodeIfPresent(AtlasSavedNumber.self, forKey: .graph_depth)?.value
         guard (1...4096).contains(id), sourceMember < 65_536, sourceFile == sourceMember + 1,
               sourceRevision == sourceFile, AtlasSavedWire.digest(sourceDigest), sourcePath.isMember,
               range.start == 0, evidenceEnd > 0, evidenceEnd <= AtlasSavedWire.documentBytes,
               (1...131_072).contains(sourceOccurrence), blockIndex < 131_072, destination.utf8.count <= 4096,
               suffix.utf8.count <= destination.utf8.count,
               (fragmentResolution != .none) == suffix.contains("#"),
-              ["captured", "unavailable", "missing", "external", "unresolved"].contains(resolution) else {
+              ["captured", "unavailable", "missing", "external", "unresolved"].contains(resolution),
+              graphDepth == nil || graphDepth! <= 8192 else {
             throw AtlasSavedError.invalidResponse
         }
         if resolution == "captured" || resolution == "unavailable" {
@@ -694,29 +715,39 @@ struct AtlasSavedLink: Decodable, Sendable, Identifiable {
     enum CodingKeys: CodingKey {
         case link_id, source_member, source_file_id, source_revision, source_digest, source_path, evidence_range,
              destination, resolution, target_member, target_path, target_suffix, fragment_resolution,
-             fragment_slug, target_range, source_link_id, block_index
+             fragment_slug, target_range, source_link_id, block_index, graph_depth
     }
 }
 
+struct AtlasSavedDocumentGraph: Sendable, Equatable {
+    let nodes, edges, omitted, reachable: UInt64
+    /// The selected root belongs to a cycle; downstream cycles alone do not qualify.
+    let hasCycle: Bool
+}
+
 struct AtlasSavedRelationships: Sendable {
+    let id = UUID()
     let identity: AtlasSavedIdentity
+    let extractor: String
     let generation: UInt64
     let direction: AtlasSavedDirection
+    let graph: AtlasSavedDocumentGraph?
     let member: UInt64?
-    let start: UInt64
+    let start, limit: UInt64
     let links: [AtlasSavedLink]
     let next: UInt64?
     let complete: Bool
     let truncated: Bool
-    let markdown, scanned, unavailable, unsupported, sourceLimited, diagnostics, retained, seen, matching, sourceBytes: UInt64
+    let markdown, scanned, unavailable, unsupported, sourceLimited, diagnostics, retained, seen, matching, sourceBytes, readCalls: UInt64
 
     func matchesInventory(_ other: Self) -> Bool {
-        identity == other.identity && generation == other.generation && direction == other.direction
+        identity == other.identity && extractor == other.extractor && generation == other.generation && direction == other.direction
+            && graph == other.graph
             && member == other.member && complete == other.complete && truncated == other.truncated
             && markdown == other.markdown && scanned == other.scanned && unavailable == other.unavailable
             && unsupported == other.unsupported && sourceLimited == other.sourceLimited
             && diagnostics == other.diagnostics && retained == other.retained && seen == other.seen
-            && matching == other.matching && sourceBytes == other.sourceBytes
+            && matching == other.matching && sourceBytes == other.sourceBytes && readCalls == other.readCalls
     }
 
     static func decode(_ json: String?, identity: AtlasSavedIdentity, generation: UInt64,
@@ -733,6 +764,9 @@ struct AtlasSavedRelationships: Sendable {
                   w.resolver == "fmd-exact-member-v1", !w.extractor.isEmpty, w.extractor.utf8.count <= 256,
                   w.completeness_scope == "parsed-document-links-in-saved-manifest",
                   w.direction == direction.rawValue, w.filter_member?.value == member,
+                  (w.offset == nil) == (w.limit == nil),
+                  w.offset == nil || (w.offset?.value == start && w.limit?.value == limit),
+                  !direction.isGraph || (w.offset?.value == start && w.limit?.value == limit),
                   (direction == .all) == (member == nil), member == nil || member! < identity.members,
                   (1...128).contains(limit), markdown <= identity.members, scanned <= markdown,
                   unavailable <= markdown, unsupported <= markdown, limited <= markdown, diagnostics <= scanned,
@@ -742,9 +776,34 @@ struct AtlasSavedRelationships: Sendable {
                   w.retained_source_payload_bytes.value == 0, w.member_bytes_read.value <= AtlasSavedWire.relationshipBytes,
                   w.relationships_complete == (identity.discoveryComplete && scanned == markdown && diagnostics == 0 && !w.truncated),
                   start <= w.matching_links.value,
-                  UInt64(w.links.count) == min(limit, w.matching_links.value - start) else { throw AtlasSavedError.invalidResponse }
-            _ = w.member_read_calls.value
+                  UInt64(w.links.count) <= min(limit, w.matching_links.value - start),
+                  !w.links.isEmpty || start == w.matching_links.value else { throw AtlasSavedError.invalidResponse }
+            let graph: AtlasSavedDocumentGraph?
+            if direction.isGraph {
+                guard w.graph_projection == "captured-document-links-v1",
+                      let nodes = w.graph_nodes?.value, let edges = w.graph_edges?.value,
+                      let omitted = w.graph_omitted_links?.value, let reachable = w.graph_reachable_files?.value,
+                      let hasCycle = w.graph_has_cycle,
+                      nodes > 0, nodes <= min(identity.captured, 8193), edges <= 4096,
+                      omitted <= w.retained_links.value, edges <= w.retained_links.value - omitted,
+                      (edges == 0) == (w.retained_links.value == omitted),
+                      nodes <= edges * 2 + 1, reachable < nodes, reachable <= edges,
+                      w.matching_links.value <= w.retained_links.value - omitted,
+                      !hasCycle || edges > 0,
+                      (w.matching_links.value == 0) == (reachable == 0 && !hasCycle),
+                      direction != .cycle || hasCycle == (w.matching_links.value > 0),
+                      direction != .cycle || hasCycle || reachable == 0 else { throw AtlasSavedError.invalidResponse }
+                graph = AtlasSavedDocumentGraph(nodes: nodes, edges: edges, omitted: omitted,
+                    reachable: reachable, hasCycle: hasCycle)
+            } else {
+                guard w.graph_projection == nil, w.graph_nodes == nil, w.graph_edges == nil,
+                      w.graph_omitted_links == nil, w.graph_reachable_files == nil, w.graph_has_cycle == nil else {
+                    throw AtlasSavedError.invalidResponse
+                }
+                graph = nil
+            }
             var lastID: UInt64 = 0
+            var observedReachable = Set<UInt64>()
             for (position, link) in w.links.enumerated() {
                 guard link.id > lastID, link.id <= w.retained_links.value, link.sourceMember < identity.members,
                       link.targetMember == nil || link.targetMember! < identity.members else { throw AtlasSavedError.invalidResponse }
@@ -752,21 +811,42 @@ struct AtlasSavedRelationships: Sendable {
                 case .all: guard link.id == start + UInt64(position) + 1 else { throw AtlasSavedError.invalidResponse }
                 case .outgoing: guard link.sourceMember == member else { throw AtlasSavedError.invalidResponse }
                 case .incoming: guard link.targetMember == member else { throw AtlasSavedError.invalidResponse }
+                case .dependencies, .dependents, .cycle: break
                 }
+                if let graph {
+                    guard link.canOpenTarget, let target = link.targetMember, let depth = link.graphDepth,
+                          depth < graph.nodes, depth <= graph.reachable,
+                          (depth == 0) == (link.sourceMember == member) else { throw AtlasSavedError.invalidResponse }
+                    if link.sourceMember != member { observedReachable.insert(link.sourceMember) }
+                    if target != member { observedReachable.insert(target) }
+                } else if link.graphDepth != nil { throw AtlasSavedError.invalidResponse }
                 lastID = link.id
             }
+            if let graph, UInt64(observedReachable.count) > graph.reachable { throw AtlasSavedError.invalidResponse }
             let end = start + UInt64(w.links.count)
             guard w.next_offset?.value == (end < w.matching_links.value ? end : nil) else { throw AtlasSavedError.invalidResponse }
-            return Self(identity: identity, generation: generation, direction: direction, member: member,
-                start: start, links: w.links, next: w.next_offset?.value, complete: w.relationships_complete,
+            return Self(identity: identity, extractor: w.extractor, generation: generation, direction: direction, graph: graph, member: member,
+                start: start, limit: limit, links: w.links, next: w.next_offset?.value, complete: w.relationships_complete,
                 truncated: w.truncated, markdown: markdown, scanned: scanned, unavailable: unavailable,
                 unsupported: unsupported, sourceLimited: limited, diagnostics: diagnostics,
                 retained: w.retained_links.value, seen: w.links_seen.value, matching: w.matching_links.value,
-                sourceBytes: w.member_bytes_read.value)
+                sourceBytes: w.member_bytes_read.value, readCalls: w.member_read_calls.value)
         } catch let error as AtlasSavedError { throw error }
         catch { throw AtlasSavedError.invalidResponse }
     }
-    private struct Wire: Decodable {
+    func matchesCoverage(_ w: Wire) -> Bool {
+        generation == w.relationship_generation.value && extractor == w.extractor
+            && w.projection == "markdown-document-links" && w.evidence_precision == AtlasSavedWire.evidencePrecision
+            && w.resolver == "fmd-exact-member-v1" && w.completeness_scope == "parsed-document-links-in-saved-manifest"
+            && complete == w.relationships_complete && truncated == w.truncated
+            && markdown == w.markdown_members.value && scanned == w.scanned_markdown_members.value
+            && unavailable == w.unavailable_markdown_members.value && unsupported == w.unsupported_markdown_members.value
+            && sourceLimited == w.source_limited_members.value && diagnostics == w.diagnostic_markdown_members.value
+            && retained == w.retained_links.value && seen == w.links_seen.value
+            && sourceBytes == w.member_bytes_read.value && readCalls == w.member_read_calls.value
+            && w.retained_source_payload_bytes.value == 0
+    }
+    struct Wire: Decodable {
         let relationship_generation: AtlasSavedNumber
         let projection, evidence_precision, resolver, extractor, completeness_scope, direction: String
         let relationships_complete, truncated: Bool
@@ -774,8 +854,178 @@ struct AtlasSavedRelationships: Sendable {
         let source_limited_members, diagnostic_markdown_members, retained_links, links_seen, matching_links: AtlasSavedNumber
         let member_bytes_read, member_read_calls, retained_source_payload_bytes: AtlasSavedNumber
         let filter_member, next_offset: AtlasSavedNumber?
+        let offset, limit: AtlasSavedNumber?
+        let graph_projection: String?
+        let graph_nodes, graph_edges, graph_omitted_links, graph_reachable_files: AtlasSavedNumber?
+        let graph_has_cycle: Bool?
         let links: [AtlasSavedLink]
     }
+}
+
+/// Endpoints come from a captured member or an accepted captured-link row.
+/// Link targets carry member/path identity; exact bytes are checked again by
+/// the existing relationship-reader handoff before a reader is published.
+struct AtlasSavedDocumentPathFile: Sendable, Equatable {
+    let member: UInt64
+    let path: AtlasSavedPath
+    var file: UInt64 { member + 1 }
+    init(_ member: AtlasSavedMember) throws {
+        guard member.captured else { throw AtlasSavedError.invalidInput }
+        self.member = member.id; path = member.path
+    }
+    init(_ link: AtlasSavedLink, side: AtlasSavedLinkSide) throws {
+        if side == .evidence { member = link.sourceMember; path = link.sourcePath }
+        else {
+            guard link.canOpenTarget, let member = link.targetMember, let path = link.targetPath else {
+                throw AtlasSavedError.invalidResponse
+            }
+            self.member = member; self.path = path
+        }
+    }
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.member == rhs.member && lhs.path.bytes == rhs.path.bytes
+    }
+}
+
+/// Hop order and parent-page authority are separate from ordinary link order.
+struct AtlasSavedDocumentPath: Sendable, Identifiable {
+    let id = UUID()
+    let parent: AtlasSavedRelationships
+    let source, target: AtlasSavedDocumentPathFile
+    let nodes, edges, omitted: UInt64
+    let found: Bool
+    let hops: UInt64?
+    let start, limit: UInt64
+    let links: [AtlasSavedLink]
+    let next: UInt64?
+    var identity: AtlasSavedIdentity { parent.identity }
+    var generation: UInt64 { parent.generation }
+    var summary: String {
+        let result: String
+        if source.member == target.member {
+            result = "The endpoints are the same captured file: zero hops. This is not evidence of a cycle."
+        } else if let hops {
+            result = "Shortest captured documentation path: \(hops) link \(hops == 1 ? "hop" : "hops")."
+        } else { result = "No path was found between these files in the captured documentation links." }
+        return result + " Each link costs one hop; ties follow ascending file IDs and the first retained occurrence of each edge. "
+            + "\(edges) distinct captured edges; \(omitted) retained links have no captured destination. "
+            + "Omitted or unparsed documentation can change the result. This describes Markdown navigation, not source-code dependencies."
+    }
+    func matchesRoute(_ other: Self) -> Bool {
+        parent.id == other.parent.id && parent.matchesInventory(other.parent) && source == other.source && target == other.target
+            && nodes == other.nodes && edges == other.edges && omitted == other.omitted && found == other.found && hops == other.hops
+    }
+    func validateContinuation(_ nextPage: Self) throws {
+        guard matchesRoute(nextPage), next == nextPage.start, let last = links.last, let first = nextPage.links.first,
+              try AtlasSavedDocumentPathFile(last, side: .target) == AtlasSavedDocumentPathFile(first, side: .evidence),
+              Set(links.map(\.id)).isDisjoint(with: nextPage.links.map(\.id)),
+              Set(links.map(\.sourceMember)).isDisjoint(with: nextPage.links.flatMap { [$0.sourceMember, $0.targetMember!] }) else {
+            throw AtlasSavedError.invalidResponse
+        }
+    }
+    static func decode(_ json: String?, parent: AtlasSavedRelationships, source: AtlasSavedDocumentPathFile,
+        target: AtlasSavedDocumentPathFile, start: UInt64 = 0, limit: UInt64 = 64) throws -> Self {
+        guard parent.generation > 0, source.member < parent.identity.members, target.member < parent.identity.members,
+              (source.member == target.member) == (source.path.bytes == target.path.bytes),
+              (1...128).contains(limit) else { throw AtlasSavedError.invalidInput }
+        let data = try AtlasSavedWire.admit(json, handle: parent.identity.owner, command: "relationships-path", identity: parent.identity)
+        do {
+            let w = try JSONDecoder().decode(AtlasSavedRelationships.Wire.self, from: data)
+            let route = try JSONDecoder().decode(Wire.self, from: data)
+            guard parent.matchesCoverage(w), w.direction == "path", w.filter_member == nil,
+                  w.offset?.value == start, w.limit?.value == limit,
+                  route.path_policy == "unit-hop-bfs-ascending-file-id-first-occurrence-v1",
+                  w.graph_projection == "captured-document-links-v1", w.graph_reachable_files == nil, w.graph_has_cycle == nil,
+                  route.path_source_member.value == source.member, route.path_target_member.value == target.member,
+                  route.path_source_file_id.value == source.file, route.path_target_file_id.value == target.file,
+                  route.path_source_path.isMember, route.path_target_path.isMember,
+                  route.path_source_path.bytes == source.path.bytes, route.path_target_path.bytes == target.path.bytes,
+                  let nodes = w.graph_nodes?.value, let edges = w.graph_edges?.value, let omitted = w.graph_omitted_links?.value,
+                  nodes > 0, nodes <= min(parent.identity.captured, 8193), edges <= 4096,
+                  omitted <= parent.retained, edges <= parent.retained - omitted,
+                  (edges == 0) == (parent.retained == omitted), nodes <= edges * 2 + 1 else {
+                throw AtlasSavedError.invalidResponse
+            }
+            let found = route.path_found, hops = route.path_hops?.value, total = w.matching_links.value
+            guard total == (hops ?? 0), found == (hops != nil), total <= edges,
+                  !found || total < nodes, source.member != target.member || (found && total == 0),
+                  !found || (total == 0) == (source.member == target.member),
+                  start <= total, UInt64(w.links.count) <= min(limit, total - start),
+                  start == total ? w.links.isEmpty : !w.links.isEmpty else { throw AtlasSavedError.invalidResponse }
+            if let graph = parent.graph {
+                guard edges == graph.edges, omitted == graph.omitted, nodes == graph.nodes else { throw AtlasSavedError.invalidResponse }
+            }
+            let end = start + UInt64(w.links.count), next = w.next_offset?.value
+            guard next == (end < total ? end : nil) else { throw AtlasSavedError.invalidResponse }
+            var ids = Set<UInt64>(), visited = Set<UInt64>(), files: [UInt64: AtlasSavedDocumentPathFile] = [:]
+            var paths: [[UInt8]: UInt64] = [:], previous: AtlasSavedDocumentPathFile?
+            for (position, link) in w.links.enumerated() {
+                guard link.graphDepth == nil, link.canOpenTarget, link.id <= parent.retained,
+                      ids.insert(link.id).inserted, link.sourceMember < parent.identity.members,
+                      let targetMember = link.targetMember, targetMember < parent.identity.members else { throw AtlasSavedError.invalidResponse }
+                if let original = parent.links.first(where: { $0.id == link.id }), !original.matches(link) {
+                    throw AtlasSavedError.invalidResponse
+                }
+                for original in parent.links where original.sourceMember == link.sourceMember {
+                    guard original.sourceDigest == link.sourceDigest, original.evidenceEnd == link.evidenceEnd,
+                          original.sourcePath.bytes == link.sourcePath.bytes else { throw AtlasSavedError.invalidResponse }
+                }
+                let from = try AtlasSavedDocumentPathFile(link, side: .evidence)
+                let to = try AtlasSavedDocumentPathFile(link, side: .target)
+                guard previous == nil || previous == from else { throw AtlasSavedError.invalidResponse }
+                if position == 0 { visited.insert(from.member) }
+                guard visited.insert(to.member).inserted else { throw AtlasSavedError.invalidResponse }
+                for file in [from, to] {
+                    if let old = files[file.member], old != file { throw AtlasSavedError.invalidResponse }
+                    if let old = paths[file.path.bytes], old != file.member { throw AtlasSavedError.invalidResponse }
+                    for endpoint in [source, target] {
+                        guard (file.member == endpoint.member) == (file.path.bytes == endpoint.path.bytes),
+                              file.member != endpoint.member || file == endpoint else { throw AtlasSavedError.invalidResponse }
+                    }
+                    files[file.member] = file; paths[file.path.bytes] = file.member
+                }
+                guard from.member != target.member, to.member != source.member,
+                      from.member != source.member || start + UInt64(position) == 0,
+                      to.member != target.member || start + UInt64(position) + 1 == total else { throw AtlasSavedError.invalidResponse }
+                previous = to
+            }
+            guard UInt64(visited.count) <= nodes,
+                  start != 0 || w.links.first == nil || w.links.first?.sourceMember == source.member,
+                  end != total || w.links.last == nil || w.links.last?.targetMember == target.member else { throw AtlasSavedError.invalidResponse }
+            return Self(parent: parent, source: source, target: target, nodes: nodes, edges: edges, omitted: omitted,
+                found: found, hops: hops, start: start, limit: limit, links: w.links, next: next)
+        } catch let error as AtlasSavedError { throw error }
+        catch { throw AtlasSavedError.invalidResponse }
+    }
+    private struct Wire: Decodable {
+        let path_policy: String
+        let path_source_member, path_target_member, path_source_file_id, path_target_file_id: AtlasSavedNumber
+        let path_source_path, path_target_path: AtlasSavedPath
+        let path_found: Bool
+        let path_hops: AtlasSavedNumber?
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            path_policy = try c.decode(String.self, forKey: .path_policy)
+            path_source_member = try c.decode(AtlasSavedNumber.self, forKey: .path_source_member)
+            path_target_member = try c.decode(AtlasSavedNumber.self, forKey: .path_target_member)
+            path_source_file_id = try c.decode(AtlasSavedNumber.self, forKey: .path_source_file_id)
+            path_target_file_id = try c.decode(AtlasSavedNumber.self, forKey: .path_target_file_id)
+            path_source_path = try c.decode(AtlasSavedPath.self, forKey: .path_source_path)
+            path_target_path = try c.decode(AtlasSavedPath.self, forKey: .path_target_path)
+            path_found = try c.decode(Bool.self, forKey: .path_found)
+            guard c.contains(.path_hops) else { throw AtlasSavedError.invalidResponse }
+            path_hops = try c.decodeIfPresent(AtlasSavedNumber.self, forKey: .path_hops)
+        }
+        enum CodingKeys: CodingKey {
+            case path_policy, path_source_member, path_target_member, path_source_file_id, path_target_file_id
+            case path_source_path, path_target_path, path_found, path_hops
+        }
+    }
+}
+
+enum AtlasSavedDocumentGraphRequest: Sendable {
+    case page(generation: UInt64, direction: AtlasSavedDirection, member: UInt64, start: UInt64, limit: UInt64)
+    case path(generation: UInt64, source: UInt64, target: UInt64, start: UInt64, limit: UInt64)
 }
 
 enum AtlasSavedRequest: Sendable {
@@ -848,4 +1098,5 @@ struct AtlasSavedTransport: Sendable {
     var imagesAuthorize: (@Sendable (UInt64, UInt64, UInt64, UInt64) -> String?)? = nil
     var imagePrepare: (@Sendable (UInt64, UInt64, UInt64, UInt64, UInt64, UInt64) -> String?)? = nil
     var regexSearch: (@Sendable (UInt64, AtlasSavedRegexRequest) -> String?)? = nil
+    var documentationGraph: (@Sendable (UInt64, AtlasSavedDocumentGraphRequest) -> String?)? = nil
 }

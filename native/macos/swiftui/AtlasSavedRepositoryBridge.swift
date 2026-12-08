@@ -74,6 +74,8 @@ import Foundation
 @_silgen_name("fcb_saved_prepare_relationships") private func savedPrepare(_ h: UInt64, _ generation: UInt64, _ links: UInt64, _ bytes: UInt64) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("fcb_saved_relationships") private func savedRelationships(_ h: UInt64, _ generation: UInt64,
     _ direction: UInt64, _ member: UInt64, _ start: UInt64, _ limit: UInt64) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("fcb_saved_relationships_path") private func savedRelationshipsPath(_ h: UInt64, _ generation: UInt64,
+    _ source: UInt64, _ target: UInt64, _ start: UInt64, _ limit: UInt64) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("fcb_saved_clear_relationships") private func savedClear(_ h: UInt64, _ generation: UInt64) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("fcb_saved_open_member_reader") private func savedMemberReader(_ h: UInt64, _ reader: UInt64, _ member: UInt64) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("fcb_saved_open_relationship_reader") private func savedLinkReader(_ h: UInt64, _ reader: UInt64,
@@ -330,6 +332,18 @@ extension AtlasSavedTransport {
                     take(savedRegexSearch(handle, request.generation, pattern, request.matches, request.scanBytes,
                         request.offset, request.scope.code, path.baseAddress, UInt64(path.count)))
                 }
+            }
+        }, documentationGraph: { handle, request in
+            guard handle > 0 else { return nil }
+            switch request {
+            case .page(let generation, let direction, let member, let start, let limit):
+                guard generation > 0, direction.isGraph, member < 65_536,
+                      start <= 4096, (1...128).contains(limit) else { return nil }
+                return take(savedRelationships(handle, generation, direction.code, member, start, limit))
+            case .path(let generation, let source, let target, let start, let limit):
+                guard generation > 0, source < 65_536, target < 65_536,
+                      start <= 4096, (1...128).contains(limit) else { return nil }
+                return take(savedRelationshipsPath(handle, generation, source, target, start, limit))
             }
         })
 

@@ -227,6 +227,8 @@ final class SavedRepositoryFixture: @unchecked Sendable {
         case .all: ids = [1, 2, 3, 4]
         case .outgoing: ids = member == 0 ? [1, 2, 3, 4] : []
         case .incoming: ids = member == 3 ? [1, 2] : []
+        case .dependencies, .dependents, .cycle:
+            preconditionFailure("Legacy saved fixture does not advertise documentation graph capability")
         }
         let end = min(UInt64(ids.count), start + limit)
         out.merge([

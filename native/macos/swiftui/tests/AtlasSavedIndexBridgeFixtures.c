@@ -5,10 +5,10 @@
 
 /* Public-header-checked foreign boundary. These responses test Swift marshaling
  * and ownership; real archive/posting behavior is exercised in saved_sessions_tests. */
-static uint64_t calls[36];
+static uint64_t calls[38];
 static int result_mode;
 void fixture_saved_index_mode(int mode) { result_mode = mode; }
-uint64_t fixture_saved_index_count(uint64_t index) { assert(index < 36); return calls[index]; }
+uint64_t fixture_saved_index_count(uint64_t index) { assert(index < 38); return calls[index]; }
 static char *reply(void) {
     if (result_mode == 1) return NULL;
     if (result_mode == 2) { char *p = malloc(2); assert(p); p[0] = (char)0xff; p[1] = 0; return p; }
@@ -159,8 +159,17 @@ STUB4(fcb_saved_expression_results)
 STUB2(fcb_saved_clear_expression)
 STUB4(fcb_saved_open_expression_hit_reader)
 STUB4(fcb_saved_prepare_relationships)
-char *fcb_saved_relationships(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
-    (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; abort();
+char *fcb_saved_relationships(uint64_t handle, uint64_t generation, uint64_t direction,
+    uint64_t member, uint64_t start, uint64_t limit) {
+    assert(handle == UINT64_MAX - 10 && generation == UINT64_MAX - 9);
+    assert(direction >= 3 && direction <= 5 && member == 65535 && start == 4096 && limit == 128);
+    calls[36]++; return reply();
+}
+char *fcb_saved_relationships_path(uint64_t handle, uint64_t generation,
+    uint64_t source, uint64_t target, uint64_t start, uint64_t limit) {
+    assert(handle == UINT64_MAX - 10 && generation == UINT64_MAX - 9);
+    assert(source == 65535 && target == 0 && start == 4096 && limit == 128);
+    calls[37]++; return reply();
 }
 STUB2(fcb_saved_clear_relationships)
 STUB3(fcb_saved_open_member_reader)

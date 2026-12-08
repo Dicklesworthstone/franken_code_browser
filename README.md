@@ -94,6 +94,16 @@ source reads, preserve duplicate link occurrences, and disclose omitted targets
 and incomplete extraction. See [documentation relationships](native/macos/README.md#project-documentation-links-and-backlinks).
 Executable and physical-Mac qualification remain pending.
 
+**Saved repositories now support the same documentation journeys offline.**
+Build the archive's documentation links, select a captured member, and explore
+**Linked descendants**, **Link ancestors** or **Link cycle**. **Explain path**
+shows a shortest directed chain; each hop opens its original archived Markdown
+evidence or captured target. Paging and path queries use retained metadata,
+and incomplete extraction or uncaptured destinations remain visible. The native
+UI, headless Desk commands and C interface share these source identities. See
+[saved documentation chains](native/macos/README.md#following-documentation-chains-in-a-saved-repository).
+Executable and physical-Mac qualification remain pending.
+
 **Import navigation now follows transitive dependencies and dependents**, and
 can show the import cycle containing a selected file. These modes work in
 Project relationships, saved repositories and the saved-import Desk commands.
