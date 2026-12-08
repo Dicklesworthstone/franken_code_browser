@@ -308,16 +308,34 @@ impl CatalogContentSearchSession {
     /// Retain this exact accepted row's excerpt without reading a path. Both
     /// query and publication revision must still match before borrowing bytes.
     pub fn retained_excerpt(&mut self, generation: u64, revision: u64, position: usize,
-        mut canceled: impl FnMut() -> bool)
+        canceled: impl FnMut() -> bool)
+        -> Result<crate::host::RetainedSearchExcerpt<'_>, CatalogContentSearchError> {
+        self.retain_excerpt(generation, revision, position, false, canceled)
+    }
+
+    /// Preserve a raw-byte context without a decoder or a second source read.
+    pub fn retained_byte_excerpt(&mut self, generation: u64, revision: u64, position: usize,
+        canceled: impl FnMut() -> bool)
+        -> Result<crate::host::RetainedSearchExcerpt<'_>, CatalogContentSearchError> {
+        self.retain_excerpt(generation, revision, position, true, canceled)
+    }
+
+    fn retain_excerpt(&mut self, generation: u64, revision: u64, position: usize,
+        original_bytes: bool, mut canceled: impl FnMut() -> bool)
         -> Result<crate::host::RetainedSearchExcerpt<'_>, CatalogContentSearchError> {
         check(&mut canceled)?; self.validate_active()?;
         self.validate_revision(generation, revision)?;
         let ids = [self.catalog.next_id()?, self.catalog.next_id()?, self.catalog.next_id()?];
         let hit = self.hits.get(position).ok_or(CatalogContentSearchError::MissingHit)?;
         let context = self.retained_context(hit)?;
-        Ok(context.retain(hit.path.raw().as_bytes(), hit.file.final_length,
-            hit.file.consistency.ok_or(CatalogContentSearchError::MissingHit)?,
-            &self.catalog.budget, ids, &mut canceled)?)
+        let consistency = hit.file.consistency.ok_or(CatalogContentSearchError::MissingHit)?;
+        Ok(if original_bytes {
+            context.retain_bytes(hit.path.raw().as_bytes(), hit.file.final_length, consistency,
+                &self.catalog.budget, ids[2], &mut canceled)?
+        } else {
+            context.retain(hit.path.raw().as_bytes(), hit.file.final_length, consistency,
+                &self.catalog.budget, ids, &mut canceled)?
+        })
     }
 
     /// A predecessor retry replays the current accepted result without another

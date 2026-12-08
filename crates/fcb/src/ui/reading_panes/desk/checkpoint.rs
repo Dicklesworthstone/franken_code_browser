@@ -14,6 +14,9 @@
 //! kind byte after every passage range. It is emitted only when original-byte
 //! passages exist. The checked maximum admits decoder scratch only for text;
 //! a raw-only checkpoint never allocates or invokes a source decoder.
+//! Version 1.4 preserves that layout and adds observation encoding tag 4 for
+//! original bytes with no selected decoder. It is emitted only when such an
+//! observation exists; no decoded passage may refer to that observation.
 //! Empty observation state keeps the exact 1.1 encoding for older consumers.
 //! Encoding/decoding are bounded worker operations; the existing envelope's
 //! checksum pass is synchronous, with cancellation checked before and after it.
@@ -34,6 +37,7 @@ const SCHEMA: EnvelopeSchema = EnvelopeSchema {
 };
 const OBSERVATION_SCHEMA: EnvelopeSchema = EnvelopeSchema { minor: 2, ..SCHEMA };
 const PASSAGE_KIND_SCHEMA: EnvelopeSchema = EnvelopeSchema { minor: 3, ..SCHEMA };
+const UNSELECTED_ENCODING_SCHEMA: EnvelopeSchema = EnvelopeSchema { minor: 4, ..SCHEMA };
 // The 1.0 record has only a label/location. Ordinary desks still emit 1.1, including
 // an empty body for ordinary bookmarks. A 1.0 reader explicitly rejects a
 // nonzero minor version rather than opening then resaving a desk without notes.
@@ -112,7 +116,14 @@ impl ReadingDesk {
             .map_err(|_| DeskError::ResourceDenied)?;
         let has_observations = !state.observations.is_empty() || !state.observed_passages.is_empty();
         let has_byte_passages = state.observed_passages.iter().any(|p| p.kind == DeskObservedPassageKind::OriginalBytes);
-        let mut out = EnvelopeWriter::new(if has_byte_passages { PASSAGE_KIND_SCHEMA }
+        let has_unselected_encoding = state.observations.iter().any(|o| o.encoding == DetectedEncoding::Unsupported);
+        if has_unselected_encoding && (!has_byte_passages || state.observed_passages.iter().any(|p|
+            p.kind == DeskObservedPassageKind::DecodedText && state.observations.iter()
+                .any(|o| o.id == p.observation && o.encoding == DetectedEncoding::Unsupported))) {
+            return Err(CheckpointError::InvalidDocument);
+        }
+        let mut out = EnvelopeWriter::new(if has_unselected_encoding { UNSELECTED_ENCODING_SCHEMA }
+            else if has_byte_passages { PASSAGE_KIND_SCHEMA }
             else if has_observations { OBSERVATION_SCHEMA } else { SCHEMA });
         out.put_u64(state.sources.len() as u64);
         out.put_u64(state.panes.len() as u64);
@@ -191,9 +202,10 @@ impl ReadingDesk {
         // lengths BEFORE the underlying envelope's usize conversions as well.
         let (has_annotations, has_observations, has_passage_kinds) = match input.schema().minor {
             0 => (false, false, false), 1 => (true, false, false), 2 => (true, true, false),
-            3 => (true, true, true),
+            3 | 4 => (true, true, true),
             _ => return Err(CheckpointError::UnsupportedVersion),
         };
+        let has_unselected_encoding = input.schema().minor == UNSELECTED_ENCODING_SCHEMA.minor;
         if bytes[12..16] != [0, 0, 0, 0] {
             return Err(CheckpointError::UnsupportedVersion);
         }
@@ -236,7 +248,7 @@ impl ReadingDesk {
         let mut observation_records: [Option<ObservationRecord<'_>>; MAX_DESK_SOURCES] = [None; MAX_DESK_SOURCES];
         for i in 0..no {
             check(&mut canceled)?;
-            let record = get_observation(&mut input, self.limits.source_bytes, &mut canceled)?;
+            let record = get_observation(&mut input, self.limits.source_bytes, has_unselected_encoding, &mut canceled)?;
             total = total.checked_add(record.data.len() as u64).ok_or(CheckpointError::Limit)?;
             if total > self.limits.retained_bytes { return Err(CheckpointError::Limit); }
             labels += record.path.len();
@@ -371,6 +383,7 @@ impl ReadingDesk {
             validate_selection_range(&observation.extent, selection)?;
             match kind {
                 DeskObservedPassageKind::DecodedText => {
+                    if observation.encoding == DetectedEncoding::Unsupported { return Err(CheckpointError::InvalidDocument); }
                     actual_decoded_length = actual_decoded_length.max(selection.len().get());
                     if actual_decoded_length > decoded_length { return Err(CheckpointError::InvalidDocument); }
                     validate_selection_with_scratch(&observation.extent, observation.encoding, selection, &mut canceled)?;
@@ -384,7 +397,10 @@ impl ReadingDesk {
                 update_sequence });
         }
         if declared_decoded_length.is_some_and(|length| length != actual_decoded_length)
-            || (has_passage_kinds && !saw_byte_passage) { return Err(CheckpointError::InvalidDocument); }
+            || (has_passage_kinds && !saw_byte_passage)
+            || has_unselected_encoding != next.observations.iter().any(|o| o.encoding == DetectedEncoding::Unsupported) {
+            return Err(CheckpointError::InvalidDocument);
+        }
         if input.remaining() != 0 { return Err(CheckpointError::InvalidDocument); }
         // Reject hidden/unreferenced source payloads, rather than silently
         // discarding part of an allegedly complete personal-state checkpoint.
@@ -423,7 +439,7 @@ fn put_observation(out: &mut EnvelopeWriter, observation: &DeskObservation) -> R
     out.put_u8(match observation.encoding {
         DetectedEncoding::Utf8 { has_bom: false } => 0, DetectedEncoding::Utf8 { has_bom: true } => 1,
         DetectedEncoding::Utf16Le => 2, DetectedEncoding::Utf16Be => 3,
-        DetectedEncoding::Unsupported => return Err(CheckpointError::InvalidDocument),
+        DetectedEncoding::Unsupported => 4,
     });
     put_range(out, extent.request().range().ok_or(CheckpointError::InvalidDocument)?);
     put_range(out, extent.range()); out.put_u64(extent.observed_length().get());
@@ -439,7 +455,7 @@ fn put_observation(out: &mut EnvelopeWriter, observation: &DeskObservation) -> R
     Ok(())
 }
 fn get_observation<'a>(input: &mut EnvelopeReader<'a>, source_limit: u64,
-    canceled: &mut impl FnMut() -> bool) -> Result<ObservationRecord<'a>, CheckpointError> {
+    allow_unselected_encoding: bool, canceled: &mut impl FnMut() -> bool) -> Result<ObservationRecord<'a>, CheckpointError> {
     let origin_owner = ArenaOwnerId::new(input.get_u64()?).map_err(|_| CheckpointError::InvalidDocument)?;
     let origin_file = input.get_u64()?; let origin_observation = input.get_u64()?;
     if origin_file == 0 || origin_observation == 0 { return Err(CheckpointError::InvalidDocument); }
@@ -448,6 +464,7 @@ fn get_observation<'a>(input: &mut EnvelopeReader<'a>, source_limit: u64,
     let encoding = match input.get_u8()? {
         0 => DetectedEncoding::Utf8 { has_bom: false }, 1 => DetectedEncoding::Utf8 { has_bom: true },
         2 => DetectedEncoding::Utf16Le, 3 => DetectedEncoding::Utf16Be,
+        4 if allow_unselected_encoding => DetectedEncoding::Unsupported,
         _ => return Err(CheckpointError::InvalidDocument),
     };
     let requested = get_range(input)?; let captured = get_range(input)?;

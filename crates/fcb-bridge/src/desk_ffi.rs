@@ -252,17 +252,31 @@ pub extern "C" fn fcb_desk_import_observation_bytes(handle: u64, expected: u64, 
 #[unsafe(no_mangle)]
 pub extern "C" fn fcb_desk_import_stream_excerpt(handle: u64, expected: u64, attempt: u64,
     stream: u64, family: u64, generation: u64, revision: u64, index: u64) -> *mut c_char {
+    import_stream_excerpt(handle, expected, attempt, stream, family, generation, revision, index, false)
+}
+/// Keep the accepted result's complete original-byte context without decoding.
+/// The family, identity, ownership and reconciliation contract is the same as
+/// the text excerpt import. A raw query records encoding="unselected".
+#[unsafe(no_mangle)]
+pub extern "C" fn fcb_desk_import_stream_byte_excerpt(handle: u64, expected: u64, attempt: u64,
+    stream: u64, family: u64, generation: u64, revision: u64, index: u64) -> *mut c_char {
+    import_stream_excerpt(handle, expected, attempt, stream, family, generation, revision, index, true)
+}
+fn import_stream_excerpt(handle: u64, expected: u64, attempt: u64,
+    stream: u64, family: u64, generation: u64, revision: u64, index: u64, original_bytes: bool) -> *mut c_char {
     reply(|| answer(handle, |desks| {
         let index = number(index)?;
         if generation == 0 { return Err(AccessError::InvalidArgument); }
         match family {
             0 if revision == 0 => {
                 let streams = super::atlas_ffi::registry().ok_or(AccessError::InvalidArgument)?;
-                desks.import_atlas_stream_excerpt(handle, streams, stream, expected, attempt, generation, index, || false)
+                if original_bytes { desks.import_atlas_stream_byte_excerpt(handle, streams, stream, expected, attempt, generation, index, || false) }
+                else { desks.import_atlas_stream_excerpt(handle, streams, stream, expected, attempt, generation, index, || false) }
             }
             1 if revision > 0 => {
                 let streams = super::catalog_stream_ffi::registry().ok_or(AccessError::InvalidArgument)?;
-                desks.import_catalog_stream_excerpt(handle, streams, stream, expected, attempt, generation, revision, index, || false)
+                if original_bytes { desks.import_catalog_stream_byte_excerpt(handle, streams, stream, expected, attempt, generation, revision, index, || false) }
+                else { desks.import_catalog_stream_excerpt(handle, streams, stream, expected, attempt, generation, revision, index, || false) }
             }
             _ => Err(AccessError::InvalidArgument),
         }

@@ -202,7 +202,7 @@ fn independent_wire_reads_and_semantic_corruption_never_replace_existing_persona
         assert_eq!(restored.revision(), 1); assert_eq!(restored.observed_passages()[0].id(), id);
         assert_eq!(restored.observed_passages()[0].body(), "My note");
     }
-    let mut unknown = valid.clone(); unknown[10] = 4;
+    let mut unknown = valid.clone(); unknown[10] = 5;
     let end = unknown.len() - 32;
     let hash = Sha256::digest(&unknown[..end]); unknown[end..].copy_from_slice(hash.as_bytes());
     assert_eq!(restored.restore_checkpoint(1, 20, &unknown, alloc(200), || false), Err(CheckpointError::UnsupportedVersion));
@@ -361,10 +361,13 @@ fn mixed_checkpoint_preserves_shared_bytes_and_returns_to_exact_v12_after_last_r
 // one observation, and explicit raw/text tags. It does not use the production
 // checkpoint writer to construct the hostile semantic cases below.
 fn wire_kinds(data: &[u8], passages: &[(u8, ByteRange)], decoded_max: u64) -> Vec<u8> {
-    let mut out = EnvelopeWriter::new(PASSAGE_KIND_SCHEMA);
+    wire_encoding(data, passages, decoded_max, 3, 0)
+}
+fn wire_encoding(data: &[u8], passages: &[(u8, ByteRange)], decoded_max: u64, minor: u16, encoding: u8) -> Vec<u8> {
+    let mut out = EnvelopeWriter::new(EnvelopeSchema { minor, ..SCHEMA });
     for n in [0, 0, 0, 0, NONE, 0, 1, passages.len() as u64, decoded_max] { out.put_u64(n); }
     for n in [17, 18, 19] { out.put_u64(n); }
-    out.put_bytes(b"path\xff"); out.put_u8(0);
+    out.put_bytes(b"path\xff"); out.put_u8(encoding);
     for n in [0, data.len() as u64, 0, data.len() as u64, data.len() as u64] { out.put_u64(n); }
     out.put_u8(1); out.put_u64(data.len() as u64); out.put_u8(0); out.put_u8(1);
     out.put_bytes(Sha256::digest(data).as_bytes()); out.put_bytes(data);
@@ -373,6 +376,54 @@ fn wire_kinds(data: &[u8], passages: &[(u8, ByteRange)], decoded_max: u64) -> Ve
         out.put_u64(selection.start().get()); out.put_u64(selection.end().get()); out.put_u8(*kind);
     }
     out.finish()
+}
+
+#[test]
+fn unselected_decoder_roundtrips_only_in_v14_original_byte_passages() {
+    let raw = wire_encoding(b"\0\xff\x80A", &[(1, range(0, 4))], 0, 4, 4);
+    let mut restored = desk(70);
+    restored.restore_checkpoint(0, 1, &raw, alloc(2), || false).unwrap();
+    let passage = &restored.observed_passages()[0];
+    let id = passage.id();
+    assert_eq!(passage.kind(), DeskObservedPassageKind::OriginalBytes);
+    let observation = restored.observation(1, passage.observation()).unwrap();
+    assert_eq!(observation.encoding(), DetectedEncoding::Unsupported);
+    assert_eq!(observation.extent().range_bytes(passage.selection()).unwrap(), b"\0\xff\x80A");
+    assert!(matches!(restored.read_observed_passage(1, id, alloc(3), || false), Err(DeskError::SelectionMismatch)));
+    let saved = restored.checkpoint(1, alloc(4), || false).unwrap();
+    assert_eq!(&saved.bytes()[10..12], &4u16.to_le_bytes());
+    assert_eq!(saved.bytes(), raw);
+    integrity::verify_checkpoint_integrity(&mut std::io::Cursor::new(saved.bytes()),
+        saved.bytes().len() as u64, saved.digest(), || false).unwrap();
+    restored.edit_observed_passage(1, 2, id, 1, "Binary evidence", "Keep\0exact", || false).unwrap();
+    let edited = restored.checkpoint(2, alloc(5), || false).unwrap();
+    let mut reopened = desk(71);
+    reopened.restore_checkpoint(0, 1, edited.bytes(), alloc(2), || false).unwrap();
+    assert_eq!(reopened.observed_passages()[0].body(), "Keep\0exact");
+    restored.forget_observed_passage(2, 3, id, 2, || false).unwrap();
+    let empty = restored.checkpoint(3, alloc(6), || false).unwrap();
+    assert_eq!(&empty.bytes()[10..12], &1u16.to_le_bytes());
+}
+
+#[test]
+fn unselected_decoder_tag_cannot_enter_older_versions_or_any_text_passage() {
+    let original = wire_kinds(b"old", &[(1, range(0, 3))], 0);
+    let mut restored = desk(72);
+    restored.restore_checkpoint(0, 1, &original, alloc(2), || false).unwrap();
+    let invalid = [
+        wire_encoding(b"abcd", &[(1, range(0, 4))], 0, 3, 4),
+        wire_encoding(b"abcd", &[(0, range(0, 4)), (1, range(0, 4))], 4, 4, 4),
+        wire_encoding(b"abcd", &[(1, range(0, 4))], 0, 4, 0),
+        wire_encoding(b"abcd", &[(1, range(0, 4))], 0, 4, 5),
+        wire_encoding(b"abcd", &[(1, range(0, 4))], 0, 5, 4),
+    ];
+    for bytes in invalid {
+        let attempt = restored.last_attempt() + 1;
+        assert!(restored.restore_checkpoint(1, attempt, &bytes, alloc(100 + attempt), || false).is_err());
+        assert_eq!(restored.revision(), 1);
+        let old = &restored.observed_passages()[0];
+        assert_eq!(restored.observation(1, old.observation()).unwrap().extent().bytes(), b"old");
+    }
 }
 
 #[test]

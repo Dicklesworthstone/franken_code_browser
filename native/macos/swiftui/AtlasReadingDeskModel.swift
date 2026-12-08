@@ -163,6 +163,7 @@ private final class AtlasDeskCancellation: @unchecked Sendable {
     var supportsRetainedBytePassages: Bool { transport.observed != nil && transport.retainedPassage?.keepBytes != nil }
     var streamDomain: UUID? { transport.stream?.domain }
     var supportsStreamExcerpts: Bool { transport.stream != nil && transport.observed != nil }
+    var supportsStreamByteExcerpts: Bool { transport.stream?.keepBytes != nil && transport.observed != nil }
     var supportsRecovery: Bool { recovery != nil }
     var supportsSearch: Bool { transport.search != nil }
     var canFindOpenSources: Bool {
@@ -922,8 +923,15 @@ private final class AtlasDeskCancellation: @unchecked Sendable {
         using source: @escaping @MainActor (@escaping @Sendable (UInt64) throws -> String?) async throws -> String?) {
         guard target.isValid, transport.observed != nil, let stream = transport.stream,
               stream.domain == sourceDomain else { return }
+        let importing: AtlasDeskStreamTransport.Keep
+        switch target.observation.kind {
+        case .text: importing = stream.keep
+        case .bytes:
+            guard let keepBytes = stream.keepBytes else { return }
+            importing = keepBytes
+        }
         keepObservation(target.observation, using: source) { desk, revision, attempt, owner in
-            stream.keep(desk, revision, attempt, owner, target.family, target.generation, target.revision, target.index)
+            importing(desk, revision, attempt, owner, target.family, target.generation, target.revision, target.index)
         }
     }
 

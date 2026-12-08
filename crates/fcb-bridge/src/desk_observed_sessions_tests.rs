@@ -117,15 +117,22 @@ fn lost_byte_passage_reply_reconciles_once_without_downgrading_to_text() {
 
 
 fn populated_stream() -> (DeskSessions, u64, catalog_stream_sessions::CatalogStreamSessions, u64, u64, std::path::PathBuf) {
+    populated_stream_kind(false)
+}
+fn populated_stream_kind(raw: bool) -> (DeskSessions, u64, catalog_stream_sessions::CatalogStreamSessions, u64, u64, std::path::PathBuf) {
     let desks = DeskSessions::new(); let desk = desks.create().unwrap();
     desks.start(desk, || false).unwrap();
     let streams = catalog_stream_sessions::CatalogStreamSessions::new();
     let stream = streams.create().unwrap();
     let root = std::env::temp_dir().join(format!("fcb-desk-stream-registry-{}-{stream}", std::process::id()));
     fs::create_dir(&root).unwrap();
-    let path = root.join("source.rs"); fs::write(&path, b"before needle after").unwrap();
+    let path = root.join("source.rs");
+    fs::write(&path, if raw { b"before \xff\0\x80 after".as_slice() } else { b"before needle after".as_slice() }).unwrap();
     let options = fcb_app::host::catalog_session::CatalogContentSearchOptions { count_all_matches: true, ..Default::default() };
-    let mut report = streams.open(stream, &root, 7, "needle", options, || false).unwrap();
+    let mut report = if raw {
+        streams.open_raw_with_policy(stream, &root, 7, b"\xff\0\x80", options,
+            fcb_app::host::catalog_session::CatalogDiscoveryPolicy::RepositoryRules, || false)
+    } else { streams.open(stream, &root, 7, "needle", options, || false) }.unwrap();
     for _ in 0..1000 {
         if report.as_str().contains("\"more\":false") {
             return (desks, desk, streams, stream, field(report.as_str(), "revision"), path);
@@ -135,6 +142,43 @@ fn populated_stream() -> (DeskSessions, u64, catalog_stream_sessions::CatalogStr
         }, || false).unwrap();
     }
     panic!("bounded stream fixture did not finish");
+}
+
+#[test]
+fn raw_stream_import_preserves_cancel_epochs_and_reconciles_committed_lost_delivery() {
+    for cancel_source in [true, false] {
+        let (desks, desk, streams, stream, revision, _) = populated_stream_kind(true);
+        let mut polls = 0;
+        let rejected = desks.import_catalog_stream_byte_excerpt(desk, &streams, stream, 0, 1, 7, revision, 0, || {
+            polls += 1;
+            if polls == 2 {
+                if cancel_source { streams.cancel(stream).unwrap(); } else { desks.cancel(desk).unwrap(); }
+            }
+            false
+        });
+        assert!(rejected.is_err_and(AccessError::canceled));
+        assert_eq!(field(desks.execute(desk, Command::State, || false).unwrap().as_str(), "model_revision"), 0);
+        let lost = desks.with_session(desk, || false, |session, desk_stop| {
+            streams.with_retained(stream, |source, source_stop| {
+                let excerpt = source.retained_byte_excerpt(7, revision, 0, &mut *source_stop)
+                    .map_err(catalog_stream_sessions::AccessError::from)?;
+                session.import_search_byte_excerpt(0, 2, &excerpt, &mut *source_stop)?;
+                drop(excerpt);
+                streams.cancel(stream)?;
+                Ok(session.state(|| false)?)
+            }, &mut *desk_stop)
+        });
+        assert!(lost.is_err_and(AccessError::canceled));
+        let accepted = desks.execute(desk, Command::State, || false).unwrap();
+        assert_eq!(field(accepted.as_str(), "model_revision"), 2);
+        assert_eq!(accepted.as_str().matches("\"passage\":").count(), 1);
+        assert!(accepted.as_str().contains("\"encoding\":\"unselected\""));
+        assert!(desks.import_catalog_stream_byte_excerpt(desk, &streams, stream, 2, 2, 7, revision, 0, || false).is_err());
+        streams.close(stream).unwrap();
+        let read = desks.execute(desk, Command::ObservedPassage { expected: 2, passage: field(accepted.as_str(), "passage") }, || false).unwrap();
+        assert!(read.as_str().contains("\"text\":null"));
+        assert!(read.as_str().contains("\"original_hex\":\"6265666f726520ff0080206166746572\""));
+    }
 }
 
 #[test]

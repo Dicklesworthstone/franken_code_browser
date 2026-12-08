@@ -3082,11 +3082,15 @@ after the search closes, a replacement query runs or the live path changes.
 The retained record describes the captured excerpt and its known bounds; it
 does not claim an immutable whole file.
 
-Keep requires an accepted result with a verified lossless text mapping and
-enough captured decoder context. Unavailable or replacement-containing text
-remains inspectable through the existing copy actions. Stale results cannot
-enter the Desk through a newer query, and an unconfirmed Keep is reconciled
-before the same action can be submitted again.
+**Keep captured excerpt** requires an accepted result with a verified lossless
+text mapping and enough captured decoder context. **Keep captured bytes** saves
+every original byte in the bounded retained context without decoding, including
+edge bytes, malformed text and raw search results. The resulting byte passage
+opens in Hex and supports notes, checkpoint recovery and source-pack export.
+Both actions preserve the selected result's source identity, range, digest and
+consistency evidence without reopening a path. Stale results cannot enter the
+Desk through a newer query, and an unconfirmed Keep is reconciled before another
+import is admitted.
 
 **Read current context** explicitly opens the current canonical pathname
 under the current project access grant, creates an independent observed reader,
@@ -3144,11 +3148,13 @@ scan limits and incomplete discovery still keep coverage partial.
 
 Select a hit to inspect its exact original byte range and retained hexadecimal
 witness. **Copy original hex** copies only the match; **Copy excerpt hex** copies
-its bounded surrounding bytes from the same observation. Selection and copying
-perform no source I/O, including after the live file changes. The result does
-not invent a decoded spelling or a text selection. **Keep captured excerpt**
-requires a verified text mapping, so it remains unavailable for raw-only
-context.
+its bounded surrounding bytes from the same observation. **Keep captured bytes**
+retains that complete bounded context in the Reading Desk, where it can be read
+in Hex, annotated, recovered from a checkpoint and exported in a source pack.
+These actions perform no additional source reads, including after the live file
+changes. Desk passages kept from raw queries record `encoding: "unselected"` and
+`passage_kind: "original-bytes"`; they do not invent a decoded spelling or a text
+selection.
 
 **Read current context** opens a separate current-file observation with an
 explicit UTF-8 display. It compares the retained original match bytes where
@@ -3272,12 +3278,14 @@ bounded to 256 KiB. Forgetting the last passage releases its observation;
 forgetting one passage preserves any others that share it.
 
 Explicit checkpoints and **Recovery… → Enable automatic recovery** include
-observed context and accepted notes. A Desk with original-byte passages writes
-FCBK 1.3, preserving each passage's explicit kind; a Desk with only observed text
-passages keeps the 1.2 format, and a Desk without observed passages writes 1.1.
-Existing 1.0, 1.1 and 1.2 checkpoints still open with their text semantics intact.
-Recovery never
-reopens stored source paths. Unsaved note drafts retain the existing close
+observed context and accepted notes. A Desk containing original-byte observations
+with no selected decoder writes **FCBK 1.4**. That version preserves the explicit
+byte-passage kind and adds an unselected-encoding tag; decoded-text passages
+cannot use it. Byte passages with a recorded UTF-8 or UTF-16 encoding continue
+to write 1.3, observed-text-only desks write 1.2, and desks without observed
+passages write 1.1. Existing 1.0–1.3 checkpoints remain readable. Older readers
+reject the new version rather than reinterpret its bytes as text. Recovery
+never reopens stored source paths. Unsaved note drafts retain the existing close
 protection, and an unconfirmed Keep or note response is reconciled before another
 copy can be submitted.
 

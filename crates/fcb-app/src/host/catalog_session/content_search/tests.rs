@@ -40,6 +40,35 @@ fn utf16(text: &str, little: bool) -> Vec<u8> {
 }
 
 #[test]
+fn raw_search_context_transfers_original_bytes_without_rereading_changed_source() {
+    let root = fixture("raw-context-keep");
+    let path = root.join("binary.rs");
+    let bytes = b"\xef\xbb\xbf\0\xff\x80\xd8\0";
+    fs::write(&path, bytes).unwrap();
+    let mut session = CatalogContentSearchSession::open_raw(owner(78301), &root, 7, b"\xff\x80",
+        CatalogContentSearchOptions { mode: CatalogContentSearchMode::RawBytes, ..counted() }, || false).unwrap();
+    finish(&mut session);
+    let revision = session.revision; let before = session.io;
+    fs::write(&path, b"unrelated replacement").unwrap();
+    assert!(session.retained_byte_excerpt(8, revision, 0, || false).is_err());
+    assert!(session.retained_byte_excerpt(7, revision - 1, 0, || false).is_err());
+    assert!(session.retained_excerpt(7, revision, 0, || false).is_err());
+    let excerpt = session.retained_byte_excerpt(7, revision, 0, || false).unwrap();
+    assert_eq!(excerpt.encoding(), fcb::search::DetectedEncoding::Unsupported);
+    assert_eq!(excerpt.extent().bytes(), bytes);
+    assert_eq!(excerpt.selection(), excerpt.extent().range());
+    let mut desk = crate::host::desk::DeskSession::new(owner(78302), crate::host::desk::DeskLimits::default()).unwrap();
+    let kept = desk.import_search_byte_excerpt(0, 1, &excerpt, || false).unwrap();
+    drop(excerpt);
+    assert_eq!(session.io, before);
+    drop(session);
+    let saved = desk.observed_passage(1, kept.passage, || false).unwrap();
+    assert!(saved.as_str().contains("\"original_hex\":\"efbbbf00ff80d800\""));
+    assert!(saved.as_str().contains("\"encoding\":\"unselected\""));
+    assert!(saved.as_str().contains("\"additional_source_bytes_read\":\"0\""));
+}
+
+#[test]
 fn paused_revision_serves_exact_finalized_hits_and_resumes_the_unfinished_file() {
     for (ordinal, mode) in [CatalogContentSearchMode::Text, CatalogContentSearchMode::Occurrences,
         CatalogContentSearchMode::Expression].into_iter().enumerate() {

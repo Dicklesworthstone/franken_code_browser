@@ -236,6 +236,7 @@ fn original_byte_passages_keep_bom_fragments_and_split_utf8_utf16_units_without_
         (DetectedEncoding::Utf8 { has_bom: false }, b"a\xc3\xa9z".as_slice(), range(2, 3)),
         (DetectedEncoding::Utf16Le, b"\xff\xfe\x3d\xd8\x00\xde\0\0".as_slice(), range(3, 6)),
         (DetectedEncoding::Utf16Be, b"\xfe\xff\xd8\x3d\xde\x00\0\0".as_slice(), range(3, 6)),
+        (DetectedEncoding::Unsupported, b"\0\xff\x80A".as_slice(), range(0, 4)),
     ] {
         let (mut desk, _) = setup(DeskLimits::default());
         let observed = extent(0, 42, bytes);

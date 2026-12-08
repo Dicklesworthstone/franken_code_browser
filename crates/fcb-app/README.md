@@ -2491,6 +2491,16 @@ Source closure and later filesystem changes do not affect notes, recovery, or
 source-pack export. A lost mutation reply requires a state read, never an
 automatic second import.
 
+Accepted frozen-atlas and progressive-catalog streamed searches also expose
+`retained_byte_excerpt`, which retains the complete original-byte context of an
+accepted result without decoding or rereading source.
+`DeskSession::import_search_byte_excerpt` imports that evidence through the
+existing observed-passage model. The C entry point is
+`fcb_desk_import_stream_byte_excerpt`; family 0 requires revision 0, while family
+1 requires the accepted nonzero publication revision. Desk passages kept from raw
+searches record `encoding: "unselected"` and `passage_kind: "original-bytes"`.
+The existing text-excerpt import retains its lossless-decoding requirements.
+
 State exposes separate `observations` and `observed_passages` arrays. These
 records preserve absolute 64-bit offsets, reversible path bytes, original
 observation provenance, explicit encoding, before/after observed lengths,
@@ -2503,10 +2513,11 @@ new live handles after a process restart.
 The default 32 source slots and 32 personal-record slots are shared with complete
 captures and bookmarks. Original bytes share the 32 MiB retained allowance.
 Selected passages are at most 256 KiB; imported observation backing is bounded
-by the core's 1 MiB extent limit and the Desk's source-byte limit. Reads return
-logical text plus exact selected `original_hex`, and disclose replacement text
-for malformed input. Editing or forgetting requires the current model revision,
-a fresh attempt and the accepted passage update sequence.
+by the core's 1 MiB extent limit and the Desk's source-byte limit. Text-passage
+reads return logical text plus exact selected `original_hex` and disclose
+replacements. Original-byte passages return the selected hex with null text and
+`text_unavailable_reason: "original-bytes"`. Editing or forgetting requires the
+current model revision, a fresh attempt and the accepted passage update sequence.
 
 After restoring an observed-passage checkpoint, `fcb desk --stdio` supports:
 
@@ -2517,9 +2528,12 @@ EXPECTED_REV<TAB>edit-observed-passage-hex<TAB>PASSAGE<TAB>UPDATE_SEQUENCE<TAB>L
 EXPECTED_REV<TAB>forget-observed-passage<TAB>PASSAGE<TAB>UPDATE_SEQUENCE
 ```
 
-Checkpoint format FCBK 1.2 preserves observed bytes and all accepted notes, with
-fresh local identities on restore. Existing 1.0 and 1.1 checkpoints remain
-readable; desks with no observed passages still emit 1.1. A failed or canceled
+Checkpoints preserve observed bytes, passage kinds and accepted notes with fresh
+local identities on restore. Desks without observed passages emit FCBK 1.1;
+observed-text-only desks emit 1.2; byte passages with a recorded text encoding use
+1.3. A Desk containing a byte observation with no selected decoder emits 1.4,
+whose encoding tag 4 is valid only for original-byte passages. Earlier versions
+remain readable, and older readers explicitly reject 1.4. A failed or canceled
 restore leaves the accepted Desk intact.
 
 `DeskSession::export_source_pack` exports explicit bookmark selections and saved

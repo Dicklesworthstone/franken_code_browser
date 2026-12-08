@@ -293,6 +293,12 @@ passages at any supported capture size. The same action works in comparison
 readers and in readers reopened from the Desk. A byte passage retains up to
 256 KiB of selected bytes plus bounded context, with its exact capture identity.
 
+Streamed workspace search also offers **Keep captured bytes** for its complete
+bounded retained context. Binary and malformed input can be saved with notes,
+recovered offline and exported in a source pack without selecting a decoder or
+reopening the source. See [live byte search](native/macos/README.md#searching-original-bytes-across-a-live-project).
+Executable and physical-Mac verification remain pending.
+
 In the Observed Range Reader, select text and choose **Keep selected passage**,
 or select original bytes in **Hex** and choose **Keep selected bytes**.
 The Reading Desk's **Observed passages** section keeps the original byte offsets,

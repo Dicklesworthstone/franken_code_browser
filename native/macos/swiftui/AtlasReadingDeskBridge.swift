@@ -55,6 +55,9 @@ extension AtlasDeskRecoveryService {
 @_silgen_name("fcb_desk_import_stream_excerpt") private func fcb_desk_import_stream_excerpt(_ h: UInt64,
     _ revision: UInt64, _ attempt: UInt64, _ stream: UInt64, _ family: UInt64, _ generation: UInt64,
     _ queryRevision: UInt64, _ index: UInt64) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("fcb_desk_import_stream_byte_excerpt") private func fcb_desk_import_stream_byte_excerpt(_ h: UInt64,
+    _ revision: UInt64, _ attempt: UInt64, _ stream: UInt64, _ family: UInt64, _ generation: UInt64,
+    _ queryRevision: UInt64, _ index: UInt64) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("fcb_desk_observed_passage") private func fcb_desk_observed_passage(_ h: UInt64, _ revision: UInt64,
     _ passage: UInt64) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("fcb_desk_edit_observed_passage") private func fcb_desk_edit_observed_passage(_ h: UInt64, _ revision: UInt64,
@@ -171,6 +174,11 @@ extension AtlasReadingDeskTransport {
             guard owner > 0, generation > 0, index < 256,
                   (family == 0 && queryRevision == 0) || (family == 1 && queryRevision > 0) else { return nil }
             return take(fcb_desk_import_stream_excerpt(handle, revision, attempt, owner,
+                family, generation, queryRevision, index))
+        }, keepBytes: { handle, revision, attempt, owner, family, generation, queryRevision, index in
+            guard owner > 0, generation > 0, index < 256,
+                  (family == 0 && queryRevision == 0) || (family == 1 && queryRevision > 0) else { return nil }
+            return take(fcb_desk_import_stream_byte_excerpt(handle, revision, attempt, owner,
                 family, generation, queryRevision, index))
         }), retainedPassage: AtlasReaderTransport.native.comparison.map { comparison in
             AtlasDeskRetainedPassageTransport(domain: comparison.domain,

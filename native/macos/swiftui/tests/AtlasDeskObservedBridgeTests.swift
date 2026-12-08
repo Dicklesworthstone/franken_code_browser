@@ -87,6 +87,25 @@ enum AtlasWorkspaceStreamTransport { static let nativeDomain = UUID() }
         precondition(stream.keep(h, r, a, reader, 0, 0, 0, 0) == nil)
         precondition(stream.keep(h, r, a, reader, 0, o, 0, 256) == nil && calls() == 2)
 
+        let keepStreamBytes = stream.keepBytes!
+        reset()
+        for (family, revision) in [(UInt64(0), UInt64(0)), (1, h + 5)] {
+            precondition(keepStreamBytes(h, r, a, reader, family, o, revision, 255) == "{}")
+            for (index, value) in [h, r, a, reader, family, o, revision, 255, 1].enumerated() {
+                precondition(argument(UInt64(index)) == value)
+            }
+        }
+        precondition(calls() == 2 && frees() == 2)
+        for (family, revision) in [(UInt64(2), UInt64(1)), (0, 1), (1, 0)] {
+            precondition(keepStreamBytes(h, r, a, reader, family, o, revision, 0) == nil)
+        }
+        precondition(keepStreamBytes(h, r, a, 0, 0, o, 0, 0) == nil)
+        precondition(keepStreamBytes(h, r, a, reader, 0, 0, 0, 0) == nil)
+        precondition(keepStreamBytes(h, r, a, reader, 0, o, 0, 256) == nil && calls() == 2)
+        mode(1)
+        precondition(keepStreamBytes(h, r, a, reader, 0, o, 0, 0) == nil && calls() == 3 && frees() == 2,
+            "Raw stream import is attempted once; an absent reply never authorizes replay")
+
         let retained = AtlasReadingDeskTransport.native.retainedPassage!
         precondition(retained.domain == AtlasReaderTransport.native.comparison!.domain)
         let retainedStart: UInt64 = 5 * 1024 * 1024, retainedEnd = retainedStart + 262_144

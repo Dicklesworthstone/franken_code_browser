@@ -57,6 +57,13 @@ char *fcb_desk_import_observation_bytes(uint64_t handle, uint64_t expected, uint
  * never blindly repeat an attempt. Return/free ownership matches other calls. */
 char *fcb_desk_import_stream_excerpt(uint64_t handle, uint64_t expected, uint64_t attempt,
     uint64_t stream, uint64_t family, uint64_t generation, uint64_t revision, uint64_t index);
+/* Same accepted result and lifetime contract, retaining the complete bounded
+ * original-byte context with passage_kind="original-bytes". No decoding or
+ * scalar boundaries are required. Raw queries record encoding="unselected";
+ * checkpoints containing that evidence use FCBK/1.4. Exact earlier text and
+ * typed-byte checkpoint encodings remain unchanged. No source is reread. */
+char *fcb_desk_import_stream_byte_excerpt(uint64_t handle, uint64_t expected, uint64_t attempt,
+    uint64_t stream, uint64_t family, uint64_t generation, uint64_t revision, uint64_t index);
 char *fcb_desk_observed_passage(uint64_t handle, uint64_t expected, uint64_t passage);
 char *fcb_desk_edit_observed_passage(uint64_t handle, uint64_t expected, uint64_t attempt,
     uint64_t passage, uint64_t sequence, const char *label, const uint8_t *body, uint64_t body_bytes);

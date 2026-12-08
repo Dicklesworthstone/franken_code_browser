@@ -113,14 +113,32 @@ impl DeskSession {
     /// The source owns the bytes and path provenance; neither a rendered string
     /// nor a current pathname can substitute for this retained capability.
     pub fn import_search_excerpt(&mut self, expected: u64, attempt: u64,
-        excerpt: &crate::host::RetainedSearchExcerpt<'_>, mut canceled: impl FnMut() -> bool)
+        excerpt: &crate::host::RetainedSearchExcerpt<'_>, canceled: impl FnMut() -> bool)
+        -> Result<DeskObservationChange, DeskSessionError> {
+        self.import_search_excerpt_kind(expected, attempt, excerpt, false, canceled)
+    }
+
+    /// Keep a retained original-byte context without invoking a text decoder.
+    pub fn import_search_byte_excerpt(&mut self, expected: u64, attempt: u64,
+        excerpt: &crate::host::RetainedSearchExcerpt<'_>, canceled: impl FnMut() -> bool)
+        -> Result<DeskObservationChange, DeskSessionError> {
+        self.import_search_excerpt_kind(expected, attempt, excerpt, true, canceled)
+    }
+
+    fn import_search_excerpt_kind(&mut self, expected: u64, attempt: u64,
+        excerpt: &crate::host::RetainedSearchExcerpt<'_>, original_bytes: bool, mut canceled: impl FnMut() -> bool)
         -> Result<DeskObservationChange, DeskSessionError> {
         self.validate_mutation(expected, attempt)?;
         check(&mut canceled)?;
         let allocation = self.next_id()?;
         let first_source_identity = self.claim_source_identity()?;
-        let changed = self.desk.import_observation(expected, attempt, &excerpt.extent,
-            excerpt.path, excerpt.encoding, excerpt.selection, first_source_identity, allocation, canceled)?;
+        let changed = if original_bytes {
+            self.desk.import_observation_bytes(expected, attempt, &excerpt.extent,
+                excerpt.path, excerpt.encoding, excerpt.selection, first_source_identity, allocation, canceled)?
+        } else {
+            self.desk.import_observation(expected, attempt, &excerpt.extent,
+                excerpt.path, excerpt.encoding, excerpt.selection, first_source_identity, allocation, canceled)?
+        };
         self.next_source = self.next_source.max(changed.next_source_identity);
         Ok(changed)
     }
@@ -203,7 +221,7 @@ pub(super) fn encode_observation(out: &mut Output, observation: &DeskObservation
     out.literal(",\"encoding\":")?;
     out.quoted(match observation.encoding() {
         DetectedEncoding::Utf8 { .. } => "utf8", DetectedEncoding::Utf16Le => "utf16le",
-        DetectedEncoding::Utf16Be => "utf16be", _ => return Err(OutputError::UnsupportedPath),
+        DetectedEncoding::Utf16Be => "utf16be", DetectedEncoding::Unsupported => "unselected",
     })?;
     out.literal(",\"captured_range\":")?; out.range(extent.range())?;
     out.literal(",\"observed_length\":")?; out.integer(extent.observed_length().get())?;

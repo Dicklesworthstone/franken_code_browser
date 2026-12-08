@@ -674,6 +674,7 @@ private final class StreamDeskFixture: @unchecked Sendable {
     private var mutations = 0, stateReads = 0
     var mutationCount: Int { locked { mutations } }
     var reconciliationCount: Int { locked { stateReads } }
+    func snapshot() -> String { locked { state() } }
     func configure(_ target: AtlasDeskStreamImport, context: AtlasRetainedSearchContext) {
         locked { self.target = target; self.context = context }
     }
@@ -731,30 +732,47 @@ private final class StreamDeskFixture: @unchecked Sendable {
                 let start = Int(selected.start - captured.start) * 2, end = Int(selected.end - captured.start) * 2
                 var out = self.header("observed-passage")
                 out["observation"] = self.observation(); out["passage"] = passage
-                out["text"] = context.displayText!; out["original_hex"] = String(decoding: raw[start..<end], as: UTF8.self)
-                out["contains_replacements"] = false; out["capture_kind"] = "observed-extent"
+                out["passage_kind"] = target.observation.kind.rawValue
+                if target.observation.kind == .bytes {
+                    out["text"] = NSNull(); out["contains_replacements"] = NSNull()
+                    out["text_unavailable_reason"] = "original-bytes"
+                } else {
+                    out["text"] = context.displayText!; out["contains_replacements"] = false
+                    out["text_unavailable_reason"] = NSNull()
+                }
+                out["original_hex"] = String(decoding: raw[start..<end], as: UTF8.self)
+                out["capture_kind"] = "observed-extent"
                 out["whole_file_immutable"] = false; out["source_reopened"] = false
                 return self.json(out)
             }
         }, edit: { _, _, _, _, _, _, _ in nil }, forget: { _, _, _, _, _ in nil }),
         stream: .init(domain: domain, keep: { handle, expected, next, owner, family, generation, revision, index in
-            precondition(!Thread.isMainThread)
-            let gate = self.locked { let value = self.gate; self.gate = nil; return value }
-            gate?.wait()
-            return self.locked {
-                guard handle == self.owner, expected == self.revision, next > self.attempt, let target = self.target else { return nil }
-                precondition(owner == target.observation.originOwner && family == target.family
-                    && generation == target.generation && revision == target.revision && index == target.index)
-                self.attempt = next
-                if self.refuse { self.refuse = false; return self.state() }
-                let selected = target.observation.selection
-                self.passages.append(["passage": String(self.passages.count + 1), "observation": "1", "update_sequence": "1",
-                    "label": "Kept excerpt", "body": "", "selection": ObservedReaderFixture.range(selected.start, selected.end)])
-                self.revision = next; self.mutations += 1
-                if self.lost { self.lost = false; return nil }
-                return self.state()
-            }
+            self.keep(handle, expected, next, owner, family, generation, revision, index, kind: .text)
+        }, keepBytes: { handle, expected, next, owner, family, generation, revision, index in
+            self.keep(handle, expected, next, owner, family, generation, revision, index, kind: .bytes)
         }))
+    }
+    private func keep(_ handle: UInt64, _ expected: UInt64, _ next: UInt64, _ owner: UInt64,
+        _ family: UInt64, _ generation: UInt64, _ revision: UInt64, _ index: UInt64,
+        kind: AtlasDeskPassageKind) -> String? {
+        precondition(!Thread.isMainThread)
+        let gate = locked { let value = self.gate; self.gate = nil; return value }
+        gate?.wait()
+        return locked {
+            guard handle == self.owner, expected == self.revision, next > self.attempt, let target else { return nil }
+            precondition(owner == target.observation.originOwner && family == target.family
+                && generation == target.generation && revision == target.revision && index == target.index
+                && target.observation.kind == kind)
+            attempt = next
+            if refuse { refuse = false; return state() }
+            let selected = target.observation.selection
+            passages.append(["passage": String(passages.count + 1), "observation": "1", "update_sequence": "1",
+                "label": "Kept excerpt", "body": "", "selection": ObservedReaderFixture.range(selected.start, selected.end),
+                "passage_kind": kind.rawValue])
+            self.revision = next; mutations += 1
+            if lost { lost = false; return nil }
+            return state()
+        }
     }
 }
 
@@ -824,6 +842,7 @@ private final class StreamContextProbe: @unchecked Sendable {
         try await lifetimeTests()
         try streamExcerptWireTests()
         try await streamExcerptDeskTests()
+        try await streamByteExcerptDeskTests()
         try rawByteWireTests()
         try rawCurrentObservationTests()
         try await rawByteModelTests()
@@ -872,6 +891,11 @@ private final class StreamContextProbe: @unchecked Sendable {
                 precondition(witness.context?.originalHex == witness.originalHex && witness.context?.complete == true)
                 precondition(AtlasWorkspaceStreamWitness.fromExcerpt(target, summary: report.summary)?.originalHex == witness.originalHex)
                 precondition(AtlasDeskStreamImport(witness: witness, revision: report.summary.revision) == nil)
+                let retainedBytes = AtlasDeskStreamImport(witness: witness, revision: report.summary.revision, kind: .bytes)!
+                precondition(retainedBytes.observation.encoding == "unselected"
+                    && retainedBytes.observation.kind == .bytes
+                    && retainedBytes.observation.selection.start == 0
+                    && retainedBytes.observation.selection.count == UInt64(bytes.count))
                 for key in ["needle", "needle_hex", "needle_bytes", "case_sensitive", "count_all_matches",
                     "match_count_complete", "retained_matching_files", "page_start_after", "skipped_matches",
                     "page_has_more_matches", "search_scope", "scope_path_hex"] {
@@ -1500,6 +1524,69 @@ private final class StreamContextProbe: @unchecked Sendable {
                 "A newer query or source close retargeted an already accepted excerpt")
             model.close(); desk.close()
             try await wait("race source retirement") { probe.closedCount == probe.createCount }
+        }
+    }
+
+    @MainActor private static func streamByteExcerptDeskTests() async throws {
+        for progressive in [false, true] {
+            for closeDuringImport in [false, true] {
+                let probe = StreamProbe(), fixture = StreamDeskFixture()
+                probe.enableRetainedContext()
+                var transport = progressive ? probe.catalogTransport : probe.transport
+                transport.domain = fixture.domain
+                let model = AtlasWorkspaceStreamModel(transport: transport, query: "00ff80", mode: .hexBytes)
+                model.open(.init(root: StreamFixture.root, project: UUID(), browserOwner: 1, access: nil))
+                try await wait("raw excerpt catalog") { !model.busy && model.catalog != nil }
+                model.search(); try await wait("raw excerpt search") { !model.busy && model.reportAuthorized }
+                let report = model.report!
+                model.select(report.target(for: report.hits[0]))
+                try await wait("raw excerpt witness") { !model.busy && model.witness != nil }
+                let witness = model.witness!, context = witness.context!
+                let target = AtlasDeskStreamImport(witness: witness, revision: report.summary.revision, kind: .bytes)!
+                precondition(target.observation.encoding == "unselected")
+                fixture.configure(target, context: context)
+                let desk = AtlasReadingDeskModel(transport: fixture.transport)
+                let old = fixture.transport
+                let legacy = AtlasReadingDeskModel(transport: .init(create: old.create, run: old.run, cancel: old.cancel,
+                    close: old.close, retirementFailed: old.retirementFailed, observed: old.observed,
+                    stream: .init(domain: fixture.domain, keep: old.stream!.keep)))
+                precondition(!legacy.canKeepStreamExcerpt(reader: model, kind: .bytes)
+                    && legacy.keepStreamExcerpt(reader: model, kind: .bytes) == nil,
+                    "A legacy stream connection must not reinterpret bytes through its text capability")
+                legacy.close()
+                precondition(!desk.canKeepStreamExcerpt(reader: model)
+                    && desk.canKeepStreamExcerpt(reader: model, kind: .bytes))
+                let searches = probe.searchCount, hits = probe.hitCount
+                let gate = ObservedReaderGate()
+                if closeDuringImport { fixture.blockNextKeep(gate) } else { fixture.loseReply() }
+                precondition(desk.keepStreamExcerpt(reader: model, kind: .bytes) != nil)
+                if closeDuringImport {
+                    try await wait("raw import entered") { gate.entered }
+                    model.close()
+                    precondition(!desk.canKeepStreamExcerpt(reader: model, kind: .bytes))
+                    gate.release()
+                }
+                try await wait("raw import reconciled") { !desk.busy && desk.state?.observedPassages.count == 1 }
+                precondition(fixture.mutationCount == 1 && fixture.reconciliationCount == 1
+                    && probe.searchCount == searches && probe.hitCount == hits)
+                let saved = desk.keptStreamExcerpt(target, excluding: [])!
+                precondition(saved.passage.kind == .bytes && saved.observation.encoding == "unselected"
+                    && saved.passage.selection.start == context.originalRange.start
+                    && saved.passage.selection.end == context.originalRange.end)
+                model.close()
+                try await wait("raw source retired") { probe.closedCount == probe.createCount }
+                let page = try await desk.readObservedPassage(saved)
+                precondition(page.isOriginalBytes && page.text == nil && page.containsReplacements == nil
+                    && page.originalHex == context.originalHex && page.byteWindow != nil
+                    && page.withLocationText.contains("\"encoding\":\"unselected\""))
+                var bad = try JSONSerialization.jsonObject(with: Data(fixture.snapshot().utf8)) as! [String: Any]
+                var passages = bad["observed_passages"] as! [[String: Any]]
+                passages[0]["passage_kind"] = "decoded-text"; bad["observed_passages"] = passages
+                rejects("unselected decoder used by a text passage") {
+                    _ = try AtlasDeskState.decode(StreamFixture.json(bad), handle: fixture.owner)
+                }
+                desk.close()
+            }
         }
     }
 

@@ -107,6 +107,8 @@ impl ReadingDesk {
     /// may split a BOM, scalar or malformed unit; the saved kind prevents later
     /// text APIs from interpreting those bytes as an accepted Unicode passage.
     /// Encoding remains observation provenance, not a text selection contract.
+    /// `Unsupported` records that no decoder was selected or supported. That
+    /// value is admitted only for original bytes and never authorizes text.
     pub fn import_observation_bytes(&mut self, expected: u64, attempt: u64, extent: &ObservedExtent,
         path: &[u8], encoding: DetectedEncoding, selection: ByteRange,
         first_source_identity: u64, allocation: ResourceAllocationId,
@@ -122,7 +124,9 @@ impl ReadingDesk {
         let mut next = self.begin(expected, attempt, &mut canceled)?;
         if first_source_identity == 0 { return Err(DeskError::IdentityExhausted); }
         if path.is_empty() || path.len() > MAX_READING_PATH_BYTES { return Err(DeskError::InvalidLocation); }
-        if encoding == DetectedEncoding::Unsupported { return Err(DeskError::InvalidLocation); }
+        if encoding == DetectedEncoding::Unsupported && kind != DeskObservedPassageKind::OriginalBytes {
+            return Err(DeskError::InvalidLocation);
+        }
         validate_selection_range(extent, selection)?;
         if personal_count(&next) == self.limits.bookmarks { return Err(DeskError::BookmarkLimit); }
         let origin = extent.request();

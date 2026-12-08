@@ -306,7 +306,7 @@ struct AtlasDeskObservation: Decodable, Sendable, Identifiable, Equatable {
     let finalObservedLength: UInt64?
     static let maximumBytes: UInt64 = 1024 * 1024
     static let maximumSelectionBytes: UInt64 = 256 * 1024
-    static let encodings = ["utf8", "utf16le", "utf16be"]
+    static let encodings = ["utf8", "utf16le", "utf16be", "unselected"]
     static let consistencies = ["host-supplied-sequence", "unchanged-metadata-not-atomic",
         "changed-during-read", "short-read", "metadata-unavailable"]
 
@@ -416,6 +416,7 @@ struct AtlasDeskObservedImport: Sendable {
         originOwner > 0 && originFile > 0 && originObservation > 0
             && AtlasDeskObservation.validPath(pathHex)
             && AtlasDeskObservation.encodings.contains(encoding)
+            && (kind == .bytes || encoding != "unselected")
             && AtlasDeskObservation.consistencies.contains(consistency)
             && AtlasDeskObservation.validHex(extentSHA256, bytes: 32)
             && capturedRange.count > 0 && capturedRange.count <= AtlasDeskObservation.maximumBytes
@@ -457,6 +458,7 @@ struct AtlasDeskRetainedPassageImport: Sendable {
             && capturedBytes <= Self.maximumCaptureBytes
             && AtlasDeskObservation.validPath(pathHex)
             && AtlasDeskObservation.encodings.contains(encoding)
+            && (kind == .bytes || encoding != "unselected")
             && selection.count > 0 && selection.count <= AtlasDeskObservation.maximumSelectionBytes
             && selection.end <= capturedBytes
     }
@@ -484,6 +486,7 @@ struct AtlasDeskObservedTarget: Sendable, Identifiable {
 
     init?(state: AtlasDeskState, passage: AtlasDeskObservedPassage) {
         guard let observation = state.observations.first(where: { $0.id == passage.observation }),
+              passage.kind == .bytes || observation.encoding != "unselected",
               state.observedPassages.contains(where: { $0.matches(passage) }) else { return nil }
         owner = state.owner; self.observation = observation; self.passage = passage
     }
@@ -680,8 +683,14 @@ struct AtlasDeskStreamImport: Sendable {
 }
 
 struct AtlasDeskStreamTransport: Sendable {
+    typealias Keep = @Sendable (UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64) -> String?
     let domain: UUID
-    let keep: @Sendable (UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64) -> String?
+    let keep: Keep
+    let keepBytes: Keep?
+
+    init(domain: UUID, keep: @escaping Keep, keepBytes: Keep? = nil) {
+        self.domain = domain; self.keep = keep; self.keepBytes = keepBytes
+    }
 }
 
 struct AtlasDeskRetainedPassageTransport: Sendable {
@@ -727,8 +736,14 @@ struct AtlasDeskState: Sendable {
                   w.observations.reduce(UInt64(0), { $0 + $1.capturedRange.count }) <= w.retained_source_bytes.value,
                   w.observed_passages.allSatisfy({ passage in
                       w.observations.contains { $0.id == passage.observation
+                          && (passage.kind == .bytes || $0.encoding != "unselected")
                           && passage.selection.start >= $0.capturedRange.start
                           && passage.selection.end <= $0.capturedRange.end }
+                  }),
+                  w.observations.allSatisfy({ observation in
+                      observation.encoding != "unselected" || w.observed_passages.contains {
+                          $0.observation == observation.id && $0.kind == .bytes
+                      }
                   }),
                   w.active_pane == nil || w.panes.contains(where: { $0.id == w.active_pane?.value }),
                   w.retained_sources.value <= 32, w.retained_source_bytes.value <= 32 * 1024 * 1024,

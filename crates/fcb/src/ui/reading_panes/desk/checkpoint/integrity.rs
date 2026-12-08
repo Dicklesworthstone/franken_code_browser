@@ -13,7 +13,7 @@
 use std::io::{self, Read};
 
 use crate::store::envelope::{Sha256, Sha256Digest, CHECKSUM_LEN, FRAME_LEN, HEADER_LEN};
-use super::{MAX_CHECKPOINT_BYTES, SCHEMA, PASSAGE_KIND_SCHEMA};
+use super::{MAX_CHECKPOINT_BYTES, SCHEMA, UNSELECTED_ENCODING_SCHEMA};
 
 const READ_BYTES: usize = 64 * 1024;
 const MAX_READ_CALLS: u64 = 65_536;
@@ -75,7 +75,7 @@ pub fn verify_checkpoint_integrity(
     }
     let major = u16::from_le_bytes(header[8..10].try_into().expect("fixed header"));
     let minor = u16::from_le_bytes(header[10..12].try_into().expect("fixed header"));
-    if major != SCHEMA.major || minor > PASSAGE_KIND_SCHEMA.minor || header[12..16] != [0; 4] {
+    if major != SCHEMA.major || minor > UNSELECTED_ENCODING_SCHEMA.minor || header[12..16] != [0; 4] {
         return Err(CheckpointIntegrityError::UnsupportedVersion);
     }
     let mut remaining = u64::from_le_bytes(header[16..24].try_into().expect("fixed header"));
@@ -268,7 +268,7 @@ mod tests {
             (16, CheckpointIntegrityError::InvalidDocument),
         ] {
             let mut damaged = bytes.clone();
-            if offset == 10 { damaged[offset] = 4; } else { damaged[offset] ^= 2; }
+            if offset == 10 { damaged[offset] = 5; } else { damaged[offset] ^= 2; }
             assert_eq!(verify_checkpoint_integrity(&mut Cursor::new(&damaged), bytes.len() as u64,
                 digest, || false), Err(error), "header offset {offset}");
         }

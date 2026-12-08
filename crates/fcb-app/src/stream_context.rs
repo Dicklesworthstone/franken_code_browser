@@ -94,6 +94,26 @@ impl Context<'_> {
         Ok(RetainedSearchExcerpt { extent, path, encoding, selection })
     }
 
+    /// Retain the complete original-byte context without choosing a decoder or
+    /// imposing scalar guards. The exact observation, including a short read,
+    /// stays authoritative; unknown surrounding source is never filled in.
+    pub(crate) fn retain_bytes<'a>(&self, path: &'a [u8], final_length: Option<ByteLength>,
+        consistency: ExtentConsistency, budget: &ResourceBudget,
+        allocation: ResourceAllocationId, canceled: &mut impl FnMut() -> bool)
+        -> Result<RetainedSearchExcerpt<'a>, AppError> {
+        if canceled() { return Err(AppError::Canceled); }
+        self.validate()?;
+        let request = self.request.with_range(self.requested).map_err(|_| AppError::InvalidRange)?;
+        let charge = self.bytes.len().checked_add(4096).ok_or(AppError::Admission)?;
+        let lease = budget.try_reserve_managed(request.file().owner(), allocation, ByteLength::new(charge as u64))
+            .map_err(|_| AppError::Admission)?;
+        let extent = ObservedExtent::restore_recorded(request, self.original, self.observed_length,
+            final_length, consistency, self.bytes, lease)?;
+        if canceled() { return Err(AppError::Canceled); }
+        Ok(RetainedSearchExcerpt { extent, path, encoding: self.encoding.unwrap_or(DetectedEncoding::Unsupported),
+            selection: self.original })
+    }
+
     fn validate(&self) -> Result<(), AppError> {
         if self.original.len().get() != self.bytes.len() as u64 || self.matched.is_empty()
             || self.requested.start() > self.original.start() || self.requested.end() < self.original.end()
@@ -225,6 +245,42 @@ mod retained_excerpt_tests {
             [1, 2, 3].map(|id| ResourceAllocationId::new(id).unwrap()),
             CaptureRequest::new(FileId::new(owner, 41).unwrap(), SourceRevision::new(owner, 42).unwrap()).unwrap(),
             QueryGeneration::new(owner, 7).unwrap())
+    }
+
+    #[test]
+    fn raw_context_keeps_unselected_decoder_short_read_and_full_width_offsets() {
+        let (_, ids, request, generation) = setup();
+        let budget = ResourceBudget::new(request.file().owner(), ByteLength::new(16 * 1024)).unwrap();
+        let base = (1u64 << 40) + 1;
+        let bytes = [0xff; 4096];
+        let original = range(base, base + bytes.len() as u64);
+        let context = Context { request, generation, observed_length: ByteLength::new(base + 8192),
+            encoding: None, requested: range(base, base + 4097), original,
+            matched: range(base + 1, base + 3), bytes: &bytes };
+        let mut polls = 0;
+        let kept = context.retain_bytes(b"raw/\xff\0", Some(ByteLength::new(original.end().get())),
+            ExtentConsistency::ShortRead, &budget, ids[2], &mut || { polls += 1; false }).unwrap();
+        assert_eq!(kept.encoding(), DetectedEncoding::Unsupported);
+        assert_eq!(kept.selection(), original);
+        assert_eq!(kept.extent().bytes(), bytes);
+        assert_eq!(kept.extent().consistency(), ExtentConsistency::ShortRead);
+        assert!(!kept.extent().request_filled());
+        let mut desk = crate::host::desk::DeskSession::new(ArenaOwnerId::new(753).unwrap(),
+            crate::host::desk::DeskLimits::default()).unwrap();
+        assert!(desk.import_search_excerpt(0, 1, &kept, || false).is_err());
+        let saved = desk.import_search_byte_excerpt(0, 2, &kept, || false).unwrap();
+        let reply = desk.observed_passage(2, saved.passage, || false).unwrap();
+        assert!(reply.as_str().contains("\"encoding\":\"unselected\""));
+        assert!(reply.as_str().contains("\"passage_kind\":\"original-bytes\""));
+        assert!(reply.as_str().contains("\"text\":null"));
+        drop(kept);
+        assert_eq!(budget.accounting().reserved().get(), 0);
+        for stop in 1..=polls {
+            let mut seen = 0;
+            assert!(context.retain_bytes(b"raw", Some(ByteLength::new(original.end().get())),
+                ExtentConsistency::ShortRead, &budget, ids[2], &mut || { seen += 1; seen == stop }).is_err());
+            assert_eq!(budget.accounting().reserved().get(), 0);
+        }
     }
 
     #[test]

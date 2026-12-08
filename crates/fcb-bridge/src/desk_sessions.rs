@@ -364,11 +364,24 @@ impl DeskSessions {
     pub(super) fn import_atlas_stream_excerpt(&self, handle: u64, streams: &atlas_sessions::AtlasSessions,
         stream: u64, expected: u64, attempt: u64, generation: u64, position: usize,
         canceled: impl FnMut() -> bool) -> Result<HostResponse, AccessError> {
+        self.import_atlas_stream_excerpt_kind(handle, streams, stream, expected, attempt, generation, position, false, canceled)
+    }
+    pub(super) fn import_atlas_stream_byte_excerpt(&self, handle: u64, streams: &atlas_sessions::AtlasSessions,
+        stream: u64, expected: u64, attempt: u64, generation: u64, position: usize,
+        canceled: impl FnMut() -> bool) -> Result<HostResponse, AccessError> {
+        self.import_atlas_stream_excerpt_kind(handle, streams, stream, expected, attempt, generation, position, true, canceled)
+    }
+    fn import_atlas_stream_excerpt_kind(&self, handle: u64, streams: &atlas_sessions::AtlasSessions,
+        stream: u64, expected: u64, attempt: u64, generation: u64, position: usize, original_bytes: bool,
+        canceled: impl FnMut() -> bool) -> Result<HostResponse, AccessError> {
         self.with_session(handle, canceled, |desk, desk_stop| {
             streams.with_retained_stream(stream, |source, atlas, source_stop| {
-                let excerpt = source.retained_excerpt(atlas, generation, position, &mut *source_stop)
-                    .map_err(atlas_sessions::AccessError::from)?;
-                desk.import_search_excerpt(expected, attempt, &excerpt, &mut *source_stop)?;
+                let excerpt = if original_bytes {
+                    source.retained_byte_excerpt(atlas, generation, position, &mut *source_stop)
+                } else { source.retained_excerpt(atlas, generation, position, &mut *source_stop) }
+                .map_err(atlas_sessions::AccessError::from)?;
+                if original_bytes { desk.import_search_byte_excerpt(expected, attempt, &excerpt, &mut *source_stop)?; }
+                else { desk.import_search_excerpt(expected, attempt, &excerpt, &mut *source_stop)?; }
                 Ok(desk.state(&mut *source_stop)?)
             }, &mut *desk_stop)
         })
@@ -380,11 +393,26 @@ impl DeskSessions {
         streams: &catalog_stream_sessions::CatalogStreamSessions, stream: u64,
         expected: u64, attempt: u64, generation: u64, revision: u64, position: usize,
         canceled: impl FnMut() -> bool) -> Result<HostResponse, AccessError> {
+        self.import_catalog_stream_excerpt_kind(handle, streams, stream, expected, attempt, generation, revision, position, false, canceled)
+    }
+    pub(super) fn import_catalog_stream_byte_excerpt(&self, handle: u64,
+        streams: &catalog_stream_sessions::CatalogStreamSessions, stream: u64,
+        expected: u64, attempt: u64, generation: u64, revision: u64, position: usize,
+        canceled: impl FnMut() -> bool) -> Result<HostResponse, AccessError> {
+        self.import_catalog_stream_excerpt_kind(handle, streams, stream, expected, attempt, generation, revision, position, true, canceled)
+    }
+    fn import_catalog_stream_excerpt_kind(&self, handle: u64,
+        streams: &catalog_stream_sessions::CatalogStreamSessions, stream: u64,
+        expected: u64, attempt: u64, generation: u64, revision: u64, position: usize, original_bytes: bool,
+        canceled: impl FnMut() -> bool) -> Result<HostResponse, AccessError> {
         self.with_session(handle, canceled, |desk, desk_stop| {
             streams.with_retained(stream, |source, source_stop| {
-                let excerpt = source.retained_excerpt(generation, revision, position, &mut *source_stop)
-                    .map_err(catalog_stream_sessions::AccessError::from)?;
-                desk.import_search_excerpt(expected, attempt, &excerpt, &mut *source_stop)?;
+                let excerpt = if original_bytes {
+                    source.retained_byte_excerpt(generation, revision, position, &mut *source_stop)
+                } else { source.retained_excerpt(generation, revision, position, &mut *source_stop) }
+                .map_err(catalog_stream_sessions::AccessError::from)?;
+                if original_bytes { desk.import_search_byte_excerpt(expected, attempt, &excerpt, &mut *source_stop)?; }
+                else { desk.import_search_excerpt(expected, attempt, &excerpt, &mut *source_stop)?; }
                 Ok(desk.state(&mut *source_stop)?)
             }, &mut *desk_stop)
         })

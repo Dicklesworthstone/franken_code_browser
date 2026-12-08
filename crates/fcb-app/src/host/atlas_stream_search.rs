@@ -559,7 +559,21 @@ impl RetainedAtlasStreamSearch {
     /// Resolve an accepted result into an exact observed excerpt. The original
     /// path/capture/range remains bound to this query; no source file is reopened.
     pub fn retained_excerpt<'a>(&mut self, atlas: &'a AtlasSession, generation: u64,
-        position: usize, mut canceled: impl FnMut() -> bool)
+        position: usize, canceled: impl FnMut() -> bool)
+        -> Result<super::RetainedSearchExcerpt<'a>, AtlasStreamSearchError> {
+        self.retain_excerpt(atlas, generation, position, false, canceled)
+    }
+
+    /// Preserve all captured original bytes, including raw queries and context
+    /// whose text boundaries cannot be decoded. No path is read again.
+    pub fn retained_byte_excerpt<'a>(&mut self, atlas: &'a AtlasSession, generation: u64,
+        position: usize, canceled: impl FnMut() -> bool)
+        -> Result<super::RetainedSearchExcerpt<'a>, AtlasStreamSearchError> {
+        self.retain_excerpt(atlas, generation, position, true, canceled)
+    }
+
+    fn retain_excerpt<'a>(&mut self, atlas: &'a AtlasSession, generation: u64,
+        position: usize, original_bytes: bool, mut canceled: impl FnMut() -> bool)
         -> Result<super::RetainedSearchExcerpt<'a>, AtlasStreamSearchError> {
         check(&mut canceled)?; self.validate(atlas)?;
         let snapshot = self.snapshot(generation)?.clone();
@@ -567,9 +581,14 @@ impl RetainedAtlasStreamSearch {
         let entry = atlas.atlas().catalog().entry(hit.hit.file()).ok_or(AtlasStreamSearchError::WrongAtlas)?;
         let ids = [self.next_id()?, self.next_id()?, self.next_id()?];
         let context = snapshot.context(hit)?;
-        Ok(context.retain(entry.path().raw().as_bytes(), hit.file.final_length(),
-            hit.file.consistency().ok_or(AtlasStreamSearchError::MissingHit)?,
-            &self.budget, ids, &mut canceled)?)
+        let consistency = hit.file.consistency().ok_or(AtlasStreamSearchError::MissingHit)?;
+        Ok(if original_bytes {
+            context.retain_bytes(entry.path().raw().as_bytes(), hit.file.final_length(), consistency,
+                &self.budget, ids[2], &mut canceled)?
+        } else {
+            context.retain(entry.path().raw().as_bytes(), hit.file.final_length(), consistency,
+                &self.budget, ids, &mut canceled)?
+        })
     }
 
     pub fn clear(&mut self, atlas: &AtlasSession) -> Result<HostResponse, AtlasStreamSearchError> {

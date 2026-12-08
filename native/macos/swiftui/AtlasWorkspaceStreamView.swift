@@ -364,10 +364,13 @@ import AppKit
                     }
                 }.disabled(!desk.canKeepStreamExcerpt(reader: model))
                     .help("Keep the lossless captured excerpt with its original byte locations, then read it or add a note. Unseen source remains unknown; no file is reopened.")
-                if witness.isRaw {
-                    Text("Keeping an excerpt in the Reading Desk requires verified decoded text. These original bytes remain available through the hex copy actions.")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
+                Button("Keep captured bytes") {
+                    let previous = Set(desk.state?.observedPassages.map(\.id) ?? [])
+                    if let target = desk.keepStreamExcerpt(reader: model, kind: .bytes) {
+                        priorPassages = previous; keptExcerpt = target
+                    }
+                }.disabled(!desk.canKeepStreamExcerpt(reader: model, kind: .bytes))
+                    .help("Keep every original byte in the retained context, including binary or malformed input, without selecting a decoder or reopening the source. Add a note or save a checkpoint in the Desk.")
                 Button("Read current context") { model.readCurrentContext(transport: .native) }
                     .disabled(!model.canReadCurrentContext)
                 Text(witness.isRaw

@@ -180,6 +180,71 @@ fn c_stream_excerpt_import_preserves_both_query_families_and_rejects_cross_famil
 }
 
 #[test]
+fn c_raw_stream_context_survives_both_query_families_source_close_and_export() {
+    use crate::{atlas_ffi, catalog_stream_ffi};
+    let _guard = crate::reader_ffi::FFI_TEST_LOCK.lock().unwrap();
+    for family in [0, 1] {
+        let desk = fcb_desk_create(); ok(fcb_desk_start(desk));
+        let stream = if family == 0 { atlas_ffi::fcb_atlas_create() }
+            else { catalog_stream_ffi::fcb_catalog_stream_create() };
+        let root = std::env::temp_dir().join(format!("fcb-desk-raw-stream-{}-{stream}", std::process::id()));
+        fs::create_dir(&root).unwrap(); let path = root.join("binary.rs");
+        let bytes = b"\xff\xfe\0\xd8\xff\x80\0";
+        fs::write(&path, bytes).unwrap();
+        let croot = CString::new(root.as_os_str().as_encoded_bytes()).unwrap();
+        let needle = b"\xff\x80";
+        let (generation, revision) = if family == 0 {
+            ok(unsafe { atlas_ffi::fcb_atlas_open(stream, croot.as_ptr(), 64) });
+            let report = atlas_ffi::registry().unwrap().execute_stream_scoped_raw_page_with_progress(stream,
+                needle, fcb_app::host::atlas_stream_search::AtlasStreamSearchOptions::default(),
+                &fcb_app::host::atlas_search::AtlasSearchScope::all(), 0, true, || false, || false, |_| {}).unwrap();
+            (field(report.as_str(), "query_generation"), 0)
+        } else {
+            ok(unsafe { catalog_stream_ffi::fcb_catalog_stream_open_raw(stream, croot.as_ptr(), 7,
+                needle.as_ptr(), needle.len() as u64, 1, 0, std::ptr::null(), std::ptr::null(), 0,
+                std::ptr::null(), 32, 1024 * 1024, 1024) });
+            let mut report = ok(catalog_stream_ffi::fcb_catalog_stream_info(stream));
+            for _ in 0..1000 {
+                if report.contains("\"more\":false") { break; }
+                report = ok(catalog_stream_ffi::fcb_catalog_stream_advance(stream, 7, field(&report, "revision"), 256));
+            }
+            assert!(report.contains("\"more\":false"));
+            (7, field(&report, "revision"))
+        };
+        for (source, f, g, r, i) in [(desk, family, generation, revision, 0),
+            (stream, 2, generation, revision, 0), (stream, family, generation + 1, revision, 0),
+            (stream, family, generation, revision, u64::MAX),
+            (stream, family, generation, if family == 0 { 1 } else { 0 }, 0)] {
+            assert!(consume(fcb_desk_import_stream_byte_excerpt(desk, 0, 1, source, f, g, r, i))
+                .contains("\"status\":\"error\""));
+        }
+        assert!(consume(fcb_desk_import_stream_excerpt(desk, 0, 1, stream, family, generation, revision, 0))
+            .contains("\"status\":\"error\""));
+        fs::write(&path, b"unrelated replacement").unwrap();
+        let accepted = ok(fcb_desk_import_stream_byte_excerpt(desk, 0, 1, stream, family, generation, revision, 0));
+        assert!(accepted.contains("\"encoding\":\"unselected\""));
+        assert!(accepted.contains("\"passage_kind\":\"original-bytes\""));
+        let passage = field(&accepted, "passage");
+        let closed = if family == 0 { atlas_ffi::fcb_atlas_close(stream) }
+            else { catalog_stream_ffi::fcb_catalog_stream_close(stream) };
+        assert_eq!(closed, 1);
+        let destination = root.join("raw-evidence.json");
+        let cpath = CString::new(destination.as_os_str().as_encoded_bytes()).unwrap();
+        ok(unsafe { fcb_desk_export(desk, 1, cpath.as_ptr(), 64 * 1024, 1024 * 1024, 1024 * 1024) });
+        let pack = fs::read_to_string(&destination).unwrap();
+        assert!(pack.contains("\"selected_original_hex\":\"fffe00d8ff8000\""));
+        assert!(pack.contains("\"encoding\":\"unselected\""));
+        assert!(!pack.contains("unrelated replacement"));
+        let pending = fcb_desk_observed_passage(desk, 1, passage);
+        assert_eq!(fcb_desk_close(desk), 1);
+        let kept = ok(pending);
+        assert!(kept.contains("\"original_hex\":\"fffe00d8ff8000\""));
+        assert!(kept.contains("\"text\":null") && kept.contains("\"text_unavailable_reason\":\"original-bytes\""));
+        assert!(kept.contains("\"additional_source_bytes_read\":\"0\""));
+    }
+}
+
+#[test]
 fn c_retained_passage_keeps_large_capture_offsets_after_reader_close_and_live_replacement() {
     use crate::reader_ffi;
     let _guard = reader_ffi::FFI_TEST_LOCK.lock().unwrap();
