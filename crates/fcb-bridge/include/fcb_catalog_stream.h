@@ -39,7 +39,7 @@ uint64_t fcb_catalog_stream_create(void);
  * a canonical sorted unique lowercase-hex CSV (at most 1048576 bytes, 20000
  * paths), not atlas frame proof. Membership is applied before source I/O.
  *
- * max_matches: 1..256, max_scan_bytes: 1..4294967296, max_read_calls: 1..1048576.
+ * max_matches: 1..256, or 0 with count_all=1 for counts without witnesses, max_scan_bytes: 1..4294967296, max_read_calls: 1..1048576.
  * count_all continues counting beyond retained rows within the same I/O bounds.
  * start_after skips matching ordinals; each such window starts a fresh scan.
  * Open fixes the query and admits its first metadata batch at revision 1.

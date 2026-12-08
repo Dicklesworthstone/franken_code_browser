@@ -584,7 +584,12 @@ after retained rows fill. `--skip-matches` scans preceding occurrences within
 the same I/O bounds; a later invocation is a fresh walk and can observe a
 different order after filesystem changes.
 
-Progressive invocation accepts 1–256 retained matches, query text up to 1,024
+Use `--count-all --limit 0` to count matches across the selected workspace without
+retaining source excerpts or emitting match records. Check `match_count_complete`
+for coverage. A positive count with zero retained rows still reports truncated
+results and a partial exit status.
+
+Progressive invocation otherwise accepts 1–256 retained matches, query text up to 1,024
 UTF-8 bytes or a raw needle up to 1,024 original bytes, and a total scan allowance
 of 1 byte–4 GiB (256 MiB by default).
 The read-call ceiling is 1,048,576. Discovery retains at most four 256-entry
@@ -592,7 +597,7 @@ pages, with 2,048-byte relative paths, depth 32 and a 4,096-entry pending
 frontier. These are residency and traversal bounds, not a total discovered-file
 ceiling. Omitted paths, refused frontier entries, rule diagnostics, unavailable
 sources and incomplete scans remain explicit coverage metadata. Explicit encodings,
-`--max-files`, zero-row requests and captured-window options are rejected for this mode.
+`--max-files` and captured-window options are rejected for this mode.
 
 Ordinary output is human-readable; **`--json`** emits one bounded document with
 schema **`fcb.progressive-search/1`**. **`--stream`** instead emits

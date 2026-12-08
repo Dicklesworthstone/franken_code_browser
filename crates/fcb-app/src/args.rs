@@ -286,7 +286,7 @@ pub fn parse(args: &[OsString]) -> Result<Arguments, ArgumentError> {
             Some(Needle::Raw(bytes)) => bytes.len(),
             _ => return Err(ArgumentError::ProgressiveOptions),
         };
-        if query_bytes > 1024 || !(1..=256).contains(&parsed.limit)
+        if query_bytes > 1024 || parsed.limit > 256 || (parsed.limit == 0 && !parsed.count_all)
             || !(1..=4u64 * 1024 * 1024 * 1024).contains(&parsed.max_scan_bytes)
             || parsed.skip_matches.checked_add(parsed.limit as u64).and_then(|n| n.checked_add(1)).is_none() {
             return Err(ArgumentError::ProgressiveLimits);

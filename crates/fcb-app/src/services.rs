@@ -116,8 +116,8 @@ depth, pending directories, rule evaluation and source I/O remain bounded;\n\
 reported omissions make coverage partial. Order is provisional discovery order.\n\
 Choose exactly one discovery policy: --respect-ignores reads bounded repository\n\
 rules; --include-excluded searches ignored/generated files without rule reads.\n\
-Explicit --max-files, --raw-hex, --encoding and capture/window controls are rejected.\n\
-Encoding is automatic UTF-8/UTF-16. Query limit: 1024 bytes; --limit: 1..256;\n\
+Explicit --max-files, --encoding and capture/window controls are rejected.\n\
+Encoding is automatic UTF-8/UTF-16. Query limit: 1024 bytes; --limit: 1..256, or 0 with --count-all;\n\
 --max-scan-bytes: 1..4294967296 (default 256 MiB); read calls: 1048576.\n\
 --skip-matches and --count-all retain exact witnesses independently of counts.\n\
 Expressions scan/count admitted files to establish same-file predicates.\n\

@@ -235,7 +235,8 @@ impl CatalogContentSearchSession {
         let limits = options.limits;
         if query.is_empty() || query.len() > MAX_ATLAS_STREAM_SEARCH_NEEDLE_BYTES
             || (options.mode == CatalogContentSearchMode::RawBytes && !options.scope.case_sensitive())
-            || !(1..=MAX_ATLAS_STREAM_SEARCH_HITS).contains(&limits.max_matches)
+            || limits.max_matches > MAX_ATLAS_STREAM_SEARCH_HITS
+            || (limits.max_matches == 0 && !options.count_all_matches)
             || !(1..=MAX_ATLAS_STREAM_SEARCH_SCAN_BYTES).contains(&limits.max_scan_bytes)
             || !(1..=MAX_ATLAS_STREAM_SEARCH_READ_CALLS).contains(&limits.max_read_calls)
             || options.start_after.checked_add(limits.max_matches as u64).and_then(|n| n.checked_add(1)).is_none() {
@@ -487,12 +488,16 @@ impl CatalogContentSearchSession {
             max_bytes: self.options.limits.max_scan_bytes - self.io.bytes_read,
             max_read_calls: self.options.limits.max_read_calls - self.io.read_calls };
         let id = self.catalog.next_id()?;
-        let context_id = self.catalog.next_id()?;
-        let search = FileSearch::new_owned_page(file, request, Arc::clone(&self.needle), options,
+        let mut search = FileSearch::new_owned_page(file, request, Arc::clone(&self.needle), options,
             self.options.start_after.saturating_sub(self.matches_seen), self.options.count_all_matches,
-            &self.catalog.budget, id)?
-            .with_context(StreamContextOptions { before_bytes: stream_context::BEFORE_BYTES,
+            &self.catalog.budget, id)?;
+        // Once no more rows can be retained, later files only contribute counts.
+        // They need neither a context ring nor a copy of each input block.
+        if options.max_matches > 0 {
+            let context_id = self.catalog.next_id()?;
+            search = search.with_context(StreamContextOptions { before_bytes: stream_context::BEFORE_BYTES,
                 after_bytes: stream_context::AFTER_BYTES }, &self.catalog.budget, context_id)?;
+        }
         self.active = Some(Active { path, search });
         self.candidate = None;
         Ok(())

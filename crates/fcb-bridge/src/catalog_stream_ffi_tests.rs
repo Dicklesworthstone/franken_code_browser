@@ -94,7 +94,7 @@ fn catalog_stream_c_scalar_bounds_precede_pointer_reads_and_handles_do_not_alias
     for (mode, case_sensitive, count_all, path_kind, max_matches, max_bytes, max_calls) in [
         (3, 1, 1, 0, 32, 1024, 1024), (0, 2, 1, 0, 32, 1024, 1024),
         (0, 1, 2, 0, 32, 1024, 1024), (0, 1, 1, 4, 32, 1024, 1024),
-        (0, 1, 1, 0, 257, 1024, 1024), (0, 1, 1, 0, 32, 0, 1024),
+        (0, 1, 0, 0, 0, 1024, 1024), (0, 1, 1, 0, 257, 1024, 1024), (0, 1, 1, 0, 32, 0, 1024),
         (0, 1, 1, 0, 32, 1024, 1_048_577),
     ] {
         let error = take(unsafe { fcb_catalog_stream_open(handle, dangling.cast(), 11, dangling,
@@ -285,4 +285,30 @@ fn catalog_stream_policy_rejects_unknown_values_before_pointers_and_ignores_malf
         u64, u64, *const c_char, *const c_char, u64, *const c_char, u64, u64, u64,
         u64) -> *mut c_char = fcb_catalog_stream_open_with_policy;
     assert_eq!(include_str!("../include/fcb_catalog_stream.h").matches("fcb_catalog_stream_open_with_policy(").count(), 1);
+}
+
+#[test]
+fn count_only_text_and_raw_queries_report_matches_without_witnesses() {
+    let _guard = FFI_TEST_LOCK.lock().unwrap();
+    let root = root();
+    fs::write(root.join("one.txt"), b"banana").unwrap();
+    let root = CString::new(root.to_str().unwrap()).unwrap();
+    let needle = b"ana";
+    for raw in [false, true] {
+        let handle = fcb_catalog_stream_create();
+        let empty = std::ptr::null();
+        let first = if raw {
+            unsafe { fcb_catalog_stream_open_raw(handle, root.as_ptr(), 11, needle.as_ptr(), 3,
+                1, 0, empty, empty, 0, empty, 0, 1024, 1024) }
+        } else {
+            unsafe { fcb_catalog_stream_open(handle, root.as_ptr(), 11, needle.as_ptr(), 3,
+                0, 1, 1, 0, empty, empty, 0, empty, 0, 1024, 1024) }
+        };
+        assert!(take(first).contains("\"status\":\"ok\""));
+        let terminal = drain(handle);
+        assert_eq!(number(&terminal, "matches_seen"), 2);
+        assert_eq!(number(&terminal, "retained_hits"), 0);
+        assert!(terminal.contains("\"match_count_complete\":true"));
+        assert_eq!(fcb_catalog_stream_close(handle), 1);
+    }
 }

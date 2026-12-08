@@ -72,7 +72,7 @@ pub unsafe extern "C" fn fcb_catalog_stream_open_with_policy(handle: u64, root: 
         let length = number(query_bytes)?;
         if generation == 0 || query.is_null() || length == 0
             || length > MAX_ATLAS_STREAM_SEARCH_NEEDLE_BYTES
-            || !(1..=MAX_ATLAS_STREAM_SEARCH_HITS as u64).contains(&max_matches)
+            || max_matches > MAX_ATLAS_STREAM_SEARCH_HITS as u64 || (max_matches == 0 && count_all != 1)
             || !(1..=MAX_ATLAS_STREAM_SEARCH_SCAN_BYTES).contains(&max_scan_bytes)
             || !(1..=MAX_ATLAS_STREAM_SEARCH_READ_CALLS).contains(&max_read_calls) {
             return Err(AccessError::InvalidArgument);
@@ -141,7 +141,7 @@ pub unsafe extern "C" fn fcb_catalog_stream_open_raw_with_policy(handle: u64, ro
         let length = number(query_bytes)?;
         if generation == 0 || query.is_null() || length == 0
             || length > MAX_ATLAS_STREAM_SEARCH_NEEDLE_BYTES
-            || !(1..=MAX_ATLAS_STREAM_SEARCH_HITS as u64).contains(&max_matches)
+            || max_matches > MAX_ATLAS_STREAM_SEARCH_HITS as u64 || (max_matches == 0 && count_all != 1)
             || !(1..=MAX_ATLAS_STREAM_SEARCH_SCAN_BYTES).contains(&max_scan_bytes)
             || !(1..=MAX_ATLAS_STREAM_SEARCH_READ_CALLS).contains(&max_read_calls)
             || start_after.checked_add(max_matches).is_none_or(|end| end == u64::MAX) {

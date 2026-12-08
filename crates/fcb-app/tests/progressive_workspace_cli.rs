@@ -644,3 +644,37 @@ fn progressive_raw_cancellation_mutation_and_output_failure_use_the_shared_deliv
         assert!(!String::from_utf8_lossy(&out.bytes).contains("\"type\":\"terminal\""));
     }
 }
+
+#[test]
+fn count_only_searches_all_files_without_retaining_source_witnesses() {
+    let tree = Tree::new("count-only");
+    tree.file("first.rs", b"needle needle");
+    tree.file("second.rs", &utf16("needle", false));
+    for (mode, value, expected) in [
+        ("--text", "needle", 3), ("--identifier", "needle", 3),
+        ("--query", "needle lang:rust", 3), ("--raw-hex", "6e6565646c65", 2),
+    ] {
+        let flags = [mode, value, "--count-all", "--limit", "0"];
+        let (code, result) = invoke(&tree.0, &flags);
+        assert_eq!(code, EXIT_PARTIAL); // Exact count, intentionally omitted rows.
+        assert!(result.get("hits").array().is_empty());
+        assert_eq!(result.get("retained_context_bytes").number(), 0);
+        assert_eq!(result.get("retained_witness_bytes").number(), 0);
+        let (stream_code, records) = stream(&tree.0, &flags);
+        assert_eq!(stream_code, code);
+        assert!(records.iter().all(|r| r.get("type").text() != "match"));
+        for summary in [result.get("summary"), records.last().unwrap()] {
+            assert_eq!(summary.get("matches_seen").number(), expected);
+            assert!(summary.get("match_count_complete").flag());
+            assert_eq!(summary.get("files_examined").number(), 2);
+            assert_eq!(summary.get("next_match_offset"), &Json::Null);
+        }
+    }
+    let (code, absent) = invoke(&tree.0, &["--text", "absent", "--count-all", "--limit", "0"]);
+    assert_eq!(code, EXIT_NO_MATCH);
+    assert!(absent.get("summary").get("results_complete").flag());
+    let (code, limited) = invoke(&tree.0,
+        &["--text", "absent", "--count-all", "--limit", "0", "--max-scan-bytes", "1"]);
+    assert_eq!(code, EXIT_PARTIAL);
+    assert!(!limited.get("summary").get("match_count_complete").flag());
+}
