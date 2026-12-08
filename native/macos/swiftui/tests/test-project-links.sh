@@ -25,6 +25,8 @@ swiftc "$@" "$src/tests/AtlasProjectLinkJourneysTests.swift" -o "$out/journey-te
 "$out/journey-tests"
 swiftc "$@" "$src/tests/AtlasProjectImportsTests.swift" -o "$out/import-tests"
 "$out/import-tests"
+swiftc "$@" "$src/tests/AtlasProjectDocumentGraphTests.swift" -o "$out/document-graph-tests"
+"$out/document-graph-tests"
 cc -std=c11 -Wall -Wextra -Werror -I"$src/../../../crates/fcb-bridge/include" \
     -c "$src/tests/AtlasProjectLinksFixtures.c" -o "$out/links-fixture.o"
 swiftc "$@" "$src/AtlasProjectLinksBridge.swift" "$src/tests/AtlasProjectLinksBridgeTests.swift" \

@@ -85,6 +85,15 @@ for the selected file's documentation links or import candidates. Follow a
 neighbor while keeping the exact evidence list and captured readers available;
 the map reports omitted and unresolved records explicitly.
 
+**Documentation navigation follows captured link chains.** In Project
+relationships, select a file and use **Linked descendants**, **Link ancestors**
+or **Link cycle** to explore more than its direct neighbors. **Explain link
+chain** shows the shortest ordered route, with each hop opening its original
+Markdown evidence or captured target. Queries use the retained inventory without
+source reads, preserve duplicate link occurrences, and disclose omitted targets
+and incomplete extraction. See [documentation relationships](native/macos/README.md#project-documentation-links-and-backlinks).
+Executable and physical-Mac qualification remain pending.
+
 **Import navigation now follows transitive dependencies and dependents**, and
 can show the import cycle containing a selected file. These modes work in
 Project relationships, saved repositories and the saved-import Desk commands.

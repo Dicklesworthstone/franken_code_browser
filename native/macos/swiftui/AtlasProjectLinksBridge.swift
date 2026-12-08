@@ -10,6 +10,10 @@ private func projectLinksStep(_ handle: UInt64, _ generation: UInt64,
 @_silgen_name("fcb_atlas_links_page")
 private func projectLinksPage(_ handle: UInt64, _ generation: UInt64, _ direction: UInt64,
     _ path: UnsafePointer<CChar>?, _ start: UInt64, _ limit: UInt64) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("fcb_atlas_links_path_cancelable")
+private func projectLinksPath(_ handle: UInt64, _ generation: UInt64,
+    _ source: UnsafePointer<CChar>, _ target: UnsafePointer<CChar>, _ start: UInt64, _ limit: UInt64,
+    _ poll: ProjectLinksPoll?, _ context: UnsafeMutableRawPointer?) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("fcb_atlas_links_open_reader")
 private func projectLinksReader(_ handle: UInt64, _ reader: UInt64, _ generation: UInt64,
     _ link: UInt64, _ side: UInt64) -> UnsafeMutablePointer<CChar>?
@@ -68,7 +72,15 @@ extension AtlasProjectLinksTransport {
                     }
                 }
             }
-        }))
+        }), documentationPath: { handle, generation, source, target, start, limit, flag in
+            try source.withCString { sourcePointer in
+                try target.withCString { targetPointer in
+                    try polling(flag) { poll, context in
+                        try take(projectLinksPath(handle, generation, sourcePointer, targetPointer, start, limit, poll, context))
+                    }
+                }
+            }
+        })
 
     private static func polling<T>(_ flag: AtlasSearchCancellation,
         _ work: (ProjectLinksPoll, UnsafeMutableRawPointer) throws -> T) rethrows -> T {

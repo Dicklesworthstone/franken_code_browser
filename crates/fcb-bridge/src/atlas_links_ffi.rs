@@ -76,6 +76,35 @@ pub unsafe extern "C" fn fcb_atlas_links_page(handle: u64, generation: u64, dire
     }))
 }
 
+/// Explain a directed shortest document-link path between two exact catalog paths.
+/// # Safety
+/// Both path pointers obey links_page's borrowed canonical-hex contract and
+/// must be non-null. Free the returned owned string with fcb_free_string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fcb_atlas_links_path(handle: u64, generation: u64,
+    source_hex: *const c_char, target_hex: *const c_char, start: u64, limit: u64) -> *mut c_char {
+    unsafe { fcb_atlas_links_path_cancelable(handle, generation, source_hex, target_hex,
+        start, limit, None, std::ptr::null_mut()) }
+}
+
+/// Cooperative polling during construction, witness mapping and page encoding.
+/// # Safety
+/// Both paths remain readable until return. poll/context obey the borrowed
+/// links_begin_cancelable contract; no callback or pointer is retained.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fcb_atlas_links_path_cancelable(handle: u64, generation: u64,
+    source_hex: *const c_char, target_hex: *const c_char, start: u64, limit: u64,
+    poll: Option<SearchCancellationCallback>, context: *mut c_void) -> *mut c_char {
+    reply(|| answer(handle, |atlases| {
+        let mut canceled = || poll.is_some_and(|poll| unsafe { poll(context) != 0 });
+        if canceled() { return Err(AccessError::Canceled); }
+        let source = unsafe { decode_path(source_hex) }?.ok_or(AccessError::InvalidArgument)?;
+        let target = unsafe { decode_path(target_hex) }?.ok_or(AccessError::InvalidArgument)?;
+        atlases.execute_links(handle, LinksCommand::Path { generation,
+            source_path: &source, target_path: &target, start: number(start)?, limit: number(limit)? }, &mut canceled)
+    }))
+}
+
 /// Open retained evidence or target bytes into an EXISTING EMPTY reader. The
 /// safe service validates link/index identity; no live-path fallback exists.
 #[unsafe(no_mangle)]
@@ -90,7 +119,9 @@ pub extern "C" fn fcb_atlas_links_open_reader(handle: u64, reader: u64, generati
 
 fn parse_direction(value: u64) -> Result<AtlasRelationshipDirection, AccessError> {
     match value { 0 => Ok(AtlasRelationshipDirection::All), 1 => Ok(AtlasRelationshipDirection::Outgoing),
-        2 => Ok(AtlasRelationshipDirection::Incoming), _ => Err(AccessError::InvalidArgument) }
+        2 => Ok(AtlasRelationshipDirection::Incoming), 3 => Ok(AtlasRelationshipDirection::Dependencies),
+        4 => Ok(AtlasRelationshipDirection::Dependents), 5 => Ok(AtlasRelationshipDirection::Cycle),
+        _ => Err(AccessError::InvalidArgument) }
 }
 fn parse_side(value: u64) -> Result<AtlasRelationshipSide, AccessError> {
     match value { 0 => Ok(AtlasRelationshipSide::Evidence), 1 => Ok(AtlasRelationshipSide::Target),

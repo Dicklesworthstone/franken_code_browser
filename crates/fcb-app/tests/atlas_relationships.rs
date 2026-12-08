@@ -5,6 +5,8 @@
 //! exact readers. The code-first campaign authors these regression scenarios;
 //! the strict RCH verifier owns execution and native qualification.
 mod support;
+#[path = "support/atlas_document_graph_cases.rs"]
+mod document_graph;
 
 use std::{fs, path::PathBuf, sync::atomic::{AtomicU64, Ordering}};
 use fcb::ArenaOwnerId;

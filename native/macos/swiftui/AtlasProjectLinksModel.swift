@@ -10,12 +10,12 @@ import Observation
     private(set) var importPathPending = false
     private var importPathPages: [AtlasProjectImportPath] = []
     var previousImportPathStart: UInt64? { importPathPages.last?.start }
-    var canExplainImports: Bool { transport.imports?.path != nil }
+    var canExplainImports: Bool { (try? transport.operations(for: projection))?.path != nil }
     var importPathIsCurrent: Bool {
         guard let path = importPath, let page, !closed else { return false }
         return page.id == path.origin && prepared?.basis == path.basis
-            && acceptedPages[.imports]?.generation == path.generation
-            && acceptedPages[.imports]?.coverage == path.coverage
+            && acceptedPages[path.projection]?.generation == path.generation
+            && acceptedPages[path.projection]?.coverage == path.coverage
     }
     private(set) var captureProgress: AtlasSearchReport?
     /// Candidate receipts report progress without replacing accepted rows or
@@ -30,7 +30,10 @@ import Observation
     private(set) var closed = false
     private(set) var notice = "Capture project sources and build relationships when ready."
     var availableProjections: [AtlasProjectRelationshipProjection] { transport.imports == nil ? [.documentation] : [.documentation, .imports] }
-    var availableDirections: [AtlasProjectLinkDirection] { projection.directions }
+    var availableDirections: [AtlasProjectLinkDirection] {
+        projection == .documentation && transport.documentationPath == nil
+            ? [.all, .outgoing, .incoming] : projection.directions
+    }
     var canOperate: Bool { !busy && !closed }
     var hasPreparedSources: Bool { prepared != nil }
     var hasAcceptedProjection: Bool {
@@ -89,7 +92,7 @@ import Observation
         indexWorker = AtlasIndexedSearch(transport: transport.index)
         let selectedPath = initialPath.flatMap { AtlasProjectLinkPath.valid($0) ? $0 : nil }
         self.selectedPath = selectedPath
-        self.direction = selectedPath == nil ? .all : projection.normalizedDirection(direction)
+        self.direction = selectedPath == nil ? .all : projection.normalizedDirection(direction, supportsDocumentationGraph: transport.documentationPath != nil)
         if let selectedPath, !scope.catalog.containsFile(selectedPath) {
             notice = AtlasProjectLinksError.outsideDiscoveryScope.message
         }
@@ -136,7 +139,7 @@ import Observation
         // A fresh capture has a fresh owner. Failed attempts against the
         // current owner still consume their own generation before admission.
         if !refresh { lastGenerations[projection] = generation }
-        let direction = path == nil ? .all : projection.normalizedDirection(requestedDirection)
+        let direction = path == nil ? .all : projection.normalizedDirection(requestedDirection, supportsDocumentationGraph: transport.documentationPath != nil)
         pendingScope = requestedScope
         captureProgress = nil; relationshipProgress = nil
         notice = refresh || prepared == nil ? "Discovering and capturing \(requestedScope.locationDescription) within the existing file and byte limits…"
@@ -218,7 +221,7 @@ import Observation
 
     private func reload(projection: AtlasProjectRelationshipProjection,
                         retained: AtlasProjectLinksPage, index: AtlasPreparedIndex) {
-        let direction = projection.normalizedDirection(direction), path = selectedPath
+        let direction = projection.normalizedDirection(direction, supportsDocumentationGraph: transport.documentationPath != nil), path = selectedPath
         let start = page?.projection == projection && page?.direction == direction
             && page?.path?.bytes == path ? (page?.start ?? 0) : 0
         notice = "Reloading the retained \(projection.noun) view without recapturing or reparsing sources…"
@@ -238,7 +241,7 @@ import Observation
         guard canOperate else { return }
         guard path == nil || AtlasProjectLinkPath.valid(path!) else { notice = AtlasProjectLinksError.invalidInput.message; return }
         let requested = path == nil ? .all : (requestedDirection ?? (direction == .all ? .outgoing : direction))
-        changeFilter(direction: projection.normalizedDirection(requested), path: path)
+        changeFilter(direction: projection.normalizedDirection(requested, supportsDocumentationGraph: transport.documentationPath != nil), path: path)
     }
     func filter(direction: AtlasProjectLinkDirection) {
         guard canOperate else { return }
@@ -331,7 +334,7 @@ import Observation
         guard path == nil || index.basis.catalogReceipt.scope.containsFile(path!) else {
             throw AtlasProjectLinksError.outsideDiscoveryScope
         }
-        guard !direction.isGraph || (projection == .imports && !coverage.building && path != nil) else {
+        guard !direction.isGraph || (!coverage.building && path != nil) else {
             throw AtlasProjectLinksError.invalidInput
         }
         let operations = try transport.operations(for: projection)
@@ -349,7 +352,7 @@ import Observation
 
     func explainDependency(_ link: AtlasProjectLink, from parent: AtlasProjectLinksPage) {
         guard canOperate, canExplainImports, let index = prepared,
-              page?.id == parent.id, parent.projection == .imports, parent.direction.isGraph,
+              page?.id == parent.id, parent.projection == projection, parent.direction.isGraph,
               !parent.building, parent.links.contains(link), let target = link.target,
               let root = parent.filterFile, let rootPath = parent.path else { return }
         let rootProof = link.source.id == root ? link.source : (target.id == root ? target : nil)
@@ -361,7 +364,7 @@ import Observation
         importPathPending = true
         perform { model, flag in
             defer { model.importPathPending = false }
-            model.notice = "Finding the shortest path through captured import candidates…"
+            model.notice = parent.projection == .documentation ? "Finding the shortest path through captured document links…" : "Finding the shortest path through captured import candidates…"
             let result = try await model.fetchImportPath(index, parent: parent, source: source, target: destination,
                 start: 0, flag: flag)
             try model.accept(flag)
@@ -413,7 +416,7 @@ import Observation
     private func fetchImportPath(_ index: AtlasPreparedIndex, parent: AtlasProjectLinksPage,
         source: AtlasProjectImportPathEndpoint, target: AtlasProjectImportPathEndpoint,
         start: UInt64, flag: AtlasSearchCancellation) async throws -> AtlasProjectImportPath {
-        guard let operation = transport.imports?.path else { throw AtlasProjectLinksError.unavailable }
+        guard let operation = try transport.operations(for: parent.projection).path else { throw AtlasProjectLinksError.unavailable }
         return try await io.perform(cancellation: flag, keepingAlive: [index.owner]) {
             try AtlasProjectImportPath.decode(index.owner.call {
                 try operation($0, parent.generation, source.path.hex, target.path.hex, start, 64, flag)

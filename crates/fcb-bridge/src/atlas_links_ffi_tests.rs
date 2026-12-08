@@ -40,6 +40,65 @@ fn finish(handle: u64, generation: u64) -> String {
 fn hex(bytes: &[u8]) -> String { bytes.iter().map(|byte| format!("{byte:02x}")).collect() }
 
 #[test]
+fn c_document_graph_directions_and_shortest_paths_keep_full_width_generations_and_owned_replies() {
+    let _guard = FFI_TEST_LOCK.lock().unwrap(); let (root, handle) = workspace();
+    let generation = u64::MAX - 9;
+    begin(handle, generation); finish(handle, generation);
+    let source = CString::new(hex(b"README.md")).unwrap();
+    let target = CString::new(hex(b"src/lib.rs")).unwrap();
+    for (direction, path, count) in [(3, &source, 1), (4, &target, 1), (5, &source, 0)] {
+        let page = take(unsafe { fcb_atlas_links_page(handle, generation, direction, path.as_ptr(), 0, 64) });
+        assert!(page.contains("\"graph_projection\":\"captured-document-links-v1\""), "{page}");
+        assert!(page.contains("\"graph_omitted_links\":\"1\""));
+        assert!(page.contains(&format!("\"matching_links\":\"{count}\"")));
+        assert!(page.contains(&format!("\"relationship_generation\":\"{generation}\"")));
+    }
+    fs::write(root.join("README.md"), b"changed").unwrap();
+    let route = take(unsafe { fcb_atlas_links_path(handle, generation, source.as_ptr(), target.as_ptr(), 0, 64) });
+    assert!(route.contains("\"command\":\"links-path\""));
+    assert!(route.contains("\"path_hops\":\"1\""));
+    assert!(route.contains("whole-captured-markdown-document"));
+    assert!(route.contains("\"source_bytes_read\":\"0\""));
+    let reader = fcb_reader_create();
+    assert!(take(fcb_atlas_links_open_reader(handle, reader, generation, 1, 0)).contains("\"status\":\"ok\""));
+    let retained = unsafe { fcb_atlas_links_path(handle, generation, source.as_ptr(), target.as_ptr(), 0, 64) };
+    assert_eq!(fcb_atlas_close(handle), 1);
+    assert_eq!(take(retained), route);
+    assert!(take(fcb_reader_copy_range(reader, 0, DOC.len() as u64)).contains(&hex(DOC)));
+    assert_eq!(fcb_reader_close(reader), 1);
+}
+
+#[test]
+fn c_document_path_refusal_and_cancellation_preserve_the_accepted_inventory() {
+    let _guard = FFI_TEST_LOCK.lock().unwrap(); let (_, handle) = workspace();
+    begin(handle, 1); finish(handle, 1);
+    let source = CString::new(hex(b"README.md")).unwrap();
+    let target = CString::new(hex(b"src/lib.rs")).unwrap();
+    let call = || unsafe { fcb_atlas_links_path(handle, 1, source.as_ptr(), target.as_ptr(), 0, 64) };
+    let accepted = take(call());
+    for raw in ["", "0", "ffGG", "00", "2e2e2f524541444d452e6d64"] {
+        let bad = CString::new(raw).unwrap();
+        assert!(take(unsafe { fcb_atlas_links_path(handle, 1, bad.as_ptr(), target.as_ptr(), 0, 64) })
+            .contains("\"status\":\"error\""));
+    }
+    assert!(take(unsafe { fcb_atlas_links_path(handle, 1, std::ptr::null(), target.as_ptr(), 0, 64) })
+        .contains("ATLAS_HANDLE_INVALID_ARGUMENT"));
+    for (offset, limit) in [(u64::MAX, 64), (0, 0), (0, 129)] {
+        assert!(take(unsafe { fcb_atlas_links_path(handle, 1, source.as_ptr(), target.as_ptr(), offset, limit) })
+            .contains("\"status\":\"error\""));
+    }
+    let mut counter = PollCounter { calls: 0, stop_at: 5 };
+    let refused = take(unsafe { fcb_atlas_links_path_cancelable(handle, 1, source.as_ptr(), target.as_ptr(), 0, 64,
+        Some(poll), (&mut counter as *mut PollCounter).cast()) });
+    assert!(refused.contains("CANCELED"));
+    assert_eq!(take(call()), accepted);
+    let _: unsafe extern "C" fn(u64, u64, *const c_char, *const c_char, u64, u64) -> *mut c_char = fcb_atlas_links_path;
+    let _: unsafe extern "C" fn(u64, u64, *const c_char, *const c_char, u64, u64,
+        Option<SearchCancellationCallback>, *mut c_void) -> *mut c_char = fcb_atlas_links_path_cancelable;
+    assert_eq!(fcb_atlas_close(handle), 1);
+}
+
+#[test]
 fn c_backlinks_transfer_captured_evidence_and_target_without_live_source_fallback() {
     let _guard = FFI_TEST_LOCK.lock().unwrap(); let (root, handle) = workspace();
     let admitted = begin(handle, 1);

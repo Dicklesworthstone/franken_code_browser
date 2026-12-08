@@ -10,22 +10,39 @@ use fcb::document::links::{CapturedDocumentLinks, DocumentLinkError,
     MAX_DOCUMENT_LINK_SOURCE_BYTES, MAX_DOCUMENT_LINKS, MAX_DOCUMENT_LINK_DESTINATION_BYTES,
     resolve_document_destination};
 use fcb::store::Sha256Digest;
+// The existing bounded endpoint adapter delegates all graph algorithms to
+// FrankenNetworkX. Its topology contains no import-specific source semantics.
+use fcb::search::imports::graph::{ImportGraphFilter as LinkGraphFilter,
+    ImportGraphMode as LinkGraphMode, ImportPathWitness as LinkPathWitness,
+    IMPORT_GRAPH_MAX_BYTES, IMPORT_PATH_POLICY};
 use crate::host::document_fragment::{markdown, FragmentResolution};
 use super::*;
 
 #[path = "relationships_wire.rs"]
 mod wire;
+#[path = "relationships_path.rs"]
+mod shortest_path;
 
 pub const MAX_ATLAS_RELATIONSHIPS: usize = MAX_DOCUMENT_LINKS;
 pub const MAX_ATLAS_RELATIONSHIP_PARSE_BYTES: u64 = 32 * 1024 * 1024;
 pub const MAX_ATLAS_RELATIONSHIP_METADATA_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum AtlasRelationshipDirection { All, Outgoing, Incoming }
+pub enum AtlasRelationshipDirection { All, Outgoing, Incoming, Dependencies, Dependents, Cycle }
 impl AtlasRelationshipDirection {
     pub const fn name(self) -> &'static str {
-        match self { Self::All => "all", Self::Outgoing => "outgoing", Self::Incoming => "incoming" }
+        match self { Self::All => "all", Self::Outgoing => "outgoing", Self::Incoming => "incoming",
+            Self::Dependencies => "dependencies", Self::Dependents => "dependents", Self::Cycle => "cycle" }
     }
+    fn graph_mode(self) -> Option<LinkGraphMode> {
+        match self { Self::Dependencies => Some(LinkGraphMode::Dependencies),
+            Self::Dependents => Some(LinkGraphMode::Dependents), Self::Cycle => Some(LinkGraphMode::Cycle),
+            _ => None }
+    }
+}
+struct LinkGraphPage { filter: LinkGraphFilter, omitted_links: usize, _lease: ResourceLease }
+struct LinkPathPage {
+    witness: LinkPathWitness, ordinals: Vec<usize>, omitted_links: usize, _lease: ResourceLease,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AtlasRelationshipSide { Evidence, Target }
@@ -158,7 +175,7 @@ impl RetainedAtlasSearch {
                 let mut out = self.relationship_output(atlas, "links-step")?;
                 let snapshot = self.relationship_snapshot(generation)?;
                 let index = self.relationship_index(snapshot)?;
-                wire::page(&mut out, atlas, index, snapshot, None, AtlasRelationshipDirection::All, 0, 64, &mut canceled)?;
+                wire::page(&mut out, atlas, index, snapshot, None, AtlasRelationshipDirection::All, 0, 64, None, &mut canceled)?;
                 let partial = !snapshot.complete;
                 return self.finish(atlas, out, partial, &mut canceled);
             }
@@ -192,9 +209,25 @@ impl RetainedAtlasSearch {
             None => None,
         };
         let mut out = self.relationship_output(atlas, "links-page")?;
+        let graph_id = if direction.graph_mode().is_some() { Some(self.next_id()?) } else { None };
         let snapshot = self.relationship_snapshot(generation)?;
         let index = self.relationship_index(snapshot)?;
-        wire::page(&mut out, atlas, index, snapshot, filter, direction, start, limit, &mut canceled)?;
+        let graph = if let (Some(mode), Some(id)) = (direction.graph_mode(), graph_id) {
+            if snapshot.stop.is_none() { return Err(AtlasSearchError::InvalidLimits); }
+            let root = filter.ok_or(AtlasSearchError::InvalidScope)?;
+            if index.engine.capture(root).is_none() { return Err(AtlasSearchError::RelationshipTargetUnavailable); }
+            let lease = self.budget.try_reserve_managed(self.manifest.owner(), id,
+                ByteLength::new(IMPORT_GRAPH_MAX_BYTES as u64)).map_err(|_| AppError::Admission)?;
+            let mut edges = reserve(snapshot.links.len())?;
+            for link in &snapshot.links {
+                check(&mut canceled)?;
+                if let Some(target) = link.target { edges.push((link.source.file.get(), target.file.get())); }
+            }
+            let omitted_links = snapshot.links.len() - edges.len();
+            let filter = LinkGraphFilter::build(root.get(), &edges, mode, &mut canceled)?;
+            Some(LinkGraphPage { filter, omitted_links, _lease: lease })
+        } else { None };
+        wire::page(&mut out, atlas, index, snapshot, filter, direction, start, limit, graph.as_ref(), &mut canceled)?;
         let partial = !snapshot.complete;
         self.finish(atlas, out, partial, &mut canceled)
     }
@@ -270,7 +303,7 @@ impl RetainedAtlasSearch {
         command: &str, canceled: &mut impl FnMut() -> bool) -> Result<HostResponse, AtlasSearchError> {
         let mut out = self.relationship_output(atlas, command)?;
         let index = self.relationship_index(snapshot)?;
-        wire::page(&mut out, atlas, index, snapshot, None, AtlasRelationshipDirection::All, 0, 64, canceled)?;
+        wire::page(&mut out, atlas, index, snapshot, None, AtlasRelationshipDirection::All, 0, 64, None, canceled)?;
         self.finish(atlas, out, !snapshot.complete, canceled)
     }
 

@@ -313,7 +313,7 @@ import SwiftUI
             if let path = model.importPath, model.importPathIsCurrent {
                 importPathPanel(path)
             } else if model.importPathPending {
-                ProgressView("Finding a shortest captured import path…")
+                ProgressView(model.projection == .documentation ? "Finding a shortest captured document-link path…" : "Finding a shortest captured import path…")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let page = model.page {
                 if let path = page.path {
@@ -337,7 +337,7 @@ import SwiftUI
                 } else if page.links.isEmpty {
                     ContentUnavailableView("No retained \(page.projection.noun) in this scope",
                         systemImage: "doc.text.magnifyingglass", description: Text(page.graph != nil
-                            ? "No matching captured candidate edges in this retained projection. Omitted or unparsed imports can change dependency and cycle results."
+                            ? "No matching captured edges in this retained projection. Omitted or unparsed sources can change reachability and cycle results."
                             : page.complete
                             ? (page.projection == .documentation ? "No parsed Markdown links match this file and direction." : "No import statements in the supported lexical inventory match this file and direction.")
                             : "Coverage is partial. Uncaptured, unsupported, or unparsed sources may contain additional relationships."))
@@ -387,10 +387,10 @@ import SwiftUI
             Text(link.label).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
             if link.projection == .imports {
                 Text(link.evidenceLabel).font(.caption2).foregroundStyle(.secondary).textSelection(.enabled)
-                if let depth = link.graphDepth {
-                    Text("\(depth) import steps \(page.direction == .dependents ? "to" : "from") the selected file")
-                        .font(.caption2).foregroundStyle(.secondary)
-                }
+            }
+            if let depth = link.graphDepth {
+                Text("\(depth) \(page.projection == .documentation ? "link" : "import") steps \(page.direction == .dependents ? "to" : "from") the selected file")
+                    .font(.caption2).foregroundStyle(.secondary)
             }
             if let path = link.targetPath {
                 Text(verbatim: path.display).font(.caption.monospaced()).lineLimit(2).textSelection(.enabled)
@@ -401,10 +401,10 @@ import SwiftUI
                     .disabled(!link.canOpenTarget)
             }
             if page.direction.isGraph, link.canOpenTarget, model.canExplainImports {
-                Button("Explain dependency") { readerNotice = ""; model.explainDependency(link, from: page) }
+                Button(page.projection == .documentation ? "Explain link chain" : "Explain dependency") { readerNotice = ""; model.explainDependency(link, from: page) }
                     .help(page.direction == .dependents
-                        ? "Show the shortest captured import path from this source to the selected file."
-                        : "Show the shortest captured import path from the selected file to this target.")
+                        ? "Show the shortest captured relationship path from this source to the selected file."
+                        : "Show the shortest captured relationship path from the selected file to this target.")
             }
             HStack {
                 Button(link.projection == .imports ? "Imports from source" : "Links from source") {
@@ -484,9 +484,9 @@ import SwiftUI
     private func importPathPanel(_ path: AtlasProjectImportPath) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("Dependency explanation").font(.headline)
+                Text(path.projection == .documentation ? "Document-link explanation" : "Dependency explanation").font(.headline)
                 Spacer()
-                Button("Back to imports") { model.dismissImportPath() }.disabled(!canOperate)
+                Button(path.projection == .documentation ? "Back to documentation links" : "Back to imports") { model.dismissImportPath() }.disabled(!canOperate)
             }
             Text(verbatim: path.source.path.display + " → " + path.target.path.display)
                 .font(.caption.monospaced()).textSelection(.enabled)
@@ -495,8 +495,8 @@ import SwiftUI
                 ContentUnavailableView(path.found ? "Same captured file · zero hops" : "No captured candidate path",
                     systemImage: "point.topleft.down.to.point.bottomright.curvepath",
                     description: Text(path.found
-                        ? "A file reaches itself without following an import. Use Cycle to inspect cycle evidence."
-                        : "The retained candidate projection has no route between these endpoints. This does not rule out dependencies omitted by capture or lexical extraction."))
+                        ? "A file reaches itself without following a relationship. Use Cycle to inspect cycle evidence."
+                        : "The retained projection has no route between these endpoints. Omitted captures or unparsed sources can change that result."))
             } else {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 10) {
@@ -508,8 +508,8 @@ import SwiftUI
                                 Text(verbatim: link.destination).font(.callout).textSelection(.enabled)
                                 Text(link.evidenceLabel).font(.caption2).foregroundStyle(.secondary)
                                 HStack {
-                                    Button("Read import evidence") { openPathStep(link, path: path, side: .evidence) }
-                                    Button("Read target candidate") { openPathStep(link, path: path, side: .target) }
+                                    Button(path.projection == .documentation ? "Read source document" : "Read import evidence") { openPathStep(link, path: path, side: .evidence) }
+                                    Button(path.projection == .documentation ? "Read captured target" : "Read target candidate") { openPathStep(link, path: path, side: .target) }
                                 }.disabled(!canOperate)
                             }.padding(10).frame(maxWidth: .infinity, alignment: .leading)
                                 .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 8))

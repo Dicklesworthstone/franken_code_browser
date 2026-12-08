@@ -47,7 +47,14 @@ char *fcb_atlas_links_step(uint64_t handle, uint64_t generation);
 char *fcb_atlas_links_step_cancelable(uint64_t handle, uint64_t generation,
     int32_t (*poll)(void *), void *context);
 
-/* direction: 0=all, 1=outgoing, 2=incoming/backlinks. path_hex is null for all
+/* direction: 0=all, 1=outgoing, 2=incoming/backlinks, 3=transitive outgoing,
+ * 4=transitive incoming, 5=cycle containing the selected file. Graph modes
+ * require a terminal retained inventory and a captured selected file, and
+ * include only captured endpoints. A selected file outside the retained
+ * capture returns ATLAS_LINKS_TARGET_UNAVAILABLE, never an empty graph proof.
+ * Omitted links and extraction coverage remain explicit; parallel original
+ * occurrences retain their identity. Traversal reserves at most 4 MiB.
+ * path_hex is null for all
  * documents, or the canonical lowercase hex of an exact relative native path
  * with 1..4096 raw bytes (2..8192 ASCII bytes), NUL-terminated through return.
  * Outgoing/incoming require a path; all plus a path selects either endpoint.
@@ -59,6 +66,22 @@ char *fcb_atlas_links_step_cancelable(uint64_t handle, uint64_t generation,
  */
 char *fcb_atlas_links_page(uint64_t handle, uint64_t generation, uint64_t direction,
     const char *path_hex, uint64_t start, uint64_t limit);
+
+/* Shortest directed document-link chain in the same retained projection.
+ * Both paths are non-null canonical lowercase hex under the page contract,
+ * and both endpoints must have retained captures. A catalog-only endpoint
+ * returns ATLAS_LINKS_TARGET_UNAVAILABLE, including a same-file query.
+ * Each link costs one hop; ties use ascending file IDs and the first retained
+ * occurrence for each pair. start counts hops, not occurrence IDs. A same-file
+ * path has zero hops and does not prove a cycle. No source is reread; dangling,
+ * external and uncaptured targets are reported as omitted graph occurrences.
+ * Poll/context are borrowed and obey the begin_cancelable contract.
+ */
+char *fcb_atlas_links_path(uint64_t handle, uint64_t generation,
+    const char *source_hex, const char *target_hex, uint64_t start, uint64_t limit);
+char *fcb_atlas_links_path_cancelable(uint64_t handle, uint64_t generation,
+    const char *source_hex, const char *target_hex, uint64_t start, uint64_t limit,
+    int32_t (*poll)(void *), void *context);
 
 /* side: 0=whole captured Markdown evidence, 1=resolved captured target file.
  * reader is an existing EMPTY fcb_reader_create handle. The selected link ID

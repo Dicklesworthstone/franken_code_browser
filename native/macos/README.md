@@ -2297,7 +2297,7 @@ through the shared parser. This covers links from documentation to source files
 as well as links between documents. File-type display filters and the visible
 atlas region do not narrow this project capture.
 
-Use **All**, **Outgoing**, or **Backlinks** to browse the inventory. **Use path**
+Start with **All**, **Outgoing**, or **Backlinks** to browse the inventory. **Use path**
 selects an exact project-relative filename; **Whole project** removes that file
 filter. A path supplied from the Inspector keeps its original native bytes,
 including a non-UTF-8 filename. A path from another atlas is resolved against
@@ -2312,6 +2312,31 @@ evidence. **Read captured target** opens a resolved target from the same index;
 it is unavailable when no target capture exists. These actions neither reread
 the working tree nor fetch external URLs. Pin a reader to keep code and its
 documentation visible while following another link.
+
+With a file selected, **Linked descendants** follows captured document links
+outward through every reachable level. **Link ancestors** follows them backward
+to files that can reach the selection. **Link cycle** shows the selected file's
+cyclic component; a self-link counts as a one-file cycle. A cycle farther down a
+chain belongs in that selected component only if it can return to the selection.
+Each row retains its original link occurrence and minimum source-file distance.
+Repeated links remain separate evidence rows even when traversal uses one edge.
+
+Choose **Explain link chain** on a graph row to inspect its shortest ordered
+route. Descendants and cycle views explain the selected file's route to the
+row's target; ancestors explain the row's source route to the selected file.
+Every hop offers **Read source document** and **Read captured target**.
+**Previous steps**, **Next steps** and **Back to documentation links** preserve
+the original result page. A failed or canceled request leaves the accepted
+explanation and independently opened readers available.
+
+Traversal requires a finished retained inventory, reserves a bounded 4 MiB
+allowance, and performs no source reads. Only links with captured endpoints
+enter the graph. Missing, external, unresolved and uncaptured targets remain
+explicit omissions; unsupported or unparsed sources remain in coverage. A
+no-route or no-cycle result describes this retained projection and cannot prove
+absence in omitted documents. Each link costs one hop; equal-length routes use
+ascending file IDs and the first retained occurrence for each edge. A zero-hop
+route between the same captured file is separate from cycle evidence.
 
 The relationship reader also follows local links from its Markdown preview.
 It matches the exact preview occurrence against the retained documentation
@@ -2513,8 +2538,8 @@ captured source proof before the next page replaces the current one.
 
 Traversal uses an accepted immutable import inventory, reserves a bounded
 4 MiB allowance and performs no source reads. Cancellation or a refused page
-keeps the accepted inventory available. Documentation relationships retain
-their direct filters. The graph kernel is dependency-free first-party
+keeps the accepted inventory available. Documentation traversal uses its own
+captured-link projection described above. The graph kernel is dependency-free first-party
 FrankenNetworkX code pinned to an exact revision. Core, host, ABI and native
 regressions are authored; executable, upstream DSR and physical-Mac
 qualification remain pending.

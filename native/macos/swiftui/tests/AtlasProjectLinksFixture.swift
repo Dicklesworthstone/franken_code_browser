@@ -125,7 +125,8 @@ final class ProjectLinksFixture: @unchecked Sendable {
         let retained: UInt64 = running ? 0 : 70
         let selected: [UInt64] = running ? [] : ((path == nil
             || (direction == .all && ["docs.md", "guide.md"].contains(path!))
-            || (direction == .outgoing && path == "docs.md") || (direction == .incoming && path == "guide.md")) ? Array(1...70) : [])
+            || ((direction == .outgoing || direction == .dependencies) && path == "docs.md")
+            || ((direction == .incoming || direction == .dependents) && path == "guide.md")) ? Array(1...70) : [])
         let total = UInt64(selected.count), end = min(total, start + limit)
         result.merge([
             "source_observation": "retained-index-captures", "evidence_precision": "whole-captured-markdown-document",
@@ -149,6 +150,14 @@ final class ProjectLinksFixture: @unchecked Sendable {
             "links": start < end ? selected[Int(start)..<Int(end)].map(Self.row) : [],
             "next_offset": end < total ? String(end) as Any : NSNull()
         ], uniquingKeysWith: { _, value in value })
+        if direction.isGraph {
+            result.merge(["graph_projection": "captured-document-links-v1", "graph_nodes": "2", "graph_edges": "1",
+                "graph_omitted_links": "0", "graph_reachable_files": total > 0 ? "1" : "0",
+                "graph_has_cycle": false], uniquingKeysWith: { _, value in value })
+            result["links"] = (result["links"] as! [[String: Any]]).map { row in
+                var row = row; row["graph_depth"] = direction == .dependents ? "1" : "0"; return row
+            }
+        }
         return result
     }
     static func readerInfo(_ owner: UInt64, file: UInt64, projection: AtlasProjectRelationshipProjection = .documentation,
@@ -229,6 +238,32 @@ final class ProjectLinksFixture: @unchecked Sendable {
             self.lock.lock(); self.readerFiles[reader] = side == .evidence ? 1 : 2; self.lock.unlock()
             return self.call("reader", Self.receipt(owner: owner, reader: reader, generation: generation, link: link, side: side))
         }, imports: includesImports ? importOperations : nil)
+    }
+    static func documentPath(owner: UInt64, generation: UInt64, source: String, target: String,
+        start: UInt64 = 0, limit: UInt64 = 64, catalogFiles: Int = 2) -> [String: Any] {
+        var value = page(owner: owner, generation: generation, command: "links-path", catalogFiles: catalogFiles)
+        for key in ["filter_file_id", "filter_path"] { value.removeValue(forKey: key) }
+        let found = source == target || (source == "docs.md" && target == "guide.md")
+        let count = source == target || !found ? 0 : 1
+        value.merge(["direction": "path", "path_policy": "unit-hop-bfs-ascending-file-id-first-occurrence-v1",
+            "graph_projection": "captured-document-links-v1", "graph_nodes": "2", "graph_edges": "1", "graph_omitted_links": "0",
+            "path_source_file_id": source == "docs.md" ? "1" : "2", "path_source_path": path(source),
+            "path_target_file_id": target == "docs.md" ? "1" : "2", "path_target_path": path(target),
+            "path_found": found, "path_hops": found ? String(count) as Any : NSNull(),
+            "offset": String(start), "limit": String(limit), "matching_links": String(count),
+            "links": count > 0 && start == 0 ? [row(1)] : [], "next_offset": NSNull()], uniquingKeysWith: { _, next in next })
+        return value
+    }
+    var documentGraphTransport: AtlasProjectLinksTransport {
+        var value = transport
+        value.documentationPath = { owner, generation, source, target, start, limit, _ in
+            guard self.accepts(generation, owner: owner),
+                  let from = ["docs.md", "guide.md"].first(where: { Self.hex($0.utf8) == source }),
+                  let to = ["docs.md", "guide.md"].first(where: { Self.hex($0.utf8) == target }) else { return nil }
+            return self.call("links-path", Self.documentPath(owner: owner, generation: generation,
+                source: from, target: to, start: start, limit: limit, catalogFiles: self.includesImports ? 4 : 2))
+        }
+        return value
     }
     var readerTransport: AtlasReaderTransport {
         .init(create: {
