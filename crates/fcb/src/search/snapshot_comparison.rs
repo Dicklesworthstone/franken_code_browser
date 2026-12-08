@@ -184,7 +184,7 @@ struct Side { source: SourceCapture, capture: CompleteCapture }
 /// either side never reopens an archive or live path. There is no cloneable
 /// SourceCapture/CompleteCapture getter that could outlive the pair's lease.
 pub struct SnapshotPair {
-    before: Side, after: Side, change: SnapshotChange, _lease: ResourceLease,
+    members: SnapshotMemberPair, change: SnapshotChange,
 }
 impl SnapshotPair {
     pub fn load<A: Read + Seek, B: Read + Seek>(before: &mut PagedSnapshot<A>, after: &mut PagedSnapshot<B>,
@@ -192,33 +192,92 @@ impl SnapshotPair {
         budget: &ResourceBudget, allocations: [ResourceAllocationId; 2],
         mut canceled: impl FnMut() -> bool) -> Result<Self, SnapshotCompareError> {
         change.validate(before.directory(), after.directory(), generation)?;
+        let a = change.before_ordinal().ok_or(SnapshotCompareError::InvalidPair)?;
+        let b = change.after_ordinal().ok_or(SnapshotCompareError::InvalidPair)?;
+        let old = before.directory().member(a).ok_or(SnapshotCompareError::InvalidPair)?;
+        let new = after.directory().member(b).ok_or(SnapshotCompareError::InvalidPair)?;
+        if old.path != new.path { return Err(SnapshotCompareError::InvalidPair); }
+        let members = SnapshotMemberPair::load_ordinals(before, after, [a, b], requests,
+            generation, budget, allocations, &mut canceled)?;
+        Ok(Self { members, change })
+    }
+    pub const fn change(&self) -> SnapshotChange { self.change }
+    pub fn request(&self, side: ComparisonSide) -> CaptureRequest { self.members.request(side) }
+    pub fn bytes(&self, side: ComparisonSide) -> &[u8] { self.members.bytes(side) }
+    pub fn compare(&self, generation: QueryGeneration, limits: ComparisonLimits,
+        budget: &ResourceBudget, allocation: ResourceAllocationId, canceled: impl FnMut() -> bool)
+        -> Result<SnapshotPairComparison<'_>, SnapshotCompareError> {
+        self.members.compare(generation, limits, budget, allocation, canceled)
+    }
+    pub fn compare_ranges(&self, before: ByteRange, after: ByteRange, generation: QueryGeneration,
+        limits: ComparisonLimits, budget: &ResourceBudget, allocation: ResourceAllocationId,
+        canceled: impl FnMut() -> bool) -> Result<SnapshotPairComparison<'_>, SnapshotCompareError> {
+        self.members.compare_ranges(before, after, generation, limits, budget, allocation, canceled)
+    }
+    pub fn reader(&self, side: ComparisonSide, limits: ReaderLimits, budget: &ResourceBudget,
+        allocation: ResourceAllocationId) -> Result<ComparisonReader<'_>, ReaderError> {
+        self.members.reader(side, limits, budget, allocation)
+    }
+}
+
+/// Two independently verified archived members. Explicit selections may have
+/// different native paths. The pair carries no claim about rename history.
+pub struct SnapshotMemberPair {
+    before: Side, after: Side, generation: QueryGeneration,
+    archives: [Sha256Digest; 2], ordinals: [usize; 2], _lease: ResourceLease,
+}
+impl SnapshotMemberPair {
+    /// Resolve both exact byte paths under their respective validated archive
+    /// directories. A partial catalog can still supply a known captured member.
+    pub fn load_paths<A: Read + Seek, B: Read + Seek>(before: &mut PagedSnapshot<A>, after: &mut PagedSnapshot<B>,
+        paths: [&[u8]; 2], requests: [CaptureRequest; 2], generation: QueryGeneration,
+        budget: &ResourceBudget, allocations: [ResourceAllocationId; 2],
+        mut canceled: impl FnMut() -> bool) -> Result<Self, SnapshotCompareError> {
+        if canceled() { return Err(SnapshotCompareError::Canceled); }
+        for path in paths {
+            SnapshotScope::Member(path).validate().map_err(|_| SnapshotCompareError::InvalidScope)?;
+        }
+        let a = before.directory().find_path(paths[0]).ok_or(SnapshotCompareError::InvalidPair)?;
+        let b = after.directory().find_path(paths[1]).ok_or(SnapshotCompareError::InvalidPair)?;
+        Self::load_ordinals(before, after, [a, b], requests, generation, budget, allocations, canceled)
+    }
+    fn load_ordinals<A: Read + Seek, B: Read + Seek>(before: &mut PagedSnapshot<A>, after: &mut PagedSnapshot<B>,
+        ordinals: [usize; 2], requests: [CaptureRequest; 2], generation: QueryGeneration,
+        budget: &ResourceBudget, allocations: [ResourceAllocationId; 2],
+        mut canceled: impl FnMut() -> bool) -> Result<Self, SnapshotCompareError> {
+        if before.directory().owner() != generation.owner() || after.directory().owner() != generation.owner() {
+            return Err(SnapshotCompareError::OwnerMismatch);
+        }
         if requests.iter().any(|r| r.file().owner() != generation.owner() || r.range().is_some())
             || requests[0] == requests[1] || allocations[0] == allocations[1] {
             return Err(SnapshotCompareError::InvalidPair);
         }
-        let old = change.before.and_then(|i| before.directory().member(i)).ok_or(SnapshotCompareError::InvalidPair)?;
-        let new = change.after.and_then(|i| after.directory().member(i)).ok_or(SnapshotCompareError::InvalidPair)?;
+        let old = before.directory().member(ordinals[0]).ok_or(SnapshotCompareError::InvalidPair)?;
+        let new = after.directory().member(ordinals[1]).ok_or(SnapshotCompareError::InvalidPair)?;
         let (PagedMemberData::Captured { byte_length: old_len, .. }, PagedMemberData::Captured { byte_length: new_len, .. }) = (old.data, new.data)
             else { return Err(SnapshotCompareError::InvalidPair); };
-        if old.path != new.path { return Err(SnapshotCompareError::InvalidPair); }
         let charge = old_len.checked_add(new_len).and_then(|n| (old.path.len() + new.path.len()).checked_mul(16).and_then(|p| n.checked_add(p)))
             .and_then(|n| n.checked_add(size_of::<Self>() + 512)).ok_or(SnapshotCompareError::ResourceDenied)?;
         if canceled() { return Err(SnapshotCompareError::Canceled); }
         let lease = budget.try_reserve_managed(generation.owner(), allocations[0], ByteLength::new(charge as u64))
             .map_err(|_| SnapshotCompareError::ResourceDenied)?;
-        let old = load_side(before, change.before.ok_or(SnapshotCompareError::InvalidPair)?, requests[0], budget, allocations[1], &mut canceled)?;
-        let new = load_side(after, change.after.ok_or(SnapshotCompareError::InvalidPair)?, requests[1], budget, allocations[1], &mut canceled)?;
+        let old = load_side(before, ordinals[0], requests[0], budget, allocations[1], &mut canceled)?;
+        let new = load_side(after, ordinals[1], requests[1], budget, allocations[1], &mut canceled)?;
         if canceled() { return Err(SnapshotCompareError::Canceled); }
-        Ok(Self { before: old, after: new, change, _lease: lease })
+        Ok(Self { before: old, after: new, generation, ordinals,
+            archives: [before.directory().digest(), after.directory().digest()], _lease: lease })
     }
-    pub const fn change(&self) -> SnapshotChange { self.change }
+    pub fn member_identity(&self, side: ComparisonSide) -> (Sha256Digest, usize) {
+        let i = match side { ComparisonSide::Before => 0, ComparisonSide::After => 1 };
+        (self.archives[i], self.ordinals[i])
+    }
     fn side(&self, side: ComparisonSide) -> &Side { match side { ComparisonSide::Before => &self.before, ComparisonSide::After => &self.after } }
     pub fn request(&self, side: ComparisonSide) -> CaptureRequest { *self.side(side).capture.request() }
     pub fn bytes(&self, side: ComparisonSide) -> &[u8] { self.side(side).source.bytes() }
     pub fn compare(&self, generation: QueryGeneration, limits: ComparisonLimits,
         budget: &ResourceBudget, allocation: ResourceAllocationId, canceled: impl FnMut() -> bool)
         -> Result<SnapshotPairComparison<'_>, SnapshotCompareError> {
-        if generation != self.change.generation { return Err(SnapshotCompareError::Stale); }
+        if generation != self.generation { return Err(SnapshotCompareError::Stale); }
         Ok(SnapshotPairComparison { inner: CaptureComparison::build(&self.before.capture, &self.after.capture,
             generation, limits, budget, allocation, canceled)? })
     }
@@ -227,7 +286,7 @@ impl SnapshotPair {
     pub fn compare_ranges(&self, before: ByteRange, after: ByteRange, generation: QueryGeneration,
         limits: ComparisonLimits, budget: &ResourceBudget, allocation: ResourceAllocationId,
         canceled: impl FnMut() -> bool) -> Result<SnapshotPairComparison<'_>, SnapshotCompareError> {
-        if generation != self.change.generation { return Err(SnapshotCompareError::Stale); }
+        if generation != self.generation { return Err(SnapshotCompareError::Stale); }
         Ok(SnapshotPairComparison { inner: CaptureComparison::build_ranges(&self.before.capture,
             &self.after.capture, before, after, generation, limits, budget, allocation, canceled)? })
     }

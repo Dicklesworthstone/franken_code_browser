@@ -9,7 +9,7 @@ use fcb::search::{CaptureRequest, QueryGeneration, ResourceAllocationId, Resourc
     ReaderLimits, ReadingTarget, ReadingSeekState, ReadingWindowOptions};
 use fcb::search::snapshot::{SnapshotBytes, SnapshotData, SnapshotEntry, SnapshotLimits};
 use fcb::search::paged_snapshot::PagedSnapshot;
-use fcb::search::snapshot_comparison::{SnapshotComparison, SnapshotPair, SnapshotChangeKind,
+use fcb::search::snapshot_comparison::{SnapshotComparison, SnapshotPair, SnapshotMemberPair, SnapshotChangeKind,
     SnapshotCompareError, ComparisonSide, ComparisonLimits, ComparisonQuality, CorrespondenceKind};
 
 fn owner() -> ArenaOwnerId { ArenaOwnerId::new(956).unwrap() }
@@ -175,4 +175,36 @@ fn canceled_and_denied_pair_loads_leave_no_owned_payload_or_lease() {
     let tiny = ResourceBudget::new(owner(), ByteLength::new(1)).unwrap();
     assert!(matches!(SnapshotPair::load(&mut old, &mut new, change, requests(), generation(), &tiny,
         [allocation(3), allocation(4)], || false), Err(SnapshotCompareError::ResourceDenied)));
+}
+
+#[test]
+fn explicit_paths_keep_both_archive_identities_after_relocation() {
+    let budget = budget();
+    let mut before = archive(&[entry(b"a", b"decoy"), entry(b"old/\xff", b"abcde")], false, "before", &budget, 1);
+    let mut after = archive(&[entry(b"new/\xfe", b"xxabcde")], false, "after", &budget, 2);
+    let ids = [before.directory().digest(), after.directory().digest()];
+    let pair = SnapshotMemberPair::load_paths(&mut before, &mut after, [b"old/\xff", b"new/\xfe"],
+        requests(), generation(), &budget, [allocation(3), allocation(4)], || false).unwrap();
+    drop(before); drop(after);
+    assert_eq!(pair.member_identity(ComparisonSide::Before), (ids[0], 1));
+    assert_eq!(pair.member_identity(ComparisonSide::After), (ids[1], 0));
+    assert_eq!(pair.bytes(ComparisonSide::After), b"xxabcde");
+    let diff = pair.compare(generation(), ComparisonLimits::default(), &budget, allocation(5), || false).unwrap();
+    assert_eq!(diff.corresponding_after(raw(1, 4)), Some(raw(3, 6)));
+    let other = QueryGeneration::new(owner(), 31).unwrap();
+    assert!(matches!(pair.compare(other, ComparisonLimits::default(), &budget, allocation(6), || false),
+        Err(SnapshotCompareError::Stale)));
+}
+
+#[test]
+fn explicit_pair_requires_both_exact_captures_before_reading_payloads() {
+    let budget = budget();
+    let mut before = archive(&[entry(b"before", b"one")], true, "same", &budget, 1);
+    let mut after = archive(&[SnapshotEntry { path: b"after", observed_bytes: 32,
+        data: SnapshotData::Unavailable("SOURCE_UNAVAILABLE") }], true, "same", &budget, 2);
+    for name in [b"after".as_slice(), b"After", b"../after"] {
+        assert!(SnapshotMemberPair::load_paths(&mut before, &mut after, [b"before", name], requests(),
+            generation(), &budget, [allocation(3), allocation(4)], || false).is_err());
+    }
+    assert_eq!(before.load_stats().bytes_read + after.load_stats().bytes_read, 0);
 }
