@@ -45,7 +45,7 @@ fn workspace_cargo_dependencies_use_captured_root_paths_and_retained_targets() {
     fs::write(f.root.join("dep/code/model.rs"), b"pub struct Replacement;\n").unwrap();
     let page = f.prepare(1, 1);
     assert!(page.get("relationships_complete").flag());
-    assert_eq!(page.get("resolver").text(), "fcb-closed-catalog-imports-v20");
+    assert_eq!(page.get("resolver").text(), "fcb-closed-catalog-imports-v21");
     assert_eq!(page.get("parsed_module_bytes").number(),
         (manifest.len() + workspace.len() + dependency.len()) as u64);
     let row = link(&page, b"app/src/main.rs", "dep_alias::model::Thing");
@@ -189,7 +189,7 @@ fn inline_rust_modules_resolve_nested_candidates_from_retained_captures() {
     assert!(page.get("relationships_complete").flag());
     assert_eq!(page.get("links_seen").number(), 3);
     assert_eq!(page.get("extractor").text(), "franken-markdown-d6fbd1d5/import-statements-v10");
-    assert_eq!(page.get("resolver").text(), "fcb-closed-catalog-imports-v20");
+    assert_eq!(page.get("resolver").text(), "fcb-closed-catalog-imports-v21");
     for (destination, statement, kind, basis) in [
         ("child", b"mod child;".as_slice(), "rust-module", "rust-module-file-candidate"),
         ("self::child::Thing", b"use self::child::Thing;", "rust-use", "rust-use-module-prefix-candidate"),
@@ -399,7 +399,7 @@ fn coverage(page: &Json) {
     assert_eq!(page.get("relationship_kind").text(), "lexical-import");
     assert_eq!(page.get("resolution_domain").text(), "declared-catalog-candidates");
     assert_eq!(page.get("extractor").text(), "franken-markdown-d6fbd1d5/import-statements-v10");
-    assert_eq!(page.get("resolver").text(), "fcb-closed-catalog-imports-v20");
+    assert_eq!(page.get("resolver").text(), "fcb-closed-catalog-imports-v21");
     assert_eq!(page.get("extraction_policy").text(), "rust-inline-modules-file-includes-use-tree-js-literal-loads-python-cpp-go-java-v10");
     assert!(!page.get("compiler_resolved").flag()); assert!(!page.get("semantic_complete").flag());
     assert_eq!(page.get("source_files").number(), page.get("captured_source_files").number()
@@ -494,11 +494,12 @@ fn java_import_limits_and_unsupported_escapes_preserve_coverage() {
 
 #[test]
 fn go_imports_use_captured_modules_and_retain_package_candidate_readers() {
-    let module = b"module example.local/project\n\ngo 1.24\n";
-    let source = b"package main\r\nimport (\r\n util \"example.local/project/pkg\"\r\n _ `example.local/project/pkg`\r\n \"fmt\"\r\n \"example.local/project-other/pkg\"\r\n \"example.local/project/nested/pkg\"\r\n \"example.local/project/missing\"\r\n)\r\n";
+    let module = b"module example.local/project\n\ngo 1.24\nrequire lib.example/tools v1.2.0\nreplace lib.example/tools => ./local/tools\n";
+    let source = b"package main\r\nimport (\r\n util \"example.local/project/pkg\"\r\n _ `example.local/project/pkg`\r\n \"fmt\"\r\n \"lib.example/tools/widget\"\r\n \"example.local/project-other/pkg\"\r\n \"example.local/project/nested/pkg\"\r\n \"example.local/project/missing\"\r\n)\r\n";
     let target = b"package pkg\nconst Value = 7\n";
     let mut f = Fixture::new(&[("go.mod", module), ("cmd/app/main.go", source), ("pkg/a.go", target),
         ("pkg/a_test.go", b"package pkg\n"), ("pkg/_hidden.go", b"package pkg\n"), ("pkg/z.go", b"package pkg\n"),
+        ("local/tools/go.mod", b"module lib.example/tools\n"), ("local/tools/widget/widget.go", b"package widget\n"),
         ("nested/go.mod", b"module example.local/nested\n"), ("nested/pkg/a.go", b"package pkg\n")]);
     f.build(1);
     // Resolution must use the captured module even when preparation happens
@@ -507,8 +508,12 @@ fn go_imports_use_captured_modules_and_retain_package_candidate_readers() {
     fs::write(f.root.join("pkg/a.go"), b"package replacement\n").unwrap();
     let result = f.prepare(1, 1);
     assert!(result.get("relationships_complete").flag());
-    assert_eq!(result.get("links_seen").number(), 6);
+    assert_eq!(result.get("links_seen").number(), 7);
     assert_eq!(result.get("parsed_module_bytes").number(), module.len() as u64);
+    let replaced = link(&result, b"cmd/app/main.go", "lib.example/tools/widget");
+    assert_eq!(replaced.get("resolution_basis").text(), "go-local-replacement-package-candidate");
+    assert_eq!(replaced.get("target_path").get("hex").text(), hex(b"local/tools/widget/widget.go"));
+    assert_eq!(f.page(1, Direction::Incoming, Some(b"local/tools/widget/widget.go"), 0, 64).get("matching_links").number(), 1);
     let row = link(&result, b"cmd/app/main.go", "example.local/project/pkg");
     assert_eq!(row.get("language").text(), "go");
     assert_eq!(row.get("lexical_import_kind").text(), "go-import");
@@ -617,7 +622,7 @@ fn cpp_angle_headers_navigate_unique_catalog_candidates_and_keep_ambiguity_expli
     f.build(1);
     let page = f.prepare(1, 1);
     assert!(page.get("relationships_complete").flag());
-    assert_eq!(page.get("resolver").text(), "fcb-closed-catalog-imports-v20");
+    assert_eq!(page.get("resolver").text(), "fcb-closed-catalog-imports-v21");
     assert_eq!(page.get("cpp_angle_include_policy").text(), "project-root-and-include-exact-candidates-v1");
     assert!(!page.get("compiler_resolved").flag());
     assert_eq!(page.get("links_seen").number(), 5);
@@ -663,7 +668,7 @@ fn cpp_angle_headers_navigate_unique_catalog_candidates_and_keep_ambiguity_expli
     assert_eq!(evidence.capture().bytes(), source);
     let (target, receipt) = f.search.open_import_reader(&f.atlas, owner(73042), 1, id, Side::Target, || false).unwrap();
     let receipt = json(&receipt);
-    assert_eq!(receipt.get("resolver").text(), "fcb-closed-catalog-imports-v20");
+    assert_eq!(receipt.get("resolver").text(), "fcb-closed-catalog-imports-v21");
     assert_eq!(receipt.get("cpp_angle_include_policy").text(), "project-root-and-include-exact-candidates-v1");
     assert_eq!(receipt.get("source_sha256").text(), Sha256::digest(project_header).to_hex());
     assert_eq!(receipt.get("additional_source_bytes_read").number(), 0);
@@ -1293,7 +1298,7 @@ fn python_relative_imports_share_incoming_navigation_and_exact_retained_readers(
     let page = f.prepare(1, 1);
     assert!(page.get("relationships_complete").flag(), "{page:?}");
     assert_eq!(page.get("retained_links").number(), 5);
-    assert_eq!(page.get("resolver").text(), "fcb-closed-catalog-imports-v20");
+    assert_eq!(page.get("resolver").text(), "fcb-closed-catalog-imports-v21");
 
     let row = link(&page, b"pkg/main.py", ".worker");
     assert_eq!(row.get("language").text(), "python");

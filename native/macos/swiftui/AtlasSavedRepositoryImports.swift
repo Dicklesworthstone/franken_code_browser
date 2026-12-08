@@ -104,10 +104,10 @@ enum AtlasSavedImportWire {
               w.extraction_policy == "rust-inline-modules-file-includes-use-tree-js-literal-loads-python-cpp-go-java-v10",
               ["fcb-closed-catalog-imports-v13", "fcb-closed-catalog-imports-v14",
                "fcb-closed-catalog-imports-v15", "fcb-closed-catalog-imports-v16", "fcb-closed-catalog-imports-v17",
-               "fcb-closed-catalog-imports-v18", "fcb-closed-catalog-imports-v19", "fcb-closed-catalog-imports-v20"].contains(w.resolver),
+               "fcb-closed-catalog-imports-v18", "fcb-closed-catalog-imports-v19", "fcb-closed-catalog-imports-v20", "fcb-closed-catalog-imports-v21"].contains(w.resolver),
               !w.compiler_resolved, !w.semantic_complete else { throw AtlasSavedError.invalidResponse }
         if ["fcb-closed-catalog-imports-v15", "fcb-closed-catalog-imports-v16", "fcb-closed-catalog-imports-v17",
-            "fcb-closed-catalog-imports-v18", "fcb-closed-catalog-imports-v19", "fcb-closed-catalog-imports-v20"].contains(w.resolver) {
+            "fcb-closed-catalog-imports-v18", "fcb-closed-catalog-imports-v19", "fcb-closed-catalog-imports-v20", "fcb-closed-catalog-imports-v21"].contains(w.resolver) {
             guard w.cpp_angle_include_policy == "project-root-and-include-exact-candidates-v1" else {
                 throw AtlasSavedError.invalidResponse
             }
@@ -118,17 +118,23 @@ enum AtlasSavedImportWire {
         }
         // Both inventory rows and independent reader receipts require the
         // configuration-aware resolver before accepting these new claims.
-        if !["fcb-closed-catalog-imports-v16", "fcb-closed-catalog-imports-v17", "fcb-closed-catalog-imports-v18", "fcb-closed-catalog-imports-v19", "fcb-closed-catalog-imports-v20"].contains(w.resolver) {
+        if !["fcb-closed-catalog-imports-v16", "fcb-closed-catalog-imports-v17", "fcb-closed-catalog-imports-v18", "fcb-closed-catalog-imports-v19", "fcb-closed-catalog-imports-v20", "fcb-closed-catalog-imports-v21"].contains(w.resolver) {
             guard w.links?.contains(where: \.requiresTypeScriptConfigResolver) != true,
                   w.relationship?.requiresTypeScriptConfigResolver != true else { throw AtlasSavedError.invalidResponse }
         }
-        if w.resolver != "fcb-closed-catalog-imports-v20" {
+        if w.resolver != "fcb-closed-catalog-imports-v21" {
+            guard w.links?.contains(where: { $0.resolution_basis == "go-local-replacement-package-candidate" }) != true,
+                  w.relationship?.resolution_basis != "go-local-replacement-package-candidate" else {
+                throw AtlasSavedError.invalidResponse
+            }
+        }
+        if !["fcb-closed-catalog-imports-v20", "fcb-closed-catalog-imports-v21"].contains(w.resolver) {
             guard w.links?.contains(where: { cargoLibraryBases.contains($0.resolution_basis) }) != true,
                   w.relationship.map({ cargoLibraryBases.contains($0.resolution_basis) }) != true else {
                 throw AtlasSavedError.invalidResponse
             }
         }
-        if !["fcb-closed-catalog-imports-v18", "fcb-closed-catalog-imports-v19", "fcb-closed-catalog-imports-v20"].contains(w.resolver) {
+        if !["fcb-closed-catalog-imports-v18", "fcb-closed-catalog-imports-v19", "fcb-closed-catalog-imports-v20", "fcb-closed-catalog-imports-v21"].contains(w.resolver) {
             guard w.links?.contains(where: \.requiresPackageResolver) != true,
                   w.relationship?.requiresPackageResolver != true else { throw AtlasSavedError.invalidResponse }
         }
@@ -281,6 +287,10 @@ struct AtlasSavedImport: Decodable, Sendable, Identifiable {
             return (canOpenTarget ? "Captured project header candidate" : "Project header candidate recorded without source bytes")
                 + "; project root or include/ path; compiler search paths are not resolved"
         }
+        if resolutionBasis == "go-local-replacement-package-candidate" {
+            return canOpenTarget ? "Captured Go package file in a local go.mod replacement"
+                : "Go package file in a local go.mod replacement recorded without source bytes"
+        }
         if resolutionBasis == "go-module-package-file-candidate" {
             let availability = canOpenTarget ? "Captured representative Go package file" : "Representative Go package file has no captured bytes"
             return availability + "; build constraints are not evaluated"
@@ -358,7 +368,7 @@ struct AtlasSavedImport: Decodable, Sendable, Identifiable {
                "rust-use-module-file-candidate", "rust-use-module-prefix-candidate", "rust-use-inline-module-candidate", "ambiguous-rust-crate-root",
                "rust-path-dependency-file-candidate", "rust-path-dependency-prefix-candidate", "rust-dependency-context-unavailable",
                "python-relative-module-candidate", "python-absolute-module-candidate", "cpp-source-relative-include-candidate", "cpp-project-include-candidate",
-               "go-module-package-file-candidate", "go-module-context-unavailable", "go-nested-module-boundary",
+               "go-module-package-file-candidate", "go-local-replacement-package-candidate", "go-module-context-unavailable", "go-nested-module-boundary",
                "java-source-file-candidate", "java-enclosing-type-candidate", "unresolved-java-wildcard",
                "unresolved-cpp-include", "unresolved-rust-use", "external-specifier",
                "unsupported-specifier", "no-catalog-target", "ambiguous-catalog-target"] + AtlasSavedImportWire.packageBases + AtlasSavedImportWire.cargoLibraryBases).contains(resolutionBasis) else {
@@ -416,7 +426,7 @@ struct AtlasSavedImport: Decodable, Sendable, Identifiable {
             }
             guard allowed.contains(resolutionBasis) else { throw AtlasSavedError.invalidResponse }
         }
-        let goBases = ["go-module-package-file-candidate", "go-module-context-unavailable", "go-nested-module-boundary"]
+        let goBases = ["go-module-package-file-candidate", "go-local-replacement-package-candidate", "go-module-context-unavailable", "go-nested-module-boundary"]
         if (goBases.contains(resolutionBasis) && language != "go")
             || (language == "go" && !(goBases + ["external-specifier", "unsupported-specifier", "no-catalog-target"]).contains(resolutionBasis)) {
             throw AtlasSavedError.invalidResponse
@@ -434,7 +444,7 @@ struct AtlasSavedImport: Decodable, Sendable, Identifiable {
             "rust-path-attribute-candidate", "rust-include-file-candidate", "rust-module-file-candidate", "rust-use-module-file-candidate", "rust-use-module-prefix-candidate", "rust-use-inline-module-candidate",
             "rust-path-dependency-file-candidate", "rust-path-dependency-prefix-candidate",
             "python-relative-module-candidate", "python-absolute-module-candidate",
-            "cpp-source-relative-include-candidate", "cpp-project-include-candidate", "go-module-package-file-candidate",
+            "cpp-source-relative-include-candidate", "cpp-project-include-candidate", "go-module-package-file-candidate", "go-local-replacement-package-candidate",
             "java-source-file-candidate", "java-enclosing-type-candidate"] + AtlasSavedImportWire.packageCandidateBases + AtlasSavedImportWire.cargoLibraryBases
         case "missing": acceptedBases = ["no-catalog-target"] + AtlasSavedImportWire.packageCandidateBases
         case "ambiguous": acceptedBases = ["ambiguous-catalog-target", "ambiguous-rust-crate-root", "typescript-config-pattern-ambiguous"]

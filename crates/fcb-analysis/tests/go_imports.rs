@@ -158,3 +158,54 @@ fn module_local_package_candidates_preserve_prefixes_boundaries_and_native_paths
         |prefix| (prefix == b"\xff/core/").then_some(9));
     assert_eq!(result.target, Some(9));
 }
+
+#[test]
+fn required_local_replacements_follow_the_declared_version_and_deepest_module() {
+    let manifest = br#"module example.local/app
+require (
+    example.local/lib v1.2.3 // indirect
+    example.local/lib/v2 v2.0.0
+    example.local/remote v1.0.0
+)
+replace (
+    example.local/lib => ./default
+    example.local/lib v1.2.3 => "../chosen"
+    example.local/remote => other.example/fork v1.0.0
+    example.local/unused => ../chosen
+)
+"#;
+    let captured = module(b"apps/native/go.mod", manifest);
+    let source = b"package main\nimport (\"example.local/lib/pkg\"; \"example.local/lib/v2\"; \"example.local/remote\"; \"example.local/unused\"; \"example.local/libular\")\n";
+    let imports = build(source, 8);
+    let resolve = |index: usize| resolve_go_import(b"apps/native/main.go", &imports.facts()[index], Some(&captured),
+        |manifest| manifest == b"apps/chosen/go.mod", |prefix| (prefix == b"apps/chosen/pkg/").then_some(72));
+    let selected = resolve(0);
+    assert_eq!(selected.target, Some(72));
+    assert_eq!(selected.basis, "go-local-replacement-package-candidate");
+    for i in 1..5 { assert_eq!(resolve(i).kind, ImportResolutionKind::External); }
+    let unavailable = resolve_go_import::<u32>(b"apps/native/main.go", &imports.facts()[0], Some(&captured),
+        |_| false, |_| panic!("A replacement must name a catalog module"));
+    assert_eq!(unavailable.kind, ImportResolutionKind::Missing);
+    let boundary = resolve_go_import(b"apps/native/main.go", &imports.facts()[0], Some(&captured),
+        |path| path == b"apps/chosen/go.mod" || path == b"apps/chosen/pkg/go.mod", |_| None::<u32>);
+    assert_eq!(boundary.basis, "go-nested-module-boundary");
+}
+
+#[test]
+fn go_replacement_candidates_require_unique_in_scope_declarations() {
+    let imports = build(b"package app\nimport \"lib.example/tools\"\n", 1);
+    for rules in [
+        "replace lib.example => ../outside",
+        "replace lib.example => /absolute",
+        "replace lib.example => ./a\nreplace lib.example => ./b",
+        "replace lib.example => ./a\nexclude lib.example v1.0.0",
+        "require lib.example v1.1.0\nreplace lib.example => ./a",
+        "replace lib.example \"=>\" ./a",
+    ] {
+        let text = format!("module app.example\nrequire lib.example v1.0.0\n{rules}\n");
+        let captured = module(b"go.mod", text.as_bytes());
+        let result = resolve_go_import::<u32>(b"main.go", &imports.facts()[0], Some(&captured),
+            |_| panic!("No catalog lookup for {rules}"), |_| panic!("No package for {rules}"));
+        assert_eq!(result.kind, ImportResolutionKind::Unresolved, "{rules}");
+    }
+}

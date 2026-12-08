@@ -717,7 +717,7 @@ private final class SavedImportPathFixture: @unchecked Sendable {
         precondition(ancestryAllowance.readCalls == 11 * AtlasSavedImportWire.maximumMemberReadCalls)
         inheritedConfig["member_read_calls"] = String(11 * AtlasSavedImportWire.maximumMemberReadCalls + 1)
         reject { _ = try decode(inheritedConfig) }
-        var unknown = workspace; unknown["resolver"] = "fcb-closed-catalog-imports-v21"
+        var unknown = workspace; unknown["resolver"] = "fcb-closed-catalog-imports-v22"
         reject { _ = try decode(unknown) }
 
         // Workspace metadata does not enlarge archive I/O or peak residency.
@@ -751,6 +751,17 @@ private final class SavedImportPathFixture: @unchecked Sendable {
             && page.links[0].label == "Go package import"
             && page.links[0].resolutionLabel.contains("representative Go package file")
             && page.links[1].resolutionLabel.contains("has no captured bytes"))
+        var replacement = value, replacementRows = rows
+        for i in replacementRows.indices {
+            replacementRows[i]["resolution_basis"] = "go-local-replacement-package-candidate"
+        }
+        replacement["links"] = replacementRows
+        replacement["resolver"] = "fcb-closed-catalog-imports-v21"
+        replacement["cpp_angle_include_policy"] = "project-root-and-include-exact-candidates-v1"
+        let replaced = try decode(replacement).links[0]
+        precondition(replaced.canOpenTarget && replaced.resolutionLabel.contains("local go.mod replacement"))
+        replacement["resolver"] = "fcb-closed-catalog-imports-v20"
+        reject { _ = try decode(replacement) }
         for (key, wrong) in [("language", "python"), ("lexical_import_kind", "python-from"),
             ("resolution_basis", "python-relative-module-candidate"), ("resolution_basis", "ambiguous-catalog-target")] {
             var bad = value, changed = rows
@@ -1099,7 +1110,7 @@ private final class SavedImportPathFixture: @unchecked Sendable {
             previousReader["resolver"] = "fcb-closed-catalog-imports-v16"
             _ = try decode(previous)
             try AtlasSavedImportWire.validateContract(Data(f.base.encode(previousReader).utf8))
-            for version in ["v13", "v14", "v15", "v21"] {
+            for version in ["v13", "v14", "v15", "v22"] {
                 var old = value, oldReader = repeated
                 old["resolver"] = "fcb-closed-catalog-imports-" + version
                 oldReader["resolver"] = "fcb-closed-catalog-imports-" + version
@@ -1614,7 +1625,7 @@ private final class SavedImportPathFixture: @unchecked Sendable {
             }
             var repeated = value; repeated.removeValue(forKey: "links"); repeated["relationship"] = row
             try AtlasSavedImportWire.validateContract(Data(f.base.encode(repeated).utf8))
-            for version in ["v13", "v14", "v15", "v16", "v17", "v21"] {
+            for version in ["v13", "v14", "v15", "v16", "v17", "v22"] {
                 var old = value, oldReader = repeated
                 old["resolver"] = "fcb-closed-catalog-imports-" + version
                 oldReader["resolver"] = "fcb-closed-catalog-imports-" + version

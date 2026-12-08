@@ -285,15 +285,15 @@ struct AtlasProjectImportEvidence: Equatable, Sendable {
               try w.text("extractor") == "franken-markdown-d6fbd1d5/import-statements-v10",
               ["fcb-closed-catalog-imports-v13", "fcb-closed-catalog-imports-v14",
                "fcb-closed-catalog-imports-v15", "fcb-closed-catalog-imports-v16", "fcb-closed-catalog-imports-v17",
-               "fcb-closed-catalog-imports-v18", "fcb-closed-catalog-imports-v19", "fcb-closed-catalog-imports-v20"].contains(resolver),
+               "fcb-closed-catalog-imports-v18", "fcb-closed-catalog-imports-v19", "fcb-closed-catalog-imports-v20", "fcb-closed-catalog-imports-v21"].contains(resolver),
               try w.text("extraction_policy") == "rust-inline-modules-file-includes-use-tree-js-literal-loads-python-cpp-go-java-v10",
               try !w.flag("compiler_resolved"), try !w.flag("semantic_complete") else {
             throw AtlasProjectLinksError.invalidResponse
         }
         let projectIncludes = ["fcb-closed-catalog-imports-v15", "fcb-closed-catalog-imports-v16", "fcb-closed-catalog-imports-v17",
-            "fcb-closed-catalog-imports-v18", "fcb-closed-catalog-imports-v19", "fcb-closed-catalog-imports-v20"].contains(resolver)
-        let typeScriptConfig = ["fcb-closed-catalog-imports-v16", "fcb-closed-catalog-imports-v17", "fcb-closed-catalog-imports-v18", "fcb-closed-catalog-imports-v19", "fcb-closed-catalog-imports-v20"].contains(resolver)
-        let packages = ["fcb-closed-catalog-imports-v18", "fcb-closed-catalog-imports-v19", "fcb-closed-catalog-imports-v20"].contains(resolver)
+            "fcb-closed-catalog-imports-v18", "fcb-closed-catalog-imports-v19", "fcb-closed-catalog-imports-v20", "fcb-closed-catalog-imports-v21"].contains(resolver)
+        let typeScriptConfig = ["fcb-closed-catalog-imports-v16", "fcb-closed-catalog-imports-v17", "fcb-closed-catalog-imports-v18", "fcb-closed-catalog-imports-v19", "fcb-closed-catalog-imports-v20", "fcb-closed-catalog-imports-v21"].contains(resolver)
+        let packages = ["fcb-closed-catalog-imports-v18", "fcb-closed-catalog-imports-v19", "fcb-closed-catalog-imports-v20", "fcb-closed-catalog-imports-v21"].contains(resolver)
         if projectIncludes {
             guard try w.text("cpp_angle_include_policy") == "project-root-and-include-exact-candidates-v1" else {
                 throw AtlasProjectLinksError.invalidResponse
@@ -303,8 +303,9 @@ struct AtlasProjectImportEvidence: Equatable, Sendable {
         }
         // Inventory and repeated reader evidence use the same version boundary.
         // Earlier receipts cannot acquire newly introduced candidate authority.
-        let cargoLibrary = resolver == "fcb-closed-catalog-imports-v20"
-        if !projectIncludes || !typeScriptConfig || !packages || !cargoLibrary {
+        let cargoLibrary = ["fcb-closed-catalog-imports-v20", "fcb-closed-catalog-imports-v21"].contains(resolver)
+        let localGoReplacement = resolver == "fcb-closed-catalog-imports-v21"
+        if !projectIncludes || !typeScriptConfig || !packages || !cargoLibrary || !localGoReplacement {
             if w.fields.contains(AtlasIndexWire.Key("links")) {
                 let claims: [ResolverClaim] = try w.rows("links", limit: 128)
                 guard !claims.contains(where: {
@@ -312,6 +313,7 @@ struct AtlasProjectImportEvidence: Equatable, Sendable {
                         || (!typeScriptConfig && $0.requiresTypeScriptConfigResolver)
                         || (!packages && $0.requiresPackageResolver)
                         || (!cargoLibrary && cargoLibraryBases.contains($0.resolution_basis))
+                        || (!localGoReplacement && $0.resolution_basis == "go-local-replacement-package-candidate")
                 }) else { throw AtlasProjectLinksError.invalidResponse }
             }
             if w.fields.contains(AtlasIndexWire.Key("relationship")) {
@@ -321,7 +323,8 @@ struct AtlasProjectImportEvidence: Equatable, Sendable {
                     && !(kind == "cpp-angle-include" && basis == "ambiguous-catalog-target")),
                     typeScriptConfig || !typeScriptConfigBases.contains(basis),
                     packages || !packageBases.contains(basis),
-                    cargoLibrary || !cargoLibraryBases.contains(basis) else {
+                    cargoLibrary || !cargoLibraryBases.contains(basis),
+                    localGoReplacement || basis != "go-local-replacement-package-candidate" else {
                     throw AtlasProjectLinksError.invalidResponse
                 }
             }
@@ -364,7 +367,7 @@ struct AtlasProjectImportEvidence: Equatable, Sendable {
                "rust-use-module-file-candidate", "rust-use-module-prefix-candidate", "rust-use-inline-module-candidate", "ambiguous-rust-crate-root",
                "rust-path-dependency-file-candidate", "rust-path-dependency-prefix-candidate", "rust-dependency-context-unavailable",
                "python-relative-module-candidate", "python-absolute-module-candidate", "cpp-source-relative-include-candidate", "cpp-project-include-candidate",
-               "go-module-package-file-candidate", "go-module-context-unavailable", "go-nested-module-boundary",
+               "go-module-package-file-candidate", "go-local-replacement-package-candidate", "go-module-context-unavailable", "go-nested-module-boundary",
                "java-source-file-candidate", "java-enclosing-type-candidate", "unresolved-java-wildcard",
                "unresolved-cpp-include", "unresolved-rust-use", "external-specifier",
                "unsupported-specifier", "no-catalog-target", "ambiguous-catalog-target"] + Self.packageBases + AtlasProjectImportEvidence.cargoLibraryBases).contains(resolutionBasis) else {
@@ -422,7 +425,7 @@ struct AtlasProjectImportEvidence: Equatable, Sendable {
             }
             guard allowed.contains(resolutionBasis) else { throw AtlasProjectLinksError.invalidResponse }
         }
-        let goBases = ["go-module-package-file-candidate", "go-module-context-unavailable", "go-nested-module-boundary"]
+        let goBases = ["go-module-package-file-candidate", "go-local-replacement-package-candidate", "go-module-context-unavailable", "go-nested-module-boundary"]
         if (goBases.contains(resolutionBasis) && language != "go")
             || (language == "go" && !(goBases + ["external-specifier", "unsupported-specifier", "no-catalog-target"]).contains(resolutionBasis)) {
             throw AtlasProjectLinksError.invalidResponse
@@ -537,6 +540,9 @@ struct AtlasProjectLink: Identifiable, Sendable, Equatable, Decodable {
             let context = basis == "typescript-base-url-candidate" ? "explicit legacy baseUrl" : "captured tsconfig paths"
             return status + " · " + context + "; compiler binding is not resolved"
         }
+        if importEvidence?.resolutionBasis == "go-local-replacement-package-candidate" {
+            return status + " · representative Go package file in a local go.mod replacement"
+        }
         if importEvidence?.resolutionBasis == "go-module-package-file-candidate" {
             return status + " · representative Go package file; build constraints are not evaluated"
         }
@@ -646,7 +652,7 @@ struct AtlasProjectLink: Identifiable, Sendable, Equatable, Decodable {
                     "rust-use-module-file-candidate", "rust-use-module-prefix-candidate", "rust-use-inline-module-candidate",
                     "rust-path-dependency-file-candidate", "rust-path-dependency-prefix-candidate", "python-relative-module-candidate",
                     "python-absolute-module-candidate",
-                    "cpp-source-relative-include-candidate", "cpp-project-include-candidate", "go-module-package-file-candidate",
+                    "cpp-source-relative-include-candidate", "cpp-project-include-candidate", "go-module-package-file-candidate", "go-local-replacement-package-candidate",
                     "java-source-file-candidate", "java-enclosing-type-candidate"] + AtlasProjectImportEvidence.packageCandidateBases + AtlasProjectImportEvidence.cargoLibraryBases
             case "missing": allowed = ["no-catalog-target"] + AtlasProjectImportEvidence.packageCandidateBases
             case "ambiguous": allowed = ["ambiguous-catalog-target", "ambiguous-rust-crate-root", "typescript-config-pattern-ambiguous"]
@@ -750,7 +756,7 @@ struct AtlasProjectLinksCoverage: Equatable, Sendable {
                   try w.number("max_markdown_source_bytes") == 262_144 else { throw AtlasProjectLinksError.invalidResponse }
         } else {
             try AtlasProjectImportEvidence.validateRoot(w)
-            if ["fcb-closed-catalog-imports-v18", "fcb-closed-catalog-imports-v19", "fcb-closed-catalog-imports-v20"].contains(try w.text("resolver")) {
+            if ["fcb-closed-catalog-imports-v18", "fcb-closed-catalog-imports-v19", "fcb-closed-catalog-imports-v20", "fcb-closed-catalog-imports-v21"].contains(try w.text("resolver")) {
                 metadataManifestsPerSource = 5
             } else if try w.text("resolver") == "fcb-closed-catalog-imports-v17" {
                 metadataManifestsPerSource = 4

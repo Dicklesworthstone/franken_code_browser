@@ -1,9 +1,13 @@
 #![forbid(unsafe_code)]
 
-//! Module-local Go package navigation from captured metadata. This never
-//! consults the working tree, module cache, network, go.work, replace directives
-//! or build constraints. The chosen file represents a package directory; it
-//! does not establish compiler binding or a package's complete source set.
+//! Go package navigation from one captured go.mod and the closed catalog.
+//! Supports the main module and explicitly required local replacements. It
+//! never consults the working tree, module cache, network, go.work or build
+//! constraints. The chosen file represents a package directory. Compiler
+//! bindings and a package's complete source set are outside this projection.
+
+mod dependencies;
+use dependencies::{Dependencies, Route};
 
 use fcb_core::{ByteLength, ResourceAllocationId, ResourceBudget, ResourceLease};
 use fcb_source::CaptureRequest;
@@ -35,6 +39,7 @@ pub fn find_go_module<T>(source_path: &[u8], mut lookup: impl FnMut(&[u8]) -> Op
 pub struct CapturedGoModule<'source> {
     root: CatalogPath,
     name: &'source str,
+    dependencies: Option<Dependencies<'source>>,
     request: CaptureRequest,
     _lease: ResourceLease,
 }
@@ -111,7 +116,14 @@ impl<'source> CapturedGoModule<'source> {
         }
         if depth != 0 { return Err(ImportError::InvalidEvidence); }
         let root = CatalogPath::parent(path).ok_or(ImportError::InvalidEvidence)?;
-        Ok(Self { root, name: name.ok_or(ImportError::InvalidEvidence)?, request, _lease: lease })
+        let dependencies = match Dependencies::parse(text, &tokens, &mut canceled) {
+            Ok(rules) => Some(rules),
+            // Preserve main-module navigation when dependency metadata exceeds
+            // this grammar. No foreign destination can gain authority from it.
+            Err(ImportError::InvalidEvidence | ImportError::SourceLimit) => None,
+            Err(error) => return Err(error),
+        };
+        Ok(Self { root, name: name.ok_or(ImportError::InvalidEvidence)?, dependencies, request, _lease: lease })
     }
     pub fn module_path(&self) -> &str { self.name }
     pub fn root(&self) -> &[u8] { self.root.bytes() }
@@ -122,6 +134,26 @@ fn safe_path(path: &str) -> bool {
     !path.is_empty() && path.len() <= MAX_IMPORT_SPECIFIER_BYTES
         && path.split('/').all(|part| !part.is_empty() && !matches!(part, "." | "..")
             && part.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'+')))
+}
+
+/// Append a local replacement directory relative to the declaring go.mod.
+/// Walk only catalog components and reject a parent step above the grant.
+fn local_directory(root: &CatalogPath, spelling: &str) -> Option<CatalogPath> {
+    if !(matches!(spelling, "." | "..") || spelling.starts_with("./") || spelling.starts_with("../"))
+        || spelling.len() > MAX_IMPORT_SPECIFIER_BYTES { return None; }
+    let mut path = CatalogPath { data: root.data, len: root.len };
+    for part in spelling.split('/') {
+        match part {
+            "." => {}
+            ".." => {
+                if path.len == 0 { return None; }
+                path.len = path.bytes().iter().rposition(|b| *b == b'/').unwrap_or(0);
+            }
+            part if safe_path(part) && path.push(part.as_bytes()) => {}
+            _ => return None,
+        }
+    }
+    Some(path)
 }
 
 /// `package` receives a root-relative directory prefix (empty at the root,
@@ -143,10 +175,26 @@ pub fn resolve_go_import<T: Copy + Eq>(source_path: &[u8], fact: &ImportFact,
     if !root.is_empty() && (source_path.len() <= root.len() || !source_path.starts_with(root) || source_path[root.len()] != b'/') {
         return unsupported();
     }
-    let suffix = if fact.destination() == module.name { "" }
-        else if let Some(suffix) = fact.destination().strip_prefix(module.name).and_then(|s| s.strip_prefix('/')) { suffix }
-        else { return ImportResolution::without(External, "external-specifier"); };
-    let mut directory = CatalogPath { data: module.root.data, len: module.root.len };
+    let import = fact.destination();
+    let route = match &module.dependencies {
+        Some(rules) => rules.route(module.name, import),
+        None if import == module.name || import.strip_prefix(module.name).is_some_and(|s| s.starts_with('/')) => Route::Main,
+        None => Route::Unresolved,
+    };
+    let (mut directory, name, basis) = match route {
+        Route::External => return ImportResolution::without(External, "external-specifier"),
+        Route::Unresolved => return ImportResolution::without(Unresolved, "go-module-context-unavailable"),
+        Route::Main => (CatalogPath { data: module.root.data, len: module.root.len }, module.name, "go-module-package-file-candidate"),
+        Route::Local { module: name, directory: spelling } => {
+            let Some(mut path) = local_directory(&module.root, spelling) else { return unsupported(); };
+            let root_len = path.len;
+            if !path.push(b"go.mod") { return unsupported(); }
+            if !module_exists(path.bytes()) { return ImportResolution::without(Missing, "no-catalog-target"); }
+            path.len = root_len;
+            (path, name, "go-local-replacement-package-candidate")
+        }
+    };
+    let suffix = import[name.len()..].trim_start_matches('/');
     if !suffix.is_empty() {
         for part in suffix.split('/') {
             if !directory.push(part.as_bytes()) { return unsupported(); }
@@ -163,7 +211,7 @@ pub fn resolve_go_import<T: Copy + Eq>(source_path: &[u8], fact: &ImportFact,
         directory.data[directory.len] = b'/'; directory.len += 1;
     }
     match package(directory.bytes()) {
-        Some(target) => ImportResolution::local(target, "go-module-package-file-candidate"),
+        Some(target) => ImportResolution::local(target, basis),
         None => ImportResolution::without(Missing, "no-catalog-target"),
     }
 }
