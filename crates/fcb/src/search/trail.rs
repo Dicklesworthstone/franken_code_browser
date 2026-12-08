@@ -1,7 +1,8 @@
 #![forbid(unsafe_code)]
 
-//! Exact user-selected reading trails over saved sources. No candidate generator,
-//! Markdown parser, native UI, database or live-root resolver is implemented here.
+//! Exact user-selected reading trails over saved sources. Source-specific context
+//! candidates reuse the shared outline and Markdown engines; no Markdown parser,
+//! native UI, database or live-root resolver is implemented here.
 //! A note remains user rationale, not a compiler/relationship evidence claim.
 
 use std::{io::{Read, Seek}, mem::size_of};
@@ -11,6 +12,7 @@ use super::{ReaderError, ReaderLimits};
 pub use fcb_store::{Sha256Digest, trail::{TrailBytes, TrailEntry, TrailError, TrailView, MAX_TRAIL_BYTES, MAX_TRAIL_ITEMS}};
 
 pub mod export;
+pub mod context;
 pub use export::{TrailExportCursor, TrailExportItem, TrailExportLimits, TrailExportOutcome,
     TrailExportStats, MAX_TRAIL_EXPORT_SOURCE_BYTES};
 
@@ -65,9 +67,22 @@ pub fn pin_selection<'a, R: Read + Seek>(archive: &'a mut PagedSnapshot<R>, nati
 /// refuses the append instead of silently dropping the oldest user selections.
 pub fn append_selection(owner: ArenaOwnerId, previous: Option<TrailView<'_>>, title: &str,
     selection: TrailEntry<'_>, budget: &ResourceBudget, allocations: [ResourceAllocationId; 2],
+    canceled: impl FnMut() -> bool) -> Result<TrailBytes, TrailError> {
+    append_selections(owner, previous, title, &[selection], budget, allocations, canceled)
+}
+
+/// Append one explicitly reviewed batch in its supplied order. Every prior
+/// visit and note survives, including duplicates and unavailable sources. This
+/// is reference encoding, not source verification: callers must first validate
+/// each new selection against its exact captured source. Context candidates
+/// become ordinary user selections only after the user has reviewed them.
+pub fn append_selections(owner: ArenaOwnerId, previous: Option<TrailView<'_>>, title: &str,
+    selections: &[TrailEntry<'_>], budget: &ResourceBudget, allocations: [ResourceAllocationId; 2],
     mut canceled: impl FnMut() -> bool) -> Result<TrailBytes, TrailError> {
-    let count = previous.map_or(0, |view| view.len()).checked_add(1).ok_or(TrailError::Limit)?;
+    if selections.is_empty() { return Err(TrailError::Limit); }
+    let count = previous.map_or(0, |view| view.len()).checked_add(selections.len()).ok_or(TrailError::Limit)?;
     if count > MAX_TRAIL_ITEMS || allocations[0] == allocations[1] { return Err(TrailError::Limit); }
+    if canceled() { return Err(TrailError::Canceled); }
     let charge = count.checked_mul(size_of::<TrailEntry<'_>>()).and_then(|n| n.checked_add(size_of::<Vec<TrailEntry<'_>>>()))
         .ok_or(TrailError::Limit)?;
     let _scratch = budget.try_reserve_managed(owner, allocations[0], ByteLength::new(charge as u64))
@@ -80,7 +95,10 @@ pub fn append_selection(owner: ArenaOwnerId, previous: Option<TrailView<'_>>, ti
             entries.push(entry?);
         }
     }
-    entries.push(selection);
+    for &selection in selections {
+        if canceled() { return Err(TrailError::Canceled); }
+        entries.push(selection);
+    }
     TrailBytes::encode(owner, previous.map_or(title, |view| view.title()), previous.map(|view| view.digest()),
         &entries, budget, allocations[1], canceled)
 }
