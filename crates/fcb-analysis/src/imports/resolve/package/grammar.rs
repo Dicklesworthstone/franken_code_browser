@@ -5,8 +5,10 @@
 //! exports/imports remain a boundary instead of enabling a fallback target.
 
 use super::{CapturedPackageManifest, Dependency, ImportError, Mapping, PackageLeaf, PackageTarget,
-    TextRange, Terminal, Tok, MAX_DEPENDENCIES, MAX_MAPPINGS, check, package_name,
+    TextRange, Terminal, Tok, PackageWorkspaceStatus, MAX_DEPENDENCIES, MAX_MAPPINGS,
+    MAX_WORKSPACE_PATTERNS, check, package_name,
     private_specifier, relative_target, valid_components};
+use super::workspace::workspace_pattern;
 
 const MAX_DEPTH: usize = 32;
 
@@ -132,6 +134,31 @@ impl<'a> Grammar<'a> {
             if !self.separator("}")? { return Ok(()); }
         }
     }
+    fn workspaces(&mut self, manifest: &mut CapturedPackageManifest,
+        canceled: &mut impl FnMut() -> bool) -> Result<(), ImportError> {
+        if !self.take("[") {
+            self.value(1, canceled)?;
+            manifest.workspace_status = PackageWorkspaceStatus::Unsupported;
+            return Ok(());
+        }
+        manifest.workspace_status = PackageWorkspaceStatus::Supported;
+        if self.take("]") { return Ok(()); }
+        let mut count = 0;
+        loop {
+            check(canceled)?;
+            if count == MAX_WORKSPACE_PATTERNS { return Err(ImportError::SourceLimit); }
+            count += 1;
+            if self.tokens.get(self.at).is_some_and(|token| token.kind == Tok::Str) {
+                let pattern = self.string()?;
+                if workspace_pattern(pattern.text(self.text)) { manifest.workspaces.push(pattern); }
+                else { manifest.workspace_status = PackageWorkspaceStatus::Unsupported; }
+            } else {
+                self.value(2, canceled)?;
+                manifest.workspace_status = PackageWorkspaceStatus::Unsupported;
+            }
+            if !self.separator("]")? { return Ok(()); }
+        }
+    }
     fn mappings(&mut self, manifest: &mut CapturedPackageManifest, private: bool,
         canceled: &mut impl FnMut() -> bool) -> Result<(), ImportError> {
         self.expect("{")?;
@@ -240,6 +267,7 @@ pub(super) fn parse(text: &str, tokens: &[Terminal], manifest: &mut CapturedPack
                 "name" => 1, "dependencies" => 2, "devDependencies" => 4,
                 "optionalDependencies" => 8, "exports" => 16, "imports" => 32,
                 "main" => 64, "module" => 128, "types" => 256, "typings" => 512,
+                "workspaces" => 1024,
                 _ => 0,
             };
             if field != 0 && fields & field != 0 { return Err(ImportError::InvalidEvidence); }
@@ -261,6 +289,7 @@ pub(super) fn parse(text: &str, tokens: &[Terminal], manifest: &mut CapturedPack
                     grammar.mappings(manifest, true, canceled)?;
                 }
                 64 | 128 | 256 | 512 => manifest.entries.push(grammar.target(false, 1, canceled)?),
+                1024 => grammar.workspaces(manifest, canceled)?,
                 _ => grammar.value(1, canceled)?,
             }
             if !grammar.separator("}")? { break; }

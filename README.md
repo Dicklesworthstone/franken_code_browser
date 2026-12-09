@@ -721,6 +721,19 @@ eight files and 256 KiB of configuration source. See
 [project import navigation](native/macos/README.md#project-import-navigation)
 for the complete supported subset and pending independent verification.
 
+**JavaScript and TypeScript imports can navigate captured workspace packages.**
+A root `package.json` with `"workspaces": ["packages/*"]` and an importer declaring
+`"@local/core": "workspace:*"` can connect `import '@local/core'` to the uniquely
+named captured member. `workspace:^` and `workspace:~` are also supported. The
+resolver reuses package exports, import/require conditions, entry fields and
+typed source candidates. Live Project Imports and Saved Repository Imports keep
+exact statement evidence, incoming relationships and independent target readers.
+Duplicate names, unavailable member metadata and exhausted discovery budgets
+remain explicit unresolved or ambiguous outcomes. Membership uses a bounded
+`package.json` array policy; pnpm YAML, general glob syntax and semver resolution
+remain outside it. See [project import navigation](native/macos/README.md#project-import-navigation)
+for the supported subset. Independent executable verification is pending.
+
 **Go imports connect captured package sources.** Project and saved-repository
 import navigation now recognize single/grouped imports and aliases. A retained
 `go.mod` supplies module-local package candidates, with exact import evidence,

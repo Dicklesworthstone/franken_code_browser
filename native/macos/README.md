@@ -2692,9 +2692,9 @@ unique typed source when a written runtime extension is absent: `.js` checks
 `.d.mts`; `.cjs` checks `.cts` and `.d.cts`. These rows explicitly report
 `typescript-source-extension-candidate`; they do not infer compiler ordering
 or omitted `.mts`/`.cts` extensions. The exact written path still wins.
-Competing paths remain ambiguous. Bare specifiers use the captured configuration
-policy below. The resolver does not read package manifests, follow Node
-resolution, or execute source.
+Competing paths remain ambiguous. Bare specifiers use the captured TypeScript
+and package metadata policies below. The resolver does not install dependencies,
+run a package manager, or execute source.
 
 TypeScript/TSX bare imports can also navigate candidates declared by the nearest
 catalogued `tsconfig.json`. Project relationships use the retained index capture;
@@ -2738,6 +2738,52 @@ allowance. Native inventory and repeated-reader receipts retain supported
 **v13–v16** behavior; TypeScript config evidence requires **v16** or later.
 Exact statement/specifier byte ranges,
 source digests and archive or index identities remain the navigation authority.
+
+**Workspace package imports** use the nearest captured `package.json` and the
+nearest captured ancestor declaring `workspaces`. For example, a root manifest
+with `"workspaces": ["packages/*"]`, an importer with
+`"dependencies": {"@local/core": "workspace:*"}`, and a member manifest naming
+`"@local/core"` allow `import '@local/core'` to navigate that member's source.
+The exact `workspace:^` and `workspace:~` spellings are also supported. The root
+can itself be the importer; an unnamed importer or unrelated unnamed member
+does not block a uniquely named target.
+
+The resolver inspects every admitted member manifest before accepting one name.
+It then reuses the captured package resolver's exports, ordered import/require
+conditions, entry fields and explicit subpaths, including TypeScript source
+extension candidates. A selected TypeScript path alias or unavailable config
+keeps its existing precedence. Package self-references, private imports and
+explicit `file:`/`link:` dependencies retain their separate captured routes.
+No import changes its original statement or specifier byte range.
+
+Membership declarations must be a JSON array of relative literal directories
+or whole-component `*` patterns, with at most **128 patterns**. A star matches
+one directory; dot directories require literal declarations. Discovery excludes
+`node_modules` and examines at most **eight ancestor manifests**, **256 member
+manifests** and **1 MiB of workspace metadata work per import**, including the
+selected member reload. Each manifest retains the **64 KiB** parser limit and
+all metadata consumes the existing **32 MiB** cumulative parse or archive I/O
+allowance. Saved imports also enforce their existing **1 MiB** simultaneous
+source/configuration allowance. Parsers are released between census members.
+
+Missing exact declarations, unavailable or malformed member captures and an
+unfinished bounded census leave workspace context unavailable. Two members
+declaring the requested name are ambiguous. A completed census with no matching
+name reports a missing workspace package. Unsupported workspace objects,
+globstars, exclusions, aliases and version-bearing protocols do not gain
+workspace resolution. A catalogued `pnpm-workspace.yaml` between importer and
+workspace root leaves this package.json-only policy unmodeled, including when
+its apparent member list would be empty or ambiguous.
+
+Live imports use accepted index captures, and saved imports use verified archive
+members without opening the working tree. **Imported by**, dependency paths and
+target-reader handoffs use the resulting captured candidate; a reader already
+opened from it survives index retirement or archive detachment. Resolver **v22**
+identifies these workspace outcomes, and native inventory and reader receipts
+reject workspace claims under earlier resolver versions. Regression sources
+cover captured metadata replacement, UTF-16 evidence, raw paths, incomplete and
+duplicate membership, budgets and cancellation. Executable verification remains
+pending under the code-first gate.
 
 Member calls such as `loader.require(...)`, constructors and `require.resolve`
 are outside the load-expression grammar. Computed expressions, template

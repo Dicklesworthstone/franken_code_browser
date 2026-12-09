@@ -3,16 +3,23 @@
 //! Bounded JS/TS package navigation from captured package.json metadata.
 //!
 //! This finite policy recognizes explicit local file:/link: dependencies,
+//! captured package.json workspace membership for explicit workspace:* /^ /~,
 //! package self-references, exact or single-star exports/imports mappings, and
 //! ordered import/require/default conditions from the written load form. It does not
-//! perform node_modules discovery, workspace:* discovery, installation,
+//! perform node_modules discovery, semver solving, installation,
 //! platform/custom condition inference, or Node/TypeScript compiler binding.
 //! FrankenMarkdown owns lexical boundaries. Every successful result is a
 //! closed-catalog navigation candidate backed by independently captured bytes.
 
 mod grammar;
+mod workspace;
+pub use workspace::{PackageWorkspaceStatus, find_parent_package_manifest,
+    resolve_package_workspace_import, MAX_PACKAGE_WORKSPACE_CANDIDATES,
+    MAX_PACKAGE_WORKSPACE_ANCESTORS, MAX_PACKAGE_WORKSPACE_BYTES};
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod workspace_tests;
 
 use std::mem::size_of;
 use fcb_core::{ByteLength, ResourceAllocationId, ResourceBudget, ResourceLease};
@@ -25,6 +32,7 @@ use super::super::{ImportError, MAX_IMPORT_SPECIFIER_BYTES, Terminal, check, res
 pub const MAX_PACKAGE_MANIFEST_SOURCE_BYTES: usize = 64 * 1024;
 const MAX_DEPENDENCIES: usize = 256;
 const MAX_MAPPINGS: usize = 128;
+const MAX_WORKSPACE_PATTERNS: usize = 128;
 const MAX_COMPONENTS: usize = 128;
 const MAX_ANCESTORS: usize = 64;
 const CONTEXT: &str = "javascript-package-context-unavailable";
@@ -96,6 +104,7 @@ pub struct CapturedPackageManifest {
     name: Option<TextRange>, dependencies: Vec<Dependency>, entries: Vec<PackageTarget>,
     exports_present: bool, export_root: Option<PackageTarget>,
     exports: Vec<Mapping>, imports_present: bool, imports: Vec<Mapping>,
+    workspace_status: PackageWorkspaceStatus, workspaces: Vec<TextRange>,
     _lease: ResourceLease,
 }
 impl CapturedPackageManifest {
@@ -117,7 +126,7 @@ impl CapturedPackageManifest {
         let capacity = text.len().max(1);
         let fixed = size_of::<Self>() + MAX_DEPENDENCIES * size_of::<Dependency>()
             + 2 * MAX_MAPPINGS * size_of::<Mapping>() + 4 * size_of::<PackageTarget>()
-            + MAX_MAPPINGS * size_of::<TextRange>();
+            + (MAX_MAPPINGS + MAX_WORKSPACE_PATTERNS) * size_of::<TextRange>();
         let charge = capacity.checked_mul(128).and_then(|bytes| bytes.checked_add(fixed))
             .ok_or(ImportError::ResourceDenied)?;
         let lease = budget.try_reserve_managed(request.file().owner(), allocation, ByteLength::new(charge as u64))
@@ -136,6 +145,7 @@ impl CapturedPackageManifest {
             path, text: owned, request, name: None, dependencies: reserve(MAX_DEPENDENCIES)?,
             entries: reserve(4)?, exports_present: false, export_root: None,
             exports: reserve(MAX_MAPPINGS)?, imports_present: false, imports: reserve(MAX_MAPPINGS)?,
+            workspace_status: PackageWorkspaceStatus::Absent, workspaces: reserve(MAX_WORKSPACE_PATTERNS)?,
             // The original lease was declared before the lexer buffers.
             // Keep it alive through parsing so an error or panic cannot
             // release admission before those earlier scratch buffers drop.
@@ -147,6 +157,7 @@ impl CapturedPackageManifest {
             .and_then(|n| n.checked_add(manifest.dependencies.capacity() * size_of::<Dependency>()))
             .and_then(|n| n.checked_add(manifest.entries.capacity() * size_of::<PackageTarget>()))
             .and_then(|n| n.checked_add((manifest.exports.capacity() + manifest.imports.capacity()) * size_of::<Mapping>()))
+            .and_then(|n| n.checked_add(manifest.workspaces.capacity() * size_of::<TextRange>()))
             .ok_or(ImportError::ResourceDenied)?;
         manifest._lease.reconcile(ByteLength::new(retained as u64))
             .map_err(|_| ImportError::ResourceDenied)?;

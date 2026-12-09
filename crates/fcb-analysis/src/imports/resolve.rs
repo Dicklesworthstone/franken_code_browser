@@ -14,7 +14,9 @@ mod python;
 mod typescript;
 mod package;
 pub use package::{CapturedPackageManifest, PackageManifestLocation, PackageDependencyLocation,
-    find_package_manifest, is_package_import, resolve_package_import, MAX_PACKAGE_MANIFEST_SOURCE_BYTES};
+    PackageWorkspaceStatus, find_package_manifest, find_parent_package_manifest, is_package_import,
+    resolve_package_import, resolve_package_workspace_import, MAX_PACKAGE_MANIFEST_SOURCE_BYTES,
+    MAX_PACKAGE_WORKSPACE_CANDIDATES, MAX_PACKAGE_WORKSPACE_ANCESTORS, MAX_PACKAGE_WORKSPACE_BYTES};
 pub use typescript::{CapturedTypeScriptConfig, TypeScriptConfigLocation,
     find_typescript_config, is_typescript_config_import, resolve_typescript_import,
     MAX_TYPESCRIPT_CONFIG_SOURCE_BYTES, MAX_TYPESCRIPT_CONFIG_CHAIN_FILES, MAX_TYPESCRIPT_CONFIG_CHAIN_BYTES};

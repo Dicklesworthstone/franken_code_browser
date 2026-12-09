@@ -24,6 +24,9 @@ mod wire;
 #[path = "imports_path.rs"]
 mod shortest_path;
 
+#[path = "imports_workspace.rs"]
+mod package_workspace;
+
 pub const MAX_ATLAS_IMPORTS: usize = MAX_IMPORT_ITEMS;
 pub const MAX_ATLAS_IMPORT_PARSE_BYTES: u64 = 32 * 1024 * 1024;
 pub const MAX_ATLAS_IMPORT_METADATA_BYTES: usize = 8 * 1024 * 1024;
@@ -465,8 +468,14 @@ impl RetainedAtlasSearch {
                 resolve_rust_dependency_import_with_workspace(path, fact, cargo.as_ref(), workspace.as_ref(),
                     dependency.as_ref(), |candidate| find_file(atlas, candidate))
             } else if use_package {
-                resolve_package_import(path, fact, package.as_ref(), package_dependency.as_ref(),
-                    |candidate| find_file(atlas, candidate).is_some(), |candidate| find_file(atlas, candidate))
+                if let Some(manifest) = package.as_ref().filter(|manifest|
+                    manifest.workspace_dependency(path, fact).is_some()) {
+                    package_workspace::resolve(atlas, index, snapshot, path, fact, manifest,
+                        &self.budget, [work.workspace_parser_id, work.dependency_parser_id], canceled)?
+                } else {
+                    resolve_package_import(path, fact, package.as_ref(), package_dependency.as_ref(),
+                        |candidate| find_file(atlas, candidate).is_some(), |candidate| find_file(atlas, candidate))
+                }
             } else if let Some(resolved) = typescript_resolution { resolved }
             else { resolve_import(path, fact, |candidate| find_file(atlas, candidate)) };
             if lookup_canceled { return Err(AtlasSearchError::Canceled); }

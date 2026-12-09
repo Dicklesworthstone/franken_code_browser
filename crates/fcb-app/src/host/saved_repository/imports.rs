@@ -10,6 +10,9 @@
 #[path = "imports_path.rs"]
 mod path;
 
+#[path = "imports_workspace.rs"]
+mod package_workspace;
+
 use std::mem::size_of;
 use fcb::ByteRange;
 use fcb::search::imports::graph::{ImportGraphError, ImportGraphFilter, ImportGraphMode, IMPORT_GRAPH_MAX_BYTES};
@@ -342,9 +345,15 @@ impl SavedRepositorySession {
                     resolve_rust_dependency_import_with_workspace(path, fact, cargo.as_ref(), workspace.as_ref(),
                         dependency.as_ref(), |candidate| self.archive.directory().find_path(candidate))
                 } else if use_package {
-                    resolve_package_import(path, fact, package.as_ref(), package_dependency.as_ref(),
-                        |candidate| self.archive.directory().find_path(candidate).is_some(),
-                        |candidate| self.archive.directory().find_path(candidate))
+                    if let Some(manifest) = package.as_ref().filter(|manifest|
+                        manifest.workspace_dependency(path, fact).is_some()) {
+                        self.resolve_workspace_package(ordinal, fact, manifest, length + typescript_bytes,
+                            &mut admitted_bytes, &mut candidate, &mut canceled)?
+                    } else {
+                        resolve_package_import(path, fact, package.as_ref(), package_dependency.as_ref(),
+                            |candidate| self.archive.directory().find_path(candidate).is_some(),
+                            |candidate| self.archive.directory().find_path(candidate))
+                    }
                 } else if let Some(resolved) = typescript_resolution { resolved }
                 else { resolve_import(path, fact, |candidate| self.archive.directory().find_path(candidate)) };
                 if lookup_canceled { return Err(ImportError::Canceled.into()); }
@@ -752,7 +761,7 @@ fn import_summary(out: &mut Output, index: &AcceptedImports) -> Result<(), Saved
 fn contract(out: &mut Output) -> Result<(), SavedImportError> {
     out.literal(",\"projection\":\"lexical-source-imports\",\"relationship_kind\":\"lexical-import\",\"evidence_precision\":\"exact-import-source-range\",\"resolution_domain\":\"declared-catalog-candidates\",\"compiler_resolved\":false,\"semantic_complete\":false,\"extractor\":")?;
     out.quoted(IMPORT_EXTRACTOR)?;
-    out.literal(",\"resolver\":\"fcb-closed-catalog-imports-v21\",\"extraction_policy\":")?; out.quoted(IMPORT_POLICY)?;
+    out.literal(",\"resolver\":\"fcb-closed-catalog-imports-v22\",\"extraction_policy\":")?; out.quoted(IMPORT_POLICY)?;
     out.literal(",\"cpp_angle_include_policy\":\"project-root-and-include-exact-candidates-v1\"")?;
     Ok(())
 }

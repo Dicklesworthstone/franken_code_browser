@@ -17,7 +17,46 @@ enum AtlasSavedImportWire {
     static let packageUnresolvedBases = ["javascript-package-context-unavailable", "javascript-package-unmodeled",
         "javascript-package-export-blocked"]
     static let packageBases = packageCandidateBases + packageUnresolvedBases
+    static let workspaceCandidateBases = ["javascript-workspace-export-candidate", "javascript-workspace-field-candidate",
+        "javascript-workspace-subpath-candidate"]
+    static let workspaceUnresolvedBases = ["javascript-workspace-export-blocked", "javascript-workspace-unmodeled",
+        "javascript-workspace-context-unavailable"]
+    static let workspaceBases = workspaceCandidateBases + workspaceUnresolvedBases
+        + ["javascript-workspace-package-missing", "javascript-workspace-package-ambiguous"]
     static let cargoLibraryBases = ["rust-package-library-file-candidate", "rust-package-library-prefix-candidate"]
+
+    static func workspaceLabel(basis: String, resolution: String) -> String? {
+        switch basis {
+        case "javascript-workspace-context-unavailable":
+            return "Captured workspace package manifests are unavailable or unsupported"
+        case "javascript-workspace-unmodeled":
+            return "Workspace package mapping requires configuration outside the captured resolver's scope"
+        case "javascript-workspace-export-blocked":
+            return "Captured workspace package exports do not expose this entry"
+        case "javascript-workspace-package-missing":
+            return "Declared workspace package is absent from the captured workspace members"
+        case "javascript-workspace-package-ambiguous":
+            return "Several captured workspace packages declare this name; no target selected"
+        default: break
+        }
+        guard workspaceCandidateBases.contains(basis) else { return nil }
+        let context: String
+        switch basis {
+        case "javascript-workspace-export-candidate": context = "captured workspace package exports"
+        case "javascript-workspace-field-candidate": context = "declared workspace package entry fields"
+        default: context = "explicit workspace package subpath"
+        }
+        let outcome: String
+        switch resolution {
+        case "captured": outcome = "Captured workspace package source candidate"
+        case "unavailable": outcome = "Workspace package source candidate recorded without source bytes"
+        case "uncaptured": outcome = "Workspace package source candidate is catalogued but was not captured"
+        case "outside-capture-scope": outcome = "Workspace package source candidate is outside the retained capture scope"
+        case "missing": outcome = "Declared workspace package target is absent from the captured catalog"
+        default: outcome = "Several workspace package source candidates remain; no target selected"
+        }
+        return outcome + "; " + context + "; runtime binding is not resolved"
+    }
 
     /// These are declared package names or exact private aliases, never paths
     /// supplied to a live file opener. Resolution remains in the captured host.
@@ -104,10 +143,10 @@ enum AtlasSavedImportWire {
               w.extraction_policy == "rust-inline-modules-file-includes-use-tree-js-literal-loads-python-cpp-go-java-v10",
               ["fcb-closed-catalog-imports-v13", "fcb-closed-catalog-imports-v14",
                "fcb-closed-catalog-imports-v15", "fcb-closed-catalog-imports-v16", "fcb-closed-catalog-imports-v17",
-               "fcb-closed-catalog-imports-v18", "fcb-closed-catalog-imports-v19", "fcb-closed-catalog-imports-v20", "fcb-closed-catalog-imports-v21"].contains(w.resolver),
+               "fcb-closed-catalog-imports-v18", "fcb-closed-catalog-imports-v19", "fcb-closed-catalog-imports-v20", "fcb-closed-catalog-imports-v21", "fcb-closed-catalog-imports-v22"].contains(w.resolver),
               !w.compiler_resolved, !w.semantic_complete else { throw AtlasSavedError.invalidResponse }
         if ["fcb-closed-catalog-imports-v15", "fcb-closed-catalog-imports-v16", "fcb-closed-catalog-imports-v17",
-            "fcb-closed-catalog-imports-v18", "fcb-closed-catalog-imports-v19", "fcb-closed-catalog-imports-v20", "fcb-closed-catalog-imports-v21"].contains(w.resolver) {
+            "fcb-closed-catalog-imports-v18", "fcb-closed-catalog-imports-v19", "fcb-closed-catalog-imports-v20", "fcb-closed-catalog-imports-v21", "fcb-closed-catalog-imports-v22"].contains(w.resolver) {
             guard w.cpp_angle_include_policy == "project-root-and-include-exact-candidates-v1" else {
                 throw AtlasSavedError.invalidResponse
             }
@@ -118,23 +157,29 @@ enum AtlasSavedImportWire {
         }
         // Both inventory rows and independent reader receipts require the
         // configuration-aware resolver before accepting these new claims.
-        if !["fcb-closed-catalog-imports-v16", "fcb-closed-catalog-imports-v17", "fcb-closed-catalog-imports-v18", "fcb-closed-catalog-imports-v19", "fcb-closed-catalog-imports-v20", "fcb-closed-catalog-imports-v21"].contains(w.resolver) {
+        if !["fcb-closed-catalog-imports-v16", "fcb-closed-catalog-imports-v17", "fcb-closed-catalog-imports-v18", "fcb-closed-catalog-imports-v19", "fcb-closed-catalog-imports-v20", "fcb-closed-catalog-imports-v21", "fcb-closed-catalog-imports-v22"].contains(w.resolver) {
             guard w.links?.contains(where: \.requiresTypeScriptConfigResolver) != true,
                   w.relationship?.requiresTypeScriptConfigResolver != true else { throw AtlasSavedError.invalidResponse }
         }
-        if w.resolver != "fcb-closed-catalog-imports-v21" {
+        if !["fcb-closed-catalog-imports-v21", "fcb-closed-catalog-imports-v22"].contains(w.resolver) {
             guard w.links?.contains(where: { $0.resolution_basis == "go-local-replacement-package-candidate" }) != true,
                   w.relationship?.resolution_basis != "go-local-replacement-package-candidate" else {
                 throw AtlasSavedError.invalidResponse
             }
         }
-        if !["fcb-closed-catalog-imports-v20", "fcb-closed-catalog-imports-v21"].contains(w.resolver) {
+        if w.resolver != "fcb-closed-catalog-imports-v22" {
+            guard w.links?.contains(where: { workspaceBases.contains($0.resolution_basis) }) != true,
+                  w.relationship.map({ workspaceBases.contains($0.resolution_basis) }) != true else {
+                throw AtlasSavedError.invalidResponse
+            }
+        }
+        if !["fcb-closed-catalog-imports-v20", "fcb-closed-catalog-imports-v21", "fcb-closed-catalog-imports-v22"].contains(w.resolver) {
             guard w.links?.contains(where: { cargoLibraryBases.contains($0.resolution_basis) }) != true,
                   w.relationship.map({ cargoLibraryBases.contains($0.resolution_basis) }) != true else {
                 throw AtlasSavedError.invalidResponse
             }
         }
-        if !["fcb-closed-catalog-imports-v18", "fcb-closed-catalog-imports-v19", "fcb-closed-catalog-imports-v20", "fcb-closed-catalog-imports-v21"].contains(w.resolver) {
+        if !["fcb-closed-catalog-imports-v18", "fcb-closed-catalog-imports-v19", "fcb-closed-catalog-imports-v20", "fcb-closed-catalog-imports-v21", "fcb-closed-catalog-imports-v22"].contains(w.resolver) {
             guard w.links?.contains(where: \.requiresPackageResolver) != true,
                   w.relationship?.requiresPackageResolver != true else { throw AtlasSavedError.invalidResponse }
         }
@@ -243,6 +288,7 @@ struct AtlasSavedImport: Decodable, Sendable, Identifiable {
         }
     }
     var resolutionLabel: String {
+        if let label = AtlasSavedImportWire.workspaceLabel(basis: resolutionBasis, resolution: resolution) { return label }
         if resolutionBasis == "javascript-package-context-unavailable" { return "Captured package.json context is unavailable or unsupported" }
         if resolutionBasis == "javascript-package-unmodeled" { return "Package mapping requires configuration outside the captured resolver's scope" }
         if resolutionBasis == "javascript-package-export-blocked" { return "Captured package exports do not expose this entry" }
@@ -371,7 +417,8 @@ struct AtlasSavedImport: Decodable, Sendable, Identifiable {
                "go-module-package-file-candidate", "go-local-replacement-package-candidate", "go-module-context-unavailable", "go-nested-module-boundary",
                "java-source-file-candidate", "java-enclosing-type-candidate", "unresolved-java-wildcard",
                "unresolved-cpp-include", "unresolved-rust-use", "external-specifier",
-               "unsupported-specifier", "no-catalog-target", "ambiguous-catalog-target"] + AtlasSavedImportWire.packageBases + AtlasSavedImportWire.cargoLibraryBases).contains(resolutionBasis) else {
+               "unsupported-specifier", "no-catalog-target", "ambiguous-catalog-target"] + AtlasSavedImportWire.packageBases
+                    + AtlasSavedImportWire.workspaceBases + AtlasSavedImportWire.cargoLibraryBases).contains(resolutionBasis) else {
             throw AtlasSavedError.invalidResponse
         }
         let fileInclude = ["rust-include", "rust-include-str", "rust-include-bytes"].contains(kind)
@@ -401,14 +448,14 @@ struct AtlasSavedImport: Decodable, Sendable, Identifiable {
             && !["typescript", "tsx"].contains(language) {
             throw AtlasSavedError.invalidResponse
         }
-        if AtlasSavedImportWire.packageBases.contains(resolutionBasis)
+        if (AtlasSavedImportWire.packageBases + AtlasSavedImportWire.workspaceBases).contains(resolutionBasis)
             && !["javascript", "typescript", "jsx", "tsx"].contains(language) {
             throw AtlasSavedError.invalidResponse
         }
         if ["javascript", "typescript", "jsx", "tsx"].contains(language)
             && !(["exact-relative-path", "unique-relative-module-candidate", "typescript-source-extension-candidate", "external-specifier",
                 "unsupported-specifier", "no-catalog-target", "ambiguous-catalog-target"] + AtlasSavedImportWire.typeScriptConfigBases
-                    + AtlasSavedImportWire.packageBases).contains(resolutionBasis) {
+                    + AtlasSavedImportWire.packageBases + AtlasSavedImportWire.workspaceBases).contains(resolutionBasis) {
             throw AtlasSavedError.invalidResponse
         }
         if language == "python" && !["python-relative-module-candidate", "python-absolute-module-candidate", "external-specifier",
@@ -445,14 +492,17 @@ struct AtlasSavedImport: Decodable, Sendable, Identifiable {
             "rust-path-dependency-file-candidate", "rust-path-dependency-prefix-candidate",
             "python-relative-module-candidate", "python-absolute-module-candidate",
             "cpp-source-relative-include-candidate", "cpp-project-include-candidate", "go-module-package-file-candidate", "go-local-replacement-package-candidate",
-            "java-source-file-candidate", "java-enclosing-type-candidate"] + AtlasSavedImportWire.packageCandidateBases + AtlasSavedImportWire.cargoLibraryBases
-        case "missing": acceptedBases = ["no-catalog-target"] + AtlasSavedImportWire.packageCandidateBases
+            "java-source-file-candidate", "java-enclosing-type-candidate"] + AtlasSavedImportWire.packageCandidateBases
+            + AtlasSavedImportWire.workspaceCandidateBases + AtlasSavedImportWire.cargoLibraryBases
+        case "missing": acceptedBases = ["no-catalog-target", "javascript-workspace-package-missing"]
+            + AtlasSavedImportWire.packageCandidateBases + AtlasSavedImportWire.workspaceCandidateBases
         case "ambiguous": acceptedBases = ["ambiguous-catalog-target", "ambiguous-rust-crate-root", "typescript-config-pattern-ambiguous"]
-            + AtlasSavedImportWire.packageCandidateBases
+            + AtlasSavedImportWire.packageCandidateBases + AtlasSavedImportWire.workspaceCandidateBases
+            + ["javascript-workspace-package-ambiguous"]
         case "external": acceptedBases = ["external-specifier"]
         default: acceptedBases = ["unsupported-specifier", "unresolved-rust-use", "unresolved-cpp-include", "rust-dependency-context-unavailable",
             "go-module-context-unavailable", "go-nested-module-boundary", "unresolved-java-wildcard", "typescript-config-context-unavailable"]
-            + AtlasSavedImportWire.packageUnresolvedBases
+            + AtlasSavedImportWire.packageUnresolvedBases + AtlasSavedImportWire.workspaceUnresolvedBases
         }
         guard acceptedBases.contains(resolutionBasis) else { throw AtlasSavedError.invalidResponse }
         if AtlasSavedImportWire.typeScriptConfigBases.contains(resolutionBasis) {
@@ -460,6 +510,11 @@ struct AtlasSavedImport: Decodable, Sendable, Identifiable {
         }
         if AtlasSavedImportWire.packageBases.contains(resolutionBasis) {
             guard AtlasSavedImportWire.acceptsPackageDestination(destination) else { throw AtlasSavedError.invalidResponse }
+        }
+        if AtlasSavedImportWire.workspaceBases.contains(resolutionBasis) {
+            guard !destination.hasPrefix("#"), AtlasSavedImportWire.acceptsPackageDestination(destination) else {
+                throw AtlasSavedError.invalidResponse
+            }
         }
         if resolution == "captured" || resolution == "unavailable" {
             guard let targetMember, targetMember < 65_536, targetFile == targetMember + 1,
@@ -556,8 +611,10 @@ struct AtlasSavedImports: Sendable {
             let sources = w.source_members.value, scanned = w.scanned_source_members.value
             let unavailable = w.unavailable_source_members.value, unsupported = w.unsupported_source_members.value
             let limited = w.source_limited_members.value, diagnostic = w.diagnostic_source_members.value
-            let readsPerSource: UInt64 = w.resolver == "fcb-closed-catalog-imports-v17" ? 9
-                : (w.resolver == "fcb-closed-catalog-imports-v13" ? 2 : 3)
+            let readsPerSource: UInt64 = w.resolver == "fcb-closed-catalog-imports-v22" ? 10
+                : (w.resolver == "fcb-closed-catalog-imports-v17" ? 9
+                    : (w.resolver == "fcb-closed-catalog-imports-v13" ? 2 : 3))
+            let readsPerLink: UInt64 = w.resolver == "fcb-closed-catalog-imports-v22" ? 265 : 1
             guard generation > 0, w.import_generation.value == generation, w.direction == direction.rawValue,
                   w.completeness_scope == "parsed-source-imports-in-saved-manifest",
                   w.source_observation == "verified-saved-members",
@@ -577,8 +634,11 @@ struct AtlasSavedImports: Sendable {
                   w.peak_source_bytes.value <= min(w.member_bytes_read.value, AtlasSavedImportWire.maximumMemberBytes),
                   // v14+ also admits one captured workspace manifest per source.
                   // v17 additionally admits up to eight captured TypeScript configs.
+                  // v22 admits source + eight configs + importer, and each link
+                  // can inspect eight ancestors, 256 members and a selected reload.
+                  // Interrupted calls count even when no source bytes were read.
                   // Earlier resolvers keep their original read-count envelopes.
-                  w.member_read_calls.value <= (readsPerSource * scanned + w.retained_links.value + unsupported)
+                  w.member_read_calls.value <= (readsPerSource * scanned + readsPerLink * w.retained_links.value + unsupported)
                     * AtlasSavedImportWire.maximumMemberReadCalls,
                   w.imports_complete == (identity.discoveryComplete && scanned == sources && diagnostic == 0 && !w.truncated),
                   start <= w.matching_links.value,

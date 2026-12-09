@@ -2171,6 +2171,28 @@ These are lexical relationships with `compiler_resolved: false` and
 `semantic_complete: false`. They do not inspect a runtime import path, execute
 project code, install dependencies, or fetch external packages.
 
+JavaScript/TypeScript workspace packages use captured `package.json` metadata in
+the same import commands. The importer must explicitly declare the dependency
+with `workspace:*`, `workspace:^` or `workspace:~`; the nearest workspace root
+must list it through a supported `workspaces` array. A bounded census finds a
+unique matching `name` before the shared resolver follows captured exports,
+import/require conditions, entry fields or explicit subpaths. TypeScript aliases
+retain precedence. The root importer and unrelated unnamed members are allowed.
+Incoming relationships, graph routes and `saved-import-target` preserve the
+same exact source evidence and captured target identity.
+
+Membership admits relative literal directories and whole-component `*` patterns
+only: at most 128 patterns, eight ancestor manifests, 256 member manifests and
+1 MiB of workspace metadata work per import, including reloading the selected
+member. Each manifest is limited to 64 KiB. Saved imports retain their 1 MiB
+simultaneous source/configuration and 32 MiB cumulative I/O limits. Unavailable
+members or missing exact declarations prevent false uniqueness; duplicate names
+remain ambiguous. Unsupported membership, semver, workspace aliases and a
+catalogued `pnpm-workspace.yaml` boundary are not resolved by this finite policy.
+Resolver `fcb-closed-catalog-imports-v22` records these outcomes; archive members
+remain authoritative after live paths change. Code-first, batch verification
+pending.
+
 The three transitive commands operate on the accepted inventory without reading
 archive members again. They admit an edge only when both endpoints have exact
 capture proofs. Original occurrence IDs, duplicate statements, evidence ranges

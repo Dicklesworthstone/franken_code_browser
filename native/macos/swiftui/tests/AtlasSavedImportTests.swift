@@ -717,7 +717,7 @@ private final class SavedImportPathFixture: @unchecked Sendable {
         precondition(ancestryAllowance.readCalls == 11 * AtlasSavedImportWire.maximumMemberReadCalls)
         inheritedConfig["member_read_calls"] = String(11 * AtlasSavedImportWire.maximumMemberReadCalls + 1)
         reject { _ = try decode(inheritedConfig) }
-        var unknown = workspace; unknown["resolver"] = "fcb-closed-catalog-imports-v22"
+        var unknown = workspace; unknown["resolver"] = "fcb-closed-catalog-imports-v23"
         reject { _ = try decode(unknown) }
 
         // Workspace metadata does not enlarge archive I/O or peak residency.
@@ -760,6 +760,8 @@ private final class SavedImportPathFixture: @unchecked Sendable {
         replacement["cpp_angle_include_policy"] = "project-root-and-include-exact-candidates-v1"
         let replaced = try decode(replacement).links[0]
         precondition(replaced.canOpenTarget && replaced.resolutionLabel.contains("local go.mod replacement"))
+        replacement["resolver"] = "fcb-closed-catalog-imports-v22"
+        _ = try decode(replacement)
         replacement["resolver"] = "fcb-closed-catalog-imports-v20"
         reject { _ = try decode(replacement) }
         for (key, wrong) in [("language", "python"), ("lexical_import_kind", "python-from"),
@@ -1110,7 +1112,7 @@ private final class SavedImportPathFixture: @unchecked Sendable {
             previousReader["resolver"] = "fcb-closed-catalog-imports-v16"
             _ = try decode(previous)
             try AtlasSavedImportWire.validateContract(Data(f.base.encode(previousReader).utf8))
-            for version in ["v13", "v14", "v15", "v22"] {
+            for version in ["v13", "v14", "v15", "v23"] {
                 var old = value, oldReader = repeated
                 old["resolver"] = "fcb-closed-catalog-imports-" + version
                 oldReader["resolver"] = "fcb-closed-catalog-imports-" + version
@@ -1523,6 +1525,124 @@ private final class SavedImportPathFixture: @unchecked Sendable {
     }
 
 
+    private static func workspacePackageWire(_ f: SavedImportFixture, identity: AtlasSavedIdentity) throws {
+        let decode: ([String: Any]) throws -> AtlasSavedImports = {
+            try AtlasSavedImports.decode(f.base.encode($0), identity: identity, generation: 1,
+                direction: .all, member: nil, start: 0, limit: 64)
+        }
+        let targets = ["target_member", "target_file_id", "target_path", "target_revision", "target_digest", "target_bytes"]
+        func vector(_ basis: String, resolution: String = "captured", language: String = "typescript",
+            kind: String = "javascript-import", destination: String = "@local/core/feature") -> [String: Any] {
+            var value = f.page(identity.owner, generation: 1), row = f.link(1)
+            row["language"] = language; row["lexical_import_kind"] = kind
+            row["destination"] = destination; row["resolution_basis"] = basis; row["resolution"] = resolution
+            row["source_path"] = f.base.path(Array("app/main.ts".utf8), "app/main.ts")
+            row["target_path"] = f.base.path(Array("packages/core/feature.ts".utf8), "packages/core/feature.ts")
+            if resolution != "captured" {
+                for key in resolution == "unavailable" ? ["target_revision", "target_digest", "target_bytes"] : targets {
+                    row[key] = NSNull()
+                }
+            }
+            value["resolver"] = "fcb-closed-catalog-imports-v22"
+            value["cpp_angle_include_policy"] = "project-root-and-include-exact-candidates-v1"
+            value["links"] = [row]; value["next_offset"] = NSNull()
+            for key in ["links_seen", "retained_links", "matching_links"] { value[key] = "1" }
+            return value
+        }
+        struct RepeatedReader: Decodable { let relationship: AtlasSavedImport }
+        func repeated(_ value: [String: Any]) throws -> AtlasSavedImport {
+            let data = Data(f.base.encode(value).utf8)
+            try AtlasSavedImportWire.validateContract(data)
+            return try JSONDecoder().decode(RepeatedReader.self, from: data).relationship
+        }
+        for basis in AtlasSavedImportWire.workspaceBases {
+            let candidate = AtlasSavedImportWire.workspaceCandidateBases.contains(basis)
+            let resolution = candidate ? "captured" : basis.hasSuffix("-missing") ? "missing"
+                : basis.hasSuffix("-ambiguous") ? "ambiguous" : "unresolved"
+            let value = vector(basis, resolution: resolution), link = try decode(value).links[0]
+            let row = (value["links"] as! [[String: Any]])[0]
+            precondition(link.canOpenTarget == candidate && link.resolutionBasis == basis
+                && link.resolutionLabel.lowercased().contains("workspace"))
+            for language in ["javascript", "jsx", "typescript", "tsx"] {
+                for kind in ["javascript-import", "javascript-export", "javascript-require", "javascript-dynamic-import"] {
+                    _ = try decode(vector(basis, resolution: resolution, language: language, kind: kind))
+                }
+            }
+            for (language, kind) in [("rust", "rust-use"), ("python", "python-import"), ("go", "go-import")] {
+                reject { _ = try decode(vector(basis, resolution: resolution, language: language, kind: kind)) }
+            }
+            for destination in ["#private", "#private/sub", "../core", "@local", "pkg//entry", "node:fs", "pkg/../entry"] {
+                reject { _ = try decode(vector(basis, resolution: resolution, destination: destination)) }
+            }
+            for status in ["captured", "unavailable", "missing", "ambiguous", "unresolved", "external"] {
+                let valid = candidate ? !["unresolved", "external"].contains(status) : status == resolution
+                let changed = vector(basis, resolution: status)
+                if valid { _ = try decode(changed) }
+                else { reject { _ = try decode(changed) } }
+            }
+            // Saved readers repeat the same independently admitted contract
+            // and row. No live source or package metadata lookup is needed.
+            var reader = value; reader.removeValue(forKey: "links"); reader["relationship"] = row
+            let receipt = try repeated(reader)
+            precondition(receipt.matches(link))
+            var changed = reader, claim = row; claim["destination"] = "#private"
+            changed["relationship"] = claim; reject { _ = try repeated(changed) }
+            for version in ["v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v23"] {
+                var old = value, oldReader = reader
+                old["resolver"] = "fcb-closed-catalog-imports-" + version
+                oldReader["resolver"] = "fcb-closed-catalog-imports-" + version
+                if ["v13", "v14"].contains(version) {
+                    old.removeValue(forKey: "cpp_angle_include_policy")
+                    oldReader.removeValue(forKey: "cpp_angle_include_policy")
+                }
+                reject { _ = try decode(old) }
+                reject { _ = try repeated(oldReader) }
+            }
+        }
+        // Empty inventories still account for source/config/importer loads.
+        // Retained links add an independent bounded workspace census; EINTR
+        // calls cannot be inferred from the much smaller byte allowance.
+        for retained in [UInt64(0), 1] {
+            var boundary = vector("javascript-workspace-export-candidate")
+            if retained == 0 {
+                boundary["links"] = [[String: Any]]()
+                for key in ["links_seen", "retained_links", "matching_links"] { boundary[key] = "0" }
+            }
+            let maximum = (10 + 265 * retained) * AtlasSavedImportWire.maximumMemberReadCalls
+            boundary["member_read_calls"] = String(maximum)
+            let admitted = try decode(boundary), repeatedPage = try decode(boundary)
+            precondition(admitted.readCalls == maximum && admitted.matchesInventory(repeatedPage))
+            var changed = boundary; changed["member_read_calls"] = String(maximum - 1)
+            let differentCoverage = try decode(changed)
+            precondition(!admitted.matchesInventory(differentCoverage),
+                "Repeated inventory pages must retain the accepted read-call coverage")
+            var excess = boundary; excess["member_read_calls"] = String(maximum + 1)
+            reject { _ = try decode(excess) }
+
+            var legacy = boundary; legacy["resolver"] = "fcb-closed-catalog-imports-v21"
+            if retained > 0 {
+                var row = (legacy["links"] as! [[String: Any]])[0]
+                row["resolution_basis"] = "javascript-package-target"; legacy["links"] = [row]
+            }
+            let legacyMaximum = (3 + retained) * AtlasSavedImportWire.maximumMemberReadCalls
+            legacy["member_read_calls"] = String(legacyMaximum)
+            let old = try decode(legacy)
+            precondition(old.readCalls == legacyMaximum && !admitted.matchesInventory(old))
+            legacy["member_read_calls"] = String(legacyMaximum + 1)
+            reject { _ = try decode(legacy) }
+        }
+        // The larger call envelope leaves both global bytes and simultaneous
+        // source residency at their existing bounds.
+        var bounded = vector("javascript-workspace-export-candidate")
+        bounded["member_bytes_read"] = "33554432"; bounded["peak_source_bytes"] = "1048576"
+        let accepted = try decode(bounded)
+        precondition(accepted.sourceBytes == 33_554_432 && accepted.peakSourceBytes == 1_048_576)
+        var excess = bounded; excess["member_bytes_read"] = "33554433"
+        reject { _ = try decode(excess) }
+        excess = bounded; excess["peak_source_bytes"] = "1048577"
+        reject { _ = try decode(excess) }
+    }
+
     private static func packageWire(_ f: SavedImportFixture, identity: AtlasSavedIdentity) throws {
         let decode: ([String: Any]) throws -> AtlasSavedImports = {
             try AtlasSavedImports.decode(f.base.encode($0), identity: identity, generation: 1,
@@ -1625,7 +1745,7 @@ private final class SavedImportPathFixture: @unchecked Sendable {
             }
             var repeated = value; repeated.removeValue(forKey: "links"); repeated["relationship"] = row
             try AtlasSavedImportWire.validateContract(Data(f.base.encode(repeated).utf8))
-            for version in ["v13", "v14", "v15", "v16", "v17", "v22"] {
+            for version in ["v13", "v14", "v15", "v16", "v17", "v23"] {
                 var old = value, oldReader = repeated
                 old["resolver"] = "fcb-closed-catalog-imports-" + version
                 oldReader["resolver"] = "fcb-closed-catalog-imports-" + version
@@ -1662,6 +1782,7 @@ private final class SavedImportPathFixture: @unchecked Sendable {
         try typescriptSourceWire(f, identity: identity)
         try typescriptConfigWire(f, identity: identity)
         try packageWire(f, identity: identity)
+        try workspacePackageWire(f, identity: identity)
         try rustPathModuleWire(f, identity: identity)
         try goWire(f, identity: identity)
         try cargoDependencyWire(f, identity: identity)

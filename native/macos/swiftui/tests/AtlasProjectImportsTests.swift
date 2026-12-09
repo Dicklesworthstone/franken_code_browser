@@ -427,7 +427,7 @@ import Foundation
         precondition(packageAllowance.coverage.moduleBytes == 80 * 65_536)
         packages["parsed_module_bytes"] = String(80 * 65_536 + 1)
         refuse(packages, index: index)
-        var unknown = workspace; unknown["resolver"] = "fcb-closed-catalog-imports-v22"
+        var unknown = workspace; unknown["resolver"] = "fcb-closed-catalog-imports-v23"
         refuse(unknown, index: index)
 
         // Enough retained uses make the per-manifest allowance exceed 32 MiB;
@@ -468,6 +468,8 @@ import Foundation
         replacement["cpp_angle_include_policy"] = "project-root-and-include-exact-candidates-v1"
         let replaced = try decode(replacement, index: index).links[0]
         precondition(replaced.canOpenTarget && replaced.label.contains("local go.mod replacement"))
+        replacement["resolver"] = "fcb-closed-catalog-imports-v22"
+        _ = try decode(replacement, index: index)
         replacement["resolver"] = "fcb-closed-catalog-imports-v20"
         refuse(replacement, index: index)
         for (key, wrong) in [("language", "rust"), ("lexical_import_kind", "rust-use"),
@@ -1001,7 +1003,7 @@ import Foundation
             previousReader["resolver"] = "fcb-closed-catalog-imports-v16"
             _ = try decode(previous, index: index)
             try AtlasProjectImportEvidence.validateRoot(AtlasIndexWire.decode(ProjectLinksFixture.json(previousReader)))
-            for version in ["v13", "v14", "v15", "v22"] {
+            for version in ["v13", "v14", "v15", "v23"] {
                 var old = value, oldReader = repeated
                 old["resolver"] = "fcb-closed-catalog-imports-" + version
                 oldReader["resolver"] = "fcb-closed-catalog-imports-" + version
@@ -1739,6 +1741,106 @@ import Foundation
     }
 
 
+    private static func workspacePackageWire(_ index: AtlasPreparedIndex) throws {
+        let targets = ["target_file_id", "target_path", "target_revision", "target_sha256", "target_bytes"]
+        func vector(_ basis: String, resolution: String = "captured", language: String = "typescript",
+            kind: String = "javascript-import", destination: String = "@local/core/feature") -> [String: Any] {
+            var value = ProjectLinksFixture.importPage(owner: index.basis.owner, generation: 1, command: "imports-page")
+            var row = ProjectLinksFixture.importRow(1)
+            row["language"] = language; row["lexical_import_kind"] = kind
+            row["destination"] = destination; row["resolution_basis"] = basis; row["resolution"] = resolution
+            row["source_path"] = ProjectLinksFixture.path("app/main.ts")
+            row["target_path"] = ProjectLinksFixture.path("packages/core/feature.ts")
+            if resolution != "captured" {
+                let absent = ["missing", "ambiguous", "unresolved", "external"].contains(resolution)
+                for key in absent ? targets : ["target_revision", "target_sha256", "target_bytes"] { row[key] = NSNull() }
+            }
+            value["resolver"] = "fcb-closed-catalog-imports-v22"
+            value["cpp_angle_include_policy"] = "project-root-and-include-exact-candidates-v1"
+            value["links"] = [row]; value["next_offset"] = NSNull()
+            for key in ["links_seen", "retained_links", "matching_links"] { value[key] = "1" }
+            return value
+        }
+        for basis in AtlasProjectImportEvidence.workspaceBases {
+            let candidate = AtlasProjectImportEvidence.workspaceCandidateBases.contains(basis)
+            let resolution = candidate ? "captured" : basis.hasSuffix("-missing") ? "missing"
+                : basis.hasSuffix("-ambiguous") ? "ambiguous" : "unresolved"
+            let value = vector(basis, resolution: resolution), link = try decode(value, index: index).links[0]
+            let row = (value["links"] as! [[String: Any]])[0]
+            precondition(link.canOpenTarget == candidate && link.label.lowercased().contains("workspace")
+                && link.importEvidence?.resolutionBasis == basis && link.evidenceRange.start == 11)
+            for language in ["javascript", "jsx", "typescript", "tsx"] {
+                for kind in ["javascript-import", "javascript-export", "javascript-require", "javascript-dynamic-import"] {
+                    _ = try decode(vector(basis, resolution: resolution, language: language, kind: kind), index: index)
+                }
+            }
+            for (language, kind) in [("rust", "rust-use"), ("python", "python-import"), ("go", "go-import")] {
+                refuse(vector(basis, resolution: resolution, language: language, kind: kind), index: index)
+            }
+            for destination in ["#private", "#private/sub", "../core", "@local", "pkg//entry", "node:fs", "pkg/../entry"] {
+                refuse(vector(basis, resolution: resolution, destination: destination), index: index)
+            }
+            for status in ["captured", "unavailable", "uncaptured", "outside-capture-scope", "missing", "ambiguous", "unresolved", "external"] {
+                let valid = candidate ? !["unresolved", "external"].contains(status) : status == resolution
+                let changed = vector(basis, resolution: status)
+                if valid { _ = try decode(changed, index: index) }
+                else { refuse(changed, index: index) }
+            }
+            // Independent source readers repeat the same relationship and
+            // resolver contract, including unresolved workspace evidence.
+            for side in candidate ? [AtlasProjectLinkSide.evidence, .target] : [.evidence] {
+                var receipt = ProjectLinksFixture.importReceipt(owner: index.basis.owner, reader: 77,
+                    generation: 1, link: 1, side: side)
+                receipt["resolver"] = value["resolver"]
+                receipt["cpp_angle_include_policy"] = value["cpp_angle_include_policy"]
+                receipt["relationship"] = row
+                let path = row[side == .evidence ? "source_path" : "target_path"]!
+                receipt["path"] = path
+                var reader = receipt["reader"] as! [String: Any]; reader["path"] = path; receipt["reader"] = reader
+                func admit(_ receipt: [String: Any]) throws -> AtlasProjectLinkReaderReceipt {
+                    try .decode(ProjectLinksFixture.json(receipt), index: index, generation: 1,
+                        link: link, side: side, destination: 77)
+                }
+                let opened = try admit(receipt)
+                precondition(opened.initialOriginalOffset == (side == .evidence ? 11 : 0))
+                for version in ["v20", "v21"] {
+                    var old = receipt; old["resolver"] = "fcb-closed-catalog-imports-" + version
+                    do { _ = try admit(old); preconditionFailure("Earlier reader resolver acquired workspace authority") } catch {}
+                }
+                var changed = receipt, claim = row; claim["destination"] = "#private"
+                changed["relationship"] = claim
+                do { _ = try admit(changed); preconditionFailure("Reader accepted private workspace alias") } catch {}
+            }
+            for version in ["v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v23"] {
+                var old = value; old["resolver"] = "fcb-closed-catalog-imports-" + version
+                if ["v13", "v14"].contains(version) { old.removeValue(forKey: "cpp_angle_include_policy") }
+                refuse(old, index: index)
+            }
+        }
+        // v22 expands only the per-link manifest allowance. Older resolver
+        // bounds and the shared 32 MiB source/metadata budget remain exact.
+        var budget = vector("javascript-package-target")
+        let scanned = UInt64(budget["scanned_source_files"] as! String)!
+        budget["parsed_module_bytes"] = String((5 * scanned + 16) * 65_536)
+        _ = try decode(budget, index: index)
+        budget["parsed_module_bytes"] = String((5 * scanned + 16) * 65_536 + 1)
+        refuse(budget, index: index)
+        budget["resolver"] = "fcb-closed-catalog-imports-v21"
+        budget["parsed_module_bytes"] = String((5 * scanned + 1) * 65_536)
+        _ = try decode(budget, index: index)
+        budget["parsed_module_bytes"] = String((5 * scanned + 1) * 65_536 + 1)
+        refuse(budget, index: index)
+        var aggregate = ProjectLinksFixture.importPage(owner: index.basis.owner, generation: 1, command: "imports-page")
+        aggregate["resolver"] = "fcb-closed-catalog-imports-v22"
+        aggregate["cpp_angle_include_policy"] = "project-root-and-include-exact-candidates-v1"
+        for key in ["links_seen", "retained_links", "matching_links"] { aggregate[key] = "4096" }
+        let parsed = UInt64(aggregate["parsed_source_bytes"] as! String)!
+        aggregate["parsed_module_bytes"] = String(33_554_432 - parsed)
+        _ = try decode(aggregate, index: index)
+        aggregate["parsed_module_bytes"] = String(33_554_433 - parsed)
+        refuse(aggregate, index: index)
+    }
+
     private static func packageWire(_ index: AtlasPreparedIndex) throws {
         let atComponentLimit = Array(repeating: "a", count: 128).joined(separator: "/")
         let overComponentLimit = Array(repeating: "a", count: 129).joined(separator: "/")
@@ -1835,7 +1937,7 @@ import Foundation
             }
             var repeated = value; repeated.removeValue(forKey: "links"); repeated["relationship"] = row
             try AtlasProjectImportEvidence.validateRoot(AtlasIndexWire.decode(ProjectLinksFixture.json(repeated)))
-            for version in ["v13", "v14", "v15", "v16", "v17", "v22"] {
+            for version in ["v13", "v14", "v15", "v16", "v17", "v23"] {
                 var old = value, oldReader = repeated
                 old["resolver"] = "fcb-closed-catalog-imports-" + version
                 oldReader["resolver"] = "fcb-closed-catalog-imports-" + version
@@ -1882,6 +1984,7 @@ import Foundation
         try typescriptSourceWire(index)
         try typescriptConfigWire(index)
         try packageWire(index)
+        try workspacePackageWire(index)
         try rustUseWire(index)
         try inlineRustUseWire(index)
         try rustPathModuleWire(index)
