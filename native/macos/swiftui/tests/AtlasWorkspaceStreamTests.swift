@@ -45,9 +45,10 @@ private enum StreamFixture {
         return value
     }
     static func report(_ owner: UInt64, _ generation: UInt64, _ request: AtlasWorkspaceStreamRequest,
-                       count: Int = 40, encoding: AtlasObservedReaderEncoding = .utf8,
+                       count: Int = 40, encoding suppliedEncoding: AtlasObservedReaderEncoding? = nil,
                        spellings: [String]? = nil, primaryNeedle: String? = nil) -> [String: Any] {
         var value = common(owner, generation, "search")
+        let encoding = suppliedEncoding ?? request.encoding.observed ?? .utf8
         // An explicit fixture oracle supplies parsed evidence; Swift does not
         // duplicate the production expression parser, even in this test seam.
         precondition(request.mode != .expression || primaryNeedle != nil)
@@ -317,6 +318,7 @@ private enum CatalogStreamFixture {
             primaryNeedle: request.mode == .expression ? "old" : nil)
         for key in ["source_manifest", "layout_revision", "last_attempt"] { value.removeValue(forKey: key) }
         value["schema"] = "fcb.catalog-stream/1"
+        value["requested_encoding"] = request.mode == .hexBytes ? NSNull() : request.encoding.rawValue as Any
         value["discovery_policy"] = request.discoveryPolicy.wireName
         if request.discoveryPolicy.includesExcluded {
             value["rule_files_enabled"] = false; value["rule_policy"] = NSNull()
@@ -351,6 +353,19 @@ private enum CatalogStreamFixture {
     }
     static func progress(_ value: [String: Any]) -> [String: Any] {
         var page = Self.page(value); page["command"] = "advance"; return page
+    }
+    static func matchWindow(_ owner: UInt64, _ generation: UInt64,
+        _ request: AtlasWorkspaceStreamRequest) -> [String: Any] {
+        let window = StreamFixture.matchWindow(owner, generation, request,
+            primaryNeedle: request.mode == .expression ? "old" : nil)
+        var value = Self.report(owner, generation, request, count: 0)
+        for key in ["retained_hits", "matches_seen", "matching_files", "retained_matching_files", "retained_witness_bytes",
+            "page_start_after", "skipped_matches", "page_has_more_matches", "truncated", "search_complete",
+            "match_count_complete", "stop_reason", "incomplete_files"] { value[key] = window[key] }
+        var rows = window["hits"] as! [[String: Any]]
+        for index in rows.indices { rows[index].removeValue(forKey: "node_ordinal"); rows[index]["file_id"] = "20001" }
+        value["hits"] = rows; value["retained_selection_available"] = !rows.isEmpty
+        return value
     }
 }
 
@@ -454,7 +469,7 @@ private final class StreamIncrementalProbe: @unchecked Sendable {
                     var page = CatalogStreamFixture.page(report); page["command"] = "stop"
                     return try StreamFixture.json(page)
                 }
-            })))
+            })), supportsExplicitEncoding: true)
     }
 }
 
@@ -512,7 +527,7 @@ private final class StreamProbe: @unchecked Sendable {
             }, hit: { owner, generation, revision, index in
                 precondition(revision == 3)
                 return try self.hit(owner, generation, index)
-            }), supportsDiscoveryPolicy: true)
+            }), supportsDiscoveryPolicy: true, supportsExplicitEncoding: true)
     }
     func blockProgress(_ gate: ObservedReaderGate) { locked { progressGate = gate } }
     func poisonProgress() { locked { badProgress = true } }
@@ -613,11 +628,16 @@ private final class StreamProbe: @unchecked Sendable {
         _ flag: AtlasSearchCancellation, _ stop: AtlasWorkspaceStreamStop,
         _ publish: @Sendable (String) -> Void) throws -> String {
         enter(); defer { leave() }
-        let (gate, poisoned) = locked {
+        let (gate, poisoned, windows) = locked {
             precondition(generations[owner] == nil, "A progressive query handle must never reopen")
             generations[owner] = generation; searches += 1
-            let result = (progressGate, badProgress); progressGate = nil; badProgress = false
+            let result = (progressGate, badProgress, matchWindows); progressGate = nil; badProgress = false
             return result
+        }
+        if windows {
+            let value = retainContext(CatalogStreamFixture.matchWindow(owner, generation, request))
+            locked { reports[owner] = value }
+            return try StreamFixture.json(CatalogStreamFixture.page(value))
         }
         for (revision, discovered) in [(UInt64(1), UInt64(20_001)), (2, 25_001)] {
             var value = CatalogStreamFixture.report(owner, generation, request, revision: revision,
@@ -823,6 +843,8 @@ private final class StreamContextProbe: @unchecked Sendable {
         try expressionWindowWireTests()
         try progressWireTests()
         try catalogWireTests()
+        try encodingWireTests()
+        try await encodingModelTests()
         try discoveryPolicyWireTests()
         try retainedCatalogScopeWireTests()
         try await retainedCatalogScopeModelTests()
@@ -1712,6 +1734,206 @@ private final class StreamContextProbe: @unchecked Sendable {
         let legacy = try decode(StreamFixture.report(owner, 6, request, count: 1), request)
         precondition(!legacy.summary.identity.capturesContext && legacy.hits[0].context == nil)
     }
+    private static func encodingWireTests() throws {
+        let owner: UInt64 = 0xfedcba9876543210
+        let catalog = try AtlasWorkspaceStreamCatalog.ready(owner: owner, root: StreamFixture.root)
+        let automatic = try AtlasWorkspaceStreamRequest(needle: "old")
+        precondition(automatic.encoding == .automatic && automatic.encoding.abi == 0)
+        for encoding in AtlasWorkspaceStreamEncoding.allCases {
+            for mode in [AtlasWorkspaceStreamMode.text, .occurrences, .expression] {
+                let request = try AtlasWorkspaceStreamRequest(needle: mode == .expression ? "old required" : "old",
+                    mode: mode, encoding: encoding)
+                let value = StreamFixture.withContext(CatalogStreamFixture.report(owner, 7, request))
+                let page = try AtlasWorkspaceStreamPage.decode(StreamFixture.json(CatalogStreamFixture.page(value)),
+                    catalog: catalog, root: catalog.root, request: request, requireTerminal: true)
+                let later = try AtlasWorkspaceStreamPage.decode(StreamFixture.json(CatalogStreamFixture.page(value, offset: 32)),
+                    catalog: catalog, root: catalog.root, request: request, previous: page.summary, offset: 32)
+                let report = try AtlasWorkspaceStreamReport(summary: page.summary, hits: page.hits + later.hits)
+                let target = report.target(for: report.hits[39])
+                let witnessValue = StreamFixture.witness(value, index: 39)
+                let witness = try AtlasWorkspaceStreamWitness.decode(StreamFixture.json(witnessValue),
+                    report: report, root: catalog.root, target: target)
+                let actual = encoding.observed ?? .utf8
+                precondition(report.summary.request.encoding == encoding && report.hits.allSatisfy { $0.encoding == actual })
+                precondition(witness.originalHex == ObservedReaderFixture.hex(
+                    AtlasObservedReaderSearchRequest.originalBytes("old", encoding: actual)))
+                let imported = AtlasDeskStreamImport(witness: witness, revision: report.summary.revision)!
+                precondition(imported.observation.encoding == actual.rawValue)
+                // Every retained page and hit, including later pages, must
+                // echo the exact decoder used to create this observation.
+                let replacements: [Any] = [NSNull(), "invalid", 2,
+                    encoding == .utf16le ? "utf16be" : "utf16le"]
+                for replacement in replacements {
+                    var changed = CatalogStreamFixture.page(value, offset: 32)
+                    changed["requested_encoding"] = replacement
+                    rejects("later page changed decoder") {
+                        _ = try AtlasWorkspaceStreamPage.decode(StreamFixture.json(changed), catalog: catalog,
+                            root: catalog.root, request: request, previous: page.summary, offset: 32)
+                    }
+                    var wrongWitness = witnessValue; wrongWitness["requested_encoding"] = replacement
+                    rejects("retained witness changed decoder") {
+                        _ = try AtlasWorkspaceStreamWitness.decode(StreamFixture.json(wrongWitness),
+                            report: report, root: catalog.root, target: target)
+                    }
+                }
+                var missing = CatalogStreamFixture.page(value); missing.removeValue(forKey: "requested_encoding")
+                rejects("missing progressive decoder") {
+                    _ = try AtlasWorkspaceStreamPage.decode(StreamFixture.json(missing), catalog: catalog,
+                        root: catalog.root, request: request, requireTerminal: true)
+                }
+                if encoding != .automatic {
+                    let defaultRequest = try AtlasWorkspaceStreamRequest(needle: request.needle, mode: mode)
+                    precondition(request != defaultRequest)
+                    var wrong = value, rows = value["hits"] as! [[String: Any]]
+                    // LE and BE have equal witness widths. Admission must
+                    // reject relabeling even when byte-range lengths agree.
+                    rows[0]["encoding"] = actual == .utf16le ? "utf16be" : "utf16le"
+                    wrong["hits"] = rows
+                    rejects("hit decoder differs from explicit query") {
+                        _ = try AtlasWorkspaceStreamPage.decode(StreamFixture.json(CatalogStreamFixture.page(wrong)),
+                            catalog: catalog, root: catalog.root, request: request, requireTerminal: true)
+                    }
+                }
+            }
+        }
+        // Open, advance and stop all retain the same requested decoder.
+        let explicit = try AtlasWorkspaceStreamRequest(needle: "old", encoding: .utf16le)
+        for command in ["info", "advance", "stop"] {
+            let terminal = command == "stop"
+            var value = CatalogStreamFixture.progress(CatalogStreamFixture.report(owner, 8, explicit,
+                revision: 2, pending: 1, terminal: terminal, stopped: terminal))
+            value["command"] = command
+            let step = try AtlasWorkspaceStreamPage.decodeCatalogStep(StreamFixture.json(value), command: command,
+                catalog: catalog, request: explicit)
+            precondition(step.summary.request.encoding == .utf16le)
+            value["requested_encoding"] = "auto"
+            rejects("incremental decoder changed") {
+                _ = try AtlasWorkspaceStreamPage.decodeCatalogStep(StreamFixture.json(value), command: command,
+                    catalog: catalog, request: explicit)
+            }
+        }
+        // Auto accepts per-file UTF-16 evidence; it is not an alias for UTF-8.
+        var detected = CatalogStreamFixture.report(owner, 9, automatic, count: 1)
+        let utf16 = StreamFixture.report(owner, 9, automatic, count: 1, encoding: .utf16be)
+        var rows = utf16["hits"] as! [[String: Any]]
+        rows[0].removeValue(forKey: "node_ordinal"); rows[0]["file_id"] = "20001"
+        detected["hits"] = rows; detected["retained_witness_bytes"] = utf16["retained_witness_bytes"]
+        let autoPage = try AtlasWorkspaceStreamPage.decode(StreamFixture.json(CatalogStreamFixture.page(detected)),
+            catalog: catalog, root: catalog.root, request: automatic, requireTerminal: true)
+        precondition(autoPage.hits.first?.encoding == .utf16be)
+        let legacy = try AtlasWorkspaceStreamCatalog.decode(StreamFixture.json(StreamFixture.catalog(owner)), owner: owner)
+        rejects("explicit decoder silently ignored by legacy atlas") {
+            _ = try AtlasWorkspaceStreamPage.decode(StreamFixture.json(StreamFixture.page(
+                StreamFixture.report(owner, 10, explicit))), catalog: legacy, root: legacy.root, request: explicit)
+        }
+        rejects("raw query selected a text decoder") {
+            _ = try AtlasWorkspaceStreamRequest(needle: "ff00", mode: .hexBytes, encoding: .utf16le)
+        }
+        let raw = try AtlasWorkspaceStreamRequest(needle: "ff00", mode: .hexBytes)
+        var rawValue = CatalogStreamFixture.page(CatalogStreamFixture.report(owner, 11, raw))
+        rawValue["requested_encoding"] = "auto"
+        rejects("raw receipt invented decoder policy") {
+            _ = try AtlasWorkspaceStreamPage.decode(StreamFixture.json(rawValue), catalog: catalog,
+                root: catalog.root, request: raw, requireTerminal: true)
+        }
+    }
+
+    @MainActor private static func encodingModelTests() async throws {
+        for encoding in [AtlasWorkspaceStreamEncoding.utf8, .utf16le, .utf16be] {
+            let probe = StreamIncrementalProbe(), gate = ObservedReaderGate()
+            probe.blockNextAdvance(gate)
+            let model = AtlasWorkspaceStreamModel(transport: probe.transport, query: "old")
+            precondition(model.supportsExplicitEncoding)
+            model.encoding = encoding
+            model.open(.init(root: StreamFixture.root, project: UUID(), browserOwner: 91, access: nil))
+            model.search(); try await wait("explicit decoder batch entered") { probe.advanceCount == 1 }
+            model.pause(); gate.release()
+            try await wait("explicit decoder paused") { !model.busy && model.canContinue }
+            let paused = model.report!, target = paused.target(for: paused.hits[39])
+            precondition(paused.summary.request.encoding == encoding && target.hit.encoding == encoding.observed)
+            model.select(target)
+            try await wait("explicit decoder retained witness") { !model.busy && model.witnessForRetention?.target == target }
+            let kept = AtlasDeskStreamImport(witness: model.witnessForRetention!, revision: paused.summary.revision)!
+            precondition(kept.observation.encoding == encoding.rawValue)
+            let retainedOwner = try await model.withRetainedWitness(target: target, revision: paused.summary.revision) { $0 }
+            precondition(retainedOwner == paused.summary.identity.owner && probe.openCount == 1)
+            model.readCurrentContext(transport: StreamContextProbe().transport)
+            let context = model.currentContext!
+            precondition(context.source.currentMatch?.encoding == encoding.observed
+                && context.source.currentMatch?.originalHex == model.witnessForRetention?.originalHex)
+            model.resume()
+            try await wait("explicit decoder continued") { !model.busy && model.report?.summary.terminal == true }
+            let finished = model.report!
+            precondition(finished.summary.request.encoding == encoding && finished.summary.identity == paused.summary.identity
+                && finished.hits == paused.hits && probe.openCount == 1 && probe.advanceCount == 2)
+            model.select(finished.target(for: finished.hits[0]))
+            try await wait("explicit decoder completed witness") { !model.busy && model.witnessForRetention != nil }
+            model.readCurrentContext(transport: StreamContextProbe().transport)
+            let oldContext = model.currentContext!
+            model.encoding = encoding == .utf16le ? .utf16be : .utf16le
+            precondition(!model.reportAuthorized && model.report?.summary == finished.summary && !model.canSelect
+                && !model.canContinue && model.witnessForRetention == nil && model.currentContext == nil && oldContext.model.closed)
+            model.search()
+            try await wait("replacement decoder observation") { !model.busy && model.reportAuthorized }
+            precondition(model.report?.summary.request.encoding == model.encoding
+                && model.report?.summary.identity != finished.summary.identity && probe.openCount == 2)
+            model.close()
+        }
+        // Ordinal windows are new observations of current files, but keep the
+        // explicit decoder while revoking the previous window's targets.
+        do {
+            let probe = StreamProbe(), model = AtlasWorkspaceStreamModel(transport: probe.catalogTransport, query: "old")
+            probe.enableMatchWindows(); probe.enableRetainedContext()
+            model.encoding = .utf16be; model.countAllMatches = true
+            model.open(.init(root: StreamFixture.root, project: UUID(), browserOwner: 93, access: nil)); model.search()
+            try await wait("explicit decoder first ordinal window") { !model.busy && model.reportAuthorized }
+            let first = model.report!
+            precondition(first.summary.request.encoding == .utf16be && first.summary.request.pageStartAfter == 0
+                && first.hits.count == 256 && model.canScanLater)
+            model.scanLater()
+            try await wait("explicit decoder later ordinal window") { !model.busy && model.reportAuthorized }
+            let later = model.report!
+            precondition(later.summary.request.encoding == .utf16be && later.summary.request.pageStartAfter == 256
+                && later.summary.identity != first.summary.identity && later.hits.allSatisfy { $0.encoding == .utf16be }
+                && model.canScanEarlier && !later.admits(first.target(for: first.hits[0])))
+            model.scanEarlier()
+            try await wait("explicit decoder earlier ordinal window") { !model.busy && model.reportAuthorized }
+            precondition(model.report?.summary.request.encoding == .utf16be
+                && model.report?.summary.request.pageStartAfter == 0 && probe.searchCount == 3)
+            model.close()
+        }
+        // A decoder edit revokes an already entered batch before that old
+        // reply can become an actionable result in the new query.
+        do {
+            let probe = StreamIncrementalProbe(), gate = ObservedReaderGate()
+            probe.blockNextAdvance(gate)
+            let model = AtlasWorkspaceStreamModel(transport: probe.transport, query: "old")
+            model.encoding = .utf16le
+            model.open(.init(root: StreamFixture.root, project: UUID(), browserOwner: 94, access: nil)); model.search()
+            try await wait("decoder edit during entered batch") { probe.advanceCount == 1 }
+            model.encoding = .utf16be; gate.release()
+            precondition(!model.reportAuthorized && model.witnessForRetention == nil)
+            model.search()
+            try await wait("new decoder after stale batch") { !model.busy && model.reportAuthorized }
+            precondition(model.report?.summary.request.encoding == .utf16be
+                && model.report?.hits.allSatisfy { $0.encoding == .utf16be } == true && probe.openCount == 2)
+            model.close()
+        }
+        // Unsupported legacy transports reject explicit requests before any
+        // scan; raw bytes do not inherit a previously selected text decoder.
+        let legacyProbe = StreamProbe(), legacy = AtlasWorkspaceStreamModel(transport: legacyProbe.transport, query: "old")
+        legacy.open(.init(root: StreamFixture.root, project: UUID(), browserOwner: 92, access: nil))
+        try await wait("legacy decoder capability") { !legacy.busy && legacy.catalog != nil }
+        legacy.encoding = .utf16le
+        precondition(!legacy.supportsExplicitEncoding && !legacy.canSearch)
+        legacy.search(); precondition(legacyProbe.searchCount == 0)
+        legacy.mode = .hexBytes; legacy.queryText = "ff00"
+        precondition(legacy.canSearch)
+        legacy.search(); try await wait("raw query remains decoder independent") { !legacy.busy && legacy.reportAuthorized }
+        precondition(legacy.report?.summary.request.encoding == .automatic && legacy.report?.hits.first?.encoding == nil)
+        legacy.close()
+    }
+
     private static func catalogWireTests() throws {
         let owner: UInt64 = 0xfedcba9876543210
         let catalog = try AtlasWorkspaceStreamCatalog.ready(owner: owner, root: StreamFixture.root)

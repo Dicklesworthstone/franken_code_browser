@@ -255,6 +255,9 @@ private final class AtlasWorkspaceStreamProgressMailbox: @unchecked Sendable {
     var mode: AtlasWorkspaceStreamMode = .text {
         didSet { if oldValue != mode { revokeQuery() } }
     }
+    var encoding: AtlasWorkspaceStreamEncoding = .automatic {
+        didSet { if oldValue != encoding { revokeQuery(keepingEvidence: true) } }
+    }
     var discoveryPolicy: AtlasDiscoveryPolicy = .repositoryRules {
         didSet { if oldValue != discoveryPolicy { revokeQuery(keepingEvidence: true) } }
     }
@@ -281,6 +284,7 @@ private final class AtlasWorkspaceStreamProgressMailbox: @unchecked Sendable {
     static func retryRetirements() { AtlasWorkspaceStreamRetirement.shared.retry() }
 
     var effectiveCountAllMatches: Bool { mode == .expression || countAllMatches }
+    var supportsExplicitEncoding: Bool { transport.supportsExplicitEncoding && transport.catalogSearch != nil }
     var supportsDiscoveryPolicy: Bool {
         transport.supportsDiscoveryPolicy && transport.catalogSearch != nil && authority?.pathScope.isVisible == false
     }
@@ -290,6 +294,9 @@ private final class AtlasWorkspaceStreamProgressMailbox: @unchecked Sendable {
     }
     private func currentRequest(startAfter: UInt64 = 0) throws -> AtlasWorkspaceStreamRequest {
         guard let authority else { throw AtlasWorkspaceStreamError.unavailable }
+        guard mode == .hexBytes || encoding == .automatic || supportsExplicitEncoding else {
+            throw AtlasWorkspaceStreamError.invalidInput
+        }
         if let catalogScope = transport.retainedCatalogScope {
             guard discoveryPolicy == transport.retainedDiscoveryPolicy,
                   authority.pathScope.isContained(in: catalogScope) else {
@@ -302,7 +309,8 @@ private final class AtlasWorkspaceStreamProgressMailbox: @unchecked Sendable {
             fileScope: authority.fileScope, pathScope: authority.pathScope,
             countAllMatches: effectiveCountAllMatches, caseSensitive: caseSensitive,
             mode: mode, pageStartAfter: startAfter, discoveryPolicy: discoveryPolicy,
-            catalogScope: transport.retainedCatalogScope)
+            catalogScope: transport.retainedCatalogScope,
+            encoding: mode == .hexBytes ? .automatic : encoding)
     }
     var canRefresh: Bool { !closed && authority != nil }
     var canPause: Bool {

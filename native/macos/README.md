@@ -3031,9 +3031,28 @@ include `Cargo.toml`; custom extension scopes keep their exact selected keys,
 and an empty custom scope searches no files.
 This route streams file contents through the shared Rust matcher, including
 files beyond the ordinary search's 1 MiB per-file and 32 MiB total capture limits.
-Text modes recognize UTF-8 and BOM-marked UTF-16 in either byte order. Text queries
+Text modes recognize UTF-8 and UTF-16 in either byte order. Text queries
 contain 1–1024 UTF-8 bytes; overlapping matches keep their exact original byte ranges.
 Hex bytes mode searches 1–1024 original bytes independently of text encoding.
+
+For progressive workspace, folder and exact-file searches, **Text encoding**
+offers **Auto (BOM)**, **UTF-8**, **UTF-16 LE** and **UTF-16 BE** in Text,
+Expression and Occurrences modes. Auto uses UTF-8 unless a supported BOM declares
+UTF-16. An explicit UTF-16 decoder also searches files without a BOM; it applies
+to every admitted file and never guesses a different byte order from the data.
+A matching BOM is skipped, while malformed text remains incomplete coverage.
+The frozen visible-atlas transport retains Auto decoding and does not expose
+explicit choices. Hex bytes has no text decoder.
+
+Decoder choice belongs to the immutable search request and is checked on every
+progress, page, hit and stop receipt. Pause/Continue and earlier/later result
+windows preserve it. Changing the picker cancels entered work and leaves prior
+results readable with their original decoder, but revokes selection, Keep and
+current-context authority until **Search** accepts a new observation. Retained
+matches and current-context handoffs carry the decoder that produced their exact
+original-byte evidence. This native integration uses the additive
+`fcb_catalog_stream_open_with_encoding_policy` C entry point; older text-open
+entry points preserve Auto behavior.
 
 Choose **Text** for literal matching. **Match case** selects exact spelling;
 turning it off uses Unicode scalar lowercase matching without canonical

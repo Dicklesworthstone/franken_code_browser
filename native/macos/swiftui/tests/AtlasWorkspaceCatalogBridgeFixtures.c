@@ -11,7 +11,7 @@ static char *receipts[5], *expected_query, *owned;
 static uint8_t expected_raw[1024];
 static uint64_t expected_raw_bytes;
 static uint64_t expected_mode, expected_case, expected_count, expected_start, expected_scope;
-static uint64_t current_revision, expected_policy;
+static uint64_t current_revision, expected_policy, expected_encoding;
 static uint32_t counts[COUNTERS], allocations, frees;
 static int32_t response_mode;
 
@@ -19,7 +19,7 @@ void catalog_stream_fixture_reset(void) {
     assert(owned == NULL && allocations == frees);
     for (unsigned i = 0; i < 5; ++i) { free(receipts[i]); receipts[i] = NULL; }
     free(expected_query); expected_query = NULL;
-    memset(counts, 0, sizeof(counts)); allocations = frees = 0; response_mode = 0; expected_policy = 0;
+    memset(counts, 0, sizeof(counts)); allocations = frees = 0; response_mode = 0; expected_policy = 0; expected_encoding = 0;
 }
 void catalog_stream_fixture_receipt(uint32_t kind, const char *text) {
     assert(kind < 5 && text != NULL); free(receipts[kind]); receipts[kind] = strdup(text);
@@ -38,6 +38,7 @@ void catalog_stream_fixture_raw_expected(const uint8_t *query, uint64_t length,
     expected_count = counted; expected_start = start; expected_scope = scope;
 }
 void catalog_stream_fixture_policy(uint64_t policy) { expected_policy = policy; }
+void catalog_stream_fixture_encoding(uint64_t encoding) { expected_encoding = encoding; }
 void catalog_stream_fixture_mode(int32_t mode) { response_mode = mode; }
 uint32_t catalog_stream_fixture_count(uint32_t kind) { assert(kind < COUNTERS); return counts[kind]; }
 uint32_t catalog_stream_fixture_allocations(void) { return allocations; }
@@ -85,6 +86,16 @@ char *fcb_catalog_stream_open_with_policy(uint64_t owner, const char *root, uint
     assert(policy == expected_policy && policy <= 1);
     return fcb_catalog_stream_open(owner, root, generation, query, query_bytes, mode, sensitive,
         counted, start, extensions, filenames, path_kind, path, matches, bytes, calls);
+}
+
+char *fcb_catalog_stream_open_with_encoding_policy(uint64_t owner, const char *root, uint64_t generation,
+    const uint8_t *query, uint64_t query_bytes, uint64_t mode, uint64_t sensitive,
+    uint64_t counted, uint64_t start, const char *extensions, const char *filenames,
+    uint64_t path_kind, const char *path, uint64_t matches, uint64_t bytes, uint64_t calls,
+    uint64_t policy, uint64_t encoding) {
+    assert(encoding == expected_encoding && encoding <= 3);
+    return fcb_catalog_stream_open_with_policy(owner, root, generation, query, query_bytes, mode, sensitive,
+        counted, start, extensions, filenames, path_kind, path, matches, bytes, calls, policy);
 }
 
 char *fcb_catalog_stream_open_raw_with_policy(uint64_t owner, const char *root, uint64_t generation,

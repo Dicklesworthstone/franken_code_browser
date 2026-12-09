@@ -30,7 +30,7 @@ import AppKit
                 .font(.system(.caption, design: .monospaced)).textSelection(.enabled).lineLimit(2)
             Text(verbatim: "Search scope: " + presentation.source.scopeDescription)
                 .font(.callout).textSelection(.enabled).lineLimit(3)
-            Text("Search text, original bytes, expressions or whole identifiers in the selected location and file types, including large files. Text recognizes UTF-8 and BOM-declared UTF-16. No per-file byte cap applies; the total byte budget limits the scan.")
+            Text("Search text, original bytes, expressions or whole identifiers in the selected location and file types, including large files. No per-file byte cap applies; the total byte budget limits the scan.")
                 .font(.caption).foregroundStyle(.secondary)
             Text(presentation.source.pathScope.isVisible
                 ? "This sheet keeps the displayed files and file-type selection fixed. Discovery uses the same file or folder focus and ignore policy as the atlas; missing requested paths are reported as incomplete coverage."
@@ -90,6 +90,17 @@ import AppKit
             }
             HStack(spacing: 8) {
                 if model.mode != .hexBytes {
+                    if model.supportsExplicitEncoding {
+                        Picker("Text encoding", selection: $model.encoding) {
+                            ForEach(AtlasWorkspaceStreamEncoding.allCases) { encoding in
+                                Text(encoding.label).tag(encoding)
+                            }
+                        }.frame(width: 210)
+                            .help("Auto detects UTF-8 and BOM-declared UTF-16. Choose a decoder explicitly for files without a BOM. Changing it makes previous results read-only; press Search to start a new observation.")
+                    } else {
+                        Text("Encoding: Auto (BOM)").font(.caption).foregroundStyle(.secondary)
+                            .help("This frozen atlas-file search supports UTF-8 and BOM-declared UTF-16. Choose Workspace, Folder or File scope to select an explicit decoder.")
+                    }
                     Toggle("Match case", isOn: Binding(get: { model.caseSensitive },
                         set: { model.caseSensitive = $0 })).toggleStyle(.checkbox)
                         .help("When off, use Unicode lowercase matching while retaining the original spelling and byte ranges")

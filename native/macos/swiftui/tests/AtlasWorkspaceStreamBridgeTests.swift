@@ -66,8 +66,33 @@ private final class WorkspaceProgressCopies: @unchecked Sendable {
         }
     }
 
+    private static func unsupportedEncoding() throws {
+        reset()
+        let owner: UInt64 = 0xfedcba9876543210
+        for transport in [AtlasWorkspaceStreamTransport.native,
+            .native(catalogScope: .workspace, discoveryPolicy: .repositoryRules)] {
+            precondition(!transport.supportsExplicitEncoding)
+            for encoding in [AtlasWorkspaceStreamEncoding.utf8, .utf16le, .utf16be] {
+                let request = try AtlasWorkspaceStreamRequest(needle: "exact é😀", maximumScanBytes: 1 << 32,
+                    catalogScope: transport.retainedCatalogScope, encoding: encoding)
+                do {
+                    _ = try transport.search(owner, request, AtlasSearchCancellation())
+                    preconditionFailure("Legacy text search silently ignored explicit decoder")
+                } catch AtlasWorkspaceStreamError.invalidInput { }
+                do {
+                    _ = try transport.progressiveSearch!(owner, request, AtlasSearchCancellation(),
+                        AtlasWorkspaceStreamStop()) { _ in preconditionFailure("Unsupported decoder published progress") }
+                    preconditionFailure("Legacy progressive search silently ignored explicit decoder")
+                } catch AtlasWorkspaceStreamError.invalidInput { }
+                precondition(count(2) == 0 && count(9) == 0 && count(8) == 0 && allocations() == 0)
+            }
+        }
+        reset()
+    }
+
     static func main() throws {
         try scopedCatalogOpening()
+        try unsupportedEncoding()
         reset()
         let transport = AtlasWorkspaceStreamTransport.native
         let owner: UInt64 = 0xfedcba9876543210, generation: UInt64 = 0x8000000100000007

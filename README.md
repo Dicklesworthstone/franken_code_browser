@@ -212,7 +212,7 @@ hex after the live file changes. See [live byte search](native/macos/README.md#s
 for exact evidence, current-context behavior and pending native qualification.
 
 The current source also adds **Search large project files…** in the search sidebar.
-It progressively discovers and streams UTF-8 or BOM-marked UTF-16 files beyond
+It progressively discovers and streams UTF-8 or UTF-16 files beyond
 ordinary capture limits and the atlas's 20,000-file ceiling, with a selectable
 256 MiB–4 GiB total I/O budget,
 progressive finalized-file previews, **Pause** / **Continue** for the same scan,
@@ -221,6 +221,12 @@ progressive finalized-file previews, **Pause** / **Continue** for the same scan,
 reporting, retained-match copying, and separately verified current-context reads.
 Workspace, folder and exact-file searches keep bounded discovery pages while
 visiting later files; visible-atlas searches retain their explicit map membership.
+For Text, Expression and Occurrences in a progressive workspace, folder or file
+search, **Text encoding** offers Auto, UTF-8, UTF-16 LE and UTF-16 BE. Explicit
+UTF-16 admits files without a BOM. Decoder choice stays fixed through pause,
+continue and later result windows; changing it leaves old evidence readable and
+requires a new search. Auto retains UTF-8/BOM-declared UTF-16 detection, including
+for frozen visible-atlas searches. Hex bytes remains independent of text decoding.
 Pausing a progressive query makes all retained results selectable and available
 to keep in the Reading Desk while preserving the unfinished file and remaining
 scan budget. Continuing keeps the query and source identities unchanged.

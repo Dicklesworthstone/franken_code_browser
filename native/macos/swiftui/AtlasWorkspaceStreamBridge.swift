@@ -96,7 +96,8 @@ extension AtlasWorkspaceStreamTransport {
             root.withCString { workspaceStreamOpen(owner, $0, AtlasWorkspaceStreamLimits.files, poll, context) }
         }
     }, search: { owner, request, flag in
-        try workspaceStreamPolling(flag) { poll, context in
+        guard request.encoding == .automatic else { throw AtlasWorkspaceStreamError.invalidInput }
+        return try workspaceStreamPolling(flag) { poll, context in
             request.needle.withCString { needle in
                 request.fileScope.withCStrings { extensions, filenames in
                     request.pathScope.withCString { kind, path in
@@ -246,6 +247,7 @@ private final class WorkspaceStreamProgressContext {
 private func workspaceStreamProgressive(_ owner: UInt64, _ request: AtlasWorkspaceStreamRequest,
     _ flag: AtlasSearchCancellation, _ stop: AtlasWorkspaceStreamStop,
     _ progress: @Sendable (String) -> Void) throws -> String? {
+    guard request.encoding == .automatic else { throw AtlasWorkspaceStreamError.invalidInput }
     guard !flag.isCanceled else { throw AtlasWorkspaceStreamError.canceled }
     // The sink's apparent escape into the context is bounded by the entered
     // synchronous C call. Neither the box nor callback survives this scope.

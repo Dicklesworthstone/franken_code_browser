@@ -42,6 +42,16 @@ enum AtlasWorkspaceStreamMode: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+/// Immutable decoder policy for one project observation. Auto uses the shared
+/// engine's BOM detection; explicit UTF-16 also admits files without a BOM.
+enum AtlasWorkspaceStreamEncoding: String, CaseIterable, Identifiable, Sendable {
+    case automatic = "auto", utf8, utf16le, utf16be
+    var id: Self { self }
+    var observed: AtlasObservedReaderEncoding? { AtlasObservedReaderEncoding(rawValue: rawValue) }
+    var abi: UInt64 { observed?.abi ?? 0 }
+    var label: String { observed?.label ?? "Auto (BOM)" }
+}
+
 /// Native input spelling only. The engine searches these original bytes and
 /// owns all matching, counting and source-observation semantics.
 enum AtlasWorkspaceStreamHex {
@@ -104,6 +114,7 @@ struct AtlasWorkspaceStreamRequest: Equatable, Sendable {
     let caseSensitive: Bool
     let mode: AtlasWorkspaceStreamMode
     let discoveryPolicy: AtlasDiscoveryPolicy
+    let encoding: AtlasWorkspaceStreamEncoding
     init(needle: String, maximumScanBytes: UInt64 = AtlasWorkspaceStreamLimits.scanBytes,
          maximumMatches: UInt64 = AtlasWorkspaceStreamLimits.hits,
          maximumReadCalls: UInt64 = AtlasWorkspaceStreamLimits.readCalls,
@@ -112,7 +123,8 @@ struct AtlasWorkspaceStreamRequest: Equatable, Sendable {
          countAllMatches: Bool = false, caseSensitive: Bool = true,
          mode: AtlasWorkspaceStreamMode = .text, pageStartAfter: UInt64 = 0,
          discoveryPolicy: AtlasDiscoveryPolicy = .repositoryRules,
-         catalogScope: AtlasSearchCatalogScope? = nil) throws {
+         catalogScope: AtlasSearchCatalogScope? = nil,
+         encoding: AtlasWorkspaceStreamEncoding = .automatic) throws {
         let end = pageStartAfter.addingReportingOverflow(maximumMatches)
         let raw = mode == .hexBytes ? AtlasWorkspaceStreamHex.bytes(needle) : nil
         guard !end.overflow, end.partialValue < UInt64.max,
@@ -121,6 +133,7 @@ struct AtlasWorkspaceStreamRequest: Equatable, Sendable {
               (1...AtlasWorkspaceStreamLimits.hits).contains(maximumMatches),
               (1...AtlasWorkspaceStreamLimits.maximumScanBytes).contains(maximumScanBytes),
               (1...AtlasWorkspaceStreamLimits.readCalls).contains(maximumReadCalls),
+              mode != .hexBytes || encoding == .automatic,
               catalogScope.map({ pathScope.isContained(in: $0) }) != false,
               discoveryPolicy == .repositoryRules || !pathScope.isVisible || catalogScope != nil else {
             throw AtlasWorkspaceStreamError.invalidInput
@@ -131,7 +144,7 @@ struct AtlasWorkspaceStreamRequest: Equatable, Sendable {
         self.fileScope = fileScope; self.pathScope = pathScope; self.catalogScope = catalogScope
         self.countAllMatches = mode == .expression || countAllMatches
         self.caseSensitive = mode == .hexBytes || caseSensitive; self.mode = mode; self.pageStartAfter = pageStartAfter
-        self.discoveryPolicy = discoveryPolicy
+        self.discoveryPolicy = discoveryPolicy; self.encoding = encoding
     }
     static func == (a: Self, b: Self) -> Bool {
         a.needle.utf8.elementsEqual(b.needle.utf8) && a.rawNeedle == b.rawNeedle && a.maximumMatches == b.maximumMatches
@@ -139,7 +152,7 @@ struct AtlasWorkspaceStreamRequest: Equatable, Sendable {
             && a.fileScope == b.fileScope && a.pathScope == b.pathScope && a.catalogScope == b.catalogScope
             && a.countAllMatches == b.countAllMatches
             && a.caseSensitive == b.caseSensitive && a.mode == b.mode && a.pageStartAfter == b.pageStartAfter
-            && a.discoveryPolicy == b.discoveryPolicy
+            && a.discoveryPolicy == b.discoveryPolicy && a.encoding == b.encoding
     }
 }
 
@@ -193,6 +206,7 @@ struct AtlasWorkspaceStreamTransport: Sendable {
     }
     let catalogSearch: CatalogSearch?
     let supportsDiscoveryPolicy: Bool
+    let supportsExplicitEncoding: Bool
     /// A retained visible search opens this exact discovery universe once.
     /// Its policy cannot change without replacing the owning catalog.
     let retainedCatalogScope: AtlasSearchCatalogScope?
@@ -210,12 +224,14 @@ struct AtlasWorkspaceStreamTransport: Sendable {
          progressiveSearch: ProgressiveSearch? = nil, catalogSearch: CatalogSearch? = nil,
          supportsDiscoveryPolicy: Bool = false, domain: UUID? = nil,
          retainedCatalogScope: AtlasSearchCatalogScope? = nil,
-         retainedDiscoveryPolicy: AtlasDiscoveryPolicy = .repositoryRules) {
+         retainedDiscoveryPolicy: AtlasDiscoveryPolicy = .repositoryRules,
+         supportsExplicitEncoding: Bool = false) {
         self.create = create; self.open = open; self.search = search; self.page = page
         self.hit = hit; self.clear = clear; self.cancel = cancel; self.close = close
         self.retirementFailed = retirementFailed; self.progressiveSearch = progressiveSearch
         self.catalogSearch = catalogSearch
         self.supportsDiscoveryPolicy = supportsDiscoveryPolicy; self.domain = domain
+        self.supportsExplicitEncoding = supportsExplicitEncoding
         self.retainedCatalogScope = retainedCatalogScope; self.retainedDiscoveryPolicy = retainedDiscoveryPolicy
     }
 }
@@ -350,6 +366,11 @@ struct AtlasWorkspaceStreamSummary: Equatable, Sendable {
         if let expression {
             result += "Expression counts and highlights the primary literal; required and excluded terms were checked against the same completed file observation. \(expression.excludedFiles) of \(eligibleFiles) location/type-eligible files excluded by expression path or language filters. "
         }
+        if request.mode != .hexBytes {
+            result += request.encoding == .automatic
+                ? "Decoder: Auto (UTF-8 or BOM-declared UTF-16). "
+                : "Requested decoder: \(request.encoding.label), including files without a BOM. "
+        }
         result += "Examined \(examinedFiles) of \(searchedFiles) search-eligible files; \(excludedFiles) catalogued files excluded by location or file type. \(unexaminedFiles) search-eligible files remain unexamined, \(incompleteFiles) incomplete (\(unavailableFiles) unavailable, \(unsupportedFiles) unsupported text, \(failedFiles) failed reads). "
         if identity.progressive {
             result += "\(cataloguedFiles) files discovered so far; \(pendingCataloguedFiles) await scope admission. "
@@ -394,6 +415,7 @@ struct AtlasWorkspaceStreamSummary: Equatable, Sendable {
         let policy = try w.text("discovery_policy"), excluded = try w.number("excluded_entries")
         try w.discoveryPolicy(request: request, progressive: catalog.progressive,
             retainedPolicy: catalog.discoveryReceipt == nil ? nil : catalog.requestedDiscoveryPolicy)
+        try w.requestedEncoding(request: request, progressive: catalog.progressive)
         if let expected = catalog.discoveryReceipt {
             guard request.catalogScope == expected.scope, request.pathScope.isContained(in: expected.scope),
                   try w.catalogReceipt(scope: expected.scope) == expected,
@@ -543,7 +565,8 @@ struct AtlasWorkspaceStreamHit: Equatable, Identifiable, Sendable {
             guard try w.text("encoding") == "raw-bytes" else { throw AtlasWorkspaceStreamError.invalidResponse }
             encoding = nil
         } else {
-            guard let decoded = AtlasObservedReaderEncoding(rawValue: try w.text("encoding")) else {
+            guard let decoded = AtlasObservedReaderEncoding(rawValue: try w.text("encoding")),
+                  summary.request.encoding == .automatic || summary.request.encoding.observed == decoded else {
                 throw AtlasWorkspaceStreamError.invalidResponse
             }
             encoding = decoded
@@ -883,6 +906,7 @@ struct AtlasWorkspaceStreamWitness: Sendable {
             try w.matchOffset(request: report.summary.request)
             try w.discoveryPolicy(request: report.summary.request, progressive: target.identity.progressive,
                 retainedPolicy: report.summary.catalogReceipt == nil ? nil : report.summary.request.discoveryPolicy)
+            try w.requestedEncoding(request: report.summary.request, progressive: target.identity.progressive)
             if let expected = report.summary.catalogReceipt {
                 guard try w.catalogReceipt(scope: expected.scope) == expected,
                       try w.text("discovery_policy") == report.summary.discoveryPolicy else {
@@ -977,6 +1001,22 @@ struct AtlasWorkspaceStreamWire: Decodable {
         return try fields.decodeIfPresent(String.self, forKey: Key(key))
     }
     func optionalNumber(_ key: String) throws -> UInt64? { try optionalText(key).map(Self.number) }
+
+    /// Every progressive reply echoes its immutable decoder. Legacy atlas
+    /// receipts are accepted only for Auto; no explicit choice can disappear.
+    func requestedEncoding(request: AtlasWorkspaceStreamRequest, progressive: Bool) throws {
+        guard progressive || request.encoding == .automatic else {
+            throw AtlasWorkspaceStreamError.invalidResponse
+        }
+        guard fields.contains(Key("requested_encoding")) else {
+            guard !progressive else { throw AtlasWorkspaceStreamError.invalidResponse }
+            return
+        }
+        let expected: String? = request.mode == .hexBytes ? nil : request.encoding.rawValue
+        guard try optionalText("requested_encoding") == expected else {
+            throw AtlasWorkspaceStreamError.invalidResponse
+        }
+    }
 
     /// Raw and text queries are separate wire domains. Hex spelling and byte
     /// length must match the immutable admitted bytes on every delivery.

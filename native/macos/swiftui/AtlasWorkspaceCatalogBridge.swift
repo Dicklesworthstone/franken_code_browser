@@ -1,13 +1,14 @@
 import Foundation
 
 @_silgen_name("fcb_catalog_stream_create") private func catalogStreamCreate() -> UInt64
-@_silgen_name("fcb_catalog_stream_open_with_policy") private func catalogStreamOpenWithPolicy(
+@_silgen_name("fcb_catalog_stream_open_with_encoding_policy") private func catalogStreamOpenWithEncodingPolicy(
     _ owner: UInt64, _ root: UnsafePointer<CChar>?, _ generation: UInt64,
     _ query: UnsafePointer<UInt8>?, _ queryBytes: UInt64, _ mode: UInt64,
     _ caseSensitive: UInt64, _ countAll: UInt64, _ startAfter: UInt64,
     _ extensions: UnsafePointer<CChar>?, _ filenames: UnsafePointer<CChar>?,
     _ pathKind: UInt64, _ path: UnsafePointer<CChar>?, _ maximumMatches: UInt64,
-    _ maximumBytes: UInt64, _ maximumCalls: UInt64, _ policy: UInt64) -> UnsafeMutablePointer<CChar>?
+    _ maximumBytes: UInt64, _ maximumCalls: UInt64, _ policy: UInt64,
+    _ encoding: UInt64) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("fcb_catalog_stream_open_raw_with_policy") private func catalogStreamOpenRawWithPolicy(
     _ owner: UInt64, _ root: UnsafePointer<CChar>?, _ generation: UInt64,
     _ query: UnsafePointer<UInt8>?, _ queryBytes: UInt64, _ countAll: UInt64, _ startAfter: UInt64,
@@ -46,7 +47,7 @@ extension AtlasWorkspaceStreamTransport {
             incremental: .init(open: { try catalogStreamOpen(owner: $0, root: $1, generation: $2, request: $3) },
                 advance: { try catalogStreamTake(catalogStreamAdvance($0, $1, $2, $3)) },
                 stop: { try catalogStreamTake(catalogStreamStop($0, $1)) })),
-        supportsDiscoveryPolicy: true, domain: nativeDomain)
+        supportsDiscoveryPolicy: true, domain: nativeDomain, supportsExplicitEncoding: true)
 }
 
 private func catalogStreamOpen(owner: UInt64, root: String, generation: UInt64,
@@ -68,11 +69,11 @@ private func catalogStreamOpen(owner: UInt64, root: String, generation: UInt64,
                             request.maximumMatches, request.maximumScanBytes, request.maximumReadCalls,
                             request.discoveryPolicy.rawValue))
                     }
-                    return try catalogStreamTake(catalogStreamOpenWithPolicy(owner, root, generation,
+                    return try catalogStreamTake(catalogStreamOpenWithEncodingPolicy(owner, root, generation,
                         query.baseAddress, UInt64(query.count), mode, request.caseSensitive ? 1 : 0,
                         request.countAllMatches ? 1 : 0, request.pageStartAfter, extensions, filenames,
                         kind, path, request.maximumMatches, request.maximumScanBytes, request.maximumReadCalls,
-                        request.discoveryPolicy.rawValue))
+                        request.discoveryPolicy.rawValue, request.encoding.abi))
                 }
             }
         }
@@ -93,6 +94,7 @@ private func catalogStreamSearch(owner: UInt64, root: String, generation: UInt64
         let wire = try AtlasWorkspaceStreamWire.read(response, owner: owner)
         try wire.header(schema: "fcb.catalog-stream/1", command: command, owner: owner)
         try wire.discoveryPolicy(request: request, progressive: true)
+        try wire.requestedEncoding(request: request, progressive: true)
         let revision = try wire.number("revision"), more = try wire.flag("more")
         guard revision > priorRevision, try wire.number("progress_sequence") == revision,
               try wire.number("query_generation") == generation else {
