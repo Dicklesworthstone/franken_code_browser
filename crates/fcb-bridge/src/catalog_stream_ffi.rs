@@ -4,6 +4,7 @@
 //! The shared application service owns discovery, matching and source identity.
 
 use std::{ffi::c_char, path::Path, sync::OnceLock};
+use fcb_app::args::Encoding;
 use fcb_app::host::{HostResponse, catalog_session::{CatalogContentSearchMode,
     CatalogContentSearchOptions, CatalogDiscoveryPolicy}};
 use fcb_app::host::atlas_stream_search::{AtlasStreamSearchOptions,
@@ -63,10 +64,34 @@ pub unsafe extern "C" fn fcb_catalog_stream_open_with_policy(handle: u64, root: 
     count_all: u64, start_after: u64, extensions: *const c_char, filenames: *const c_char,
     path_kind: u64, path: *const c_char, max_matches: u64, max_scan_bytes: u64,
     max_read_calls: u64, discovery_policy: u64) -> *mut c_char {
+    unsafe { fcb_catalog_stream_open_with_encoding_policy(handle, root, generation, query, query_bytes,
+        mode, case_sensitive, count_all, start_after, extensions, filenames, path_kind, path,
+        max_matches, max_scan_bytes, max_read_calls, discovery_policy, 0) }
+}
+
+/// Fix discovery and text decoding for the complete lifetime of one query.
+/// Encoding 0 detects UTF-8 or BOM-marked UTF-16; 1 is UTF-8, 2 UTF-16LE and
+/// 3 UTF-16BE. Explicit choices also decode BOM-less sources; a matching BOM is
+/// skipped. Legacy text entry points retain automatic decoding.
+/// # Safety
+/// For valid scalars, inputs obey fcb_catalog_stream_open's pointer contract.
+/// Invalid policy, encoding, mode and window values are rejected before reading
+/// any foreign pointer. Raw-byte queries use their separate decoder-free API.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fcb_catalog_stream_open_with_encoding_policy(handle: u64, root: *const c_char,
+    generation: u64, query: *const u8, query_bytes: u64, mode: u64, case_sensitive: u64,
+    count_all: u64, start_after: u64, extensions: *const c_char, filenames: *const c_char,
+    path_kind: u64, path: *const c_char, max_matches: u64, max_scan_bytes: u64,
+    max_read_calls: u64, discovery_policy: u64, encoding: u64) -> *mut c_char {
     reply(|| answer(handle, |streams| {
         let policy = match discovery_policy {
             0 => CatalogDiscoveryPolicy::RepositoryRules,
             1 => CatalogDiscoveryPolicy::IncludeExcluded,
+            _ => return Err(AccessError::InvalidArgument),
+        };
+        let encoding = match encoding {
+            0 => Encoding::Auto, 1 => Encoding::Utf8,
+            2 => Encoding::Utf16Le, 3 => Encoding::Utf16Be,
             _ => return Err(AccessError::InvalidArgument),
         };
         let length = number(query_bytes)?;
@@ -74,7 +99,8 @@ pub unsafe extern "C" fn fcb_catalog_stream_open_with_policy(handle: u64, root: 
             || length > MAX_ATLAS_STREAM_SEARCH_NEEDLE_BYTES
             || max_matches > MAX_ATLAS_STREAM_SEARCH_HITS as u64 || (max_matches == 0 && count_all != 1)
             || !(1..=MAX_ATLAS_STREAM_SEARCH_SCAN_BYTES).contains(&max_scan_bytes)
-            || !(1..=MAX_ATLAS_STREAM_SEARCH_READ_CALLS).contains(&max_read_calls) {
+            || !(1..=MAX_ATLAS_STREAM_SEARCH_READ_CALLS).contains(&max_read_calls)
+            || start_after.checked_add(max_matches).is_none_or(|end| end == u64::MAX) {
             return Err(AccessError::InvalidArgument);
         }
         let mode = match mode {
@@ -96,9 +122,12 @@ pub unsafe extern "C" fn fcb_catalog_stream_open_with_policy(handle: u64, root: 
         let root = unsafe { cstr(root) }.ok_or(AccessError::InvalidArgument)?;
         let options = CatalogContentSearchOptions { mode, count_all_matches, start_after, scope,
             limits: AtlasStreamSearchOptions { max_matches: number(max_matches)?, max_scan_bytes, max_read_calls } };
-        match policy {
-            CatalogDiscoveryPolicy::RepositoryRules => streams.open(handle, Path::new(root), generation, query, options, || false),
-            CatalogDiscoveryPolicy::IncludeExcluded => streams.open_with_policy(handle, Path::new(root), generation, query, options, policy, || false),
+        match (policy, encoding) {
+            (CatalogDiscoveryPolicy::RepositoryRules, Encoding::Auto) =>
+                streams.open(handle, Path::new(root), generation, query, options, || false),
+            (_, Encoding::Auto) =>
+                streams.open_with_policy(handle, Path::new(root), generation, query, options, policy, || false),
+            _ => streams.open_text_with_encoding(handle, Path::new(root), generation, query, options, policy, encoding, || false),
         }
     }))
 }

@@ -60,6 +60,7 @@ fn actual_catalog_stream_c_api_retains_raw_path_utf16_witnesses_after_close() {
     assert!(initial.contains("\"schema\":\"fcb.catalog-stream/1\""));
     assert_eq!(number(&initial, "revision"), 1);
     assert_eq!(number(&initial, "payload_bytes_read"), 0);
+    assert!(initial.contains("\"requested_encoding\":\"auto\""));
     query.fill(b'x'); // The immutable query must own its foreign bytes.
     let complete = drain(handle); let revision = number(&complete, "revision");
     assert_eq!(number(&complete, "matches_seen"), 1, "{complete}");
@@ -72,6 +73,7 @@ fn actual_catalog_stream_c_api_retains_raw_path_utf16_witnesses_after_close() {
     assert_eq!(fcb_catalog_stream_close(handle), 1);
     let hit = take(pointer);
     assert!(hit.contains("\"encoding\":\"utf16be\""), "{hit}");
+    assert!(hit.contains("\"requested_encoding\":\"auto\""));
     assert!(hit.contains("\"original_hex\":\"006e006500650064006c0065\""), "{hit}");
     assert!(hit.contains("\"text\":\"needle\""));
     assert!(hit.contains("\"additional_source_bytes_read\":\"0\""));
@@ -160,6 +162,9 @@ fn catalog_stream_c_signatures_match_public_header() {
     let _: extern "C" fn() -> u64 = fcb_catalog_stream_create;
     let _: unsafe extern "C" fn(u64, *const c_char, u64, *const u8, u64, u64, u64, u64,
         u64, *const c_char, *const c_char, u64, *const c_char, u64, u64, u64) -> *mut c_char = fcb_catalog_stream_open;
+    let _: unsafe extern "C" fn(u64, *const c_char, u64, *const u8, u64, u64, u64, u64,
+        u64, *const c_char, *const c_char, u64, *const c_char, u64, u64, u64, u64, u64)
+        -> *mut c_char = fcb_catalog_stream_open_with_encoding_policy;
     let _: extern "C" fn(u64) -> *mut c_char = fcb_catalog_stream_info;
     let _: extern "C" fn(u64, u64, u64, u64) -> *mut c_char = fcb_catalog_stream_advance;
     let _: extern "C" fn(u64, u64, u64, u64, u64) -> *mut c_char = fcb_catalog_stream_page;
@@ -168,7 +173,7 @@ fn catalog_stream_c_signatures_match_public_header() {
     let _: extern "C" fn(u64) -> u8 = fcb_catalog_stream_cancel;
     let _: extern "C" fn(u64) -> u8 = fcb_catalog_stream_close;
     let header = include_str!("../include/fcb_catalog_stream.h");
-    for name in ["create", "open", "info", "advance", "page", "hit", "stop", "cancel", "close"] {
+    for name in ["create", "open", "open_with_encoding_policy", "info", "advance", "page", "hit", "stop", "cancel", "close"] {
         let symbol = format!("fcb_catalog_stream_{name}(");
         assert_eq!(header.matches(&symbol).count(), 1, "{symbol}");
     }
@@ -306,9 +311,142 @@ fn count_only_text_and_raw_queries_report_matches_without_witnesses() {
         };
         assert!(take(first).contains("\"status\":\"ok\""));
         let terminal = drain(handle);
+        assert!(terminal.contains(if raw { "\"requested_encoding\":null" }
+            else { "\"requested_encoding\":\"auto\"" }), "{terminal}");
         assert_eq!(number(&terminal, "matches_seen"), 2);
         assert_eq!(number(&terminal, "retained_hits"), 0);
         assert!(terminal.contains("\"match_count_complete\":true"));
         assert_eq!(fcb_catalog_stream_close(handle), 1);
     }
+}
+
+#[test]
+fn explicit_catalog_decoders_retain_bomless_utf16_windows_and_immutable_receipts() {
+    let _guard = FFI_TEST_LOCK.lock().unwrap();
+    let needle = "😀 Cafe\u{301}";
+    for (encoding, name, expected_hex) in [
+        (2, "utf16le", "3dd800de200043006100660065000103"),
+        (3, "utf16be", "d83dde00002000430061006600650301"),
+    ] {
+        let root = root();
+        fs::write(root.join(".gitignore"), b"ignored.rs\n").unwrap();
+        let path = root.join("ignored.rs");
+        let content = format!("{needle} first\n{needle} second\n");
+        let bytes: Vec<_> = content.encode_utf16().flat_map(|unit|
+            if encoding == 2 { unit.to_le_bytes() } else { unit.to_be_bytes() }).collect();
+        fs::write(&path, &bytes).unwrap();
+        let root = CString::new(root.to_str().unwrap()).unwrap();
+        let extensions = CString::new("rs").unwrap();
+        let handle = fcb_catalog_stream_create(); assert_ne!(handle, 0);
+        let mut query = needle.as_bytes().to_vec();
+        let initial = take(unsafe { fcb_catalog_stream_open_with_encoding_policy(handle, root.as_ptr(),
+            11, query.as_ptr(), query.len() as u64, 0, 1, 1, 1, extensions.as_ptr(),
+            std::ptr::null(), 0, std::ptr::null(), 1, 1024, 1024, 1, encoding) });
+        query.fill(b'x');
+        drop(extensions);
+        let requested = format!("\"requested_encoding\":\"{name}\"");
+        assert!(initial.contains(&requested), "{initial}");
+        assert!(initial.contains("\"discovery_policy\":\"all-regular-files/no-rule-files-v1\""));
+        assert_eq!(number(&initial, "payload_bytes_read"), 0);
+        let advanced = take(fcb_catalog_stream_advance(handle, 11, 1, 2));
+        let replay = take(fcb_catalog_stream_advance(handle, 11, 1, 256));
+        assert_eq!(number(&advanced, "revision"), number(&replay, "revision"));
+        assert_eq!(number(&advanced, "payload_bytes_read"), number(&replay, "payload_bytes_read"));
+        let complete = drain(handle);
+        let revision = number(&complete, "revision");
+        assert!(complete.contains("\"search_complete\":true"), "{complete}");
+        assert_eq!(number(&complete, "matches_seen"), 2);
+        assert_eq!(number(&complete, "skipped_matches"), 1);
+        assert_eq!(number(&complete, "retained_hits"), 1);
+        assert_eq!(number(&complete, "payload_bytes_read"), bytes.len() as u64);
+        let page = take(fcb_catalog_stream_page(handle, 11, revision, 0, 32));
+        let info = take(fcb_catalog_stream_info(handle));
+        let stopped = take(fcb_catalog_stream_stop(handle, 11));
+        for receipt in [&advanced, &replay, &complete, &page, &info, &stopped] {
+            assert!(receipt.contains(&requested), "{receipt}");
+        }
+        fs::write(&path, b"the live source changed").unwrap();
+        let pointer = fcb_catalog_stream_hit(handle, 11, revision, 0);
+        assert_eq!(fcb_catalog_stream_close(handle), 1);
+        let hit = take(pointer);
+        assert!(hit.contains(&requested), "{hit}");
+        assert!(hit.contains(&format!("\"encoding\":\"{name}\"")), "{hit}");
+        assert!(hit.contains(&format!("\"text\":\"{needle}\"")), "{hit}");
+        assert!(hit.contains(&format!("\"original_hex\":\"{expected_hex}\"")), "{hit}");
+        assert!(hit.contains("\"original_range\":{\"start\":\"30\",\"end\":\"46\"}"), "{hit}");
+        assert!(hit.contains("\"additional_source_bytes_read\":\"0\""));
+    }
+}
+
+#[test]
+fn explicit_catalog_decoders_reach_all_text_modes_and_do_not_switch_for_conflicting_boms() {
+    let _guard = FFI_TEST_LOCK.lock().unwrap();
+    for (encoding, name) in [(1, "utf8"), (2, "utf16le"), (3, "utf16be")] {
+        let root = root();
+        let content = "needle needle_tail NEEDLE required";
+        let bytes: Vec<u8> = match encoding {
+            1 => [b"\xef\xbb\xbf".as_slice(), content.as_bytes()].concat(),
+            2 => content.encode_utf16().flat_map(u16::to_le_bytes).collect(),
+            _ => content.encode_utf16().flat_map(u16::to_be_bytes).collect(),
+        };
+        fs::write(root.join("source.rs"), bytes).unwrap();
+        let root = CString::new(root.to_str().unwrap()).unwrap();
+        for (mode, case_sensitive, query) in [(0, 1, "needle"), (1, 0, "needle"), (2, 1, "needle required")] {
+            let handle = fcb_catalog_stream_create(); assert_ne!(handle, 0);
+            let initial = take(unsafe { fcb_catalog_stream_open_with_encoding_policy(handle,
+                root.as_ptr(), 11, query.as_ptr(), query.len() as u64, mode, case_sensitive, 1, 0,
+                std::ptr::null(), std::ptr::null(), 0, std::ptr::null(), 32, 1024, 1024, 0, encoding) });
+            assert!(initial.contains("\"status\":\"ok\""), "{initial}");
+            let complete = drain(handle);
+            assert!(complete.contains(&format!("\"requested_encoding\":\"{name}\"")), "{complete}");
+            assert!(complete.contains("\"search_complete\":true"), "{complete}");
+            assert_eq!(number(&complete, "matches_seen"), 2, "{complete}");
+            assert_eq!(fcb_catalog_stream_close(handle), 1);
+        }
+    }
+    let root = root();
+    fs::write(root.join("utf16.rs"), b"\xff\xfen\0e\0e\0d\0l\0e\0").unwrap();
+    let root = CString::new(root.to_str().unwrap()).unwrap();
+    let handle = fcb_catalog_stream_create(); assert_ne!(handle, 0);
+    let initial = take(unsafe { fcb_catalog_stream_open_with_encoding_policy(handle, root.as_ptr(),
+        11, b"needle".as_ptr(), 6, 0, 1, 1, 0, std::ptr::null(), std::ptr::null(),
+        0, std::ptr::null(), 32, 1024, 1024, 0, 1) });
+    assert!(initial.contains("\"requested_encoding\":\"utf8\""));
+    let complete = drain(handle);
+    assert_eq!(number(&complete, "unsupported_files"), 1, "{complete}");
+    assert_eq!(number(&complete, "matches_seen"), 0);
+    assert!(complete.contains("\"search_complete\":false"));
+    assert_eq!(fcb_catalog_stream_close(handle), 1);
+}
+
+#[test]
+fn explicit_catalog_decoder_and_window_refusals_precede_every_foreign_pointer_read() {
+    let _guard = FFI_TEST_LOCK.lock().unwrap();
+    let handle = fcb_catalog_stream_create(); assert_ne!(handle, 0);
+    let dangling = std::ptr::NonNull::<u8>::dangling().as_ptr();
+    for (policy, encoding, start_after, matches) in [
+        (0, 4, 0, 32), (1, u64::MAX, 0, 32), (2, 2, 0, 32),
+        (0, 2, u64::MAX, 0), (1, 3, u64::MAX - 32, 32),
+        (0, 1, u64::MAX, 1),
+    ] {
+        let error = take(unsafe { fcb_catalog_stream_open_with_encoding_policy(handle,
+            dangling.cast(), 11, dangling, 1, 0, 1, 1, start_after, dangling.cast(),
+            dangling.cast(), 0, dangling.cast(), matches, 1024, 1024, policy, encoding) });
+        assert!(error.contains("CATALOG_STREAM_HANDLE_INVALID_ARGUMENT"), "{error}");
+        assert!(error.len() < 4096);
+        assert!(take(fcb_catalog_stream_info(handle)).contains("CATALOG_STREAM_HANDLE_NOT_OPEN"));
+    }
+    // Legacy text admission shares the checked result-window arithmetic.
+    let error = take(unsafe { fcb_catalog_stream_open(handle, dangling.cast(), 11, dangling,
+        1, 0, 1, 1, u64::MAX, dangling.cast(), dangling.cast(), 0, dangling.cast(), 32, 1024, 1024) });
+    assert!(error.contains("CATALOG_STREAM_HANDLE_INVALID_ARGUMENT"), "{error}");
+    let root = root();
+    fs::write(root.join("source.rs"), b"n\0e\0e\0d\0l\0e\0").unwrap();
+    let root = CString::new(root.to_str().unwrap()).unwrap();
+    let initial = take(unsafe { fcb_catalog_stream_open_with_encoding_policy(handle, root.as_ptr(),
+        11, b"needle".as_ptr(), 6, 0, 1, 1, 0, std::ptr::null(), std::ptr::null(),
+        0, std::ptr::null(), 32, 1024, 1024, 0, 2) });
+    assert!(initial.contains("\"status\":\"ok\""), "{initial}");
+    assert_eq!(number(&drain(handle), "matches_seen"), 1);
+    assert_eq!(fcb_catalog_stream_close(handle), 1);
 }

@@ -101,21 +101,27 @@ fn catalog_stream_searches_beyond_atlas_prefix_and_retains_evicted_page_witnesse
 
 #[test]
 fn catalog_stream_cancel_and_lost_open_delivery_preserve_accepted_query() {
-    let root = root(); fs::write(root.join("source.rs"), b"needle\n").unwrap();
+    let root = root(); fs::write(root.join("source.rs"), b"n\0e\0e\0d\0l\0e\0\n\0").unwrap();
     let streams = CatalogStreamSessions::new(); let first = streams.create().unwrap();
     let mut polls = 0;
-    streams.open(first, &root, 7, "needle", options(), || { polls += 1; false }).unwrap();
+    streams.open_text_with_encoding(first, &root, 7, "needle", options(),
+        CatalogDiscoveryPolicy::RepositoryRules, Encoding::Utf16Le, || { polls += 1; false }).unwrap();
     streams.close(first).unwrap(); assert!(polls > 0);
     let handle = streams.create().unwrap(); let mut at = 0;
-    let lost = streams.open(handle, &root, 7, "needle", options(), || {
+    let lost = streams.open_text_with_encoding(handle, &root, 7, "needle", options(),
+        CatalogDiscoveryPolicy::RepositoryRules, Encoding::Utf16Le, || {
         at += 1;
         if at == polls { streams.cancel(handle).unwrap(); }
         false
     });
     assert!(matches!(lost, Err(AccessError::Canceled)));
     let recovered = info(&streams, handle);
+    assert!(recovered.contains("\"requested_encoding\":\"utf16le\""), "{recovered}");
     assert_eq!(number(&recovered, "revision"), 1);
     assert_eq!(number(&recovered, "payload_bytes_read"), 0);
+    // Recovery and an attempted second open cannot change the accepted decoder.
+    assert!(matches!(streams.open_text_with_encoding(handle, &root, 7, "needle", options(),
+        CatalogDiscoveryPolicy::RepositoryRules, Encoding::Utf16Be, || false), Err(AccessError::AlreadyOpen)));
     let mut visits = 0;
     let canceled = streams.execute(handle, Command::Advance { generation: 7, after_revision: 1, max_steps: 256 }, || {
         visits += 1;
@@ -124,8 +130,12 @@ fn catalog_stream_cancel_and_lost_open_delivery_preserve_accepted_query() {
     });
     assert!(matches!(canceled, Err(AccessError::Canceled)));
     let complete = drain(&streams, handle);
+    assert!(complete.contains("\"requested_encoding\":\"utf16le\""), "{complete}");
     assert_eq!(number(&complete, "matches_seen"), 1, "{complete}");
     assert!(complete.contains("\"search_complete\":true"));
+    let hit = streams.execute(handle, Command::Hit { generation: 7,
+        revision: number(&complete, "revision"), position: 0 }, || false).unwrap();
+    assert!(hit.as_str().contains("\"original_hex\":\"6e006500650064006c006500\""));
     streams.close(handle).unwrap();
 }
 

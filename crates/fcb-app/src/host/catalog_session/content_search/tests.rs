@@ -216,6 +216,67 @@ fn text_occurrences_and_expressions_keep_encoding_scope_and_original_witnesses()
 }
 
 #[test]
+fn explicit_bomless_utf16_keeps_cross_chunk_expression_evidence_and_partial_coverage() {
+    let phrase = "😀 Cafe\u{301}";
+    for (little, encoding, detected, name) in [
+        (true, Encoding::Utf16Le, DetectedEncoding::Utf16Le, "utf16le"),
+        (false, Encoding::Utf16Be, DetectedEncoding::Utf16Be, "utf16be"),
+    ] {
+        let root = fixture("explicit-expression");
+        // The supplementary scalar straddles the 16 KiB source-read boundary.
+        // The required term arrives much later, so its first witness is tentative.
+        let content = format!("{}{phrase}{}required", " ".repeat(8191), " ".repeat(65_536));
+        let bytes = utf16(&content, little)[2..].to_vec();
+        fs::write(root.join("source.rs"), &bytes).unwrap();
+        let query = format!("\"{phrase}\" required");
+        let mut options = CatalogContentSearchOptions { mode: CatalogContentSearchMode::Expression, ..counted() };
+        let mut session = CatalogContentSearchSession::open_text_with_encoding(owner(78310), &root, 7,
+            &query, options.clone(), CatalogDiscoveryPolicy::RepositoryRules, encoding, || false).unwrap();
+        let requested = format!("\"requested_encoding\":\"{name}\"");
+        for _ in 0..16 {
+            if session.io.bytes_read > 0 { break; }
+            let progress = session.advance(7, session.revision, 1, || false).unwrap();
+            assert!(progress.as_str().contains(&requested));
+        }
+        assert_eq!(session.io.bytes_read, 16 * 1024);
+        assert!(session.more());
+        assert!(session.hits.is_empty());
+        let io = session.io;
+        let revision = session.revision;
+        let page = session.page(7, revision, 0, 32, || false).unwrap();
+        assert!(page.as_str().contains(&requested));
+        assert_eq!(session.io, io, "paused receipt reads must not complete the expression");
+        finish(&mut session);
+        assert!(session.complete());
+        assert_eq!(session.matches_seen, 1);
+        assert_eq!(session.hits[0].range.start().get(), 16_382);
+        assert_eq!(session.hits[0].range.end().get(), 16_398);
+        assert_eq!(session.hits[0].file.encoding, Some(detected));
+        assert_eq!(session.witnesses, utf16(phrase, little)[2..]);
+        assert_eq!(session.matched_text, phrase);
+        assert_eq!(session.io.bytes_read, bytes.len() as u64);
+        let hit = session.hit(7, session.revision, 0, || false).unwrap();
+        assert!(hit.as_str().contains(&requested));
+        let excerpt = session.retained_excerpt(7, session.revision, 0, || false).unwrap();
+        assert_eq!(excerpt.encoding(), detected);
+        drop(excerpt);
+
+        // A valid early match cannot qualify an unread later predicate.
+        options.limits.max_scan_bytes = 32 * 1024;
+        let mut limited = CatalogContentSearchSession::open_text_with_encoding(owner(78311), &root, 8,
+            &query, options, CatalogDiscoveryPolicy::RepositoryRules, encoding, || false).unwrap();
+        finish(&mut limited);
+        assert!(!limited.complete());
+        assert_eq!(limited.matches_seen, 0);
+        assert!(limited.hits.is_empty());
+        assert_eq!(limited.io.bytes_read, 32 * 1024);
+        let report = limited.info(|| false).unwrap();
+        assert!(report.as_str().contains(&requested));
+        assert!(report.as_str().contains("\"search_complete\":false"));
+    }
+}
+
+#[test]
 fn later_windows_skip_occurrences_without_retaining_their_paths_or_witnesses() {
     let root = fixture("later-window");
     fs::write(root.join("many.txt"), b"banana banana banana").unwrap();

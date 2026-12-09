@@ -68,6 +68,26 @@ char *fcb_catalog_stream_open_with_policy(uint64_t handle, const char *root,
     const char *path, uint64_t max_matches, uint64_t max_scan_bytes,
     uint64_t max_read_calls, uint64_t discovery_policy);
 
+/* Additive explicit text decoder with the same discovery policy and scopes.
+ * encoding: 0 auto (UTF-8 or BOM-marked UTF-16), 1 UTF-8, 2 UTF-16LE, 3 UTF-16BE.
+ * Explicit UTF-16 also reads BOM-less sources. The selected decoder applies to
+ * every admitted file; it skips a matching BOM and does not switch decoders
+ * for a conflicting BOM. Malformed text retains ordinary unsupported coverage.
+ * Both older text opens keep encoding=0. The query itself remains UTF-8.
+ *
+ * Info/advance/page/hit/stop echo immutable requested_encoding as auto, utf8,
+ * utf16le or utf16be; each retained hit reports its actual encoding separately.
+ * Changing a decoder or opening another ordinal window requires a fresh handle.
+ * Every scalar, including encoding and start_after + max_matches + 1 overflow,
+ * is checked before reading any foreign pointer or opening the handle.
+ */
+char *fcb_catalog_stream_open_with_encoding_policy(uint64_t handle, const char *root,
+    uint64_t generation, const uint8_t *query, uint64_t query_bytes, uint64_t mode,
+    uint64_t case_sensitive, uint64_t count_all, uint64_t start_after,
+    const char *extensions, const char *filenames, uint64_t path_kind,
+    const char *path, uint64_t max_matches, uint64_t max_scan_bytes,
+    uint64_t max_read_calls, uint64_t discovery_policy, uint64_t encoding);
+
 /* Exact original-byte variants. query is 1..1024 arbitrary readable bytes;
  * embedded NUL, malformed text, BOMs and partial code units are valid needles.
  * Matching is always case-sensitive and has no decoder/normalization contract.
@@ -77,8 +97,9 @@ char *fcb_catalog_stream_open_with_policy(uint64_t handle, const char *root,
  * foreign input is read. The ordinary raw entry selects discovery_policy=0.
  *
  * Responses identify mode=exact-raw-bytes, needle=null, canonical needle_hex
- * and decimal needle_bytes. Hit witnesses use encoding=raw-bytes, text=null
- * and exact original_hex; bounded context retains bytes without guessing text.
+ * and decimal needle_bytes, with requested_encoding=null. Hit witnesses use
+ * encoding=raw-bytes, text=null and exact original_hex; bounded context retains
+ * bytes without guessing text.
  * Info/advance/page/hit/stop/cancel/close reuse the same immutable query owner.
  * A retained witness proves its observed extent, never an atomic whole file or
  * workspace snapshot. Discovery coverage and source/count coverage are separate.
