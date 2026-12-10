@@ -1180,6 +1180,8 @@ those modes retain their existing syntax. For example:
 fcb search source.rs --regex 'fn[ \t]+[A-Za-z_][A-Za-z_0-9]*' --json
 printf 'foo12\nbar7\n' | fcb search --stdin --regex '(foo|bar)[0-9]+' --json
 fcb search repo --workspace --regex '(?:issue|ticket)-[0-9]{2,6}' --json
+fcb search repo --workspace --regex '(?m)^fn\b[^\r\n]*\r?$' --json
+fcb search source.rs --regex '(?s)BEGIN\b.*\bEND' --json
 fcb search repo --workspace --respect-ignores --regex 'TODO[^\n]*' --limit 50 --json
 fcb search repo --workspace --regex '(foo|bar)[0-9]+' --count-all --limit 0 --json
 fcb search huge.rs --offset 1048576 --bytes 32768 --encoding utf16le \
@@ -1193,18 +1195,28 @@ classes, character ranges, grouping (including `(?:...)`), alternation, and
 within the same 256-state limit; large counts and nested expansion that exceed
 that limit are refused before source reads. Groups do not expose submatches.
 The `\d`, `\w`, `\s` classes and their uppercase complements use ASCII
-semantics. Dot excludes LF; `\s` includes LF, so expressions can cross lines.
+semantics. `\b` and `\B` assert a boundary or its absence using the same ASCII
+word repertoire as `\w`; non-ASCII scalars are nonword characters. Dot excludes
+LF by default; leading `(?s)` includes it. `\s` includes LF in either mode.
 Escaped punctuation and `\n`, `\r`, `\t`, `\f`, `\v`, `\0` are supported.
-Lookaround, backreferences, inline flags, lazy repetitions, unknown
+Lookaround, backreferences, unknown or scoped flags, lazy repetitions, unknown
 escapes, nullable whole patterns and repetitions of nullable operands are
 refused before stdin consumption or source discovery. This prevents an
 unsupported expression from silently becoming a different query.
 
 Matches use **leftmost-longest, nonoverlapping** semantics: `(a|aa)+` over
-`aaa aa` yields `aaa` and `aa`, regardless of alternative order. `^`/`$` and
-`\A`/`\z` anchor the entire supplied text domain, including a strict final
-boundary after all content. They do not implicitly anchor every line, accept
-a position before a final newline, or restart at decoder chunks.
+`aaa aa` yields `aaa` and `aa`, regardless of alternative order. By default,
+`^`/`$` anchor the entire supplied text domain, including a strict final
+boundary after all content. Leading `(?m)` additionally recognizes the position
+after an LF for `^` and before an LF for `$`. This is an LF policy: a CR in CRLF
+remains source content, so use `(?m)^name\r?$` to accept either LF or CRLF lines.
+A bare CR does not create a line boundary. `\A`/`\z` always anchor the complete
+supplied domain, even with `(?m)`. Anchors never restart at decoder chunks.
+
+The global flags `(?m)` and `(?s)` may combine as `(?ms)` or `(?sm)` and may
+repeat, but must precede the expression. Scoped flags such as `(?m:...)`, flag
+removal and case-insensitive `(?i)` are refused. Flags affect matching within
+the admitted domain; they do not enlarge a source window or its coverage claim.
 
 For a file window, the supplied domain is exactly its admitted decoded text.
 `anchor_scope: "retained-text-window"` and `regex_input_range` name this domain.

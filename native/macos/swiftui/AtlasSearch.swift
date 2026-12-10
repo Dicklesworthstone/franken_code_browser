@@ -360,7 +360,7 @@ enum AtlasSearchMode: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .text: return "Exact, case-sensitive decoded text in the admitted files."
         case .expression: return "Quoted phrases, required terms, -excluded terms, path: and lang: filters. All terms apply to the same captured file; results select the first positive term."
-        case .regex: return "Case-sensitive Unicode scalar patterns with groups, alternation, classes, * + ? and {m,n} counts. Matches are leftmost-longest and nonoverlapping. Complete captures admit at most 1 MiB of original and decoded text; all matches in completed files are counted within the work limit."
+        case .regex: return "Case-sensitive Unicode scalar patterns with groups, classes, counts, leading (?m) / (?s), and ASCII \\b word boundaries. Matches are leftmost-longest and nonoverlapping. Complete captures admit at most 1 MiB of original and decoded text; all matches in completed files are counted within the work limit."
         case .symbols: return "Heuristic declaration candidates with optional Unicode lowercase matching. Use lexical named ancestors, such as Service.run or api::module::run, to narrow a name; compiler resolution and references are not claimed."
         case .headings: return "Markdown heading names with optional Unicode lowercase matching, canonical slugs and original source ranges."
         case .occurrences: return "Whole-token names with optional Unicode lowercase matching, including comments and literals. Shared token rules preserve original spelling and byte ranges without normalization; results do not establish compiler-resolved references. Atlas captures admit up to 1 MiB per file; Reader and saved-repository captures admit up to 32 MiB. Unsupported text encoding remains outside coverage."
@@ -582,7 +582,7 @@ enum AtlasSearchError: Error, Sendable {
             case "QUERY_LIMIT_EXCEEDED": return "The expression exceeds its supported limits, including at most 64 terms and filters."
             case "REGEX_EMPTY", "REGEX_PATTERN_TOO_LONG": return "Enter a Regex pattern of 1–1,024 UTF-8 bytes."
             case "REGEX_SYNTAX": return "The Regex pattern has invalid syntax. Check groups, character classes, ranges and escapes."
-            case "REGEX_UNSUPPORTED_SYNTAX": return "This Regex supports groups, (?:...), alternation, classes, ranges, * + ? and {m,n} counts, ASCII \\d \\w \\s escapes, and whole-input anchors. Flags, lookaround, backreferences and lazy repetitions are unavailable."
+            case "REGEX_UNSUPPORTED_SYNTAX": return "This Regex supports groups, classes, repetition counts, leading (?m) / (?s), ASCII \\d \\w \\s and \\b / \\B, and strict \\A / \\z anchors. Other or scoped flags, lookaround, backreferences and lazy repetitions are unavailable."
             case "REGEX_NULLABLE_PATTERN", "REGEX_NULLABLE_REPETITION": return "This Regex can match empty text or repeats an empty-match expression. Require at least one character in every match and repeated operand."
             case "REGEX_STATE_LIMIT", "REGEX_NESTING_LIMIT": return "The Regex exceeds its bounded complexity limit. Simplify its groups, alternatives or character classes."
             case "ATLAS_REGEX_MATCH_WITNESS_LIMIT": return "A retained Regex match exceeds 16 KiB of original or decoded text. Narrow the pattern so each selectable match fits the exact-witness limit."

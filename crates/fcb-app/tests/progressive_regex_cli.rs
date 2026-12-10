@@ -142,6 +142,31 @@ fn counted_groups_share_progressive_json_and_stream_occurrences() {
 }
 
 #[test]
+fn dotall_and_strict_anchors_apply_to_each_complete_progressive_member() {
+    let tree = Tree::new("assertions");
+    let sources = ["BEGIN\nfirst\nEND", "BEGIN\nsecond\nEND"];
+    tree.file("a.rs", sources[0].as_bytes());
+    tree.file("b.rs", sources[1].as_bytes());
+    tree.file("c.rs", b"BEGIN\nunfinished");
+    let flags = ["--regex", r"(?s)\ABEGIN\b.*\bEND\z"];
+    let (code, result) = invoke(&tree.0, &flags);
+    assert_eq!(code, EXIT_OK);
+    assert_eq!(result.get("summary").get("matches_seen").number(), 2);
+    assert!(result.get("summary").get("match_count_complete").flag());
+    let hits = result.get("hits").array();
+    for (hit, source) in hits.iter().zip(sources) {
+        assert_eq!(hit.get("matched_text").text(), source);
+        assert_eq!(bounds(hit.get("original_range")), (0, source.len() as u64));
+        assert_eq!(hit.get("original_hex").text(), hex(source.as_bytes()));
+    }
+    let (stream_code, rows) = stream(&tree.0, &flags);
+    assert_eq!(stream_code, code);
+    let streamed: Vec<_> = rows.iter().filter(|row| row.get("type").text() == "match")
+        .map(|row| row.get("match")).collect();
+    assert_eq!(streamed, hits.iter().collect::<Vec<_>>());
+}
+
+#[test]
 fn oversized_malformed_and_io_limited_members_never_turn_into_complete_no_match() {
     let tree = Tree::new("coverage");
     tree.file("valid.rs", b"foo12");

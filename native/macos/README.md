@@ -2121,10 +2121,13 @@ case-sensitive Unicode scalars, groups (including `(?:...)`), alternation,
 character classes and ranges, `*`, `+`, `?`, `{m}`, `{m,n}`, `{m,}` repetition,
 ASCII `\d`, `\w`, `\s` classes and their negations. Counted expansion must fit
 the same 256-state limit, including nested counts.
-Dot excludes LF. `^`, `$`, `\A` and `\z` anchor the entire decoded input.
+Dot excludes LF unless leading `(?s)` enables dot-all. `^` and `$` anchor the
+entire decoded input unless leading `(?m)` also enables LF line boundaries;
+`\A` and `\z` remain strict input anchors. `\b` and `\B` use ASCII word
+boundaries. The two global flags may combine as `(?ms)` and may repeat.
 `\0` can match a decoded NUL. Matching chooses the earliest start and the longest
 match at that position, then resumes after it. Empty matches, nullable repeated
-operands, lookaround, backreferences, flags and lazy repetitions are
+operands, lookaround, backreferences, unknown or scoped flags and lazy repetitions are
 explicitly refused. Native code does not reinterpret or execute the pattern.
 
 **Match case** and **Count all matches** stay checked in Regex mode. The other
@@ -4334,21 +4337,31 @@ matches while retaining only a bounded navigation page. **Next hit** and
 | Pattern form | Meaning |
 |---|---|
 | Literal Unicode text | Exact scalar spelling; no normalization or case folding |
-| `.` | Any one scalar except LF; CR and NUL remain ordinary source characters |
+| `.` | Any one scalar except LF by default; leading `(?s)` includes LF |
 | `[abc]`, `[a-z]`, `[^0-9]` | Character classes, inclusive scalar ranges and negation |
 | `(first\|second)`, `(?:first\|second)` | Grouping and alternatives; no submatch captures |
 | `*`, `+`, `?` | Repetition of the preceding atom or group |
 | `{m}`, `{m,n}`, `{m,}` | Exact, bounded or open counts within the 256-state engine limit |
 | `\d`, `\w`, `\s` | ASCII digit, word and whitespace classes; uppercase forms negate them |
-| `^`, `$`, `\A`, `\z` | The beginning or end of the complete decoded capture, never a visible page or individual line |
+| `^`, `$` | Complete-input boundaries by default; leading `(?m)` also enables LF line boundaries |
+| `\A`, `\z` | Strict boundaries of the complete decoded capture, regardless of flags or visible page |
+| `\b`, `\B` | ASCII word boundary or its absence, using the same repertoire as `\w` |
+| `(?m)`, `(?s)`, `(?ms)`, `(?sm)` | Global multiline and dot-all flags at the beginning of the pattern; repetitions are idempotent |
 | `\0` | A NUL scalar in the decoded source |
 
 Grouping does not expose submatch captures. Patterns that can match empty text,
 including `a*`, a bare anchor or an empty alternative, are refused. Repetition
-of a nullable group is also refused. Lookaround, backreferences, inline flags,
+of a nullable group is also refused. Lookaround, backreferences, unknown or scoped flags,
 and lazy repetition receive an explicit syntax
 error rather than another interpretation. The existing Expression mode keeps
 its literal-term grammar; choose Regex explicitly.
+
+Multiline boundaries use LF only. A CR in CRLF remains part of the source:
+`(?m)^name$` matches an LF line, while `(?m)^name\r?$` accepts LF or CRLF.
+Bare CR does not create a new line. Word boundaries are ASCII, so a non-ASCII
+scalar next to an ASCII letter forms a boundary. Neither setting changes
+source coverage or decoder boundaries. Scoped flags, flag removal and `(?i)`
+case folding remain unsupported.
 
 The first native profile admits **1 MiB of original source and 1 MiB of decoded
 UTF-8**, patterns up to **1,024 UTF-8 bytes**, and at most **256 engine states**.

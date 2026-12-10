@@ -106,6 +106,31 @@ fn counted_groups_keep_copy_authority_after_rejected_replacement() {
 }
 
 #[test]
+fn combined_flags_and_word_assertions_select_the_longest_retained_block() {
+    let text = "\u{feff}😀\nBEGIN\nfoo\nEND\r\nnoise\nBEGIN\nbar\nEND";
+    let spelling = &text[text.find("BEGIN").unwrap()..];
+    for encoding in 0..3 {
+        let bytes = encoded(text, encoding);
+        let mut source = reader(&bytes);
+        let found = json(&source.search_regex_page(1, r"(?ms)^\bBEGIN\b.*\bEND\b$", 0, 2,
+            bytes.len() as u64, || false).unwrap());
+        assert!(found.get("match_count_complete").flag());
+        assert_eq!(found.get("matches_seen").number(), 1);
+        let hit = &found.get("hits").array()[0];
+        let witness = hex(&encoded(spelling, encoding));
+        let start = encoded(&text[..text.find("BEGIN").unwrap()], encoding).len() as u64;
+        assert_eq!(hit.get("matched_text").text(), spelling);
+        assert_eq!(hit.get("original_range").get("start").number(), start);
+        assert_eq!(hit.get("original_range").get("end").number(), bytes.len() as u64);
+        assert_eq!(hit.get("original_hex").text(), witness);
+        let selected = json(&source.hit_window(1, 0, 128, || false).unwrap());
+        assert_eq!(selected.get("selection").get("original_hex").text(), witness);
+        assert_eq!(selected.get("additional_source_bytes_read").number(), 0);
+        assert_eq!(json(&source.copy_hit(1, 0, || false).unwrap()).get("original_hex").text(), witness);
+    }
+}
+
+#[test]
 fn regex_witnesses_preserve_nul_and_interior_bom_scalars() {
     for encoding in 0..3 {
         let bytes = encoded("\u{feff}p\u{feff}q x\0😀", encoding);

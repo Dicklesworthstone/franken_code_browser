@@ -167,6 +167,69 @@ fn whole_input_anchors_nonoverlapping_matches_and_interior_bom_are_not_literal_s
 }
 
 #[test]
+fn counted_line_and_word_assertions_replay_exact_frozen_sources_without_personal_notes() {
+    let pattern = r"(?ms)^\b(?:id|ref)\d{2,3}\b(?:.{2}END)?$";
+    let first_text = "\u{feff}😀 header\nid1\nid22\nxid33\nid4444\nref333\nxEND\n";
+    let block = "ref333\nxEND";
+    for encoding in 0..3 {
+        let mut s = session();
+        let first = keep(&mut s, source(1, 1, &encoded(first_text, encoding)));
+        let alias = apply(&mut s, DeskCommand::Duplicate(first)).unwrap();
+        let second = keep(&mut s, source(1, 2, &encoded("\u{feff}ref99\nid77\n", encoding)));
+        apply(&mut s, DeskCommand::Annotate { pane: first,
+            label: "Personal note".into(), body: "id88\nref66\nxEND\n".into() });
+        let frozen = s.model().revision();
+        let page = begin(&mut s, 1, pattern, 2, 1000, true, 0);
+        assert!(page.get("search_complete").flag());
+        assert!(page.get("match_count_complete").flag());
+        assert_eq!(page.get("source_count").number(), 2);
+        assert_eq!(page.get("duplicate_panes").number(), 1);
+        assert_eq!(page.get("matches_seen").number(), 4);
+        assert_eq!(page.get("retained_hits").number(), 2);
+        assert_eq!(page.get("next_start_after").number(), 2);
+        // Counted digits plus the right word boundary exclude both id1 and
+        // id4444. Dot-all consumes the LF in the second exact source witness.
+        witness(&page.get("hits").array()[0], "id22", "\u{feff}😀 header\nid1\n", encoding);
+        witness(&page.get("hits").array()[1], block,
+            "\u{feff}😀 header\nid1\nid22\nxid33\nid4444\n", encoding);
+        counters(&page);
+        assert_eq!(activate(&mut s, 1, 1), first);
+        assert_eq!(json(&s.copy_selection(s.model().revision(), first, || false).unwrap())
+            .get("original_hex").text(), hex(&encoded(block, encoding)));
+
+        assert_eq!(s.search_open_captures_regex(s.model().revision(), 2,
+            r"(?m:ref\d{2,3})", 2, 1000, true, 0, || false).err(),
+            Some(DeskSessionError::Regex(RegexError::UnsupportedSyntax)));
+        assert_eq!(s.accepted_open_query(), Some(1));
+        apply(&mut s, DeskCommand::Close(first));
+        keep(&mut s, source(1, 3, &encoded("\u{feff}id88\n", encoding)));
+        assert_eq!(activate(&mut s, 1, 1), alias);
+        assert_eq!(json(&s.copy_selection(s.model().revision(), alias, || false).unwrap())
+            .get("original_hex").text(), hex(&encoded(block, encoding)));
+
+        let later = next(&mut s, 1, 3);
+        assert_eq!(later.get("scope_generation").number(), 1);
+        assert_eq!(later.get("scope_model_revision").number(), frozen);
+        assert_eq!(later.get("source_count").number(), 2);
+        assert_eq!(later.get("matches_seen").number(), 4);
+        assert_eq!(later.get("next_start_after"), &Json::Null);
+        let hits = later.get("hits").array();
+        assert_eq!(hits.len(), 2);
+        for (index, (text, prefix)) in [("ref99", "\u{feff}"), ("id77", "\u{feff}ref99\n")]
+            .into_iter().enumerate() {
+            assert_eq!(hits[index].get("scope_occurrence_id").number(), index as u64 + 3);
+            assert_eq!(hits[index].get("source_occurrence_id").number(), index as u64 + 1);
+            assert_eq!(hits[index].get("source_revision").number(), 2);
+            witness(&hits[index], text, prefix, encoding);
+        }
+        assert_eq!(activate(&mut s, 3, 1), second);
+        assert_eq!(json(&s.copy_selection(s.model().revision(), second, || false).unwrap())
+            .get("original_hex").text(), hex(&encoded("id77", encoding)));
+        counters(&later);
+    }
+}
+
+#[test]
 fn oversized_malformed_and_decoded_limited_members_do_not_hide_later_healthy_sources() {
     let mut s = session();
     keep(&mut s, source(1, 1, &vec![b'x'; MAX_REGEX_SOURCE_BYTES + 1]));

@@ -6,9 +6,13 @@
 //! literals, `.`, classes/ranges/negation, groups (including `(?:...)`), alternation,
 //! `*`, `+`, `?`, bounded counts `{m}`/`{m,n}`/`{m,}`, and
 //! ASCII `\d`, `\w`, `\s` classes (including their uppercase complements).
-//! `^`/`$` and `\A`/`\z` denote the complete input's boundaries; dot excludes LF.
+//! By default `^`/`$` denote complete-input boundaries and dot excludes LF.
+//! Leading global `(?m)` makes `^`/`$` also recognize LF line boundaries;
+//! `(?s)` lets dot include LF. Flags combine as `(?ms)` and may repeat.
+//! `\A`/`\z` always denote complete-input boundaries. `\b`/`\B` assert ASCII
+//! word/nonword boundaries, using the same word repertoire as `\w`.
 //! Escapes include `\n`, `\r`, `\t`, `\f`, `\v`, `\0` and literal punctuation.
-//! Flags, lookaround, backreferences, lazy repetitions and unknown escapes
+//! Other or scoped flags, lookaround, backreferences, lazy repetitions and unknown escapes
 //! are rejected rather than interpreted as a different expression.
 //!
 //! Matches are leftmost-longest and nonoverlapping. Nullable whole patterns and
@@ -145,9 +149,9 @@ impl RegexResult {
 #[derive(Clone, Copy, Debug)]
 enum ClassItem { Range(char, char), Digit(bool), Word(bool), Space(bool) }
 #[derive(Clone, Debug)]
-enum Predicate { Literal(char), Dot, Class { negated: bool, items: Vec<ClassItem> } }
+enum Predicate { Literal(char), Dot(bool), Class { negated: bool, items: Vec<ClassItem> } }
 #[derive(Clone, Copy, Debug)]
-enum Anchor { Start, End }
+enum Anchor { Start, End, LineStart, LineEnd, WordBoundary(bool) }
 #[derive(Debug)]
 enum Instruction {
     Accept,

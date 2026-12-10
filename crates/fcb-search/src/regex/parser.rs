@@ -9,13 +9,18 @@ enum NodeKind {
     Counted { child: usize, minimum: usize, maximum: Option<usize> },
 }
 struct Node { kind: NodeKind, nullable: bool }
-struct Parser<'a> { chars: Peekable<Chars<'a>>, nodes: Vec<Node>, depth: usize }
+struct Parser<'a> {
+    chars: Peekable<Chars<'a>>, nodes: Vec<Node>, depth: usize,
+    multiline: bool, dot_all: bool,
+}
 
 pub(super) fn compile(pattern: &str) -> Result<RegexPattern, RegexError> {
     if pattern.is_empty() { return Err(RegexError::EmptyPattern); }
     if pattern.len() > MAX_REGEX_PATTERN_BYTES { return Err(RegexError::PatternTooLong); }
-    let mut parser = Parser { chars: pattern.chars().peekable(), nodes: Vec::new(), depth: 0 };
+    let mut parser = Parser { chars: pattern.chars().peekable(), nodes: Vec::new(), depth: 0,
+        multiline: false, dot_all: false };
     reserve(&mut parser.nodes, MAX_REGEX_STATES)?;
+    parser.leading_flags()?;
     let root = parser.alternative()?;
     if parser.chars.next().is_some() { return Err(RegexError::Syntax); }
     if parser.nodes[root].nullable { return Err(RegexError::NullablePattern); }
@@ -33,6 +38,27 @@ pub(super) fn compile(pattern: &str) -> Result<RegexPattern, RegexError> {
 }
 
 impl Parser<'_> {
+    /// Only leading global groups qualify. Repeated groups and duplicate m/s
+    /// letters are idempotent; neither nesting nor instruction space grows.
+    fn leading_flags(&mut self) -> Result<(), RegexError> {
+        loop {
+            let mut look = self.chars.clone();
+            if look.next() != Some('(') || look.next() != Some('?') || look.peek() == Some(&':') {
+                return Ok(());
+            }
+            self.chars.next(); self.chars.next();
+            let mut present = false;
+            loop {
+                match self.chars.next() {
+                    Some('m') => { self.multiline = true; present = true; }
+                    Some('s') => { self.dot_all = true; present = true; }
+                    Some(')') if present => break,
+                    Some(_) => return Err(RegexError::UnsupportedSyntax),
+                    None => return Err(RegexError::Syntax),
+                }
+            }
+        }
+    }
     fn node(&mut self, kind: NodeKind, nullable: bool) -> Result<usize, RegexError> {
         if self.nodes.len() == MAX_REGEX_STATES { return Err(RegexError::StateLimit); }
         let id = self.nodes.len(); self.nodes.push(Node { kind, nullable }); Ok(id)
@@ -120,9 +146,9 @@ impl Parser<'_> {
                 return Ok(child);
             }
             '[' => NodeKind::Atom(self.class()?),
-            '.' => NodeKind::Atom(Predicate::Dot),
-            '^' => NodeKind::Anchor(Anchor::Start),
-            '$' => NodeKind::Anchor(Anchor::End),
+            '.' => NodeKind::Atom(Predicate::Dot(self.dot_all)),
+            '^' => NodeKind::Anchor(if self.multiline { Anchor::LineStart } else { Anchor::Start }),
+            '$' => NodeKind::Anchor(if self.multiline { Anchor::LineEnd } else { Anchor::End }),
             '\\' => match self.escape(false)? {
                 Escape::Literal(ch) => NodeKind::Atom(Predicate::Literal(ch)),
                 Escape::Class(item) => NodeKind::Atom(single_class(item)?),
@@ -146,6 +172,7 @@ impl Parser<'_> {
             's' | 'S' => Escape::Class(ClassItem::Space(ch == 'S')),
             'A' if !in_class => Escape::Anchor(Anchor::Start),
             'z' if !in_class => Escape::Anchor(Anchor::End),
+            'b' | 'B' if !in_class => Escape::Anchor(Anchor::WordBoundary(ch == 'B')),
             ch if ch.is_ascii_punctuation() || ch == ' ' => Escape::Literal(ch),
             _ => return Err(RegexError::UnsupportedSyntax),
         })
@@ -209,7 +236,7 @@ fn append(instructions: &mut Vec<Instruction>, instruction: Instruction) -> Resu
 fn copy_predicate(predicate: &Predicate) -> Result<Predicate, RegexError> {
     Ok(match predicate {
         Predicate::Literal(ch) => Predicate::Literal(*ch),
-        Predicate::Dot => Predicate::Dot,
+        Predicate::Dot(dot_all) => Predicate::Dot(*dot_all),
         Predicate::Class { negated, items } => {
             let mut copy = Vec::new(); reserve(&mut copy, items.len())?; copy.extend_from_slice(items);
             Predicate::Class { negated: *negated, items: copy }

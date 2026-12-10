@@ -31,6 +31,7 @@ pub(super) fn scan_text(text: &str, pattern: &RegexPattern, options: RegexOption
     current.resize(pattern.instructions.len(), 0u32);
     next.resize(pattern.instructions.len(), 0u32);
     let mut work = Work { used: 0, limit: options.max_transitions };
+    let bytes = text.as_bytes();
 
     // Zero represents absence; an endpoint is stored as its byte offset + 1.
     // All same-position dependencies precede their users in pattern.order.
@@ -65,6 +66,16 @@ pub(super) fn scan_text(text: &str, pattern: &RegexPattern, options: RegexOption
                     let admitted = match anchor {
                         Anchor::Start => offset == 0,
                         Anchor::End => offset == text.len(),
+                        Anchor::LineStart => offset == 0 || bytes[offset - 1] == b'\n',
+                        Anchor::LineEnd => offset == bytes.len() || bytes[offset] == b'\n',
+                        Anchor::WordBoundary(inverted) => {
+                            // Offsets are scalar boundaries. A byte from a
+                            // multibyte scalar is never an ASCII word byte, so
+                            // both neighbours are classified in constant time.
+                            let before = offset != 0 && word_byte(bytes[offset - 1]);
+                            let after = offset < bytes.len() && word_byte(bytes[offset]);
+                            (before != after) != *inverted
+                        }
                     };
                     if admitted { current[*target] } else { 0 }
                 }
@@ -115,7 +126,7 @@ impl Work {
 fn accepts(predicate: &Predicate, ch: char, work: &mut Work) -> Option<bool> {
     Some(match predicate {
         Predicate::Literal(expected) => ch == *expected,
-        Predicate::Dot => ch != '\n',
+        Predicate::Dot(dot_all) => *dot_all || ch != '\n',
         Predicate::Class { negated, items } => {
             let mut matched = false;
             for item in items {
@@ -132,3 +143,4 @@ fn accepts(predicate: &Predicate, ch: char, work: &mut Work) -> Option<bool> {
         }
     })
 }
+fn word_byte(byte: u8) -> bool { byte.is_ascii_alphanumeric() || byte == b'_' }

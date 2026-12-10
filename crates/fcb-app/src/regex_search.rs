@@ -80,7 +80,7 @@ fn window_search(args: &Arguments, loaded: &Loaded, pattern: &RegexPattern,
     } else {
         out.literal(if whole { "Complete observed-file regex search\n" }
             else { "PARTIAL regex search; completion applies only to the retained text window\n" })?;
-        out.literal("Case-sensitive, leftmost-longest nonoverlapping matches; ^ and $ anchor this text window.\n")?;
+        out.literal("Case-sensitive, leftmost-longest nonoverlapping matches; anchors use the declared pattern flags within this text window.\n")?;
         for hit in &result.matches {
             if canceled() { return Err(AppError::Canceled); }
             human_range(out, text.text_selection(hit.decoded_range)?.original_range)?;
@@ -194,7 +194,7 @@ fn workspace_search(args: &Arguments, plan: &RegexQueryPlan, expression: &str,
         workspace::human_scope(out, &catalog)?;
         workspace::human_completion(out, &catalog, complete,
             "Complete captured-workspace regex search\n", "PARTIAL captured-workspace regex search\n")?;
-        out.literal("Case-sensitive, leftmost-longest nonoverlapping matches; ^ and $ anchor each complete captured member.\n")?;
+        out.literal("Case-sensitive, leftmost-longest nonoverlapping matches; anchors use the declared pattern flags within each complete captured member.\n")?;
         human_count(out, stats.matches_seen, stats.stored_hits, complete)?;
         for hit in report.hits() {
             if canceled() { return Err(AppError::Canceled); }

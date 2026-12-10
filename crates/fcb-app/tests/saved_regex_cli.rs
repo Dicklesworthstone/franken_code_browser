@@ -75,6 +75,28 @@ fn counted_groups_search_saved_utf16_with_original_member_identity() {
 }
 
 #[test]
+fn multiline_word_assertions_keep_saved_member_and_original_byte_identity() {
+    let text = "😀\r\nitem é\r\nitems bad\nitem 二\n";
+    let wide: Vec<_> = [0xfe, 0xff].into_iter()
+        .chain(text.encode_utf16().flat_map(u16::to_be_bytes)).collect();
+    let f = Fixture::new(&[entry(b"src/a", &wide)], true);
+    let (exit, page) = search(&f.path, r"(?m)^\bitem\b[^\r\n]*\r?$", &["--count-all"]);
+    assert_eq!(exit, EXIT_OK);
+    assert!(!page.get("live_roots_accessed").flag());
+    assert_eq!(page.get("matches_seen").number(), 2);
+    assert!(page.get("match_count_complete").flag());
+    for (hit, spelling) in page.get("hits").array().iter().zip(["item é\r", "item 二"]) {
+        let start = text.find(spelling).unwrap(); let end = start + spelling.len();
+        assert_eq!(hit.get("original_range").get("start").number(),
+            2 + (text[..start].encode_utf16().count() * 2) as u64);
+        assert_eq!(hit.get("original_range").get("end").number(),
+            2 + (text[..end].encode_utf16().count() * 2) as u64);
+        assert_eq!(hit.get("decoded_utf8_range").get("start").number(), start as u64);
+        assert_eq!(hit.get("decoded_utf8_range").get("end").number(), end as u64);
+    }
+}
+
+#[test]
 fn invalid_regex_fails_before_io_and_budget_exhaustion_cannot_claim_a_miss() {
     let f = Fixture::new(&[entry(b"a", b"abc"), entry(b"b", b"def")], true);
     let absent = f.root.join("nonexistent.fcbs");

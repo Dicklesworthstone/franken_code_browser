@@ -141,8 +141,33 @@ fn anchors_are_strict_input_boundaries_and_patterns_can_cross_lines() {
 }
 
 #[test]
+fn leading_multiline_and_dotall_flags_preserve_encoded_input_domains() {
+    let source = "😀\r\nfn run() {}\r\nprefix_fn nope\nstruct X\nfn last";
+    for kind in 0..4 {
+        let bytes = encoded(source, kind);
+        let (exit, result) = invoke(&["search", "--stdin", "--regex",
+            r"(?m)^(?:fn|struct)\b[^\r\n]*\r?$", "--json"], &bytes);
+        assert_eq!(exit, EXIT_OK);
+        assert_eq!(result.get("matches_seen").number(), 3);
+        assert!(result.get("match_count_complete").flag());
+        for (hit, spelling) in result.get("hits").array().iter()
+            .zip(["fn run() {}\r", "struct X", "fn last"]) {
+            let start = source.find(spelling).unwrap(); let end = start + spelling.len();
+            assert_eq!(range(hit.get("original_range")),
+                (original_offset(source, start, kind), original_offset(source, end, kind)));
+            assert_eq!(range(hit.get("window_utf8_range")), (start as u64, end as u64));
+        }
+        let (exit, whole) = invoke(&["search", "--stdin", "--regex", r"(?s)\A😀.*\z", "--json"], &bytes);
+        assert_eq!(exit, EXIT_OK);
+        assert_eq!(whole.get("matches_seen").number(), 1);
+        assert_eq!(range(whole.get("hits").array()[0].get("original_range")),
+            (original_offset(source, 0, kind), bytes.len() as u64));
+    }
+}
+
+#[test]
 fn unsupported_patterns_fail_before_io_and_query_grammar_stays_separate() {
-    for pattern in ["a*", "(?=a)a", "(", r"(a)\1", "(?i)a", "a{2,1}", "a+?"] {
+    for pattern in ["a*", "(?=a)a", "(", r"(a)\1", "(?i)a", "a{2,1}", "a+?", "(?m:a)", "a(?s)"] {
         let (exit, result) = invoke_args(&args(&["search", "--stdin", "--regex", pattern, "--json"]), &mut NeverRead);
         assert_eq!(exit, EXIT_ERROR, "{pattern}");
         assert!(result.get("error").get("code").text().starts_with("REGEX_"), "{pattern}");
