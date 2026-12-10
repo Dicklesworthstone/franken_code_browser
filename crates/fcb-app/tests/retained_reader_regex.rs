@@ -78,6 +78,34 @@ fn regex_pages_keep_variable_utf8_utf16_witnesses_and_exact_selection() {
 }
 
 #[test]
+fn counted_groups_keep_copy_authority_after_rejected_replacement() {
+    let text = "\u{feff}😀 id1 id22 ref333 id4444";
+    let pattern = r"(?:id|ref)\d{2,3}";
+    for encoding in 0..3 {
+        let bytes = encoded(text, encoding);
+        let mut source = reader(&bytes);
+        let found = json(&source.search_regex_page(1, pattern, 1, 1,
+            bytes.len() as u64, || false).unwrap());
+        assert_eq!(found.get("matches_seen").number(), 3);
+        let hit = &found.get("hits").array()[0];
+        assert_eq!(hit.get("occurrence_id").number(), 2);
+        assert_eq!(hit.get("matched_text").text(), "ref333");
+        let expected = hex(&encoded("ref333", encoding));
+        let start = encoded(&text[..text.find("ref333").unwrap()], encoding).len() as u64;
+        assert_eq!(hit.get("original_range").get("start").number(), start);
+        assert_eq!(hit.get("original_hex").text(), expected);
+        assert_eq!(source.search_regex_page(2, "id{999999}", 0, 1,
+            bytes.len() as u64, || false).err(), Some(ReaderSessionError::Regex(RegexError::StateLimit)));
+        assert_eq!(source.accepted_generation(), Some(1));
+        assert_eq!(json(&source.copy_hit(1, 0, || false).unwrap()).get("original_hex").text(), expected);
+        let selected = json(&source.hit_window(1, 0, 64, || false).unwrap());
+        assert_eq!(selected.get("selection").get("original_hex").text(), expected);
+        assert_eq!(selected.get("additional_source_bytes_read").number(), 0);
+        assert_eq!(source.capture().bytes(), bytes);
+    }
+}
+
+#[test]
 fn regex_witnesses_preserve_nul_and_interior_bom_scalars() {
     for encoding in 0..3 {
         let bytes = encoded("\u{feff}p\u{feff}q x\0😀", encoding);

@@ -56,6 +56,25 @@ fn scoped_saved_regex_paginates_original_bytes_without_a_live_project() {
 }
 
 #[test]
+fn counted_groups_search_saved_utf16_with_original_member_identity() {
+    let wide: Vec<_> = [0xff, 0xfe].into_iter()
+        .chain("😀 id1 id22 ref333".encode_utf16().flat_map(u16::to_le_bytes)).collect();
+    let f = Fixture::new(&[entry(b"src/a", &wide), entry(b"outside", b"id99")], true);
+    let (exit, page) = search(&f.path, r"(?:id|ref)\d{2,3}",
+        &["--member", "src/a", "--skip-matches", "1", "--limit", "1", "--count-all"]);
+    assert_eq!(exit, EXIT_OK);
+    assert!(!page.get("live_roots_accessed").flag());
+    assert_eq!(page.get("matches_seen").number(), 2);
+    assert!(page.get("match_count_complete").flag());
+    let hit = &page.get("hits").array()[0];
+    assert_eq!(hit.get("occurrence_id").number(), 2);
+    assert_eq!(hit.get("original_range").get("start").number(), 26);
+    assert_eq!(hit.get("original_range").get("end").number(), 38);
+    assert_eq!(hit.get("source_digest").text().len(), 64);
+    assert_eq!(page.get("next_match_offset"), &Json::Null);
+}
+
+#[test]
 fn invalid_regex_fails_before_io_and_budget_exhaustion_cannot_claim_a_miss() {
     let f = Fixture::new(&[entry(b"a", b"abc"), entry(b"b", b"def")], true);
     let absent = f.root.join("nonexistent.fcbs");

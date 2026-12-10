@@ -2117,12 +2117,14 @@ later scope includes files outside the original capture, or the capture omitted
 files, those gaps remain explicit partial coverage until a suitable refresh.
 
 The pattern language and occurrence policy match retained-reader Regex Find:
-case-sensitive Unicode scalars, groups, alternation, character classes and
-ranges, `*`, `+`, `?`, ASCII `\d`, `\w`, `\s` classes and their negations.
+case-sensitive Unicode scalars, groups (including `(?:...)`), alternation,
+character classes and ranges, `*`, `+`, `?`, `{m}`, `{m,n}`, `{m,}` repetition,
+ASCII `\d`, `\w`, `\s` classes and their negations. Counted expansion must fit
+the same 256-state limit, including nested counts.
 Dot excludes LF. `^`, `$`, `\A` and `\z` anchor the entire decoded input.
 `\0` can match a decoded NUL. Matching chooses the earliest start and the longest
 match at that position, then resumes after it. Empty matches, nullable repeated
-operands, lookaround, backreferences, flags, lazy and counted repetitions are
+operands, lookaround, backreferences, flags and lazy repetitions are
 explicitly refused. Native code does not reinterpret or execute the pattern.
 
 **Match case** and **Count all matches** stay checked in Regex mode. The other
@@ -4334,8 +4336,9 @@ matches while retaining only a bounded navigation page. **Next hit** and
 | Literal Unicode text | Exact scalar spelling; no normalization or case folding |
 | `.` | Any one scalar except LF; CR and NUL remain ordinary source characters |
 | `[abc]`, `[a-z]`, `[^0-9]` | Character classes, inclusive scalar ranges and negation |
-| `(first\|second)` | Grouping and alternatives |
+| `(first\|second)`, `(?:first\|second)` | Grouping and alternatives; no submatch captures |
 | `*`, `+`, `?` | Repetition of the preceding atom or group |
+| `{m}`, `{m,n}`, `{m,}` | Exact, bounded or open counts within the 256-state engine limit |
 | `\d`, `\w`, `\s` | ASCII digit, word and whitespace classes; uppercase forms negate them |
 | `^`, `$`, `\A`, `\z` | The beginning or end of the complete decoded capture, never a visible page or individual line |
 | `\0` | A NUL scalar in the decoded source |
@@ -4343,7 +4346,7 @@ matches while retaining only a bounded navigation page. **Next hit** and
 Grouping does not expose submatch captures. Patterns that can match empty text,
 including `a*`, a bare anchor or an empty alternative, are refused. Repetition
 of a nullable group is also refused. Lookaround, backreferences, inline flags,
-lazy repetition and counted repeats such as `{2,4}` receive an explicit syntax
+and lazy repetition receive an explicit syntax
 error rather than another interpretation. The existing Expression mode keeps
 its literal-term grammar; choose Regex explicitly.
 

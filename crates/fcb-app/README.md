@@ -1179,6 +1179,7 @@ those modes retain their existing syntax. For example:
 ```sh
 fcb search source.rs --regex 'fn[ \t]+[A-Za-z_][A-Za-z_0-9]*' --json
 printf 'foo12\nbar7\n' | fcb search --stdin --regex '(foo|bar)[0-9]+' --json
+fcb search repo --workspace --regex '(?:issue|ticket)-[0-9]{2,6}' --json
 fcb search repo --workspace --respect-ignores --regex 'TODO[^\n]*' --limit 50 --json
 fcb search repo --workspace --regex '(foo|bar)[0-9]+' --count-all --limit 0 --json
 fcb search huge.rs --offset 1048576 --bytes 32768 --encoding utf16le \
@@ -1187,11 +1188,14 @@ fcb search huge.rs --offset 1048576 --bytes 32768 --encoding utf16le \
 
 The bounded engine matches Unicode scalars case-sensitively, with exact
 normalization. It supports literals, dot, positive and negated character
-classes, character ranges, grouping, alternation, and `*`, `+`, `?` repetition.
+classes, character ranges, grouping (including `(?:...)`), alternation, and
+`*`, `+`, `?`, `{m}`, `{m,n}`, `{m,}` repetition. Counted repetitions compile
+within the same 256-state limit; large counts and nested expansion that exceed
+that limit are refused before source reads. Groups do not expose submatches.
 The `\d`, `\w`, `\s` classes and their uppercase complements use ASCII
 semantics. Dot excludes LF; `\s` includes LF, so expressions can cross lines.
 Escaped punctuation and `\n`, `\r`, `\t`, `\f`, `\v`, `\0` are supported.
-Lookaround, backreferences, inline flags, counted or lazy repetitions, unknown
+Lookaround, backreferences, inline flags, lazy repetitions, unknown
 escapes, nullable whole patterns and repetitions of nullable operands are
 refused before stdin consumption or source discovery. This prevents an
 unsupported expression from silently becoming a different query.

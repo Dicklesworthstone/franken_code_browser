@@ -6,6 +6,7 @@ const MAX_NESTING: usize = 32;
 enum NodeKind {
     Empty, Atom(Predicate), Anchor(Anchor), Concat(usize, usize), Alt(usize, usize),
     Repeat { child: usize, kind: char },
+    Counted { child: usize, minimum: usize, maximum: Option<usize> },
 }
 struct Node { kind: NodeKind, nullable: bool }
 struct Parser<'a> { chars: Peekable<Chars<'a>>, nodes: Vec<Node>, depth: usize }
@@ -50,13 +51,19 @@ impl Parser<'_> {
         let mut sequence: Option<usize> = None;
         while self.chars.peek().is_some_and(|&ch| ch != ')' && ch != '|') {
             let atom = self.atom()?;
-            let node = if let Some(&kind @ ('*' | '+' | '?')) = self.chars.peek() {
-                self.chars.next();
+            let node = if self.chars.peek().is_some_and(|ch| matches!(ch, '*' | '+' | '?' | '{')) {
                 if self.nodes[atom].nullable { return Err(RegexError::NullableRepetition); }
+                let kind = self.chars.next().ok_or(RegexError::Syntax)?;
+                let node = if kind == '{' {
+                    let (minimum, maximum) = self.counts()?;
+                    self.node(NodeKind::Counted { child: atom, minimum, maximum }, minimum == 0)?
+                } else {
+                    self.node(NodeKind::Repeat { child: atom, kind }, kind != '+')?
+                };
                 if self.chars.peek().is_some_and(|ch| matches!(ch, '*' | '+' | '?' | '{')) {
                     return Err(RegexError::UnsupportedSyntax);
                 }
-                self.node(NodeKind::Repeat { child: atom, kind }, kind != '+')?
+                node
             } else { atom };
             sequence = Some(if let Some(left) = sequence {
                 let nullable = self.nodes[left].nullable && self.nodes[node].nullable;
@@ -65,10 +72,46 @@ impl Parser<'_> {
         }
         match sequence { Some(node) => Ok(node), None => self.node(NodeKind::Empty, true) }
     }
+    /// Count limits apply while parsing, before cloning any child instructions.
+    /// Since repeated operands must consume a scalar, a count above the state
+    /// ceiling cannot fit an admitted program, even with an open upper bound.
+    fn count(&mut self) -> Result<usize, RegexError> {
+        let mut count = 0usize;
+        let mut digits = 0;
+        while let Some(&ch @ '0'..='9') = self.chars.peek() {
+            self.chars.next();
+            count = count.checked_mul(10).and_then(|n| n.checked_add((ch as u8 - b'0') as usize))
+                .filter(|&n| n <= MAX_REGEX_STATES).ok_or(RegexError::StateLimit)?;
+            digits += 1;
+        }
+        if digits == 0 { return Err(RegexError::Syntax); }
+        Ok(count)
+    }
+    /// The opening brace has already been consumed. Whitespace, omitted lower
+    /// bounds and signed counts have no alternate interpretation.
+    fn counts(&mut self) -> Result<(usize, Option<usize>), RegexError> {
+        let minimum = self.count()?;
+        match self.chars.next() {
+            Some('}') => Ok((minimum, Some(minimum))),
+            Some(',') if self.chars.peek() == Some(&'}') => {
+                self.chars.next();
+                Ok((minimum, None))
+            }
+            Some(',') => {
+                let maximum = self.count()?;
+                if self.chars.next() != Some('}') || maximum < minimum { return Err(RegexError::Syntax); }
+                Ok((minimum, Some(maximum)))
+            }
+            _ => Err(RegexError::Syntax),
+        }
+    }
     fn atom(&mut self) -> Result<usize, RegexError> {
         let kind = match self.chars.next().ok_or(RegexError::Syntax)? {
             '(' => {
-                if self.chars.peek() == Some(&'?') { return Err(RegexError::UnsupportedSyntax); }
+                if self.chars.peek() == Some(&'?') {
+                    self.chars.next();
+                    if self.chars.next() != Some(':') { return Err(RegexError::UnsupportedSyntax); }
+                }
                 if self.depth == MAX_NESTING { return Err(RegexError::NestingLimit); }
                 self.depth += 1;
                 let child = self.alternative()?;
@@ -196,6 +239,28 @@ fn emit(nodes: &[Node], node: usize, next: usize, code: &mut Vec<Instruction>) -
             let child = emit(nodes, *child, repeat, code)?;
             code[repeat] = Instruction::Split(child, next);
             Ok(if *kind == '+' { child } else { repeat })
+        }
+        NodeKind::Counted { child, minimum, maximum: Some(maximum) } => {
+            // Emit from the suffix toward the start: each optional copy can
+            // either consume its child or continue at the same input position.
+            // append refuses before the instruction vector can exceed its
+            // reserved capacity, including nested repetition expansion.
+            let mut start = next;
+            for _ in *minimum..*maximum {
+                let copied = emit(nodes, *child, start, code)?;
+                start = append(code, Instruction::Split(copied, start))?;
+            }
+            for _ in 0..*minimum { start = emit(nodes, *child, start, code)?; }
+            Ok(start)
+        }
+        NodeKind::Counted { child, minimum, maximum: None } => {
+            let repeat = append(code, Instruction::Split(next, next))?;
+            let copied = emit(nodes, *child, repeat, code)?;
+            code[repeat] = Instruction::Split(copied, next);
+            let mut start = if *minimum == 0 { repeat } else { copied };
+            // The loop's child already supplies the last mandatory copy.
+            for _ in 1..*minimum { start = emit(nodes, *child, start, code)?; }
+            Ok(start)
         }
     }
 }

@@ -3,11 +3,12 @@
 //! Bounded, first-party regular-expression search over an explicitly complete input.
 //!
 //! The version-one repertoire is case-sensitive Unicode scalar matching. It supports
-//! literals, `.`, classes/ranges/negation, groups, alternation, `*`, `+`, `?`, and
+//! literals, `.`, classes/ranges/negation, groups (including `(?:...)`), alternation,
+//! `*`, `+`, `?`, bounded counts `{m}`/`{m,n}`/`{m,}`, and
 //! ASCII `\d`, `\w`, `\s` classes (including their uppercase complements).
 //! `^`/`$` and `\A`/`\z` denote the complete input's boundaries; dot excludes LF.
 //! Escapes include `\n`, `\r`, `\t`, `\f`, `\v`, `\0` and literal punctuation.
-//! Flags, lookaround, backreferences, lazy/count repetitions and unknown escapes
+//! Flags, lookaround, backreferences, lazy repetitions and unknown escapes
 //! are rejected rather than interpreted as a different expression.
 //!
 //! Matches are leftmost-longest and nonoverlapping. Nullable whole patterns and

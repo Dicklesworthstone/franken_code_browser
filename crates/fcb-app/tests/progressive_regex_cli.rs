@@ -116,6 +116,32 @@ fn scoped_utf16_hits_are_identical_in_json_and_stream_and_respect_ancestor_rules
 }
 
 #[test]
+fn counted_groups_share_progressive_json_and_stream_occurrences() {
+    let tree = Tree::new("counted");
+    tree.file("src/a.rs", b"id1 id22 ref333 id4444");
+    tree.file("outside.rs", b"ref99");
+    let flags = ["--regex", r"(?:id|ref)[0-9]{2,3}", "--directory", "src",
+        "--skip-matches", "1", "--limit", "2"];
+    let (code, result) = invoke(&tree.0, &flags);
+    assert_eq!(code, EXIT_PARTIAL);
+    let summary = result.get("summary");
+    assert_eq!(summary.get("matches_seen").number(), 3);
+    assert!(summary.get("match_count_complete").flag());
+    let hits = result.get("hits").array();
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[0].get("matched_text").text(), "ref333");
+    assert_eq!(hits[1].get("matched_text").text(), "id444");
+    assert_eq!(bounds(hits[0].get("original_range")), (9, 15));
+    assert_eq!(bounds(hits[1].get("original_range")), (16, 21));
+    let (stream_code, rows) = stream(&tree.0, &flags);
+    assert_eq!(stream_code, code);
+    let streamed: Vec<_> = rows.iter().filter(|row| row.get("type").text() == "match")
+        .map(|row| row.get("match")).collect();
+    assert_eq!(streamed, hits.iter().collect::<Vec<_>>());
+    assert_eq!(rows.last().unwrap().get("matches_seen").number(), 3);
+}
+
+#[test]
 fn oversized_malformed_and_io_limited_members_never_turn_into_complete_no_match() {
     let tree = Tree::new("coverage");
     tree.file("valid.rs", b"foo12");
@@ -204,7 +230,7 @@ fn cancellation_keeps_finalized_counts_and_poisoned_transport_stops_without_reco
 #[test]
 fn unsupported_patterns_and_scope_options_fail_explicitly_before_member_matching() {
     let tree = Tree::new("errors"); tree.file("source.rs", b"a");
-    for pattern in ["a*", "(?=a)a", r"(a)\1", "a{2}"] {
+    for pattern in ["a*", "(?=a)a", r"(a)\1", "a{2,1}"] {
         let (code, result) = invoke(&tree.0, &["--regex", pattern]);
         assert_eq!(code, EXIT_ERROR);
         assert!(result.get("error").get("code").text().starts_with("REGEX_"));

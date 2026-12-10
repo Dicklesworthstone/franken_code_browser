@@ -79,6 +79,29 @@ fn stdin_regex_preserves_utf8_utf16_bom_and_interior_bom_coordinates() {
 }
 
 #[test]
+fn counted_groups_reach_later_matches_with_exact_encoded_coordinates() {
+    let source = "😀 id1 id22 ref333 id4444";
+    let pattern = r"(?:id|ref)[0-9]{2,3}";
+    for kind in 0..4 {
+        let bytes = encoded(source, kind);
+        let (exit, result) = invoke(&["search", "--stdin", "--regex", pattern,
+            "--skip-matches", "1", "--limit", "1", "--json"], &bytes);
+        assert_eq!(exit, EXIT_PARTIAL);
+        assert_eq!(result.get("matches_seen").number(), 3);
+        assert!(result.get("match_count_complete").flag());
+        assert_eq!(result.get("stored_hits").number(), 1);
+        assert_eq!(result.get("next_match_offset").number(), 2);
+        let hit = &result.get("hits").array()[0];
+        let start = source.find("ref333").unwrap();
+        assert_eq!(hit.get("occurrence_id").number(), 2);
+        assert_eq!(range(hit.get("original_range")),
+            (original_offset(source, start, kind), original_offset(source, start + 6, kind)));
+        assert_eq!(range(hit.get("window_utf8_range")), (start as u64, start as u64 + 6));
+        assert_eq!(result.get("capture_sha256").text(), sha256(&bytes));
+    }
+}
+
+#[test]
 fn leftmost_longest_nonoverlapping_counts_are_independent_of_retained_rows() {
     for limit in 0..=3 {
         let limit_text = limit.to_string();
@@ -119,7 +142,7 @@ fn anchors_are_strict_input_boundaries_and_patterns_can_cross_lines() {
 
 #[test]
 fn unsupported_patterns_fail_before_io_and_query_grammar_stays_separate() {
-    for pattern in ["a*", "(?=a)a", "(", r"(a)\1", "(?i)a", "a{2}", "a+?"] {
+    for pattern in ["a*", "(?=a)a", "(", r"(a)\1", "(?i)a", "a{2,1}", "a+?"] {
         let (exit, result) = invoke_args(&args(&["search", "--stdin", "--regex", pattern, "--json"]), &mut NeverRead);
         assert_eq!(exit, EXIT_ERROR, "{pattern}");
         assert!(result.get("error").get("code").text().starts_with("REGEX_"), "{pattern}");

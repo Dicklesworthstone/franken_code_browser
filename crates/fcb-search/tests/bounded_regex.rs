@@ -83,7 +83,7 @@ fn syntax_and_complexity_limits_refuse_unsupported_interpretations() {
     for pattern in ["[", "[z-a]", "[]", "(", "a)", "a\\", "*a"] {
         assert_eq!(RegexPattern::compile(pattern).unwrap_err(), RegexError::Syntax, "{pattern}");
     }
-    for pattern in ["a{2}", "a*?", "a++", "(?i)a", "(?:a)", "(?=a)a", r"(a)\1", r"\p{L}", r"\q", "[a&&b]", "[a--b]", "[a~~b]"] {
+    for pattern in ["a{2}?", "a*?", "a++", "(?i)a", "(?=a)a", r"(a)\1", r"\p{L}", r"\q", "[a&&b]", "[a--b]", "[a~~b]"] {
         assert_eq!(RegexPattern::compile(pattern).unwrap_err(), RegexError::UnsupportedSyntax, "{pattern}");
     }
     assert_eq!(RegexPattern::compile(&"a".repeat(MAX_REGEX_PATTERN_BYTES + 1)).unwrap_err(), RegexError::PatternTooLong);
