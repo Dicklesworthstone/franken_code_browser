@@ -23,6 +23,9 @@
 //! A byte, transition or cancellation cutoff exposes no tentative suffix hits.
 //! Returned matches contain ranges only, so an unbounded-width expression cannot
 //! allocate a string for every matched source range.
+//! Checked state-cost admission includes every expanded repetition, split,
+//! assertion and final accepting state before any repeated NFA predicates are
+//! copied. Erased zero-count subtrees consume no compiled-state budget.
 
 mod capture;
 mod collection;

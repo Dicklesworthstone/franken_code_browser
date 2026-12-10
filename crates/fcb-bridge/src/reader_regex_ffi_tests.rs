@@ -81,3 +81,59 @@ fn exported_regex_refusals_preserve_hits_and_validate_reserved_flags_and_pointer
     assert!(take(fcb_reader_copy_hit(handle, 1, 0)).contains("\"original_hex\":\"696431\""));
     assert_eq!(fcb_reader_close(handle), 1);
 }
+
+#[test]
+fn exported_counted_groups_preserve_utf16be_witnesses_across_pages() {
+    let _guard = FFI_TEST_LOCK.lock().unwrap();
+    let mut bytes: Vec<u8> = "\u{feff}😀 éé ééé é".encode_utf16().flat_map(u16::to_be_bytes).collect();
+    let handle = supplied(&bytes);
+    // Supplied-source admission owns the capture independently of this buffer.
+    bytes.fill(0);
+    let first = find(handle, 1, "(?:é){2}", 0, 1, 1024, 0);
+    assert!(first.contains("\"status\":\"ok\""), "{first}");
+    assert!(first.contains("\"matches_seen\":\"2\""));
+    assert!(first.contains("\"original_range\":{\"start\":\"8\",\"end\":\"12\"}"));
+    assert!(first.contains("\"matched_text\":\"éé\""));
+    assert!(first.contains("\"original_hex\":\"00e900e9\""));
+    assert!(first.contains("\"has_more_matches\":true"));
+
+    for (generation, pattern) in [(2, "(?:é){2,3}"), (3, "(?:é){2,}")] {
+        let last = find(handle, generation, pattern, 1, 1, 1024, 0);
+        assert!(last.contains("\"status\":\"ok\""), "{last}");
+        assert!(last.contains("\"matches_seen\":\"2\""));
+        assert!(last.contains("\"occurrence_id\":\"2\""));
+        assert!(last.contains("\"original_range\":{\"start\":\"14\",\"end\":\"20\"}"));
+        assert!(last.contains("\"matched_text\":\"ééé\""));
+        assert!(last.contains("\"original_hex\":\"00e900e900e9\""));
+        assert!(last.contains("\"has_more_matches\":false"));
+        let copy = take(fcb_reader_copy_hit(handle, generation, 0));
+        assert!(copy.contains("\"original_hex\":\"00e900e900e9\""), "{copy}");
+        let selected = take(fcb_reader_hit(handle, generation, 0, 32));
+        assert!(selected.contains("\"additional_source_bytes_read\":\"0\""));
+    }
+    assert!(take(fcb_reader_copy_hit(handle, 1, 0)).contains("READER_SESSION_STALE_QUERY"));
+    assert_eq!(fcb_reader_close(handle), 1);
+}
+
+#[test]
+fn exported_counted_pattern_failures_keep_the_last_accepted_selection() {
+    let _guard = FFI_TEST_LOCK.lock().unwrap();
+    let handle = supplied(b"idid id");
+    let accepted = find(handle, 1, "(?:id){2}", 0, 1, 64, 0);
+    assert!(accepted.contains("\"matched_text\":\"idid\""), "{accepted}");
+    for (generation, pattern, bytes, code) in [
+        (2, "id{3,2}", 64, "REGEX_SYNTAX"),
+        (3, "(?:id){1000000}", 64, "REGEX_STATE_LIMIT"),
+        (4, "(?:id){0}", 64, "REGEX_NULLABLE_PATTERN"),
+        (5, "(?:id){2,}", 3, "READER_REGEX_BYTE_LIMIT"),
+    ] {
+        let error = find(handle, generation, pattern, 0, 1, bytes, 0);
+        assert!(error.contains(code), "{error}");
+        let copy = take(fcb_reader_copy_hit(handle, 1, 0));
+        assert!(copy.contains("\"original_range\":{\"start\":\"0\",\"end\":\"4\"}"));
+        assert!(copy.contains("\"original_hex\":\"69646964\""), "{copy}");
+    }
+    let recovered = find(handle, 6, "(?:id){2,}", 0, 1, 64, 0);
+    assert!(recovered.contains("\"matched_text\":\"idid\""), "{recovered}");
+    assert_eq!(fcb_reader_close(handle), 1);
+}

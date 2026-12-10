@@ -182,7 +182,7 @@ fn nullable_and_unsupported_patterns_have_typed_errors_and_count_only_is_explici
     let root = fixture("pattern"); fs::write(root.join("source.txt"), b"aa aa").unwrap();
     assert!(matches!(CatalogRegexSearchSession::open(owner(79160), &root, 1, "a*",
         CatalogRegexSearchOptions::default(), || false), Err(CatalogRegexSearchError::Regex(RegexError::NullablePattern))));
-    assert!(matches!(CatalogRegexSearchSession::open(owner(79161), &root, 1, "a{2}",
+    assert!(matches!(CatalogRegexSearchSession::open(owner(79161), &root, 1, "(?=aa)aa",
         CatalogRegexSearchOptions::default(), || false), Err(CatalogRegexSearchError::Regex(RegexError::UnsupportedSyntax))));
     let options = CatalogRegexSearchOptions { max_matches: 0, ..Default::default() };
     let mut session = CatalogRegexSearchSession::open(owner(79162), &root, 1, "a|aa", options, || false).unwrap();

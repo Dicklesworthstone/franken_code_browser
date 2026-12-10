@@ -24,6 +24,9 @@ pub(super) fn compile(pattern: &str) -> Result<RegexPattern, RegexError> {
     let root = parser.alternative()?;
     if parser.chars.next().is_some() { return Err(RegexError::Syntax); }
     if parser.nodes[root].nullable { return Err(RegexError::NullablePattern); }
+    // Admit the complete expanded program before emitting instructions or
+    // copying class predicates. Nested counts share the fixed NFA budget.
+    state_cost(&parser.nodes, root)?;
     let mut instructions = Vec::new();
     reserve(&mut instructions, MAX_REGEX_STATES)?;
     instructions.push(Instruction::Accept);
@@ -242,6 +245,27 @@ fn copy_predicate(predicate: &Predicate) -> Result<Predicate, RegexError> {
             Predicate::Class { negated: *negated, items: copy }
         }
     })
+}
+fn state_cost(nodes: &[Node], node: usize) -> Result<usize, RegexError> {
+    let cost = match &nodes[node].kind {
+        NodeKind::Empty => Some(0),
+        NodeKind::Atom(_) | NodeKind::Anchor(_) => Some(1),
+        NodeKind::Concat(left, right) => state_cost(nodes, *left)?.checked_add(state_cost(nodes, *right)?),
+        NodeKind::Alt(left, right) => state_cost(nodes, *left)?.checked_add(state_cost(nodes, *right)?)
+            .and_then(|cost| cost.checked_add(1)),
+        NodeKind::Repeat { child, .. } => state_cost(nodes, *child)?.checked_add(1),
+        // A zero upper bound emits no child instructions, even when that
+        // erased subtree would exceed the budget if it were expanded.
+        NodeKind::Counted { maximum: Some(0), .. } => Some(0),
+        NodeKind::Counted { child, minimum, maximum: Some(maximum) } =>
+            state_cost(nodes, *child)?.checked_mul(*maximum)
+                .and_then(|cost| cost.checked_add(*maximum - *minimum)),
+        NodeKind::Counted { child, minimum, maximum: None } =>
+            state_cost(nodes, *child)?.checked_mul((*minimum).max(1))
+                .and_then(|cost| cost.checked_add(1)),
+    };
+    // Reserve one instruction for Accept; an exact 255-copy literal still fits.
+    cost.filter(|&cost| cost < MAX_REGEX_STATES).ok_or(RegexError::StateLimit)
 }
 fn emit(nodes: &[Node], node: usize, next: usize, code: &mut Vec<Instruction>) -> Result<usize, RegexError> {
     match &nodes[node].kind {
