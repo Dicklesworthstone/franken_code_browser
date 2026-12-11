@@ -15,6 +15,7 @@ import Observation
     }
     private(set) var saving = false
     private(set) var pending: AtlasDeskObservedNoteSubmission?
+    private(set) var pendingReattachment: AtlasDeskObservedReattachmentSubmission?
     private(set) var message = ""
     private var acceptedLabel: String
     private var acceptedBody: String
@@ -30,9 +31,12 @@ import Observation
         acceptedLabel = target.passage.label; acceptedBody = target.passage.body
     }
     var hasUnsavedChanges: Bool {
-        saving || pending != nil || !label.utf8.elementsEqual(acceptedLabel.utf8)
-            || !body.utf8.elementsEqual(acceptedBody.utf8)
+        saving || pending != nil || pendingReattachment != nil || hasTextChanges
     }
+    var hasTextChanges: Bool {
+        !label.utf8.elementsEqual(acceptedLabel.utf8) || !body.utf8.elementsEqual(acceptedBody.utf8)
+    }
+    var blocksDismissal: Bool { saving || pendingReattachment != nil }
     var closeProtectionRevision: UUID? { hasUnsavedChanges ? closeRevision : nil }
 
     func validation(in model: AtlasReadingDeskModel) -> String? {
@@ -45,11 +49,12 @@ import Observation
         return nil
     }
     func canSave(in model: AtlasReadingDeskModel) -> Bool {
-        !saving && pending == nil && model.canOperate && model.supportsObservedPassages && validation(in: model) == nil
+        !saving && pending == nil && pendingReattachment == nil && !model.hasUnverifiedChanges
+            && model.canOperate && model.supportsObservedPassages && validation(in: model) == nil
     }
 
     @discardableResult func save(in model: AtlasReadingDeskModel) async -> Bool {
-        guard !saving, pending == nil, model.canOperate else { return false }
+        guard !saving, pending == nil, pendingReattachment == nil, !model.hasUnverifiedChanges, model.canOperate else { return false }
         if let problem = validation(in: model) { message = problem; return false }
         saving = true; defer { saving = false }
         do {
@@ -60,9 +65,52 @@ import Observation
         }
     }
     @discardableResult func checkSavedState(in model: AtlasReadingDeskModel) async -> Bool {
-        guard !saving, let pending, model.canOperate else { return false }
+        guard !saving, model.canOperate else { return false }
+        if let pendingReattachment {
+            saving = true; defer { saving = false }
+            return finishReattachment(await model.resolveObservedReattachment(pendingReattachment), model: model)
+        }
+        guard let pending else { return false }
         saving = true; defer { saving = false }
         return finish(await model.resolveObservedNote(pending), model: model)
+    }
+    func canReattach(in model: AtlasReadingDeskModel) -> Bool {
+        !saving && pending == nil && pendingReattachment == nil
+            && model.canOperate && !model.hasUnverifiedChanges && model.supportsObservedPassageReattachment
+            && target.isCurrent(in: model.state) && target.passage.updateSequence < UInt64.max
+    }
+    @discardableResult func reattach(_ choice: AtlasDeskObservedReattachment, in model: AtlasReadingDeskModel) async -> Bool {
+        guard canReattach(in: model), choice.target.saved.owner == target.owner,
+              choice.target.saved.observation == target.observation,
+              choice.target.saved.passage.matches(target.passage) else {
+            message = "The passage or destination changed. Check its saved state and review a current copy. Your draft is preserved."
+            return false
+        }
+        saving = true; defer { saving = false }
+        do {
+            return finishReattachment(try await model.reattachObservedPassage(choice), model: model)
+        } catch {
+            message = (error as? AtlasReadingDeskError)?.message ?? "The move could not be submitted. Your note and draft are preserved."
+            return false
+        }
+    }
+    private func finishReattachment(_ outcome: AtlasDeskObservedReattachmentOutcome, model: AtlasReadingDeskModel) -> Bool {
+        closeRevision = UUID()
+        switch outcome {
+        case .accepted(let accepted):
+            pendingReattachment = nil; target = accepted
+            acceptedLabel = accepted.passage.label; acceptedBody = accepted.passage.body
+            message = hasTextChanges
+                ? "The saved passage moved and its accepted note was preserved. Your newer draft is still available for an explicit save."
+                : model.notice
+            return true
+        case .notAccepted:
+            pendingReattachment = nil; message = model.notice
+            return false
+        case .unconfirmed(let submission):
+            pendingReattachment = submission; message = model.notice
+            return false
+        }
     }
     private func finish(_ outcome: AtlasDeskObservedNoteOutcome, model: AtlasReadingDeskModel) -> Bool {
         closeRevision = UUID()

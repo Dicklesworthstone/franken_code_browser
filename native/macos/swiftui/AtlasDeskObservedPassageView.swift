@@ -30,8 +30,9 @@ import AppKit
                     .font(.title2.weight(.semibold))
                 Spacer()
                 Button("Done") {
+                    guard !draft.blocksDismissal else { return }
                     if draft.hasUnsavedChanges { confirmDiscard = true } else { dismiss() }
-                }.keyboardShortcut(.cancelAction).disabled(command != nil || draft.saving)
+                }.keyboardShortcut(.cancelAction).disabled(command != nil || draft.blocksDismissal)
             }
             provenance
             if let focus = currentFocus {
@@ -103,7 +104,7 @@ import AppKit
                 HStack {
                     Button("Find passage in another capture…") { locatingPassage = draft.target }
                         .disabled(command != nil || !model.canOperate || model.hasUnverifiedChanges
-                            || !draft.target.isCurrent(in: model.state))
+                            || draft.pendingReattachment != nil || !draft.target.isCurrent(in: model.state))
                     Text("Inspect exact matches in a retained source while keeping your note draft.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
@@ -114,7 +115,7 @@ import AppKit
                 Text("\(draft.label.utf8.count) / 256 UTF-8 bytes").font(.caption).foregroundStyle(.secondary)
             }
             TextField("Why keep this passage?", text: $draft.label)
-                .disabled(draft.saving || draft.pending != nil)
+                .disabled(draft.saving || draft.pending != nil || draft.pendingReattachment != nil)
             HStack {
                 Text("Personal note").font(.headline)
                 Spacer()
@@ -122,7 +123,7 @@ import AppKit
             }
             TextEditor(text: $draft.body).font(.body).frame(minHeight: 120, idealHeight: 170)
                 .accessibilityLabel("Observed passage personal note")
-                .disabled(draft.saving || draft.pending != nil)
+                .disabled(draft.saving || draft.pending != nil || draft.pendingReattachment != nil)
             if !draft.message.isEmpty { Text(draft.message).font(.caption).textSelection(.enabled) }
             else if let problem = draft.validation(in: model) {
                 Text(problem).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
@@ -132,14 +133,15 @@ import AppKit
                 .font(.caption).foregroundStyle(.secondary)
             HStack {
                 Button("Forget passage…", role: .destructive) { confirmForget = true }
-                    .disabled(command != nil || !model.canOperate || !draft.target.isCurrent(in: model.state) || draft.pending != nil)
+                    .disabled(command != nil || !model.canOperate || model.hasUnverifiedChanges
+                        || !draft.target.isCurrent(in: model.state) || draft.pending != nil || draft.pendingReattachment != nil)
                 Button("Copy note text") { publish(draft.body, message: "Copied the full draft note.") }
                     .disabled(draft.body.isEmpty)
                 Spacer()
                 if draft.saving {
                     ProgressView().controlSize(.small)
                     Button("Cancel request", action: model.cancel)
-                } else if draft.pending != nil {
+                } else if draft.pending != nil || draft.pendingReattachment != nil {
                     Button("Check saved state") { save(check: true) }
                         .disabled(command != nil || !model.canOperate)
                 } else {
@@ -151,8 +153,10 @@ import AppKit
         }
         .padding(20).frame(minWidth: 760, idealWidth: 940, minHeight: 700, idealHeight: 850)
         .interactiveDismissDisabled()
-        .sheet(item: $locatingPassage) { target in
-            AtlasDeskObservedCopiesView(model: model, saved: target)
+        .sheet(item: $locatingPassage, onDismiss: {
+            if currentPage == nil { load() }
+        }) { target in
+            AtlasDeskObservedCopiesView(model: model, draft: draft, saved: target)
         }
         .onAppear {
             model.registerNoteDraft(draft.id) { [weak draft] in draft?.closeProtectionRevision }
@@ -165,14 +169,18 @@ import AppKit
         }
         .alert("Discard this note draft?", isPresented: $confirmDiscard) {
             Button("Keep editing", role: .cancel) { }
-            Button("Discard draft", role: .destructive) { dismiss() }
+            Button("Discard draft", role: .destructive) {
+                guard !draft.blocksDismissal else { return }
+                dismiss()
+            }
         } message: {
             Text("The accepted passage remains in the reading desk. Unsaved edits in this editor will be discarded. If a save outcome is unconfirmed, check saved state before closing.")
         }
         .alert("Forget this observed passage?", isPresented: $confirmForget) {
             Button("Cancel", role: .cancel) { }
             Button("Forget passage", role: .destructive) {
-                guard model.canOperate, draft.target.isCurrent(in: model.state), draft.pending == nil else { return }
+                guard model.canOperate, !model.hasUnverifiedChanges, draft.target.isCurrent(in: model.state),
+                      draft.pending == nil, draft.pendingReattachment == nil else { return }
                 model.forgetObservedPassage(draft.target); dismiss()
             }
         } message: {
@@ -264,10 +272,11 @@ import AppKit
 }
 
 
-/// Search is deliberately read-only. A note editor can keep unsaved text while
-/// inspecting these candidates; dismissing this sheet never adopts a new anchor.
+/// Discovery remains read-only. Only an explicit reviewed confirmation moves
+/// the saved anchor, and its pending outcome belongs to the surrounding draft.
 @MainActor private struct AtlasDeskObservedCopiesView: View {
     @Bindable var model: AtlasReadingDeskModel
+    @Bindable var draft: AtlasDeskObservedNoteDraft
     let saved: AtlasDeskObservedTarget
     @Environment(\.dismiss) private var dismiss
     @State private var paneID: UInt64?
@@ -276,13 +285,15 @@ import AppKit
     @State private var matchesSeen: UInt64 = 0
     @State private var command: Task<Void, Never>?
     @State private var notice = ""
+    @State private var confirmation: AtlasDeskObservedReattachment?
 
     private var currentResult: AtlasDeskObservedCopies? {
         guard let result, result.target.isCurrent(in: model.state), result.target.pane.id == paneID else { return nil }
         return result
     }
     private var available: Bool {
-        model.canOperate && !model.hasUnverifiedChanges && command == nil && saved.isCurrent(in: model.state)
+        model.canOperate && !model.hasUnverifiedChanges && command == nil && !draft.saving
+            && draft.pendingReattachment == nil && saved.isCurrent(in: model.state)
     }
     private var destination: AtlasDeskPane? {
         model.state?.panes.first(where: { $0.id == paneID })
@@ -293,7 +304,10 @@ import AppKit
             HStack {
                 Text("Find passage in another capture").font(.title2.weight(.semibold))
                 Spacer()
-                Button("Done") { dismiss() }.keyboardShortcut(.cancelAction).disabled(command != nil)
+                Button("Done") {
+                    guard !draft.blocksDismissal else { return }
+                    dismiss()
+                }.keyboardShortcut(.cancelAction).disabled(command != nil || draft.blocksDismissal)
             }
             Text(verbatim: saved.passage.label).font(.headline).textSelection(.enabled)
             Text("Search exact saved bytes in a source already open in this Reading Desk. Matching bytes alone do not establish that a file or passage is the same.")
@@ -304,7 +318,7 @@ import AppKit
                     ForEach(model.state?.panes ?? []) { pane in
                         Text(verbatim: "\(pane.label) · pane \(pane.id)").tag(Optional(pane.id))
                     }
-                }.disabled(command != nil)
+                }.disabled(command != nil || draft.pendingReattachment != nil)
                 Button("Find exact copies") { search(start: 0, continuing: false) }
                     .disabled(!available || destination == nil)
             }
@@ -313,24 +327,41 @@ import AppKit
                     ForEach([8, 16, 32, 64], id: \.self) { units in
                         Text("\(units) MiB").tag(UInt64(units) * 1024 * 1024)
                     }
-                }.frame(maxWidth: 240).disabled(command != nil)
+                }.frame(maxWidth: 240).disabled(command != nil || draft.pendingReattachment != nil)
                 Text("Up to four copies per page; overlapping copies are included.")
                     .font(.caption).foregroundStyle(.secondary)
                 Spacer()
                 if command != nil {
                     ProgressView().controlSize(.small)
-                    Button("Cancel search") { command?.cancel(); model.cancel() }
+                    Button(draft.saving ? "Cancel request" : "Cancel search") { command?.cancel(); model.cancel() }
                 }
             }
-            if model.state?.panes.isEmpty == true {
-                Text("Keep or open a complete source in the Reading Desk, then choose it here. Destinations admit up to 4 MiB of retained source.")
-                    .foregroundStyle(.secondary)
-            } else if !saved.isCurrent(in: model.state) {
-                Text("The saved passage changed. Close this search and reopen the current note before choosing a destination.")
-                    .foregroundStyle(.secondary)
-            } else if result != nil && currentResult == nil {
-                Text("The Reading Desk changed. Search again to inspect candidates for its current retained sources.")
-                    .foregroundStyle(.secondary)
+            if let pending = draft.pendingReattachment {
+                GroupBox("Unconfirmed passage move") {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(verbatim: pending.choice.source.label).font(.headline)
+                        Text("Confirmed destination bytes \(pending.choice.range.start)..<\(pending.choice.range.end)")
+                        Text("The move may already be saved. Check its accepted state before closing this note or making another change.")
+                            .font(.caption).foregroundStyle(.secondary)
+                        Button("Check saved state") { checkPending() }
+                            .disabled(command != nil || !model.canOperate)
+                    }.frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
+                }
+            } else if draft.hasTextChanges && model.supportsObservedPassageReattachment {
+                Text("Your unsaved note edits stay in this editor through a move. Confirmation preserves the note text already accepted by the desk; save your draft separately when ready.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            if draft.pendingReattachment == nil {
+                if model.state?.panes.isEmpty == true {
+                    Text("Keep or open a complete source in the Reading Desk, then choose it here. Destinations admit up to 4 MiB of retained source.")
+                        .foregroundStyle(.secondary)
+                } else if !saved.isCurrent(in: model.state) {
+                    Text("The saved passage changed. Close this search and reopen the current note before choosing a destination.")
+                        .foregroundStyle(.secondary)
+                } else if result != nil && currentResult == nil {
+                    Text("The Reading Desk changed. Search again to inspect candidates for its current retained sources.")
+                        .foregroundStyle(.secondary)
+                }
             }
             if let result = currentResult {
                 coverage(result)
@@ -351,6 +382,12 @@ import AppKit
                                         .font(.caption).foregroundStyle(candidate.selectionCompatible ? Color.secondary : Color.orange)
                                     AtlasDeskObservedCopyPreviewView(preview: candidate.preview,
                                         selection: candidate.range, encoding: result.targetEncoding)
+                                    if model.supportsObservedPassageReattachment {
+                                        Button("Move passage here…") {
+                                            guard draft.canReattach(in: model), result.target.isCurrent(in: model.state) else { return }
+                                            confirmation = AtlasDeskObservedReattachment(page: result, range: candidate.range)
+                                        }.disabled(!available || !draft.canReattach(in: model) || !candidate.selectionCompatible)
+                                    }
                                 }.frame(maxWidth: .infinity, alignment: .leading)
                             }
                         }
@@ -372,18 +409,25 @@ import AppKit
                         }.disabled(!available)
                     }
                 }
-            } else {
+            } else if draft.pendingReattachment == nil {
                 Spacer(minLength: 20)
                 Text(command == nil ? "Choose a destination to inspect matching captured passages." : "Searching retained bytes…")
                     .frame(maxWidth: .infinity).foregroundStyle(.secondary)
                 Spacer(minLength: 20)
             }
             if !notice.isEmpty { Text(notice).font(.caption).foregroundStyle(.secondary).textSelection(.enabled) }
-            Text("The saved passage, accepted note and any unsaved draft stay in place. Search reads retained bytes only and never reopens either source path.")
+            Text("Search uses retained bytes only. A confirmed move preserves the personal note and never reopens either source path.")
                 .font(.caption).foregroundStyle(.secondary)
         }
         .padding(20).frame(minWidth: 760, idealWidth: 940, minHeight: 620, idealHeight: 850)
         .interactiveDismissDisabled()
+        .alert("Move this saved passage?", isPresented: Binding(
+            get: { confirmation != nil }, set: { if !$0 { confirmation = nil } }), presenting: confirmation) { choice in
+            Button("Cancel", role: .cancel) { }
+            Button("Move saved passage") { confirm(choice) }
+        } message: { choice in
+            Text("Move “\(saved.passage.label)” from original bytes \(saved.passage.selection.start)..<\(saved.passage.selection.end) to bytes \(choice.range.start)..<\(choice.range.end) in “\(choice.source.label)”? The engine checks the complete original bytes again. Its saved note text and passage kind are preserved. Unsaved edits stay in this editor for a separate save. Identical bytes alone do not prove file continuity.")
+        }
         .onChange(of: paneID) { _, _ in result = nil; matchesSeen = 0; notice = "" }
         .onDisappear { command?.cancel() }
     }
@@ -438,6 +482,28 @@ import AppKit
                     ?? "The search did not finish. The accepted result page and note draft remain available."
             }
             command = nil
+        }
+    }
+
+    private func confirm(_ choice: AtlasDeskObservedReattachment) {
+        guard command == nil, draft.canReattach(in: model), choice.isCurrent(in: model.state) else {
+            notice = AtlasReadingDeskError.staleReattachment.message; return
+        }
+        command = Task {
+            let accepted = await draft.reattach(choice, in: model)
+            notice = draft.message
+            command = nil
+            if accepted { dismiss() }
+        }
+    }
+
+    private func checkPending() {
+        guard command == nil, model.canOperate, draft.pendingReattachment != nil else { return }
+        command = Task {
+            let accepted = await draft.checkSavedState(in: model)
+            notice = draft.message
+            command = nil
+            if accepted { dismiss() }
         }
     }
 }

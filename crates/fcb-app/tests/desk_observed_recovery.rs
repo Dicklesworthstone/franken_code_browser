@@ -67,6 +67,155 @@ fn assert_null_text(preview: &Json) {
 }
 
 #[test]
+fn confirmed_recovery_preserves_shared_old_notes_and_survives_offline_checkpoint_and_export() {
+    let root = fixture(); let path = root.join("old");
+    fs::write(&path, b"old needle tail").unwrap();
+    let mut source = ObservedReaderSession::open_file(owner(), &path, || false).unwrap();
+    let window = json(&source.read_window(0, 64, ObservedReaderEncoding::Utf8, || false).unwrap());
+    let mut desk = DeskSession::new(owner(), DeskLimits::default()).unwrap();
+    let first = desk.import_observation(0, 1, &mut source, window.get("observation").number(),
+        range(4, 10), || false).unwrap();
+    let second = desk.import_observation(1, 2, &mut source, window.get("observation").number(),
+        range(4, 7), || false).unwrap();
+    assert_eq!(first.observation, second.observation);
+    desk.edit_observed_passage(2, 3, first.passage, 1, "Moved note", "Personal\nreason\0", || false).unwrap();
+    let target_path = root.join("target");
+    fs::write(&target_path, b"new needle again needle end").unwrap();
+    let pane = desk.open_file(3, 4, &target_path, || false).unwrap().active.unwrap();
+    desk.apply(4, 5, DeskCommand::Navigate { pane, offset: 0, selection: Some(range(0, 3)) }, || false).unwrap();
+    desk.apply(5, 6, DeskCommand::Annotate { pane, label: "Other note".into(), body: "Unchanged".into() }, || false).unwrap();
+    desk.search(6, pane, 1, "needle", 10, 1024, || false).unwrap();
+    drop(source);
+    fs::rename(&path, root.join("moved-old")).unwrap(); fs::create_dir(&path).unwrap();
+    fs::write(&target_path, b"unrelated live bytes").unwrap();
+
+    let before = state(&mut desk);
+    let found = json(&copies(&mut desk, pane, first.passage, 2, 0, 1024));
+    assert_eq!(found.get("copies").array().len(), 2);
+    let row = &found.get("copies").array()[1]; // Deliberately select the second duplicate.
+    assert_eq!(row.get("range").get("start").number(), 17);
+    let at = desk.model().location(pane, 6).unwrap();
+    let changed = desk.reattach_observed_passage_range(6, 7, first.passage, 2, pane,
+        at.file, at.revision, range(17, 23), || false).unwrap();
+    assert_eq!(changed.passage, first.passage); assert_ne!(changed.observation, first.observation);
+    let after = state(&mut desk);
+    for key in ["panes", "bookmarks", "history", "history_cursor", "active_pane", "can_go_back", "can_go_forward",
+        "initial_source_bytes_read", "query_retains_source", "accepted_query_generation", "last_query_attempt"] {
+        assert_eq!(after.get(key), before.get(key), "{key}");
+    }
+    assert_eq!(after.get("model_revision").number(), 7); assert_eq!(after.get("last_attempt").number(), 7);
+    assert_eq!(after.get("observed_passages").array()[1], before.get("observed_passages").array()[1]);
+    assert_eq!(after.get("observations").array()[0], before.get("observations").array()[0]);
+    let moved = &after.get("observed_passages").array()[0];
+    assert_eq!(moved.get("passage").number(), first.passage);
+    assert_eq!(moved.get("label").text(), "Moved note"); assert_eq!(moved.get("body").text(), "Personal\nreason\0");
+    assert_eq!(moved.get("passage_kind").text(), "decoded-text"); assert_eq!(moved.get("update_sequence").number(), 3);
+    assert_eq!(moved.get("selection").get("start").number(), 17);
+    assert_eq!(moved.get("selection").get("end").number(), 23);
+    let observation = &after.get("observations").array()[1];
+    assert_eq!(observation.get("observation").number(), changed.observation);
+    assert_eq!(observation.get("consistency").text(), "host-supplied-sequence");
+    assert_eq!(observation.get("origin_owner").number(), desk.model().owner().get());
+    assert_eq!(observation.get("origin_file").number(), at.file.get());
+    assert_eq!(observation.get("origin_observation").number(), at.revision.get());
+    assert_eq!(observation.get("captured_range").get("start").number(), 9);
+    assert_eq!(observation.get("captured_range").get("end").number(), 27);
+    assert_eq!(observation.get("observed_length").number(), 27);
+    assert!(!observation.get("whole_file_immutable").flag()); assert!(!observation.get("source_reopened").flag());
+    assert_eq!(after.get("retained_sources").number(), 3); assert_eq!(after.get("retained_source_bytes").number(), 60);
+    assert_eq!(desk.accepted_query(), Some(1));
+
+    let checkpoint = root.join("confirmed.fcbk");
+    assert_eq!(desk.save_checkpoint(7, &checkpoint, 1024, || false).error(), None);
+    drop(desk);
+    let mut restored = DeskSession::new(owner(), DeskLimits::default()).unwrap();
+    restored.restore_checkpoint_file(0, 1, &checkpoint, || false).unwrap();
+    // Restore assigns fresh local personal IDs, with ordinary bookmarks before
+    // observed passages. Resolve the accepted notes by their saved content.
+    let restored_state = state(&mut restored);
+    let restored_passages = restored_state.get("observed_passages").array();
+    let moved_id = restored_passages.iter().find(|passage| passage.get("label").text() == "Moved note"
+        && passage.get("selection").get("start").number() == 17).unwrap().get("passage").number();
+    let unchanged_id = restored_passages.iter().find(|passage| passage.get("label").text() == "Retained passage"
+        && passage.get("selection").get("start").number() == 4
+        && passage.get("selection").get("end").number() == 7).unwrap().get("passage").number();
+    let moved = json(&restored.observed_passage(1, moved_id, || false).unwrap());
+    assert_eq!(moved.get("text").text(), "needle"); assert_eq!(moved.get("original_hex").text(), "6e6565646c65");
+    assert_eq!(moved.get("passage").get("update_sequence").number(), 3);
+    assert_eq!(moved.get("passage").get("body").text(), "Personal\nreason\0");
+    assert_eq!(moved.get("observation").get("consistency").text(), "host-supplied-sequence");
+    let unchanged = json(&restored.observed_passage(1, unchanged_id, || false).unwrap());
+    assert_eq!(unchanged.get("text").text(), "nee");
+    for key in ["origin_owner", "origin_file", "origin_observation", "captured_range", "path_hex", "extent_sha256"] {
+        assert_eq!(unchanged.get("observation").get(key), before.get("observations").array()[0].get(key), "{key}");
+    }
+    let destination = root.join("confirmed-pack.json");
+    let exported = restored.export_source_pack(1, &destination,
+        fcb_app::host::desk::export::DeskSourcePackLimits::default(), || false);
+    assert_eq!(exported.error(), None);
+    let pack = parse(&fs::read(&destination).unwrap()).unwrap();
+    let entries = pack.get("entries").array();
+    assert_eq!(entries.len(), 3);
+    let entry = entries.iter().filter(|entry| entry.get("capture_kind").text() == "observed-extent")
+        .find(|entry| entry.get("passage_id").number() == moved_id).unwrap();
+    assert_eq!(entry.get("selected_original_hex").text(), "6e6565646c65");
+    assert_eq!(entry.get("selected_text").text(), "needle");
+    assert_eq!(entry.get("selection").get("start").number(), 17);
+    assert_eq!(entry.get("body").text(), "Personal\nreason\0");
+    assert_eq!(entry.get("observation").get("consistency").text(), "host-supplied-sequence");
+    assert_eq!(entry.get("observation").get("origin_file").number(), at.file.get());
+}
+
+#[test]
+fn raw_confirmation_preserves_split_utf16_bytes_and_kind_across_recovery() {
+    let (mut desk, pane, passage) = setup(b"\xff\xfeA\0", range(2, 4),
+        b"\xff\xfe\0A\0\0", ObservedReaderEncoding::Utf16Le, true);
+    let before = state(&mut desk); let at = desk.model().location(pane, 2).unwrap();
+    let changed = desk.reattach_observed_passage_range(2, 3, passage, 1, pane, at.file, at.revision,
+        range(3, 5), || false).unwrap();
+    let saved = json(&desk.observed_passage(3, passage, || false).unwrap());
+    assert_eq!(saved.get("passage_kind").text(), "original-bytes");
+    assert_eq!(saved.get("original_hex").text(), "4100"); assert_eq!(saved.get("text"), &Json::Null);
+    assert_eq!(saved.get("passage").get("selection").get("start").number(), 3);
+    assert_eq!(saved.get("passage").get("update_sequence").number(), 2);
+    assert_eq!(saved.get("passage").get("observation").number(), changed.observation);
+    let after = state(&mut desk);
+    assert_eq!(after.get("observations").array().len(), 1);
+    assert_eq!(after.get("panes"), before.get("panes")); assert_eq!(after.get("history"), before.get("history"));
+    let checkpoint = fixture().join("raw-confirmed.fcbk");
+    assert_eq!(desk.save_checkpoint(3, &checkpoint, 64, || false).error(), None);
+    drop(desk);
+    let mut restored = DeskSession::new(owner(), DeskLimits::default()).unwrap();
+    restored.restore_checkpoint_file(0, 1, &checkpoint, || false).unwrap();
+    let saved = json(&restored.observed_passage(1, passage, || false).unwrap());
+    assert_eq!(saved.get("passage_kind").text(), "original-bytes");
+    assert_eq!(saved.get("original_hex").text(), "4100"); assert_eq!(saved.get("text"), &Json::Null);
+    assert_eq!(saved.get("passage").get("selection").get("start").number(), 3);
+}
+
+#[test]
+fn direct_confirmation_cannot_bypass_text_boundary_validation_or_repeat_an_accepted_attempt() {
+    let (mut desk, pane, passage) = setup(b"\n", range(0, 1), b"\r\n", ObservedReaderEncoding::Utf8, false);
+    let at = desk.model().location(pane, 2).unwrap();
+    assert!(matches!(desk.reattach_observed_passage_range(2, 3, passage, 1, pane,
+        at.file, at.revision, range(1, 2), || false),
+        Err(DeskSessionError::Desk(DeskError::SelectionMismatch | DeskError::InvalidLocation))));
+    assert_eq!(desk.model().revision(), 2); assert_eq!(desk.model().last_attempt(), 3);
+    assert_eq!(desk.model().observed_passage(2, passage).unwrap().selection(), range(0, 1));
+    assert_eq!(desk.model().observed_passage(2, passage).unwrap().update_sequence(), 1);
+
+    let (mut desk, pane, passage) = setup(b"needle", range(0, 6), b"new needle", ObservedReaderEncoding::Utf8, false);
+    let at = desk.model().location(pane, 2).unwrap();
+    desk.reattach_observed_passage_range(2, 3, passage, 1, pane, at.file, at.revision, range(4, 10), || false).unwrap();
+    let accepted = state(&mut desk);
+    assert!(desk.reattach_observed_passage_range(3, 3, passage, 2, pane,
+        at.file, at.revision, range(4, 10), || false).is_err());
+    assert_eq!(state(&mut desk), accepted);
+    assert_eq!(desk.model().observed_passage(3, passage).unwrap().update_sequence(), 2);
+}
+
+
+#[test]
 fn full_width_saved_passages_locate_copies_after_checkpoint_restore_and_both_paths_change() {
     let root = fixture(); let path = root.join("large-source");
     let file = OpenOptions::new().read(true).write(true).create_new(true).open(&path).unwrap();

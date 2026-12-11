@@ -131,6 +131,18 @@ char *fcb_desk_bookmark_copies(uint64_t handle, uint64_t expected, uint64_t book
  * This operation does not mutate the desk, passage, note or pane selection. */
 char *fcb_desk_observed_passage_copies(uint64_t handle, uint64_t expected,
     uint64_t passage, uint64_t sequence, uint64_t pane, uint64_t start, uint64_t max_work);
+/* Explicitly reattach ONE saved observed passage to an exact byte-identical
+ * destination in a retained complete pane. Rechecks expected revision, passage
+ * sequence, pane/file/source_revision and text encoding/scalar/CRLF boundaries.
+ * Keeps passage ID/kind/label/body, increments sequence and creates fresh bounded
+ * host-supplied evidence with up to eight context bytes on each side. Other notes
+ * continue to reference their original observation. No path is opened; pane
+ * selection, focus and navigation history are unchanged. The returned desk state
+ * is authoritative. Reconcile a lost reply through state before another mutation,
+ * because cancellation after publication does not undo the accepted change. */
+char *fcb_desk_reattach_observed_passage_range(uint64_t handle, uint64_t expected,
+    uint64_t attempt, uint64_t passage, uint64_t sequence, uint64_t pane,
+    uint64_t file, uint64_t source_revision, uint64_t start, uint64_t end);
 /* Explicit confirmation, independent of the proposal receipt: validates current
  * desk revision, bookmark sequence and target pane/file/source_revision, then
  * re-compares the actual retained original bytes. Moves only this note's anchor

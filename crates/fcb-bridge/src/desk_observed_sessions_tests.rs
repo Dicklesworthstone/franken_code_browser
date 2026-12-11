@@ -129,6 +129,76 @@ fn byte_passage_transfer_covers_both_cancel_epochs_and_keeps_accepted_kind_after
 }
 
 #[test]
+fn observed_reattachment_reconciles_lost_reply_once_and_keeps_shared_old_evidence() {
+    let (desks, desk, readers, reader) = populated();
+    let first = desks.import_observation(desk, &readers, reader, 0, 1, 1, 0, 5, || false).unwrap();
+    let passage = field(first.as_str(), "passage");
+    desks.import_observation(desk, &readers, reader, 1, 2, 1, 0, 5, || false).unwrap();
+    let sibling = desks.with_session(desk, || false, |session, _| {
+        Ok(session.model().observed_passages().iter().find(|p| p.id() != passage).unwrap().id())
+    }).unwrap();
+    desks.execute(desk, Command::EditObservedPassage { expected: 2, attempt: 3,
+        passage, sequence: 1, label: "Reason", body: "Keep\0this evidence" }, || false).unwrap();
+    readers.close(reader).unwrap();
+    let path = std::env::temp_dir().join(format!("fcb-desk-observed-confirm-{}-{desk}", std::process::id()));
+    fs::write(&path, b"moved exact evidence exact").unwrap();
+    let opened = desks.execute(desk, Command::Open { expected: 3, attempt: 4, path: &path }, || false).unwrap();
+    let pane = field(opened.as_str(), "pane");
+    let file = field(opened.as_str(), "file_id");
+    let revision = field(opened.as_str(), "source_revision");
+    let old_read = desks.execute(desk, Command::ObservedPassage { expected: 4, passage }, || false).unwrap();
+    let old_observation = field(old_read.as_str(), "observation");
+    fs::write(&path, b"unrelated live replacement").unwrap();
+    let confirm = |expected, attempt, sequence, file, revision, start, end| Command::ReattachObservedPassageRange {
+        expected, attempt, passage, sequence, pane, file, revision, start, end,
+    };
+    assert!(desks.execute(desk, confirm(4, 5, 1, file, revision, 6, 11), || false).is_err());
+    assert!(desks.execute(desk, confirm(3, 6, 2, file, revision, 6, 11), || false).is_err());
+    assert!(desks.execute(desk, confirm(4, 7, 2, file + 1, revision, 6, 11), || false).is_err());
+    assert!(desks.execute(desk, confirm(4, 8, 2, file, revision + 1, 6, 11), || false).is_err());
+    assert!(desks.execute(desk, confirm(4, 9, 2, file, revision, 7, 12), || false).is_err());
+    assert!(desks.execute(desk, confirm(4, 10, 2, file, revision, 6, 11), || true).is_err_and(AccessError::canceled));
+    let unchanged = desks.execute(desk, Command::ObservedPassage { expected: 4, passage }, || false).unwrap();
+    assert!(unchanged.as_str().contains("\"selection\":{\"start\":\"0\",\"end\":\"5\"}"));
+    assert!(unchanged.as_str().contains("\"update_sequence\":\"2\""));
+    assert!(unchanged.as_str().contains("Keep\\u0000this evidence"));
+
+    // Simulate delivery cancellation AFTER the actual core transaction commits.
+    let lost = desks.with_session(desk, || false, |session, stop| {
+        let owner = session.model().owner();
+        let target = session.model().pane_id(pane).map_err(DeskSessionError::from)?;
+        session.reattach_observed_passage_range(4, 20, passage, 2, target,
+            FileId::new(owner, file).unwrap(), SourceRevision::new(owner, revision).unwrap(),
+            range(6, 11)?, &mut *stop)?;
+        desks.cancel(desk)?;
+        Ok(session.state(|| false)?)
+    });
+    assert!(lost.is_err_and(AccessError::canceled));
+    let accepted = desks.execute(desk, Command::State, || false).unwrap();
+    assert_eq!(field(accepted.as_str(), "model_revision"), 20);
+    assert_eq!(field(accepted.as_str(), "last_attempt"), 20);
+    assert_eq!(accepted.as_str().matches("\"passage\":").count(), 2);
+    let moved = desks.execute(desk, Command::ObservedPassage { expected: 20, passage }, || false).unwrap();
+    assert_ne!(field(moved.as_str(), "observation"), old_observation);
+    assert!(moved.as_str().contains("\"selection\":{\"start\":\"6\",\"end\":\"11\"}"));
+    assert!(moved.as_str().contains("\"update_sequence\":\"3\""));
+    assert!(moved.as_str().contains("\"text\":\"exact\""));
+    assert!(moved.as_str().contains("Keep\\u0000this evidence"));
+    assert!(moved.as_str().contains("\"source_reopened\":false"));
+    let old = desks.execute(desk, Command::ObservedPassage { expected: 20, passage: sibling }, || false).unwrap();
+    assert_eq!(field(old.as_str(), "observation"), old_observation);
+    assert!(old.as_str().contains("\"selection\":{\"start\":\"0\",\"end\":\"5\"}"));
+    assert!(old.as_str().contains("\"update_sequence\":\"1\""));
+    // Replaying the accepted operation, or using the old note version, cannot
+    // create a second accepted move even when the exact bytes are still there.
+    assert!(desks.execute(desk, confirm(20, 20, 2, file, revision, 6, 11), || false).is_err());
+    assert!(desks.execute(desk, confirm(20, 21, 2, file, revision, 6, 11), || false).is_err());
+    let final_read = desks.execute(desk, Command::ObservedPassage { expected: 20, passage }, || false).unwrap();
+    assert!(final_read.as_str().contains("\"update_sequence\":\"3\""));
+    assert_eq!(field(final_read.as_str(), "observation"), field(moved.as_str(), "observation"));
+}
+
+#[test]
 fn lost_byte_passage_reply_reconciles_once_without_downgrading_to_text() {
     let (desks, desk, readers, reader) = populated();
     let lost = desks.with_session(desk, || false, |session, desk_stop| {

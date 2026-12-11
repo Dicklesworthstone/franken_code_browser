@@ -257,7 +257,7 @@ fn headless_recovery_can_read_edit_and_forget_observed_notes_without_live_source
 }
 
 #[test]
-fn headless_observed_copy_discovery_keeps_offline_note_and_destination_unchanged() {
+fn headless_observed_copy_discovery_and_confirmation_preserve_offline_evidence() {
     use std::io::{BufRead, BufReader, Write};
     use std::process::{Command, Stdio};
 
@@ -304,8 +304,44 @@ fn headless_observed_copy_discovery_keeps_offline_note_and_destination_unchanged
     assert_eq!(read.get("result").get("text").text(), "kept");
     assert_eq!(read.get("result").get("original_hex").text(), "6b657074");
     assert_eq!(read.get("result").get("passage"), note);
+    // Explicitly choose the second occurrence; discovery did not imply that
+    // the first byte-identical location owns this note.
+    let file = review.get("target_source").get("file_id").number();
+    let source_revision = review.get("target_source").get("source_revision").number();
+    let moved = send(&format!("reattach-observed-passage\t{passage}\t{sequence}\t{pane}\t{file}\t{source_revision}\t19\t23"));
+    let moved_state = moved.get("result");
+    let moved_note = &moved_state.get("observed_passages").array()[0];
+    for key in ["passage", "passage_kind", "label", "body"] { assert_eq!(moved_note.get(key), note.get(key), "{key}"); }
+    assert_eq!(moved_note.get("update_sequence").number(), sequence + 1);
+    assert_eq!(moved_note.get("selection").get("start").number(), 19);
+    assert_eq!(moved_note.get("selection").get("end").number(), 23);
+    assert_ne!(moved_note.get("observation"), note.get("observation"));
+    assert_eq!(moved_state.get("panes"), opened.get("result").get("panes"));
+    let moved_read = send(&format!("observed-passage\t{passage}"));
+    assert_eq!(moved_read.get("result").get("text").text(), "kept");
+    assert_eq!(moved_read.get("result").get("original_hex").text(), "6b657074");
+    assert_eq!(moved_read.get("result").get("additional_source_bytes_read").number(), 0);
+    assert!(!moved_read.get("result").get("source_reopened").flag());
+    let recovered_path = root.join("confirmed.fcbk");
+    let saved = send(&format!("save\t{}\t4096", recovered_path.display()));
+    assert_eq!(saved.get("result").get("status").text(), "ok");
     send("quit");
     assert_eq!(child.wait().unwrap().code(), Some(i32::from(fcb_app::EXIT_OK)));
+
+    let mut recovered = desk();
+    recovered.restore_checkpoint_file(0, 1, &recovered_path, || false).unwrap();
+    let recovered_state = state(&mut recovered);
+    let recovered_note = &recovered_state.get("observed_passages").array()[0];
+    for key in ["passage_kind", "label", "body", "update_sequence", "selection"] {
+        assert_eq!(recovered_note.get(key), moved_note.get(key), "{key}");
+    }
+    let recovered_read = json(&recovered.observed_passage(1, recovered_note.get("passage").number(), || false).unwrap());
+    assert_eq!(recovered_read.get("text").text(), "kept");
+    assert_eq!(recovered_read.get("original_hex").text(), "6b657074");
+    for key in ["origin_owner", "origin_file", "origin_observation", "captured_range", "encoding", "consistency", "extent_sha256"] {
+        assert_eq!(recovered_read.get("observation").get(key), moved_read.get("result").get("observation").get(key), "{key}");
+    }
+    assert_eq!(recovered_state.get("initial_source_bytes_read").number(), 0);
 }
 
 #[test]

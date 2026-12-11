@@ -804,6 +804,101 @@ struct AtlasDeskObservedCopies: Sendable {
     }
 }
 
+/// A reviewed exact copy names one immutable destination and saved note
+/// version. Confirmation still asks the engine to recompare the complete bytes.
+struct AtlasDeskObservedReattachment: Sendable, Identifiable {
+    let target: AtlasDeskObservedCopiesTarget
+    let range: AtlasDeskObservedRange
+    let source: AtlasDeskComparisonSource
+    let encoding: String
+    var id: UInt64 { range.start }
+
+    init?(page: AtlasDeskObservedCopies, range: AtlasDeskObservedRange) {
+        guard page.copies.contains(where: { $0.range == range && $0.selectionCompatible }),
+              page.target.saved.passage.updateSequence < UInt64.max else { return nil }
+        target = page.target; self.range = range; source = page.targetSource; encoding = page.targetEncoding
+    }
+    func isCurrent(in state: AtlasDeskState?) -> Bool { target.isCurrent(in: state) }
+}
+
+/// Pending confirmation survives a lost foreign reply. Resolve only by reading
+/// accepted state; replaying this mutation could consume a second note version.
+struct AtlasDeskObservedReattachmentSubmission: Sendable {
+    let choice: AtlasDeskObservedReattachment
+    let attempt: UInt64
+    init(choice: AtlasDeskObservedReattachment, state: AtlasDeskState, attempt: UInt64) throws {
+        guard choice.isCurrent(in: state), attempt > state.lastAttempt,
+              choice.target.saved.passage.updateSequence < UInt64.max else {
+            throw AtlasReadingDeskError.staleReattachment
+        }
+        self.choice = choice; self.attempt = attempt
+    }
+    func matchesRequest(_ other: Self) -> Bool {
+        let a = choice, b = other.choice
+        return attempt == other.attempt && a.range == b.range && a.encoding == b.encoding
+            && a.target.state.owner == b.target.state.owner && a.target.state.revision == b.target.state.revision
+            && a.target.state.lastAttempt == b.target.state.lastAttempt
+            && a.target.saved.observation == b.target.saved.observation
+            && a.target.saved.passage.matches(b.target.saved.passage)
+            && a.target.pane.id == b.target.pane.id && a.target.pane.location == b.target.pane.location
+            && a.target.pane.label.utf8.elementsEqual(b.target.pane.label.utf8)
+            && a.source.file_id.value == b.source.file_id.value && a.source.source_revision.value == b.source.source_revision.value
+            && a.source.bytes.value == b.source.bytes.value && a.source.label.utf8.elementsEqual(b.source.label.utf8)
+    }
+    func outcome(in state: AtlasDeskState) -> AtlasDeskObservedReattachmentOutcome {
+        let base = choice.target.state, saved = choice.target.saved
+        guard state.owner == base.owner, state.revision >= base.revision else { return .unconfirmed(self) }
+        if state.revision < attempt { return .notAccepted }
+        guard state.revision == attempt, state.lastAttempt >= attempt,
+              state.observedPassages.count == base.observedPassages.count,
+              let passage = state.observedPassages.first(where: { $0.id == saved.id }),
+              passage.kind == saved.passage.kind, passage.selection == choice.range,
+              passage.updateSequence == saved.passage.updateSequence + 1,
+              passage.label.utf8.elementsEqual(saved.passage.label.utf8),
+              passage.body.utf8.elementsEqual(saved.passage.body.utf8),
+              base.observedPassages.filter({ $0.id != saved.id }).allSatisfy({ old in
+                  state.observedPassages.contains { $0.matches(old) }
+              }),
+              let updated = AtlasDeskObservedTarget(state: state, passage: passage),
+              !base.observations.contains(where: { $0.id == updated.observation.id }) else { return .unconfirmed(self) }
+        let observation = updated.observation
+        let capturedStart = choice.range.start > 8 ? choice.range.start - 8 : 0
+        let capturedEnd = min(choice.range.end + 8, choice.source.bytes.value)
+        let labelHex = choice.source.label.utf8.map { String(format: "%02x", $0) }.joined()
+        guard observation.originOwner == state.owner,
+              observation.originFile == choice.source.file_id.value,
+              observation.originObservation == choice.source.source_revision.value,
+              observation.pathHex == labelHex, observation.encoding == choice.encoding,
+              observation.consistency == "host-supplied-sequence",
+              observation.capturedRange.start == capturedStart, observation.capturedRange.end == capturedEnd,
+              observation.observedLength == choice.source.bytes.value,
+              observation.finalObservedLength == choice.source.bytes.value else { return .unconfirmed(self) }
+        let oldStillUsed = base.observedPassages.contains { $0.id != saved.id && $0.observation == saved.observation.id }
+        let retained = base.observations.filter { $0.id != saved.observation.id || oldStillUsed }
+        guard state.observations.count == retained.count + 1,
+              retained.allSatisfy({ old in state.observations.contains(old) }),
+              state.retainedSources == base.retainedSources + (oldStillUsed ? 1 : 0),
+              state.retainedBytes == base.retainedBytes + observation.capturedRange.count
+                  - (oldStillUsed ? 0 : saved.observation.capturedRange.count),
+              state.panes.count == base.panes.count, state.activePane == base.activePane,
+              state.canBack == base.canBack, state.canForward == base.canForward,
+              base.panes.allSatisfy({ old in
+                  state.panes.contains { $0.id == old.id && $0.location == old.location && $0.pinned == old.pinned
+                      && $0.label.utf8.elementsEqual(old.label.utf8) }
+              }),
+              state.bookmarks.count == base.bookmarks.count,
+              base.bookmarks.allSatisfy({ old in
+                  state.bookmarks.contains { $0.id == old.id && $0.location == old.location
+                      && $0.updateSequence == old.updateSequence && $0.label.utf8.elementsEqual(old.label.utf8)
+                      && $0.body.utf8.elementsEqual(old.body.utf8) }
+              }) else { return .unconfirmed(self) }
+        return .accepted(updated)
+    }
+}
+enum AtlasDeskObservedReattachmentOutcome: Sendable {
+    case accepted(AtlasDeskObservedTarget), notAccepted, unconfirmed(AtlasDeskObservedReattachmentSubmission)
+}
+
 struct AtlasDeskObservedNoteSubmission: Sendable {
     let target: AtlasDeskObservedTarget
     let attempt, baseRevision: UInt64
@@ -840,6 +935,7 @@ enum AtlasDeskObservedNoteOutcome: Sendable {
 struct AtlasDeskObservedTransport: Sendable {
     typealias Keep = @Sendable (UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64) -> String?
     typealias Copies = @Sendable (UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64) -> String?
+    typealias Reattach = @Sendable (UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64) -> String?
     let domain: UUID
     let keep: Keep
     let keepBytes: Keep?
@@ -847,14 +943,16 @@ struct AtlasDeskObservedTransport: Sendable {
     let edit: @Sendable (UInt64, UInt64, UInt64, UInt64, UInt64, String, String) -> String?
     let forget: @Sendable (UInt64, UInt64, UInt64, UInt64, UInt64) -> String?
     let copies: Copies?
+    let reattach: Reattach?
 
     init(domain: UUID, keep: @escaping Keep,
          read: @escaping @Sendable (UInt64, UInt64, UInt64) -> String?,
          edit: @escaping @Sendable (UInt64, UInt64, UInt64, UInt64, UInt64, String, String) -> String?,
          forget: @escaping @Sendable (UInt64, UInt64, UInt64, UInt64, UInt64) -> String?,
-         keepBytes: Keep? = nil, copies: Copies? = nil) {
+         keepBytes: Keep? = nil, copies: Copies? = nil, reattach: Reattach? = nil) {
         self.domain = domain; self.keep = keep; self.read = read
         self.edit = edit; self.forget = forget; self.keepBytes = keepBytes; self.copies = copies
+        self.reattach = reattach
     }
 }
 

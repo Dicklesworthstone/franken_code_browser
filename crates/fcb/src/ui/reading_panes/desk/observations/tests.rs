@@ -1,5 +1,185 @@
 use super::*;
 
+#[test]
+fn confirmed_recovery_refuses_foreign_or_stale_captures_and_exhausted_note_sequences() {
+    let (mut desk, _, saved, pane, file, revision) = cancel_recovery_setup();
+    for (target_file, target_revision, sequence, error) in [
+        (FileId::new(owner(77), file.get()).unwrap(), revision, 1, DeskError::OwnerMismatch),
+        (file, SourceRevision::new(owner(77), revision.get()).unwrap(), 1, DeskError::OwnerMismatch),
+        (FileId::new(desk.owner(), file.get() + 1).unwrap(), revision, 1, DeskError::StaleRevision),
+        (file, SourceRevision::new(desk.owner(), revision.get() + 1).unwrap(), 1, DeskError::StaleRevision),
+        (file, revision, 2, DeskError::StalePassage),
+    ] {
+        let attempt = desk.last_attempt() + 1;
+        assert_eq!(desk.reattach_observed_passage_range(2, attempt, saved.passage, sequence, pane,
+            target_file, target_revision, range(4, 10), 1000, [alloc(3000), alloc(3001)], || false), Err(error));
+        assert_eq!(desk.revision(), 2);
+        let original = desk.observed_passage(2, saved.passage).unwrap();
+        assert_eq!(original.observation(), saved.observation); assert_eq!(original.selection(), range(0, 6));
+        assert_eq!(original.update_sequence(), 1);
+    }
+    // Exercise the checked counter boundary without 2^64 accepted edits.
+    desk.state.observed_passages[0].update_sequence = u64::MAX;
+    let next_source = desk.next_source_identity().unwrap();
+    assert_eq!(desk.reattach_observed_passage_range(2, desk.last_attempt() + 1, saved.passage,
+        u64::MAX, pane, file, revision, range(4, 10), 1000, [alloc(3000), alloc(3001)], || false),
+        Err(DeskError::IdentityExhausted));
+    assert_eq!(desk.revision(), 2); assert_eq!(desk.next_source_identity().unwrap(), next_source);
+    assert_eq!(desk.observed_passage(2, saved.passage).unwrap().update_sequence(), u64::MAX);
+    assert_eq!(desk.observed_passage(2, saved.passage).unwrap().observation(), saved.observation);
+}
+
+
+#[test]
+fn confirmed_observed_recovery_replaces_an_unshared_row_at_full_logical_capacity() {
+    let limits = DeskLimits { sources: 2, source_bytes: 22, retained_bytes: 44, ..DeskLimits::default() };
+    let (mut desk, budget) = setup(limits);
+    let base = (1u64 << 40) + 29;
+    let old = extent(base, 42, b"prefix__needle__suffix");
+    let saved = import(&mut desk, &old, range(base + 8, base + 14));
+    desk.edit_observed_passage(1, 2, saved.passage, 1, "Reason", "Keep\nthis\0note", || false).unwrap();
+    let (pane, file, revision) = recovery_target(&mut desk, b"01234567needleabcdefgh");
+    let at = desk.location(pane, 3).unwrap();
+    let history = desk.history().to_vec();
+    let old_view = desk.read_observed_passage(3, saved.passage, alloc(6000), || false).unwrap();
+    let old_identity = old_view.extent().request().file();
+    let first_identity = desk.next_source_identity().unwrap();
+    let changed = desk.reattach_observed_passage_range(3, 4, saved.passage, 2, pane, file, revision,
+        range(8, 14), first_identity, [alloc(3000), alloc(3001)], || false).unwrap();
+    assert_eq!(changed.change.revision, 4); assert_eq!(changed.passage, saved.passage);
+    assert_ne!(changed.observation, saved.observation);
+    let passage = desk.observed_passage(4, saved.passage).unwrap();
+    assert_eq!(passage.observation(), changed.observation); assert_eq!(passage.selection(), range(8, 14));
+    assert_eq!(passage.label(), "Reason"); assert_eq!(passage.body(), "Keep\nthis\0note");
+    assert_eq!(passage.kind(), DeskObservedPassageKind::DecodedText); assert_eq!(passage.update_sequence(), 3);
+    let fresh = desk.observation(4, changed.observation).unwrap();
+    assert_eq!(fresh.extent().range(), range(0, 22));
+    assert_eq!(fresh.extent().bytes(), b"01234567needleabcdefgh");
+    assert_eq!(fresh.extent().consistency(), ExtentConsistency::HostSupplied);
+    assert_eq!(fresh.extent().observed_length(), ByteLength::new(22));
+    assert_eq!(fresh.extent().final_length(), Some(ByteLength::new(22)));
+    assert_eq!(fresh.origin_owner(), desk.owner()); assert_eq!(fresh.origin_file(), file.get());
+    assert_eq!(fresh.origin_observation(), revision.get()); assert_eq!(fresh.path_bytes(), b"retained-target.rs");
+    assert!(fresh.extent().request().file().get() >= first_identity);
+    assert_ne!(fresh.extent().request().file(), old_identity);
+    assert_eq!(desk.next_source_identity().unwrap(), changed.next_source_identity);
+    assert!(matches!(desk.observation(4, saved.observation), Err(DeskError::MissingObservation)));
+    assert_eq!(desk.retained_source_count(), 2); assert_eq!(desk.retained_source_bytes(), 44);
+    assert_eq!(desk.location(pane, 4).unwrap(), at); assert_eq!(desk.history(), history.as_slice());
+    assert_eq!(old_view.range(), range(base + 8, base + 14)); assert_eq!(old_view.text(), "needle");
+    assert_eq!(old_view.extent().bytes(), b"prefix__needle__suffix");
+    let held = budget.accounting().reserved();
+    drop(old_view);
+    assert!(budget.accounting().reserved().get() < held.get());
+}
+
+#[test]
+fn confirmed_observed_recovery_preserves_shared_old_evidence_and_allocates_fresh_rows() {
+    let (mut desk, _) = setup(DeskLimits { sources: 3, ..DeskLimits::default() });
+    let base = 1u64 << 40;
+    let old = extent(base, 42, b"prefix__needle__suffix");
+    let first = import(&mut desk, &old, range(base + 8, base + 14));
+    let second = import(&mut desk, &old, range(base + 8, base + 11));
+    let (pane, file, revision) = recovery_target(&mut desk, b"01234567needleabcdefgh");
+    let changed = desk.reattach_observed_passage_range(3, 4, first.passage, 1, pane, file, revision,
+        range(8, 14), 1000, [alloc(3000), alloc(3001)], || false).unwrap();
+    assert_eq!(desk.retained_source_count(), 3);
+    let original = desk.observation(4, first.observation).unwrap();
+    assert_eq!(original.extent().bytes(), old.bytes());
+    assert_eq!(desk.observed_passage(4, second.passage).unwrap().observation(), first.observation);
+    assert_eq!(desk.observed_passage(4, second.passage).unwrap().selection(), range(base + 8, base + 11));
+    assert_eq!(desk.observed_passage(4, second.passage).unwrap().update_sequence(), 1);
+    let moved_again = desk.reattach_observed_passage_range(4, 5, second.passage, 1, pane, file, revision,
+        range(8, 11), 1001, [alloc(3100), alloc(3101)], || false).unwrap();
+    assert_eq!(desk.retained_source_count(), 3);
+    assert_ne!(moved_again.observation, changed.observation);
+    assert!(matches!(desk.observation(5, first.observation), Err(DeskError::MissingObservation)));
+    assert_eq!(desk.observed_passage(5, first.passage).unwrap().observation(), changed.observation);
+    assert_eq!(desk.read_observed_passage(5, first.passage, alloc(4000), || false).unwrap().text(), "needle");
+    assert_eq!(desk.read_observed_passage(5, second.passage, alloc(4001), || false).unwrap().text(), "nee");
+    assert!(moved_again.next_source_identity > changed.next_source_identity);
+}
+
+#[test]
+fn recovery_source_and_byte_limits_preserve_shared_notes_and_resource_denial_keeps_old_evidence() {
+    for (limits, error) in [
+        (DeskLimits { sources: 2, ..DeskLimits::default() }, DeskError::SourceLimit),
+        (DeskLimits { retained_bytes: 12, ..DeskLimits::default() }, DeskError::RetainedByteLimit),
+    ] {
+        let (mut desk, budget) = setup(limits);
+        let old = extent(0, 42, b"needle");
+        let first = import(&mut desk, &old, range(0, 6));
+        let second = import(&mut desk, &old, range(0, 3));
+        let (pane, file, revision) = recovery_target(&mut desk, b"needle");
+        let reserved = budget.accounting().reserved();
+        assert_eq!(desk.reattach_observed_passage_range(3, 4, first.passage, 1, pane, file, revision,
+            range(0, 6), 1000, [alloc(3000), alloc(3001)], || false), Err(error));
+        assert_eq!(desk.revision(), 3); assert_eq!(desk.last_attempt(), 4);
+        assert_eq!(desk.observed_passages().len(), 2); assert_eq!(desk.retained_source_count(), 2);
+        assert_eq!(desk.observed_passage(3, first.passage).unwrap().observation(), first.observation);
+        assert_eq!(desk.observed_passage(3, second.passage).unwrap().observation(), first.observation);
+        assert_eq!(budget.accounting().reserved(), reserved);
+    }
+
+    let (mut desk, budget) = setup(DeskLimits { sources: 2, retained_bytes: 12, ..DeskLimits::default() });
+    let old = extent(0, 42, b"needle");
+    let saved = desk.import_observation_bytes(0, 1, &old, b"old", DetectedEncoding::Unsupported,
+        range(0, 6), 500, alloc(1001), || false).unwrap();
+    let (pane, file, revision) = recovery_target(&mut desk, b"needle");
+    let reserved = budget.accounting().reserved();
+    let remaining = budget.accounting().capacity().get() - reserved.get();
+    let pressure = budget.try_reserve_managed(desk.owner(), alloc(4000), ByteLength::new(remaining)).unwrap();
+    assert_eq!(desk.reattach_observed_passage_range(2, 3, saved.passage, 1, pane, file, revision,
+        range(0, 6), 1000, [alloc(3000), alloc(3001)], || false), Err(DeskError::ResourceDenied));
+    assert_eq!(desk.revision(), 2); assert_eq!(desk.retained_source_count(), 2);
+    assert_eq!(desk.observed_passage(2, saved.passage).unwrap().observation(), saved.observation);
+    assert_eq!(desk.observation(2, saved.observation).unwrap().extent().bytes(), b"needle");
+    let burned = desk.next_source_identity().unwrap();
+    assert!(burned > 1000);
+    drop(pressure);
+    let changed = desk.reattach_observed_passage_range(2, 4, saved.passage, 1, pane, file, revision,
+        range(0, 6), burned, [alloc(3000), alloc(3001)], || false).unwrap();
+    assert!(changed.next_source_identity > burned);
+    assert_eq!(desk.observed_passage(4, saved.passage).unwrap().kind(), DeskObservedPassageKind::OriginalBytes);
+}
+
+fn cancel_recovery_setup() -> (ReadingDesk, ResourceBudget, DeskObservationChange, DeskPaneId, FileId, SourceRevision) {
+    let (mut desk, budget) = setup(DeskLimits::default());
+    let old = extent(0, 42, b"needle");
+    let saved = import(&mut desk, &old, range(0, 6));
+    let (pane, file, revision) = recovery_target(&mut desk, b"new needle here");
+    (desk, budget, saved, pane, file, revision)
+}
+
+#[test]
+fn confirmed_recovery_cancellation_at_every_checkpoint_is_atomic_and_attempts_cannot_replay() {
+    let (mut probe, _, saved, pane, file, revision) = cancel_recovery_setup();
+    let mut polls = 0;
+    probe.reattach_observed_passage_range(2, 3, saved.passage, 1, pane, file, revision,
+        range(4, 10), 1000, [alloc(3000), alloc(3001)], || { polls += 1; false }).unwrap();
+    for stop in 1..=polls {
+        let (mut desk, budget, saved, pane, file, revision) = cancel_recovery_setup();
+        let at = desk.location(pane, 2).unwrap(); let history = desk.history().to_vec();
+        let reserved = budget.accounting().reserved(); let mut seen = 0;
+        assert_eq!(desk.reattach_observed_passage_range(2, 3, saved.passage, 1, pane, file, revision,
+            range(4, 10), 1000, [alloc(3000), alloc(3001)], || { seen += 1; seen == stop }),
+            Err(DeskError::Canceled));
+        assert_eq!(desk.revision(), 2); assert_eq!(desk.last_attempt(), 3);
+        assert_eq!(desk.retained_source_count(), 2); assert_eq!(desk.observed_passages().len(), 1);
+        let passage = desk.observed_passage(2, saved.passage).unwrap();
+        assert_eq!(passage.observation(), saved.observation); assert_eq!(passage.selection(), range(0, 6));
+        assert_eq!(passage.update_sequence(), 1);
+        assert_eq!(desk.location(pane, 2).unwrap(), at); assert_eq!(desk.history(), history.as_slice());
+        assert_eq!(budget.accounting().reserved(), reserved);
+        assert_eq!(desk.reattach_observed_passage_range(2, 3, saved.passage, 1, pane, file, revision,
+            range(4, 10), 1001, [alloc(3000), alloc(3001)], || false), Err(DeskError::StaleAttempt));
+        desk.reattach_observed_passage_range(2, 4, saved.passage, 1, pane, file, revision,
+            range(4, 10), 1001, [alloc(3000), alloc(3001)], || false).unwrap();
+        assert_eq!(desk.observed_passage(4, saved.passage).unwrap().update_sequence(), 2);
+    }
+}
+
+
 fn recovery_target(desk: &mut ReadingDesk, bytes: &[u8]) -> (DeskPaneId, FileId, SourceRevision) {
     let identity = desk.next_source_identity().unwrap();
     let file = FileId::new(desk.owner(), identity).unwrap();
@@ -87,6 +267,20 @@ fn observed_recovery_preserves_text_encoding_scalar_and_crlf_semantics_without_r
             assert_eq!(desk.observed_passage(2, saved.passage).unwrap().selection(), selected);
             assert_eq!(desk.revision(), 2); assert_eq!(desk.last_attempt(), 2);
             assert_eq!(budget.accounting().reserved(), reserved);
+            let first_identity = desk.next_source_identity().unwrap();
+            let moved = desk.reattach_observed_passage_range(2, 3, saved.passage, 1, pane, file, revision,
+                destination, first_identity, [alloc(3000), alloc(3001)], || false);
+            if raw || compatible {
+                let moved = moved.unwrap();
+                let passage = desk.observed_passage(3, saved.passage).unwrap();
+                assert_eq!(passage.selection(), destination); assert_eq!(passage.observation(), moved.observation);
+                assert_eq!(passage.update_sequence(), 2);
+                assert_eq!(passage.kind(), if raw { DeskObservedPassageKind::OriginalBytes } else { DeskObservedPassageKind::DecodedText });
+            } else {
+                assert!(matches!(moved, Err(DeskError::SelectionMismatch | DeskError::InvalidLocation)));
+                assert_eq!(desk.revision(), 2); assert_eq!(desk.last_attempt(), 3);
+                assert_eq!(desk.observed_passage(2, saved.passage).unwrap().observation(), saved.observation);
+            }
         }
     }
 }

@@ -52,6 +52,25 @@ enum AtlasWorkspaceStreamTransport { static let nativeDomain = UUID() }
         precondition(calls() == before, "Rejected inputs never cross the ABI")
 
         let keepBytes = observed.keepBytes!
+        let reattach = observed.reattach!
+        reset()
+        precondition(reattach(h, r, a, o, h + 5, reader, h + 6, h + 7, 11, 18) == "{}")
+        for (index, value) in [h, r, a, o, h + 5, reader, h + 6, h + 7, 11, 18].enumerated() {
+            precondition(argument(UInt64(index)) == value)
+        }
+        precondition(calls() == 1 && frees() == 1)
+        precondition(reattach(h, r, r, o, 1, reader, h + 6, h + 7, 11, 18) == nil)
+        precondition(reattach(h, r, a, 0, 1, reader, h + 6, h + 7, 11, 18) == nil)
+        precondition(reattach(h, r, a, o, UInt64.max, reader, h + 6, h + 7, 11, 18) == nil)
+        precondition(reattach(h, r, a, o, 1, reader, 0, h + 7, 11, 18) == nil)
+        precondition(reattach(h, r, a, o, 1, reader, h + 6, 0, 11, 18) == nil)
+        precondition(reattach(h, r, a, o, 1, reader, h + 6, h + 7, 11, 11) == nil)
+        precondition(reattach(h, r, a, o, 1, reader, h + 6, h + 7, 0, 262_145) == nil)
+        precondition(reattach(h, r, a, o, 1, reader, h + 6, h + 7, 4 * 1024 * 1024, 4 * 1024 * 1024 + 1) == nil)
+        precondition(calls() == 1 && frees() == 1)
+        mode(1)
+        precondition(reattach(h, r, a, o, 1, reader, h + 6, h + 7, 11, 18) == nil
+            && calls() == 2 && frees() == 1, "A missing mutation reply is returned once without replay")
         let copies = observed.copies!
         reset()
         precondition(copies(h, r, o, h + 5, reader, 7, 8 * 1024 * 1024) == "{}")

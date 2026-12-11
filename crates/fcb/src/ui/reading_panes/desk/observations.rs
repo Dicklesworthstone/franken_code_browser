@@ -7,7 +7,7 @@
 use super::*;
 use fcb_core::QueryGeneration;
 use fcb_source::{CaptureRequest, DetectedEncoding, MappingSpan};
-use crate::search::extents::{ExtentError, ExtentText, ExtentViewError, ObservedExtent, MAX_EXTENT_TEXT_BYTES};
+use crate::search::extents::{ExtentConsistency, ExtentError, ExtentText, ExtentViewError, ObservedExtent, MAX_EXTENT_TEXT_BYTES};
 #[cfg(feature = "snapshot")]
 use crate::store::envelope::{Sha256, Sha256Digest};
 
@@ -265,6 +265,87 @@ impl ReadingDesk {
             &target.bytes()[first..last], &self.budget, allocations[0]).map_err(extent_error)?;
         let _text = decode_selection(&extent, encoding, selection, &self.budget, allocations[1], &mut canceled)?;
         check(&mut canceled)
+    }
+
+    /// Confirm a reader-chosen exact copy in a retained complete capture. This
+    /// is one personal-state transaction: keep the passage identity, kind and
+    /// note text, advance its sequence, and replace only its observed evidence.
+    /// The new bounded extent records host-supplied bytes and the target's UTF-8
+    /// logical label. That label is descriptive, never a native path or grant.
+    pub fn reattach_observed_passage_range(&mut self, expected: u64, attempt: u64,
+        id: u64, expected_update_sequence: u64, pane: DeskPaneId, file: FileId,
+        revision: SourceRevision, selection: ByteRange, first_source_identity: u64,
+        allocations: [ResourceAllocationId; 2], mut canceled: impl FnMut() -> bool)
+        -> Result<DeskObservationChange, DeskError> {
+        let mut next = self.begin(expected, attempt, &mut canceled)?;
+        if first_source_identity == 0 { return Err(DeskError::IdentityExhausted); }
+        self.validate_observed_passage_destination(expected, id, expected_update_sequence,
+            pane, file, revision, selection, allocations, &mut canceled)?;
+        let index = next.observed_passages.iter().position(|passage| passage.id == id)
+            .ok_or(DeskError::MissingPassage)?;
+        let old_id = next.observed_passages[index].observation;
+        let sequence = next.observed_passages[index].update_sequence.checked_add(1)
+            .ok_or(DeskError::IdentityExhausted)?;
+        let old_unshared = !next.observed_passages.iter().any(|passage| passage.id != id && passage.observation == old_id);
+        let old_bytes = next.observations.iter().find(|observation| observation.id == old_id)
+            .ok_or(DeskError::MissingObservation)?.extent.bytes().len() as u64;
+        let target = source(&next, file, revision)?;
+        let label = target.logical_path().as_bytes();
+        if label.is_empty() || label.len() > MAX_READING_PATH_BYTES { return Err(DeskError::InvalidLocation); }
+        let length = ByteLength::new(target.bytes().len() as u64);
+        let context = ByteRange::new(ByteOffset::new(selection.start().get().saturating_sub(8)),
+            ByteOffset::new(selection.end().get().saturating_add(8).min(length.get())))
+            .map_err(|_| DeskError::InvalidLocation)?;
+        let bytes = context.len().get();
+        if bytes > self.limits.source_bytes
+            || self.retained_source_count() - usize::from(old_unshared) >= self.limits.sources {
+            return Err(DeskError::SourceLimit);
+        }
+        let kept_bytes = self.retained_source_bytes() - if old_unshared { old_bytes } else { 0 };
+        if bytes > self.limits.retained_bytes.saturating_sub(kept_bytes) {
+            return Err(DeskError::RetainedByteLimit);
+        }
+        let identity = self.next_source_identity()?.max(first_source_identity);
+        let next_source_identity = identity.checked_add(1).ok_or(DeskError::IdentityExhausted)?;
+        let observation = next.next_observation;
+        let next_observation = observation.checked_add(1).filter(|_| observation != 0)
+            .ok_or(DeskError::IdentityExhausted)?;
+        self.source_high_water = identity;
+        let original = CaptureRequest::new(file, revision).and_then(|request| request.with_range(context))
+            .map_err(|_| DeskError::InvalidLocation)?;
+        let request = rebound_request(original, self.owner, identity)?;
+        let encoding = fcb_source::detect_encoding(target.bytes());
+        let charge = bytes.checked_add((label.len() + size_of::<DeskObservation>() + 1024) as u64)
+            .ok_or(DeskError::ResourceDenied)?;
+        // The old accepted state and any independent old view still own their
+        // leases. Reserve the entire new evidence before copying or removing
+        // the candidate state's old descriptor; no logical quota masks overlap.
+        let lease = self.budget.try_reserve_managed(self.owner, allocations[0], ByteLength::new(charge))
+            .map_err(|_| DeskError::ResourceDenied)?;
+        let path = owned_path(label)?;
+        let (start, end) = context.as_usize_bounds().map_err(|_| DeskError::InvalidLocation)?;
+        check(&mut canceled)?;
+        let extent = ObservedExtent::restore_recorded(request, context, length, Some(length),
+            ExtentConsistency::HostSupplied, &target.bytes()[start..end], lease).map_err(extent_error)?;
+        #[cfg(feature = "snapshot")]
+        let extent_sha256 = hash_extent(extent.bytes(), &mut canceled)?;
+        let fresh = Arc::new(DeskObservation { id: observation, live_import: false,
+            origin_owner: self.owner, origin_file: file.get(), origin_observation: revision.get(),
+            path, encoding, extent,
+            #[cfg(feature = "snapshot")]
+            extent_sha256,
+        });
+        next.next_observation = next_observation;
+        // At the source-slot limit an unshared old row can be replaced without
+        // growing the precharged Vec. A shared old observation stays intact.
+        if old_unshared { next.observations.retain(|old| old.id != old_id); }
+        next.observations.push(fresh);
+        let passage = &mut next.observed_passages[index];
+        passage.observation = observation;
+        passage.selection = selection;
+        passage.update_sequence = sequence;
+        let change = self.publish(next, attempt, None, &mut canceled)?;
+        Ok(DeskObservationChange { change, observation, passage: id, next_source_identity })
     }
 
     pub fn edit_observed_passage(&mut self, expected: u64, attempt: u64, id: u64,

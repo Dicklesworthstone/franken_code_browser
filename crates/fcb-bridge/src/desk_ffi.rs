@@ -398,6 +398,17 @@ pub extern "C" fn fcb_desk_observed_passage_copies(handle: u64, expected: u64, p
         expected, passage, sequence, pane, start, max_work,
     }, || false)))
 }
+/// Confirm a saved observed passage's exact destination against frozen identities.
+/// Publishes fresh bounded evidence and preserves note identity, kind and contents.
+/// A lost reply requires state reconciliation, never automatic replay.
+#[unsafe(no_mangle)]
+pub extern "C" fn fcb_desk_reattach_observed_passage_range(handle: u64, expected: u64,
+    attempt: u64, passage: u64, sequence: u64, pane: u64, file: u64, revision: u64,
+    start: u64, end: u64) -> *mut c_char {
+    reply(|| answer(handle, |desks| desks.execute(handle, Command::ReattachObservedPassageRange {
+        expected, attempt, passage, sequence, pane, file, revision, start, end,
+    }, || false)))
+}
 /// Open an exact retained pane into an admitted empty reader. No path argument
 /// exists: the desk's label cannot authorize a live source read. A non-null
 /// response is always desk JSON; successful receipts contain ordinary reader

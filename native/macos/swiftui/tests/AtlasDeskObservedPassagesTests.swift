@@ -254,6 +254,76 @@ private final class ObservedCopiesFixture: @unchecked Sendable {
 }
 
 
+
+/// Supplies one committed mutation with an optionally lost/delayed reply.
+/// Model regressions exercise reconciliation and competing mutation admission.
+private final class ObservedReattachmentFixture: @unchecked Sendable {
+    let owner: UInt64
+    private let lock = NSLock()
+    private var current: String
+    private let committed: String
+    private var lost = false, failedReads = 0
+    private var gate: ObservedReaderGate?
+    private var confirmations: [[UInt64]] = []
+    private var edits = 0, otherMutations = 0, stateReads = 0
+    init(owner: UInt64, state: String, committed: String) {
+        self.owner = owner; current = state; self.committed = committed
+    }
+    private func locked<T>(_ work: () -> T) -> T { lock.lock(); defer { lock.unlock() }; return work() }
+    var confirmCalls: [[UInt64]] { locked { confirmations } }
+    var editCount: Int { locked { edits } }
+    var otherMutationCount: Int { locked { otherMutations } }
+    var stateReadCount: Int { locked { stateReads } }
+    func delayAndLose(_ gate: ObservedReaderGate, stateFailures: Int) {
+        locked { self.gate = gate; lost = true; failedReads = stateFailures }
+    }
+    private func unexpected() -> String? { locked { otherMutations += 1; return nil } }
+    var transport: AtlasReadingDeskTransport {
+        .init(create: { [self] in owner }, run: { [self] _, request in
+            switch request {
+            case .start: return locked { current }
+            case .state: return locked {
+                stateReads += 1
+                if failedReads > 0 { failedReads -= 1; return nil }
+                return current
+            }
+            case .window: return nil
+            default: return unexpected()
+            }
+        }, cancel: { _ in true }, close: { _ in true }, retirementFailed: {},
+        observed: .init(domain: UUID(), keep: { [self] _, _, _, _, _, _, _ in unexpected() },
+            read: { _, _, _ in nil },
+            edit: { [self] h, expected, attempt, passage, sequence, label, body in
+                locked {
+                    edits += 1
+                    var wire = try! JSONSerialization.jsonObject(with: Data(current.utf8)) as! [String: Any]
+                    precondition(h == owner && wire["model_revision"] as? String == String(expected))
+                    var notes = wire["observed_passages"] as! [[String: Any]]
+                    let index = notes.firstIndex { $0["passage"] as? String == String(passage) }!
+                    precondition(notes[index]["update_sequence"] as? String == String(sequence))
+                    notes[index]["label"] = label; notes[index]["body"] = body
+                    notes[index]["update_sequence"] = String(sequence + 1)
+                    wire["observed_passages"] = notes
+                    wire["model_revision"] = String(attempt); wire["last_attempt"] = String(attempt)
+                    current = try! ObservedReaderFixture.encode(wire)
+                    return current
+                }
+            }, forget: { [self] _, _, _, _, _ in unexpected() },
+            reattach: { [self] h, expected, attempt, passage, sequence, pane, file, revision, start, end in
+                let result = locked { () -> (ObservedReaderGate?, String?) in
+                    confirmations.append([h, expected, attempt, passage, sequence, pane, file, revision, start, end])
+                    current = committed
+                    let blocking = gate; gate = nil
+                    let response = lost ? nil : current; lost = false
+                    return (blocking, response)
+                }
+                result.0?.wait()
+                return result.1
+            }))
+    }
+}
+
+
 @main private enum AtlasDeskObservedPassagesTests {
     @MainActor private static func wait(_ label: String, _ ready: () -> Bool) async {
         for _ in 0..<4000 {
@@ -585,6 +655,7 @@ private final class ObservedCopiesFixture: @unchecked Sendable {
             "preview": preview(4, 7, text: nil)]]
         let incompatible = try decode(forged)
         precondition(!incompatible.copies[0].selectionCompatible && incompatible.copies[0].preview.text == nil)
+        precondition(AtlasDeskObservedReattachment(page: incompatible, range: incompatible.copies[0].range) == nil)
         forged["copies"] = [["range": ObservedReaderFixture.range(4, 7), "selection_compatible": false,
             "preview": preview(4, 7)]]
         rejects { _ = try decode(forged) }
@@ -622,6 +693,7 @@ private final class ObservedCopiesFixture: @unchecked Sendable {
             "preview": preview(4, 7, text: nil)]]
         let rawPage = try AtlasDeskObservedCopies.decode(ObservedReaderFixture.encode(rawWire), target: rawTarget, start: 0)
         precondition(rawPage.copies[0].selectionCompatible && rawPage.copies[0].preview.text == nil)
+        try await observedReattachment(stateWire: stateWire, copiesWire: wire, owner: owner)
 
         let firstJSON = try ObservedReaderFixture.encode(wire)
         let fixture = ObservedCopiesFixture(owner: owner, state: initialJSON, reply: firstJSON)
@@ -669,6 +741,209 @@ private final class ObservedCopiesFixture: @unchecked Sendable {
         model.unregisterNoteDraft(draft.id); model.close()
         try observedCopyPreviewBoundaries()
     }
+
+
+    @MainActor private static func observedReattachment(stateWire: [String: Any], copiesWire: [String: Any], owner: UInt64) async throws {
+        var baseWire = stateWire
+        var savedWire = (baseWire["observed_passages"] as! [[String: Any]])[0]
+        savedWire["label"] = "Saved accepted label"
+        savedWire["body"] = "Accepted note\0😀\r\n"
+        var sibling = savedWire
+        sibling["passage"] = "99"; sibling["label"] = "Another note"; sibling["body"] = "Keep old evidence"
+        baseWire["observed_passages"] = [savedWire, sibling]
+        let baseJSON = try ObservedReaderFixture.encode(baseWire)
+        let base = try AtlasDeskState.decode(baseJSON, handle: owner)
+        let saved = AtlasDeskObservedTarget(state: base, passage: base.observedPassages[0])!
+        let other = AtlasDeskObservedTarget(state: base, passage: base.observedPassages[1])!
+        let target = AtlasDeskObservedCopiesTarget(state: base, saved: saved, pane: base.panes[0])!
+        var receipt = copiesWire; receipt["passage"] = savedWire
+        let page = try AtlasDeskObservedCopies.decode(ObservedReaderFixture.encode(receipt), target: target, start: 0)
+        let choice = AtlasDeskObservedReattachment(page: page, range: page.copies[0].range)!
+        let attempt = base.lastAttempt + 1
+        let submission = try AtlasDeskObservedReattachmentSubmission(choice: choice, state: base, attempt: attempt)
+        if case .notAccepted = submission.outcome(in: base) {} else { preconditionFailure("Unchanged state did not settle failed move") }
+        var acceptedWire = baseWire
+        var newObservation = (baseWire["observations"] as! [[String: Any]])[0]
+        let oldObservation = newObservation
+        let newID = saved.observation.id + 1
+        let capturedStart = choice.range.start > 8 ? choice.range.start - 8 : 0
+        let capturedEnd = min(choice.range.end + 8, choice.source.bytes.value)
+        newObservation["observation"] = String(newID)
+        newObservation["origin_owner"] = String(owner)
+        newObservation["origin_file"] = String(choice.source.file_id.value)
+        newObservation["origin_observation"] = String(choice.source.source_revision.value)
+        newObservation["path"] = choice.source.label
+        newObservation["path_hex"] = ObservedReaderFixture.hex(Array(choice.source.label.utf8))
+        newObservation["encoding"] = choice.encoding
+        newObservation["consistency"] = "host-supplied-sequence"
+        newObservation["captured_range"] = ObservedReaderFixture.range(capturedStart, capturedEnd)
+        newObservation["requested_capture_range"] = ObservedReaderFixture.range(capturedStart, capturedEnd)
+        newObservation["requested_capture_filled"] = true
+        newObservation["observed_length"] = String(choice.source.bytes.value)
+        newObservation["final_observed_length"] = String(choice.source.bytes.value)
+        newObservation["extent_sha256"] = String(repeating: "c", count: 64)
+        var movedPassage = savedWire
+        movedPassage["observation"] = String(newID)
+        movedPassage["update_sequence"] = String(saved.passage.updateSequence + 1)
+        movedPassage["selection"] = ObservedReaderFixture.range(choice.range.start, choice.range.end)
+        acceptedWire["model_revision"] = String(attempt); acceptedWire["last_attempt"] = String(attempt)
+        acceptedWire["observed_passages"] = [movedPassage, sibling]
+        acceptedWire["observations"] = [oldObservation, newObservation]
+        acceptedWire["retained_sources"] = String(base.retainedSources + 1)
+        acceptedWire["retained_source_bytes"] = String(base.retainedBytes + capturedEnd - capturedStart)
+        let acceptedJSON = try ObservedReaderFixture.encode(acceptedWire)
+        let accepted = try AtlasDeskState.decode(acceptedJSON, handle: owner)
+        if case .accepted(let updated) = submission.outcome(in: accepted) {
+            precondition(updated.id == saved.id && updated.passage.kind == saved.passage.kind)
+            precondition(updated.passage.selection == choice.range && updated.observation.id != saved.observation.id)
+            precondition(updated.passage.body.utf8.elementsEqual(saved.passage.body.utf8))
+        } else { preconditionFailure("Exact committed move not recognized") }
+
+        func mustNotAccept(_ wire: [String: Any]) throws {
+            let state: AtlasDeskState
+            do { state = try AtlasDeskState.decode(ObservedReaderFixture.encode(wire), handle: owner) }
+            catch { return }
+            if case .accepted = submission.outcome(in: state) { preconditionFailure("Forged reattachment accepted") }
+        }
+        for (key, value) in [
+            ("origin_owner", String(owner - 1) as Any),
+            ("origin_file", String(choice.source.file_id.value + 1) as Any),
+            ("origin_observation", String(choice.source.source_revision.value + 1) as Any),
+            ("path_hex", "ff" as Any), ("encoding", "utf16be" as Any),
+            ("consistency", "unchanged-metadata-not-atomic" as Any),
+            ("captured_range", ObservedReaderFixture.range(capturedStart, capturedEnd - 1) as Any),
+            ("observed_length", "65" as Any), ("final_observed_length", NSNull() as Any)
+        ] {
+            var altered = newObservation; altered[key] = value
+            var forged = acceptedWire; forged["observations"] = [oldObservation, altered]
+            try mustNotAccept(forged)
+        }
+        for (key, value) in [
+            ("update_sequence", String(saved.passage.updateSequence) as Any),
+            ("body", "replaced accepted note" as Any), ("label", "wrong label" as Any),
+            ("passage_kind", "original-bytes" as Any),
+            ("selection", ObservedReaderFixture.range(choice.range.start + 1, choice.range.end + 1) as Any)
+        ] {
+            var altered = movedPassage; altered[key] = value
+            var forged = acceptedWire; forged["observed_passages"] = [altered, sibling]
+            try mustNotAccept(forged)
+        }
+        var forged = acceptedWire
+        var changedSibling = sibling; changedSibling["body"] = "changed another note"
+        forged["observed_passages"] = [movedPassage, changedSibling]; try mustNotAccept(forged)
+        forged = acceptedWire; forged["observations"] = [newObservation]; try mustNotAccept(forged)
+        forged = acceptedWire; forged["active_pane"] = NSNull(); try mustNotAccept(forged)
+        forged = acceptedWire; forged["can_go_back"] = !(base.canBack); try mustNotAccept(forged)
+        var panes = baseWire["panes"] as! [[String: Any]]
+        panes[0]["offset"] = "0"
+        forged = acceptedWire; forged["panes"] = panes; try mustNotAccept(forged)
+        forged = acceptedWire; forged["retained_source_bytes"] = String(accepted.retainedBytes + 1)
+        try mustNotAccept(forged)
+
+        // Without another reference the previous observation is retired, but
+        // the fresh bounded observation must still have a new local identity.
+        var onlyWire = baseWire; onlyWire["observed_passages"] = [savedWire]
+        let only = try AtlasDeskState.decode(ObservedReaderFixture.encode(onlyWire), handle: owner)
+        let onlyTarget = AtlasDeskObservedCopiesTarget(state: only,
+            saved: AtlasDeskObservedTarget(state: only, passage: only.observedPassages[0])!, pane: only.panes[0])!
+        let onlyPage = try AtlasDeskObservedCopies.decode(ObservedReaderFixture.encode(receipt), target: onlyTarget, start: 0)
+        let onlyChoice = AtlasDeskObservedReattachment(page: onlyPage, range: choice.range)!
+        let onlySubmission = try AtlasDeskObservedReattachmentSubmission(choice: onlyChoice, state: only, attempt: attempt)
+        var retiredWire = acceptedWire
+        retiredWire["observed_passages"] = [movedPassage]; retiredWire["observations"] = [newObservation]
+        retiredWire["retained_sources"] = String(base.retainedSources)
+        retiredWire["retained_source_bytes"] = String(accepted.retainedBytes - saved.observation.capturedRange.count)
+        let retired = try AtlasDeskState.decode(ObservedReaderFixture.encode(retiredWire), handle: owner)
+        if case .accepted = onlySubmission.outcome(in: retired) {} else { preconditionFailure("Orphan retirement rejected") }
+
+        var rawBaseWire = onlyWire, rawSavedWire = savedWire
+        rawSavedWire["passage_kind"] = "original-bytes"; rawBaseWire["observed_passages"] = [rawSavedWire]
+        let rawBase = try AtlasDeskState.decode(ObservedReaderFixture.encode(rawBaseWire), handle: owner)
+        let rawTarget = AtlasDeskObservedCopiesTarget(state: rawBase,
+            saved: AtlasDeskObservedTarget(state: rawBase, passage: rawBase.observedPassages[0])!, pane: rawBase.panes[0])!
+        var rawReceipt = receipt; rawReceipt["passage"] = rawSavedWire; rawReceipt["target_encoding"] = "unselected"
+        func rawPreview(_ input: [String: Any]) -> [String: Any] {
+            var out = input
+            for key in ["text", "text_original_range", "selection_window_utf8_range", "contains_replacements"] {
+                out[key] = NSNull()
+            }
+            return out
+        }
+        rawReceipt["before_preview"] = rawPreview(receipt["before_preview"] as! [String: Any])
+        rawReceipt["copies"] = (receipt["copies"] as! [[String: Any]]).map { row -> [String: Any] in
+            var out = row; out["preview"] = rawPreview(row["preview"] as! [String: Any]); return out
+        }
+        let rawPage = try AtlasDeskObservedCopies.decode(ObservedReaderFixture.encode(rawReceipt), target: rawTarget, start: 0)
+        let rawChoice = AtlasDeskObservedReattachment(page: rawPage, range: choice.range)!
+        let rawSubmission = try AtlasDeskObservedReattachmentSubmission(choice: rawChoice, state: rawBase, attempt: attempt)
+        var rawAcceptedWire = retiredWire, rawMovedPassage = movedPassage, rawObservation = newObservation
+        rawMovedPassage["passage_kind"] = "original-bytes"; rawObservation["encoding"] = "unselected"
+        rawAcceptedWire["observed_passages"] = [rawMovedPassage]; rawAcceptedWire["observations"] = [rawObservation]
+        let rawAccepted = try AtlasDeskState.decode(ObservedReaderFixture.encode(rawAcceptedWire), handle: owner)
+        if case .accepted(let updated) = rawSubmission.outcome(in: rawAccepted) {
+            precondition(updated.passage.kind == .bytes && updated.passage.selection == choice.range)
+        } else { preconditionFailure("Original-byte move lost its kind") }
+
+        let fixture = ObservedReattachmentFixture(owner: owner, state: baseJSON, committed: acceptedJSON)
+        let model = AtlasReadingDeskModel(transport: fixture.transport)
+        model.start(); await wait("start confirmation") { model.state != nil && !model.busy }
+        let draft = AtlasDeskObservedNoteDraft(target: saved)
+        draft.label = "Unsaved before confirmation"; draft.body = "Original unsaved draft\0\r\n"
+        model.registerNoteDraft(draft.id) { [weak draft] in draft?.closeProtectionRevision }
+        precondition(draft.canReattach(in: model) && draft.hasUnsavedChanges)
+        let gate = ObservedReaderGate()
+        fixture.delayAndLose(gate, stateFailures: 1)
+        let request = Task { await draft.reattach(choice, in: model) }
+        await wait("move committed before delayed reply") { gate.entered }
+        precondition(draft.blocksDismissal && !draft.canSave(in: model) && !draft.canReattach(in: model))
+        // An editor binding can advance while an entered request drains. The
+        // accepted move must never overwrite this newer text.
+        draft.label = "Newer label"; draft.body = "Newer draft\0😀\r\n"
+        request.cancel(); gate.release()
+        let delivered = await request.value
+        precondition(!delivered && draft.pendingReattachment != nil && model.hasUnverifiedChanges)
+        precondition(draft.blocksDismissal && draft.hasUnsavedChanges && !draft.canSave(in: model))
+        precondition(fixture.confirmCalls == [[owner, base.revision, attempt, saved.id, saved.passage.updateSequence,
+            choice.target.pane.id, choice.source.file_id.value, choice.source.source_revision.value, choice.range.start, choice.range.end]])
+
+        // A general state reload may expose accepted bytes, but must not clear
+        // the pending mutation guard or permit another editor to advance it.
+        model.reload(); await wait("reload while move unresolved") { !model.busy }
+        precondition(model.canOperate && model.hasUnverifiedChanges && other.isCurrent(in: model.state))
+        let anotherChoice = AtlasDeskObservedReattachment(page: page, range: page.copies[1].range)!
+        let wrongSubmission = try AtlasDeskObservedReattachmentSubmission(choice: anotherChoice, state: base, attempt: attempt)
+        let readsBeforeMismatch = fixture.stateReadCount
+        if case .unconfirmed = await model.resolveObservedReattachment(wrongSubmission) {}
+        else { preconditionFailure("Different confirmation replaced canonical pending move") }
+        precondition(fixture.stateReadCount == readsBeforeMismatch && model.hasUnverifiedChanges)
+        do {
+            _ = try await model.saveObservedNote(target: other, label: "Blocked edit", body: "blocked")
+            preconditionFailure("Another editor saved during uncertain move")
+        } catch {}
+        model.forgetObservedPassage(other)
+        do {
+            _ = try await model.reattachObservedPassage(choice)
+            preconditionFailure("Second confirmation entered during uncertain move")
+        } catch {}
+        model.capture(path: "/must-not-open/source.rs", accessLease: nil)
+        await wait("unrelated mutation refused") { !model.busy }
+        precondition(fixture.confirmCalls.count == 1 && fixture.editCount == 0 && fixture.otherMutationCount == 0)
+        precondition(draft.pendingReattachment != nil && model.hasUnverifiedChanges && draft.blocksDismissal)
+        let resolved = await draft.checkSavedState(in: model)
+        precondition(resolved && draft.pendingReattachment == nil && !model.hasUnverifiedChanges && !draft.blocksDismissal)
+        precondition(draft.target.passage.selection == choice.range && draft.target.passage.updateSequence == saved.passage.updateSequence + 1)
+        precondition(draft.label == "Newer label" && draft.body.utf8.elementsEqual("Newer draft\0😀\r\n".utf8))
+        precondition(draft.hasUnsavedChanges && fixture.confirmCalls.count == 1 && fixture.editCount == 0)
+        let readsAfterResolution = fixture.stateReadCount
+        _ = await model.resolveObservedReattachment(submission)
+        precondition(fixture.stateReadCount == readsAfterResolution && !model.hasUnverifiedChanges,
+            "A resolved submission cannot reopen the pending guard")
+        let savedDraft = await draft.save(in: model)
+        precondition(savedDraft && !draft.hasUnsavedChanges && fixture.editCount == 1 && fixture.confirmCalls.count == 1)
+        precondition(draft.target.passage.body.utf8.elementsEqual("Newer draft\0😀\r\n".utf8))
+        model.unregisterNoteDraft(draft.id); model.close()
+    }
+
 
     private static func observedCopyPreviewBoundaries() throws {
         let start: UInt64 = 1 << 40

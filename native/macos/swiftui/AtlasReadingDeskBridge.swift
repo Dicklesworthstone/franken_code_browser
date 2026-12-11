@@ -63,6 +63,9 @@ extension AtlasDeskRecoveryService {
 @_silgen_name("fcb_desk_observed_passage_copies") private func fcb_desk_observed_passage_copies(
     _ h: UInt64, _ revision: UInt64, _ passage: UInt64, _ sequence: UInt64,
     _ pane: UInt64, _ start: UInt64, _ work: UInt64) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("fcb_desk_reattach_observed_passage_range") private func fcb_desk_reattach_observed_passage_range(
+    _ h: UInt64, _ revision: UInt64, _ attempt: UInt64, _ passage: UInt64, _ sequence: UInt64,
+    _ pane: UInt64, _ file: UInt64, _ sourceRevision: UInt64, _ start: UInt64, _ end: UInt64) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("fcb_desk_edit_observed_passage") private func fcb_desk_edit_observed_passage(_ h: UInt64, _ revision: UInt64,
     _ attempt: UInt64, _ passage: UInt64, _ sequence: UInt64, _ label: UnsafePointer<CChar>?,
     _ body: UnsafePointer<UInt8>?, _ bytes: UInt64) -> UnsafeMutablePointer<CChar>?
@@ -189,6 +192,13 @@ extension AtlasReadingDeskTransport {
                   start <= AtlasDeskObservedCopiesTarget.maximumSourceBytes,
                   work <= AtlasDeskObservedCopiesTarget.maximumWork else { return nil }
             return take(fcb_desk_observed_passage_copies(handle, revision, passage, sequence, pane, start, work))
+        }, reattach: { handle, revision, attempt, passage, sequence, pane, file, sourceRevision, start, end in
+            guard attempt > revision, passage > 0, sequence > 0, sequence < UInt64.max,
+                  pane > 0, file > 0, sourceRevision > 0,
+                  start < end, end <= AtlasDeskObservedCopiesTarget.maximumSourceBytes,
+                  end - start <= AtlasDeskObservation.maximumSelectionBytes else { return nil }
+            return take(fcb_desk_reattach_observed_passage_range(handle, revision, attempt,
+                passage, sequence, pane, file, sourceRevision, start, end))
         }), stream: AtlasDeskStreamTransport(domain: AtlasWorkspaceStreamTransport.nativeDomain,
         keep: { handle, revision, attempt, owner, family, generation, queryRevision, index in
             guard owner > 0, generation > 0, index < 256,

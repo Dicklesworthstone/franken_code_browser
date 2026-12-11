@@ -2808,6 +2808,7 @@ EXPECTED_REV<TAB>edit-observed-passage<TAB>PASSAGE<TAB>UPDATE_SEQUENCE<TAB>LABEL
 EXPECTED_REV<TAB>edit-observed-passage-hex<TAB>PASSAGE<TAB>UPDATE_SEQUENCE<TAB>LABEL_UTF8_HEX<TAB>BODY_UTF8_HEX
 EXPECTED_REV<TAB>forget-observed-passage<TAB>PASSAGE<TAB>UPDATE_SEQUENCE
 EXPECTED_REV<TAB>observed-passage-copies<TAB>PASSAGE<TAB>UPDATE_SEQUENCE<TAB>TARGET_PANE<TAB>START_BYTE[<TAB>MAX_WORK]
+EXPECTED_REV<TAB>reattach-observed-passage<TAB>PASSAGE<TAB>UPDATE_SEQUENCE<TAB>TARGET_PANE<TAB>FILE_ID<TAB>SOURCE_REVISION<TAB>START<TAB>END
 ```
 
 ### Find copies in another retained capture
@@ -2823,8 +2824,8 @@ observation and target pane/file/revision. It contains at most four exact copies
 in source order, with bounded original-hex previews, optional decoded prefixes
 and `selection_compatible`. The `target_encoding` field reports the destination's
 decoder; the original observation retains its own encoding. Text passages require
-compatible encoding and exact
-scalar/CRLF boundaries; an identical byte sequence at an odd UTF-16 offset is
+compatible encoding and exact scalar/CRLF boundaries; an identical byte sequence
+at an odd UTF-16 offset is
 still an incompatible text destination. Original-byte passages retain byte
 semantics even for malformed input or selections inside characters. Original
 observation offsets remain full-width, including positions beyond 4 GiB.
@@ -2843,6 +2844,37 @@ unchanged. Byte equality alone does not prove file continuity or identify which
 of several occurrences belongs to a note. Native passage details expose the
 same bounded search and inspection workflow, including explicit incomplete
 coverage and incompatible-text indicators.
+
+### Confirm an observed passage's new location
+
+After choosing a compatible exact copy, `DeskSession::reattach_observed_passage_range`
+and `fcb_desk_reattach_observed_passage_range` accept the frozen Desk revision,
+a fresh mutation attempt, passage ID/update sequence, destination pane/file/capture
+and the explicit original-byte range. Confirmation independently rechecks every
+identity and selected byte; a discovery receipt is not authority to skip validation.
+Text selections retain their encoding and scalar/CRLF boundaries. Byte selections
+remain original-byte passages, including malformed or partial character units.
+
+An accepted transaction preserves the passage ID, kind, label and full note,
+increments its update sequence, and attaches it to fresh bounded evidence copied
+from the retained destination, including up to eight context bytes on each side.
+Other passages keep their original evidence even when they shared the old
+observation. The target's owner/file/capture become the new origin identifiers.
+Its retained logical label is descriptive provenance only; it cannot supply raw
+native-path authority or authorize a filesystem read. The evidence records
+host-supplied consistency and remains an extent, with no complete-file claim.
+
+Pane selections, focus and navigation history stay unchanged. Resource admission
+covers both old and new backing while the transaction is prepared; a source-slot
+replacement can reuse the old logical slot only when no other passage needs it.
+Stale identities, unequal bytes, incompatible text, admission failures and
+cancellation before publication leave the accepted passage unchanged.
+
+A missing or canceled response can follow a successful publication. Read Desk
+state and reconcile the operation's attempt, sequence and new evidence before
+another mutation; do not blindly replay confirmation. The native note editor
+retains that pending intent and its unsaved draft until the outcome is known.
+A confirmed move participates in ordinary checkpoints and source-pack export.
 
 Checkpoints preserve observed bytes, passage kinds and accepted notes with fresh
 local identities on restore. Desks without observed passages emit FCBK 1.1;

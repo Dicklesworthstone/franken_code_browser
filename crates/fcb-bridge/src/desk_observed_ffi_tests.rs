@@ -64,7 +64,7 @@ fn c_observed_passage_outlives_source_and_round_trips_length_prefixed_notes() {
 }
 
 #[test]
-fn c_observed_copy_pages_keep_binary_evidence_without_reopening_the_live_target() {
+fn c_observed_copy_confirmation_keeps_binary_evidence_and_owned_replies() {
     let _guard = crate::reader_ffi::FFI_TEST_LOCK.lock().unwrap();
     let desk = fcb_desk_create(); assert_ne!(desk, 0); ok(fcb_desk_start(desk));
     let reader = fcb_observed_reader_create(); assert_ne!(reader, 0);
@@ -100,7 +100,28 @@ fn c_observed_copy_pages_keep_binary_evidence_without_reopening_the_live_target(
         .contains("DESK_HANDLE_UNKNOWN"));
     assert!(consume(fcb_desk_observed_passage_copies(desk, 3, passage, 1, pane, 0, 1024))
         .contains("\"status\":\"error\""));
-    let pending = fcb_desk_observed_passage_copies(desk, 3, passage, 2, pane, 7, 1024);
+    let file = field(&opened, "file_id");
+    let source_revision = field(&opened, "source_revision");
+    assert!(consume(fcb_desk_reattach_observed_passage_range(reader, 3, 4, passage, 2, pane,
+        file, source_revision, 14, 16)).contains("DESK_HANDLE_UNKNOWN"));
+    assert!(consume(fcb_desk_reattach_observed_passage_range(desk, 3, 5, passage, 2, pane,
+        file, source_revision, 16, 14)).contains("\"status\":\"error\""));
+    let confirmed = ok(fcb_desk_reattach_observed_passage_range(desk, 3, 6, passage, 2, pane,
+        file, source_revision, 14, 16));
+    assert_eq!(field(&confirmed, "model_revision"), 6);
+    assert!(confirmed.contains("\"passage_kind\":\"original-bytes\""));
+    assert!(confirmed.contains("\"selection\":{\"start\":\"14\",\"end\":\"16\"}"));
+    assert!(confirmed.contains("\"update_sequence\":\"3\""));
+    assert!(confirmed.contains("Keep this\\u0000reason"));
+    let moved = ok(fcb_desk_observed_passage(desk, 6, passage));
+    assert!(moved.contains("\"text\":null"));
+    assert!(moved.contains("\"contains_replacements\":null"));
+    assert!(moved.contains("\"text_unavailable_reason\":\"original-bytes\""));
+    assert!(moved.contains("\"original_hex\":\"ff00\""));
+    assert!(moved.contains("\"source_reopened\":false"));
+    assert!(consume(fcb_desk_reattach_observed_passage_range(desk, 6, 7, passage, 2, pane,
+        file, source_revision, 14, 16)).contains("\"status\":\"error\""));
+    let pending = fcb_desk_observed_passage_copies(desk, 6, passage, 3, pane, 7, 1024);
     assert_eq!(fcb_desk_close(desk), 1);
     let later = ok(pending);
     assert_eq!(later.matches("\"selection_compatible\":true").count(), 1);

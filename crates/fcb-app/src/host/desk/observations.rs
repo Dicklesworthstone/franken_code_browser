@@ -179,6 +179,24 @@ impl DeskSession {
         self.finish(out, EXIT_OK, &mut canceled)
     }
 
+    /// Confirm a previously reviewed exact observed-passage destination. The
+    /// core rechecks both immutable byte ranges, text semantics and identities
+    /// inside one note-only transaction; no pane navigation or path access is
+    /// implied. A lost acceptance receipt is recovered by state(), not replay.
+    pub fn reattach_observed_passage_range(&mut self, expected: u64, attempt: u64,
+        passage: u64, sequence: u64, pane: super::DeskPaneId, file: super::FileId,
+        revision: super::SourceRevision, selection: ByteRange, mut canceled: impl FnMut() -> bool)
+        -> Result<DeskObservationChange, DeskSessionError> {
+        self.validate_mutation(expected, attempt)?;
+        check(&mut canceled)?;
+        let allocations = self.ids()?;
+        let first_source_identity = self.claim_source_identity()?;
+        let changed = self.desk.reattach_observed_passage_range(expected, attempt, passage, sequence,
+            pane, file, revision, selection, first_source_identity, allocations, canceled)?;
+        self.next_source = self.next_source.max(changed.next_source_identity);
+        Ok(changed)
+    }
+
     pub fn edit_observed_passage(&mut self, expected: u64, attempt: u64, passage: u64,
         sequence: u64, label: &str, body: &str, canceled: impl FnMut() -> bool)
         -> Result<DeskChange, DeskSessionError> {

@@ -3577,6 +3577,23 @@ bytes without decoding. Old observation offsets can exceed 4 GiB, and the
 preview uses those original coordinates. Finding equal bytes does not itself
 move a note or prove which repeated occurrence is its intended destination.
 
+After reviewing a compatible candidate, explicitly confirm it as the passage's
+new location. Confirmation rechecks the saved note version, exact destination
+capture and every selected original byte. It preserves the note's ID, kind,
+label and body, increments its version, and retains fresh destination evidence
+with up to eight context bytes on either side. Other passages keep their old
+observations. Pane selection, focus and navigation history stay in place.
+The retained destination label remains descriptive provenance, never a live
+source grant or an inferred native pathname.
+
+An unsaved note draft remains editable after the accepted move and is retargeted
+to the new accepted passage. If delivery of a confirmation result is uncertain,
+the editor retains the submitted intent and offers state reconciliation. Done,
+forget, note save and another confirmation remain blocked until that outcome is
+resolved. Reconciliation checks the submitted attempt, unchanged note contents,
+incremented version and exact destination evidence; it never resubmits the move.
+Confirmed evidence and notes are included in checkpoints and source-pack exports.
+
 Explicit checkpoints and **Recovery… → Enable automatic recovery** include
 observed context and accepted notes. A Desk containing original-byte observations
 with no selected decoder writes **FCBK 1.4**. That version preserves the explicit

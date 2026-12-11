@@ -102,6 +102,8 @@ pub(super) enum Command<'a> {
     ForgetObservedPassage { expected: u64, attempt: u64, passage: u64, sequence: u64 },
     ObservedPassageCopies { expected: u64, passage: u64, sequence: u64, pane: u64,
         start: u64, max_work: u64 },
+    ReattachObservedPassageRange { expected: u64, attempt: u64, passage: u64,
+        sequence: u64, pane: u64, file: u64, revision: u64, start: u64, end: u64 },
     BookmarkCopies { expected: u64, bookmark: u64, sequence: u64, pane: u64, start: u64, max_work: u64 },
     SuggestReattachment { expected: u64, bookmark: u64, sequence: u64, pane: u64,
         max_work: u64, max_edits: usize },
@@ -255,6 +257,16 @@ impl DeskSessions {
                     let pane = desk.model().pane_id(pane).map_err(DeskSessionError::from)?;
                     return Ok(desk.observed_passage_copies(expected, passage, sequence,
                         pane, start, max_work, &mut *stop)?);
+                }
+                Command::ReattachObservedPassageRange {
+                    expected, attempt, passage, sequence, pane, file, revision, start, end,
+                } => {
+                    let owner = desk.model().owner();
+                    let pane = desk.model().pane_id(pane).map_err(DeskSessionError::from)?;
+                    let file = FileId::new(owner, file).map_err(|_| AccessError::InvalidArgument)?;
+                    let revision = SourceRevision::new(owner, revision).map_err(|_| AccessError::InvalidArgument)?;
+                    desk.reattach_observed_passage_range(expected, attempt, passage, sequence,
+                        pane, file, revision, range(start, end)?, &mut *stop)?;
                 }
                 Command::Open { expected, attempt, path } => { desk.open_file(expected, attempt, path, &mut *stop)?; }
                 Command::Restore { expected, attempt, path } => { desk.restore_checkpoint_file(expected, attempt, path, &mut *stop)?; }

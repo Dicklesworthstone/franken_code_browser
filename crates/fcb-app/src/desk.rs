@@ -73,6 +73,7 @@ Commands (arguments separated by literal TABs, not spaces):\n\
   edit-observed-passage PASSAGE UPDATE_SEQUENCE LABEL BODY\n\
   edit-observed-passage-hex PASSAGE UPDATE_SEQUENCE LABEL_UTF8_HEX BODY_UTF8_HEX\n\
   observed-passage-copies PASSAGE UPDATE_SEQUENCE TARGET_PANE START_BYTE [MAX_WORK]\n\
+  reattach-observed-passage PASSAGE UPDATE_SEQUENCE TARGET_PANE FILE_ID SOURCE_REVISION START END\n\
   repo-open ROOT | repo-open-hex ROOT_PATH_HEX\n\
   repo-info TOKEN | repo-close TOKEN | repo-clear TOKEN QUERY_GEN\n\
   repo-find TOKEN QUERY_GEN LIMIT SCAN_BYTES TEXT\n\
@@ -487,6 +488,17 @@ fn execute(session: &mut DeskSession, attempt: u64, frame: &str,
             let target = pane(session, target)?;
             return Ok((session.observed_passage_copies(expected, number(id)?, number(sequence)?,
                 target, number(start)?, work, &mut *canceled)?, false));
+        }
+        ("reattach-observed-passage", [id, sequence, target, file, revision, start, end]) => {
+            let owner = session.model().owner();
+            let target = pane(session, target)?;
+            let file = FileId::new(owner, number(file)?).map_err(|_| DeskError::InvalidLocation)?;
+            let revision = SourceRevision::new(owner, number(revision)?).map_err(|_| DeskError::InvalidLocation)?;
+            let selection = ByteRange::new(ByteOffset::new(number(start)?), ByteOffset::new(number(end)?))
+                .map_err(|_| Failure::Protocol("DESK_INVALID_RANGE"))?;
+            session.reattach_observed_passage_range(expected, attempt, number(id)?, number(sequence)?,
+                target, file, revision, selection, &mut *canceled)?;
+            None
         }
         ("find" | "find-text-hex", [p, generation, limit, bytes, text]) => {
             let decoded;

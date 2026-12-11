@@ -156,6 +156,7 @@ private final class AtlasDeskCancellation: @unchecked Sendable {
     @ObservationIgnored private var task: Task<Void, Never>?
     @ObservationIgnored private var operationCancellation: AtlasDeskCancellation?
     @ObservationIgnored private var lastIssuedAttempt: UInt64 = 0
+    @ObservationIgnored private var pendingObservedReattachment: AtlasDeskObservedReattachmentSubmission?
     @ObservationIgnored private var lastSearchAttempt: UInt64 = 0
     @ObservationIgnored private var lastPassageSearchAttempt: UInt64 = 0
     @ObservationIgnored private var noteDrafts: [UUID: @MainActor () -> UUID?] = [:]
@@ -168,6 +169,7 @@ private final class AtlasDeskCancellation: @unchecked Sendable {
     var observedDomain: UUID? { transport.observed?.domain }
     var supportsObservedPassages: Bool { transport.observed != nil }
     var supportsObservedPassageCopies: Bool { transport.observed?.copies != nil }
+    var supportsObservedPassageReattachment: Bool { transport.observed?.reattach != nil }
     var supportsObservedBytePassages: Bool { transport.observed?.keepBytes != nil }
     var supportsRetainedBytePassages: Bool { transport.observed != nil && transport.retainedPassage?.keepBytes != nil }
     var streamDomain: UUID? { transport.stream?.domain }
@@ -1258,8 +1260,109 @@ private final class AtlasDeskCancellation: @unchecked Sendable {
         return result
     }
 
+    /// Confirm one reviewed range exactly once, then reconcile any missing or
+    /// canceled reply by reading state. The source engine rechecks all bytes.
+    func reattachObservedPassage(_ choice: AtlasDeskObservedReattachment) async throws -> AtlasDeskObservedReattachmentOutcome {
+        guard canOperate, !hasUnverifiedChanges, let reattach = transport.observed?.reattach else {
+            throw AtlasReadingDeskError.unavailable
+        }
+        guard choice.isCurrent(in: state) else { throw AtlasReadingDeskError.staleReattachment }
+        try Task.checkCancellation()
+        let cancellation = AtlasDeskCancellation()
+        operationCancellation = cancellation; busy = true
+        defer {
+            busy = false; operationCancellation = nil
+            if closed { releaseSession() }
+        }
+        let lease = try await ensureStarted(cancellation)
+        guard !hasUnverifiedChanges, let original = state, choice.isCurrent(in: original) else {
+            throw AtlasReadingDeskError.staleReattachment
+        }
+        let submission = try AtlasDeskObservedReattachmentSubmission(choice: choice,
+            state: original, attempt: nextAttempt())
+        let transport = transport
+        pendingObservedReattachment = submission
+        hasUnverifiedChanges = true
+        do {
+            let json = try await withTaskCancellationHandler(operation: {
+                try await io.perform(keepingAlive: [lease], cancellation: cancellation) {
+                    reattach(lease.handle, original.revision, submission.attempt, choice.target.saved.id,
+                        choice.target.saved.passage.updateSequence, choice.target.pane.id,
+                        choice.source.file_id.value, choice.source.source_revision.value,
+                        choice.range.start, choice.range.end)
+                }
+            }, onCancel: { cancellation.cancel(); _ = transport.cancel(lease.handle) })
+            let accepted = try AtlasDeskState.decode(json, handle: lease.handle, acceptedAttempt: submission.attempt)
+            let outcome = submission.outcome(in: accepted)
+            guard case .accepted = outcome else { throw AtlasReadingDeskError.invalidResponse }
+            installObservedReattachmentState(accepted, outcome: outcome)
+            return outcome
+        } catch {
+            return await reconcileObservedReattachment(submission, lease: lease)
+        }
+    }
+
+    func resolveObservedReattachment(_ submission: AtlasDeskObservedReattachmentSubmission) async -> AtlasDeskObservedReattachmentOutcome {
+        guard canOperate, let lease = session, lease.handle == submission.choice.target.state.owner else {
+            notice = "The original desk is unavailable. The passage move remains unconfirmed; its pending confirmation is preserved."
+            return .unconfirmed(submission)
+        }
+        guard let pending = pendingObservedReattachment, pending.matchesRequest(submission) else {
+            notice = "This confirmation does not match the desk's pending move. Its original confirmation remains preserved."
+            return .unconfirmed(submission)
+        }
+        let cancellation = AtlasDeskCancellation()
+        operationCancellation = cancellation; busy = true
+        defer {
+            busy = false; operationCancellation = nil
+            if closed { releaseSession() }
+        }
+        let transport = transport
+        return await withTaskCancellationHandler(operation: {
+            await reconcileObservedReattachment(pending, lease: lease, cancellation: cancellation)
+        }, onCancel: { cancellation.cancel(); _ = transport.cancel(lease.handle) })
+    }
+
+    private func reconcileObservedReattachment(_ submission: AtlasDeskObservedReattachmentSubmission,
+        lease: AtlasDeskSessionLease, cancellation: AtlasDeskCancellation? = nil) async -> AtlasDeskObservedReattachmentOutcome {
+        let transport = transport
+        do {
+            let json = try await io.perform(keepingAlive: [lease], cancellation: cancellation) {
+                transport.run(lease.handle, .state)
+            }
+            let accepted = try AtlasDeskState.decode(json, handle: lease.handle)
+            let outcome = submission.outcome(in: accepted)
+            installObservedReattachmentState(accepted, outcome: outcome)
+            return outcome
+        } catch {
+            if !closed { invalidateState() }
+            notice = "The passage move could not be verified. Check saved state before closing this note or confirming another move."
+            return .unconfirmed(submission)
+        }
+    }
+
+    private func installObservedReattachmentState(_ accepted: AtlasDeskState, outcome: AtlasDeskObservedReattachmentOutcome) {
+        guard !closed else { return }
+        switch outcome {
+        case .accepted, .notAccepted: pendingObservedReattachment = nil
+        case .unconfirmed(let submission): pendingObservedReattachment = submission
+        }
+        installState(accepted)
+        switch outcome {
+        case .accepted:
+            notice = recoveryEnabled
+                ? "Moved the saved passage to the confirmed captured bytes. Its note is preserved; automatic recovery will save this accepted change."
+                : "Moved the saved passage to the confirmed captured bytes. Its note is preserved. Save a new checkpoint to retain this change."
+        case .notAccepted:
+            notice = "The passage move was not accepted. Review the saved passage and search again before choosing another destination."
+        case .unconfirmed:
+            hasUnverifiedChanges = true
+            notice = "The passage move remains unconfirmed. Its pending confirmation is preserved; check saved state before another change."
+        }
+    }
+
     func saveObservedNote(target: AtlasDeskObservedTarget, label: String, body: String) async throws -> AtlasDeskObservedNoteOutcome {
-        guard canOperate, let observed = transport.observed else { throw AtlasReadingDeskError.unavailable }
+        guard canOperate, !hasUnverifiedChanges, let observed = transport.observed else { throw AtlasReadingDeskError.unavailable }
         guard target.isCurrent(in: state) else { throw AtlasReadingDeskError.staleNote }
         guard AtlasDeskNoteTarget.validText(label: label, body: body) else { throw AtlasReadingDeskError.invalidNote }
         try Task.checkCancellation()
@@ -1343,7 +1446,7 @@ private final class AtlasDeskCancellation: @unchecked Sendable {
     }
 
     func forgetObservedPassage(_ target: AtlasDeskObservedTarget) {
-        guard canOperate, target.isCurrent(in: state), let observed = transport.observed else { return }
+        guard canOperate, !hasUnverifiedChanges, target.isCurrent(in: state), let observed = transport.observed else { return }
         perform { model, _, cancellation in
             let lease = try await model.ensureStarted(cancellation)
             guard let original = model.state, target.isCurrent(in: original) else {
@@ -1586,6 +1689,10 @@ private final class AtlasDeskCancellation: @unchecked Sendable {
         selectionEndInput = String(pane.location.selection?.end ?? page!.range.end)
     }
     private func nextAttempt() throws -> UInt64 {
+        // Any unrelated mutation could advance the revision beyond an
+        // uncertain move and erase the ability to prove its exact outcome.
+        // State reads and dedicated resolution never consume an attempt.
+        guard pendingObservedReattachment == nil else { throw AtlasReadingDeskError.unavailable }
         let current = max(lastIssuedAttempt, state?.lastAttempt ?? 0)
         guard current < UInt64.max else { throw AtlasReadingDeskError.unavailable }
         lastIssuedAttempt = current + 1
@@ -1595,7 +1702,8 @@ private final class AtlasDeskCancellation: @unchecked Sendable {
         let version = AtlasDeskCheckpointRevision(accepted)
         let contents = Self.containsContents(accepted)
         if fromCheckpoint || (acceptedRevision == nil && !contents) { checkpointRevision = version }
-        state = accepted; acceptedRevision = version; acceptedContents = contents; hasUnverifiedChanges = false
+        state = accepted; acceptedRevision = version; acceptedContents = contents
+        hasUnverifiedChanges = pendingObservedReattachment != nil
         if let last = accepted.lastCaptureQueryAttempt { lastSearchAttempt = max(lastSearchAttempt, last) }
         if let last = accepted.lastPassageQueryAttempt { lastPassageSearchAttempt = max(lastPassageSearchAttempt, last) }
         passageSearchAuthorityVerified = accepted.lastPassageQueryAttempt != nil && passageSearchPage != nil
