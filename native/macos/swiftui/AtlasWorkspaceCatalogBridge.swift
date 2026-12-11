@@ -109,6 +109,7 @@ private func catalogStreamSearch(owner: UInt64, root: String, generation: UInt64
         try wire.header(schema: "fcb.catalog-stream/1", command: command, owner: owner)
         try wire.discoveryPolicy(request: request, progressive: true)
         try wire.requestedEncoding(request: request, progressive: true)
+        _ = try wire.regexCoverage(request: request)
         let revision = try wire.number("revision"), more = try wire.flag("more")
         guard revision > priorRevision, try wire.number("progress_sequence") == revision,
               try wire.number("query_generation") == generation else {

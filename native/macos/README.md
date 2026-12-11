@@ -2284,6 +2284,12 @@ Progressive Text encoding controls also admit explicit BOM-less UTF-16; frozen
 visible-file scans retain automatic UTF-8/BOM-marked UTF-16 detection. Read,
 pause, budget and decoder boundaries never manufacture end-of-file assertions.
 
+If decoding fails later in a source, Regex matches already proved in its valid
+prefix remain selectable, copyable and available as retained evidence. Their
+original bytes and context remain attached to that observation. The source is
+marked unsupported and incomplete, and project counts stay partial; a valid
+prefix never certifies the malformed remainder.
+
 Select a match to inspect its captured excerpt, copy its exact text or bytes,
 or keep evidence in the Reading Desk. Editing the pattern or work controls keeps
 old evidence labeled with its accepted query and requires a new search for

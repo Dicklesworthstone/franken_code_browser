@@ -969,6 +969,41 @@ private final class StreamContextProbe: @unchecked Sendable {
                 rows = value["hits"] as! [[String: Any]]; rows[0].removeValue(forKey: "context")
                 omittedContext["hits"] = rows
                 rejects("Regex match without captured context") { _ = try decode(omittedContext) }
+
+                // Malformed later input does not erase matches proved earlier
+                // in the same stream. Admit their original bytes/context while
+                // keeping the file and total count explicitly incomplete.
+                var partial = value
+                partial["search_complete"] = false; partial["match_count_complete"] = false
+                partial["incomplete_files"] = "1"; partial["unsupported_files"] = "1"
+                rows = value["hits"] as! [[String: Any]]
+                for index in rows.indices { rows[index]["file_state"] = "unsupported-text"; rows[index]["file_complete"] = false }
+                partial["hits"] = rows
+                let prefix = try decode(partial)
+                precondition(prefix.hits.count == spellings.count && prefix.summary.unsupportedFiles == 1
+                    && !prefix.summary.complete && !prefix.summary.matchCountComplete
+                    && prefix.hits.allSatisfy { !$0.complete })
+                let prefixTarget = prefix.target(for: prefix.hits[2])
+                let prefixWitness = try AtlasWorkspaceStreamWitness.decode(
+                    StreamFixture.json(StreamFixture.witness(partial, index: 2)), report: prefix,
+                    root: catalog.root, target: prefixTarget)
+                precondition(prefixWitness.text == "\u{0}x"
+                    && prefixWitness.context?.containsWitness(prefixWitness.originalHex, at: prefixTarget.hit.range) == true)
+                var falseComplete = partial
+                falseComplete["unsupported_files"] = "0"; falseComplete["incomplete_files"] = "0"
+                falseComplete["search_complete"] = true; falseComplete["match_count_complete"] = true
+                rejects("unsupported Regex prefix reported as complete input") { _ = try decode(falseComplete) }
+
+                // The aggregate work stop has an exact exhausted allowance;
+                // a retained prefix must not hide an inconsistent cutoff.
+                partial["unsupported_files"] = "0"; partial["stop_reason"] = "regex-work-limit"
+                partial["regex_transitions"] = String(request.maximumRegexWork)
+                for index in rows.indices { rows[index]["file_state"] = "work-limit" }
+                partial["hits"] = rows
+                let exhausted = try decode(partial)
+                precondition(exhausted.summary.regex?.transitions == request.maximumRegexWork && !exhausted.summary.complete)
+                partial["regex_transitions"] = String(request.maximumRegexWork - 1)
+                rejects("work cutoff before admitted allowance was exhausted") { _ = try decode(partial) }
             }
         }
         // The engine's maximum finite width is independent of the pattern's

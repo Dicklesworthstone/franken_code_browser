@@ -513,6 +513,7 @@ struct AtlasWorkspaceStreamSummary: Equatable, Sendable {
               request.mode != .hexBytes || unsupported == 0,
               stop != "byte-limit" || payload == request.maximumScanBytes,
               stop != "read-call-limit" || calls == request.maximumReadCalls,
+              stop != "regex-work-limit" || (regex != nil && regex?.transitions == regex?.maximumWork),
               complete == (terminal && discovery && !discoveryMore && pending == 0
                 && scope.missing == 0 && unexamined == 0 && incomplete == 0 && stop == nil) else {
             throw AtlasWorkspaceStreamError.invalidResponse
@@ -621,7 +622,8 @@ struct AtlasWorkspaceStreamHit: Equatable, Identifiable, Sendable {
               range.end <= length, range.end <= summary.scannedBytes,
               encoding == nil || encoding == .utf8 || range.start % 2 == 0,
               ["complete-observed-input", "match-limit", "byte-limit", "read-call-limit", "short-read", "failed"].contains(state)
-                || (summary.request.mode == .regex && state == "work-limit"),
+                || (summary.request.mode == .regex && ["work-limit", "unsupported-text"].contains(state)),
+              state != "unsupported-text" || summary.unsupportedFiles > 0,
               summary.request.mode != .expression || state == "complete-observed-input",
               ["unchanged-metadata-not-atomic", "changed-during-read", "short-read", "metadata-unavailable"].contains(consistency),
               consistency != "unchanged-metadata-not-atomic" || final == length,

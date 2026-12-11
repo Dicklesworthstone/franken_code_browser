@@ -91,48 +91,100 @@ private final class CatalogProgressCopies: @unchecked Sendable {
     static func regexArgumentsAndLifetimes() throws {
         let transport = AtlasWorkspaceStreamTransport.catalogNative
         let search = transport.catalogSearch!, incremental = search.incremental!
+        let types = try AtlasSearchFileScope(extensions: ["rs"], filenames: ["Makefile"])
+        let scopes: [(UInt64, AtlasSearchFileScope, AtlasSearchPathScope)] = [
+            (0, .all, .workspace), (1, try .init(extensions: []), .workspace),
+            (2, types, try .init(kind: .directory, path: "src")),
+            (3, types, try .init(kind: .file, path: "src/main.rs"))]
         for encoding in AtlasWorkspaceStreamEncoding.allCases {
             for policy in [AtlasDiscoveryPolicy.repositoryRules, .includeExcluded] {
-                for work in [UInt64(0), AtlasWorkspaceStreamLimits.regexWork, AtlasWorkspaceStreamLimits.maximumRegexWork] {
-                    for counted in [false, true] {
-                        reset()
-                        let request = try AtlasWorkspaceStreamRequest(needle: "(?:é😀|ERROR[^\\n]{0,120})",
-                            maximumScanBytes: 1 << 32, countAllMatches: counted, mode: .regex,
-                            pageStartAfter: 9_007_199_254_740_993, discoveryPolicy: policy,
-                            encoding: encoding, maximumRegexWork: work)
-                        configure(request)
-                        let expectedReply = try json(fixture("info", terminal: false, encoding: encoding))
-                        expectedReply.withCString { receipt(0, $0) }
-                        let opened = try incremental.open(owner, root, generation, request)
-                        precondition(opened == expectedReply && count(7) == 1 && count(0) == 1 && allocations() == frees())
-                        for malformed in [Int32(2), Int32(3)] {
-                            mode(malformed)
-                            do {
-                                _ = try incremental.open(owner, root, generation, request)
-                                preconditionFailure("Malformed Regex open response accepted")
-                            } catch AtlasWorkspaceStreamError.invalidResponse { }
-                            precondition(allocations() == frees())
-                        }
-                        mode(1)
-                        let missing = try incremental.open(owner, root, generation, request)
-                        precondition(missing == nil && allocations() == frees())
-                        let canceled = AtlasSearchCancellation(); canceled.cancel()
-                        let entries = count(7)
-                        do {
-                            _ = try search.search(owner, root, generation, request, canceled, AtlasWorkspaceStreamStop()) { _ in
-                                preconditionFailure("Canceled Regex published progress")
+                for (scope, types, location) in scopes {
+                    for work in [UInt64(0), AtlasWorkspaceStreamLimits.regexWork, AtlasWorkspaceStreamLimits.maximumRegexWork] {
+                        for counted in [false, true] {
+                            reset()
+                            let request = try AtlasWorkspaceStreamRequest(needle: "(?:é😀|ERROR[^\\n]{0,120})",
+                                maximumScanBytes: 1 << 32, fileScope: types, pathScope: location,
+                                countAllMatches: counted, caseSensitive: false, mode: .regex,
+                                pageStartAfter: 9_007_199_254_740_993, discoveryPolicy: policy,
+                                encoding: encoding, maximumRegexWork: work)
+                            configure(request, scope: scope)
+                            let expectedReply = try json(fixture("info", terminal: false, encoding: encoding))
+                            expectedReply.withCString { receipt(0, $0) }
+                            let opened = try incremental.open(owner, root, generation, request)
+                            precondition(request.caseSensitive && opened == expectedReply
+                                && count(7) == 1 && count(0) == 1 && allocations() == frees())
+                            for malformed in [Int32(2), Int32(3)] {
+                                mode(malformed)
+                                do {
+                                    _ = try incremental.open(owner, root, generation, request)
+                                    preconditionFailure("Malformed Regex open response accepted")
+                                } catch AtlasWorkspaceStreamError.invalidResponse { }
+                                precondition(allocations() == frees())
                             }
-                            preconditionFailure("Canceled Regex entered its catalog")
-                        } catch AtlasWorkspaceStreamError.canceled { }
-                        precondition(count(7) == entries && allocations() == frees())
+                            mode(1)
+                            let missing = try incremental.open(owner, root, generation, request)
+                            precondition(missing == nil && allocations() == frees())
+                            let canceled = AtlasSearchCancellation(); canceled.cancel()
+                            let entries = count(7)
+                            do {
+                                _ = try search.search(owner, root, generation, request, canceled, AtlasWorkspaceStreamStop()) { _ in
+                                    preconditionFailure("Canceled Regex published progress")
+                                }
+                                preconditionFailure("Canceled Regex entered its catalog")
+                            } catch AtlasWorkspaceStreamError.canceled { }
+                            precondition(count(7) == entries && allocations() == frees())
+                        }
                     }
                 }
             }
         }
         reset()
     }
+    static func regexCompatibilityProofs() throws {
+        reset()
+        let transport = AtlasWorkspaceStreamTransport.catalogNative, search = transport.catalogSearch!
+        let request = try AtlasWorkspaceStreamRequest(needle: "id[0-9]{1,8}",
+            maximumScanBytes: 1 << 32, mode: .regex, maximumRegexWork: 0)
+        configure(request)
+        try json(fixture("info", terminal: false)).withCString { receipt(0, $0) }
+        do {
+            _ = try search.search(owner, root, generation, request,
+                AtlasSearchCancellation(), AtlasWorkspaceStreamStop()) { _ in
+                    preconditionFailure("Missing Regex proof published progress")
+                }
+            preconditionFailure("Regex compatibility worker accepted a literal receipt")
+        } catch AtlasWorkspaceStreamError.invalidResponse { }
+        precondition(count(7) == 1 && count(0) == 1 && count(1) == 0 && allocations() == frees())
+
+        // Zero work may complete an empty observation. The compatibility
+        // worker must return the dedicated query's typed terminal page.
+        var empty = fixture("info", terminal: false)
+        empty["terminal"] = true; empty["selection_available"] = true; empty["more"] = false
+        empty["discovery_more"] = false; empty["discovery_complete"] = true
+        empty["search_complete"] = true; empty["match_count_complete"] = true
+        empty["mode"] = "decoded-text-regex"; empty["needle"] = request.needle
+        empty["capture_kind"] = "match-witnesses-with-context"; empty["retained_context_bytes"] = "0"
+        empty["regex_pattern"] = request.needle; empty["regex_syntax"] = "fcb-bounded-regex/1"
+        empty["match_semantics"] = "leftmost-longest-nonoverlapping"; empty["anchor_scope"] = "observed-stream"
+        empty["regex_transitions"] = "0"; empty["max_regex_work"] = "0"
+        var limits = empty["limits"] as! [String: String]
+        limits["context_before_bytes"] = "160"; limits["context_after_bytes"] = "160"; empty["limits"] = limits
+        try json(empty).withCString { receipt(0, $0) }
+        empty["command"] = "page"; try json(empty).withCString { receipt(2, $0) }
+        let result = try search.search(owner, root, generation, request,
+            AtlasSearchCancellation(), AtlasWorkspaceStreamStop()) { _ in
+                preconditionFailure("Empty Regex root manufactured progress")
+            }
+        let catalog = try AtlasWorkspaceStreamCatalog.ready(owner: owner, root: root)
+        let page = try AtlasWorkspaceStreamPage.decode(result, catalog: catalog, root: root,
+            request: request, requireTerminal: true)
+        precondition(page.summary.complete && page.hits.isEmpty && page.summary.regex?.transitions == 0
+            && count(7) == 2 && count(0) == 2 && count(1) == 0 && allocations() == frees())
+        reset()
+    }
     static func main() throws {
         try regexArgumentsAndLifetimes()
+        try regexCompatibilityProofs()
         reset()
         for (kind, command, terminal) in [(UInt32(0), "info", false), (1, "advance", true),
             (2, "page", true), (3, "hit", true), (4, "stop", true)] {
