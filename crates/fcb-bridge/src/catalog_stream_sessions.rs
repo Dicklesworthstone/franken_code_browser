@@ -77,7 +77,7 @@ pub(super) enum Command {
     Hit { generation: u64, revision: u64, position: usize },
     Stop { generation: u64 },
 }
-enum Query<'a> { Text(&'a str, Encoding), RawBytes(&'a [u8]) }
+enum Query<'a> { Text(&'a str, Encoding), RawBytes(&'a [u8]), Regex(&'a str, Encoding, u64) }
 struct Permit(Arc<AtomicUsize>);
 impl Drop for Permit { fn drop(&mut self) { self.0.fetch_sub(1, Ordering::AcqRel); } }
 struct Cell {
@@ -147,6 +147,13 @@ impl CatalogStreamSessions {
         -> Result<HostResponse, AccessError> {
         self.open_query(handle, root, generation, Query::RawBytes(query), options, policy, canceled)
     }
+    pub(super) fn open_regex_with_encoding(&self, handle: u64, root: &Path, generation: u64, pattern: &str,
+        options: CatalogContentSearchOptions, policy: CatalogDiscoveryPolicy, encoding: Encoding,
+        max_regex_work: u64, canceled: impl FnMut() -> bool)
+        -> Result<HostResponse, AccessError> {
+        self.open_query(handle, root, generation, Query::Regex(pattern, encoding, max_regex_work),
+            options, policy, canceled)
+    }
     fn open_query(&self, handle: u64, root: &Path, generation: u64, query: Query<'_>,
         options: CatalogContentSearchOptions, policy: CatalogDiscoveryPolicy,
         mut canceled: impl FnMut() -> bool)
@@ -164,6 +171,8 @@ impl CatalogStreamSessions {
                     owner, root, generation, query, options, policy, encoding, &mut stop)?,
                 Query::RawBytes(query) => CatalogContentSearchSession::open_raw_with_policy(
                     owner, root, generation, query, options, policy, &mut stop)?,
+                Query::Regex(pattern, encoding, max_regex_work) => CatalogContentSearchSession::open_regex_with_encoding(
+                    owner, root, generation, pattern, options, policy, encoding, max_regex_work, &mut stop)?,
             };
             // Installation precedes fallible reply delivery. The metadata batch
             // and immutable query stay recoverable through info after a lost reply.

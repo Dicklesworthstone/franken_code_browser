@@ -9,7 +9,8 @@ use fcb_app::host::{HostResponse, catalog_session::{CatalogContentSearchMode,
     CatalogContentSearchOptions, CatalogDiscoveryPolicy}};
 use fcb_app::host::atlas_stream_search::{AtlasStreamSearchOptions,
     MAX_ATLAS_STREAM_SEARCH_HITS, MAX_ATLAS_STREAM_SEARCH_NEEDLE_BYTES,
-    MAX_ATLAS_STREAM_SEARCH_READ_CALLS, MAX_ATLAS_STREAM_SEARCH_SCAN_BYTES};
+    MAX_ATLAS_STREAM_SEARCH_READ_CALLS, MAX_ATLAS_STREAM_SEARCH_SCAN_BYTES,
+    MAX_ATLAS_STREAM_REGEX_WORK};
 use fcb_app::host::atlas_search::{AtlasSearchPathKind, AtlasSearchScope,
     MAX_SEARCH_SCOPE_LIST_BYTES};
 use super::{cstr, reply, string_out};
@@ -129,6 +130,60 @@ pub unsafe extern "C" fn fcb_catalog_stream_open_with_encoding_policy(handle: u6
                 streams.open_with_policy(handle, Path::new(root), generation, query, options, policy, || false),
             _ => streams.open_text_with_encoding(handle, Path::new(root), generation, query, options, policy, encoding, || false),
         }
+    }))
+}
+
+/// Search a finite-width Regex over continuously decoded project files. The
+/// matcher-work allowance is shared by every visited file and retained through
+/// pause/continue and replayed revisions, separately from source I/O. The shared
+/// compiler rejects unsupported or unbounded patterns before source discovery.
+/// Matching is case-sensitive; legacy text/capture entry points are unchanged.
+/// # Safety
+/// Root, scope and owned-return lifetimes follow fcb_catalog_stream_open. Pattern
+/// is readable for pattern_bytes (1..1024) and need not be NUL terminated. Every
+/// scalar is checked before any foreign input is read. No pointer is retained.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fcb_catalog_stream_open_regex_with_encoding_policy(handle: u64,
+    root: *const c_char, generation: u64, pattern: *const u8, pattern_bytes: u64,
+    count_all: u64, start_after: u64, extensions: *const c_char, filenames: *const c_char,
+    path_kind: u64, path: *const c_char, max_matches: u64, max_scan_bytes: u64,
+    max_read_calls: u64, discovery_policy: u64, encoding: u64, max_regex_work: u64) -> *mut c_char {
+    reply(|| answer(handle, |streams| {
+        let policy = match discovery_policy {
+            0 => CatalogDiscoveryPolicy::RepositoryRules,
+            1 => CatalogDiscoveryPolicy::IncludeExcluded,
+            _ => return Err(AccessError::InvalidArgument),
+        };
+        let encoding = match encoding {
+            0 => Encoding::Auto, 1 => Encoding::Utf8,
+            2 => Encoding::Utf16Le, 3 => Encoding::Utf16Be,
+            _ => return Err(AccessError::InvalidArgument),
+        };
+        let length = number(pattern_bytes)?;
+        if generation == 0 || pattern.is_null() || length == 0
+            || length > MAX_ATLAS_STREAM_SEARCH_NEEDLE_BYTES
+            || max_matches > MAX_ATLAS_STREAM_SEARCH_HITS as u64 || (max_matches == 0 && count_all != 1)
+            || !(1..=MAX_ATLAS_STREAM_SEARCH_SCAN_BYTES).contains(&max_scan_bytes)
+            || !(1..=MAX_ATLAS_STREAM_SEARCH_READ_CALLS).contains(&max_read_calls)
+            || max_regex_work > MAX_ATLAS_STREAM_REGEX_WORK
+            || start_after.checked_add(max_matches).is_none_or(|end| end == u64::MAX) {
+            return Err(AccessError::InvalidArgument);
+        }
+        let count_all_matches = boolean(count_all)?;
+        let kind = match path_kind {
+            0 => AtlasSearchPathKind::Workspace, 1 => AtlasSearchPathKind::Directory,
+            2 => AtlasSearchPathKind::File, 3 => AtlasSearchPathKind::Visible,
+            _ => return Err(AccessError::InvalidArgument),
+        };
+        let pattern = unsafe { std::slice::from_raw_parts(pattern, length) };
+        let pattern = std::str::from_utf8(pattern).map_err(|_| AccessError::InvalidArgument)?;
+        let scope = unsafe { bounded_scope(extensions, filenames, kind, path) }?.with_case_sensitive(true);
+        let root = unsafe { cstr(root) }.ok_or(AccessError::InvalidArgument)?;
+        let options = CatalogContentSearchOptions { mode: CatalogContentSearchMode::Regex,
+            count_all_matches, start_after, scope, limits: AtlasStreamSearchOptions {
+                max_matches: number(max_matches)?, max_scan_bytes, max_read_calls } };
+        streams.open_regex_with_encoding(handle, Path::new(root), generation, pattern, options,
+            policy, encoding, max_regex_work, || false)
     }))
 }
 
@@ -278,3 +333,7 @@ mod tests;
 #[cfg(all(test, unix))]
 #[path = "catalog_stream_raw_ffi_tests.rs"]
 mod raw_tests;
+
+#[cfg(all(test, unix))]
+#[path = "catalog_stream_regex_ffi_tests.rs"]
+mod regex_tests;

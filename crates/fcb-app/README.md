@@ -1358,8 +1358,9 @@ and lengths. `state: "work-limit"` cannot claim complete input or complete
 negative counts.
 
 This route supports named-file and frozen-workspace JSON, human output, and
-explicit `--stream`. It does not combine with `--progressive`; the existing
-progressive Regex route below continues to use bounded complete captures.
+explicit `--stream`. Add `--progressive` and an explicit discovery policy to
+visit files beyond a frozen catalog's membership, as described below. Omitting
+`--whole-file` preserves the separate complete-capture Regex route.
 Regression source lives in `tests/whole_file_regex_cli.rs`; execution and native
 qualification remain separate.
 
@@ -1373,6 +1374,56 @@ old matched bytes without rerunning the original Regex assertions, and receipts
 label that distinction. See [native Regex Find](../../native/macos/README.md#regex-in-the-observed-range-reader)
 for work controls, paging and history, and `tests/observed_reader_regex.rs` for
 the host regression source. Existing numeric C Find modes retain their meanings.
+
+### Continuous Regex over progressively discovered projects
+
+Combine `--whole-file --progressive --regex` to search large files while
+discovering later project members. The same `CatalogContentSearchSession` used
+by native large-project search interleaves bounded discovery and continuous
+UTF-8/UTF-16 scanning:
+
+```sh
+fcb search repo --workspace --whole-file --progressive --respect-ignores \
+  --regex '(?m)^ERROR[^\n]{0,80}' --count-all --max-regex-work 1073741824 --stream
+fcb search repo --workspace --whole-file --progressive --include-excluded \
+  --directory generated --regex 'id[0-9]{1,8}' --encoding utf16le \
+  --skip-matches 256 --limit 100 --count-all --json
+```
+
+This route has no per-file complete-capture ceiling or cumulative catalog-file
+quota. Discovery keeps four bounded metadata pages; source I/O is limited to
+1–4,294,967,296 bytes per invocation. Regex work defaults to 67,108,864 and admits
+0–1,073,741,824 instructions across **all** visited files. It never resets at a
+file, pause or reply-replay boundary. Work spent by an unfinished file remains
+in progress and terminal counters. Exhaustion reports `regex-work-limit` and
+incomplete counts. Finite maximum match width, the 1,024-byte pattern limit and
+all existing decoder, scope, resource, count and omission rules still apply.
+
+JSON uses `fcb.progressive-search/1`; NDJSON uses
+`fcb.progressive-search-stream/1`. Both identify
+`scope: "progressively-discovered-whole-files"`,
+`capture_limits_applied: false`, and `mode: "decoded-text-regex"`. Each retained
+match has its own original bytes, decoded spelling and bounded surrounding
+context from the same observation. Finalized prefix matches survive a malformed
+suffix or exhausted scan allowance with explicit partial coverage. A later
+`--skip-matches` window starts a new live observation; it cannot be appended to
+older rows as one immutable scan. Counts without rows use `--count-all --limit 0`.
+
+The additive host entry points are
+`CatalogContentSearchSession::open_regex_with_encoding` and
+`RetainedAtlasStreamSearch::search_scoped_regex_page_with_progress`. The latter
+uses frozen atlas membership, including a selected visible-file scope. The C
+entry points are `fcb_catalog_stream_open_regex_with_encoding_policy` and
+`fcb_atlas_stream_search_scoped_regex_page_progress`; existing numeric modes and
+entry points retain their meanings. Regex compilation precedes progressive
+discovery. Unbounded or invalid patterns return their compiler error without
+silently switching to another search mode. Accepted queries keep the existing
+pause, cancellation, lost-reply recovery and retained page/hit ownership rules.
+
+Core, host, CLI and C regression sources cover large files, UTF-16 boundaries,
+pooled work limits, scope, later windows, count-only queries, refused patterns,
+and retained evidence after source changes. This is code-first integration;
+independent executable and native qualification remain pending.
 
 ### Progressive project Regex from the CLI
 
@@ -1392,8 +1443,9 @@ fcb search repo --workspace --progressive --respect-ignores \
 
 The CLI drives `CatalogRegexSearchSession`, the same first-party service used
 by embedders. It compiles the pattern once and captures each admitted regular
-file completely before matching. `--whole-file` remains incompatible: each
-member is limited to 1 MiB of original and decoded bytes. Larger members,
+file completely before matching. Without `--whole-file`, each
+member is limited to 1 MiB of original and decoded bytes. Adding `--whole-file`
+selects the continuous finite-width route above. Larger members,
 malformed text, failed captures, and members that exceed work limits remain
 explicit omissions. Their prefixes never produce successful whole-file counts
 or no-match claims.

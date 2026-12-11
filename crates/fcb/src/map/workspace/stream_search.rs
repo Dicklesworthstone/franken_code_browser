@@ -47,11 +47,12 @@ impl Default for AtlasStreamLimits {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AtlasStreamState { Pending, Finished, Canceled, Failed }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum AtlasStreamStop { MatchLimit, ByteLimit, ReadCallLimit, UserStopped }
+pub enum AtlasStreamStop { MatchLimit, ByteLimit, ReadCallLimit, RegexWorkLimit, UserStopped }
 impl AtlasStreamStop {
     pub const fn code(self) -> &'static str {
         match self { Self::MatchLimit => "match-limit", Self::ByteLimit => "byte-limit",
-            Self::ReadCallLimit => "read-call-limit", Self::UserStopped => "user-stopped" }
+            Self::ReadCallLimit => "read-call-limit", Self::RegexWorkLimit => "regex-work-limit",
+            Self::UserStopped => "user-stopped" }
     }
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -166,7 +167,7 @@ impl<'atlas, 'catalog, 'worker, A: AtlasStreamSource> AtlasStreamSearch<'atlas, 
         budget: &'worker ResourceBudget, allocations: [ResourceAllocationId; 2])
         -> Result<Self, AtlasStreamError> {
         atlas.validate_active()?;
-        let text = needle.text_value().unwrap_or("");
+        let text = needle.regex_pattern().or_else(|| needle.text_value()).unwrap_or("");
         let raw = needle.raw_value().unwrap_or(&[]);
         let needle_bytes = text.len().checked_add(raw.len()).ok_or(AtlasStreamError::InvalidLimits)?;
         let catalogued = atlas.catalog().entries().len();
@@ -186,13 +187,14 @@ impl<'atlas, 'catalog, 'worker, A: AtlasStreamSource> AtlasStreamSearch<'atlas, 
         let projection_bytes = ordinals.map_or(0, <[usize]>::len).checked_mul(size_of::<usize>())
             .ok_or(AtlasStreamError::InvalidLimits)?;
         let witness_files = count.min(limits.max_matches);
-        let case_sensitive = matches!(needle.mode(), StreamingMode::OriginalBytes | StreamingMode::ExactText | StreamingMode::Identifier);
+        let shares_literal = matches!(needle.mode(), StreamingMode::OriginalBytes | StreamingMode::ExactText | StreamingMode::Identifier);
+        let case_sensitive = shares_literal || needle.mode() == StreamingMode::Regex;
         // Exact hits share one encoded literal per file. Lowercase hits retain
         // their own spelling and byte witness, bounded by transformed query size.
-        let witness_count = if case_sensitive { witness_files } else { limits.max_matches };
+        let witness_count = if shares_literal { witness_files } else { limits.max_matches };
         let witness_bytes = witness_count.checked_mul(needle.max_witness_bytes())
             .ok_or(AtlasStreamError::InvalidLimits)?;
-        let text_bytes = if case_sensitive { 0 } else { witness_bytes };
+        let text_bytes = if shares_literal { 0 } else { witness_bytes };
         let charge = count.checked_mul(size_of::<AtlasStreamFile>())
             .and_then(|n| limits.max_matches.checked_mul(size_of::<AtlasStreamHit>()).and_then(|h| n.checked_add(h)))
             .and_then(|n| witness_files.checked_mul(size_of::<usize>()).and_then(|h| n.checked_add(h)))
@@ -219,7 +221,8 @@ impl<'atlas, 'catalog, 'worker, A: AtlasStreamSource> AtlasStreamSearch<'atlas, 
         }).transpose()?;
         let report = AtlasStreamReport { atlas, generation, limits, count_all_matches, page_start_after: start_after, case_sensitive, mode: needle.mode(), files: reserve(count)?,
             hits: reserve(limits.max_matches)?, matched_files: reserve(witness_files)?,
-            witnesses: reserve(witness_bytes)?, matched_text, contexts: None, selected_ordinals, literal, raw_literal, stats: AtlasStreamStats::default(),
+            witnesses: reserve(witness_bytes)?, matched_text, contexts: None, selected_ordinals, literal, raw_literal,
+            regex_transition_limit: needle.regex_transition_limit(), stats: AtlasStreamStats::default(),
             state: if count == 0 { AtlasStreamState::Finished } else { AtlasStreamState::Pending },
             stop: None, _lease: lease, _catalog: PhantomData };
         Ok(Self { report, needle, budget, worker_allocation: allocations[1], context_worker_allocation: None,
@@ -296,6 +299,9 @@ impl<'atlas, 'catalog, 'worker, A: AtlasStreamSource> AtlasStreamSearch<'atlas, 
             if position == self.report.eligible_files() { self.report.state = AtlasStreamState::Finished; return Ok(self.state()); }
             let stop = if self.report.stats.bytes_read >= self.report.limits.max_bytes { Some(AtlasStreamStop::ByteLimit) }
                 else if self.report.stats.read_calls >= self.report.limits.max_read_calls { Some(AtlasStreamStop::ReadCallLimit) }
+                else if self.report.regex_transition_limit.is_some_and(|limit| self.report.stats.regex_transitions >= limit) {
+                    Some(AtlasStreamStop::RegexWorkLimit)
+                }
                 else { None };
             if let Some(stop) = stop { self.stop(stop); return Ok(self.state()); }
             let ordinal = self.report.selected_ordinals.as_ref().map_or(position, |values| values[position]);
@@ -315,10 +321,16 @@ impl<'atlas, 'catalog, 'worker, A: AtlasStreamSource> AtlasStreamSearch<'atlas, 
                 Ok(file) => match FileSearch::new_page(file, request, self.needle, options,
                     self.report.page_start_after.saturating_sub(self.report.stats.matches_seen),
                     self.report.count_all_matches, self.budget, self.worker_allocation) {
-                    Ok(search) => Ok(if let Some(allocation) = self.context_worker_allocation {
-                        let context = self.report.contexts.as_ref().ok_or(AtlasStreamError::InvalidLimits)?;
-                        search.with_context(context.options(), self.budget, allocation)?
-                    } else { search }),
+                    Ok(search) => {
+                        let search = if let Some(limit) = self.report.regex_transition_limit {
+                            search.with_regex_transition_limit(limit.checked_sub(self.report.stats.regex_transitions)
+                                .ok_or(AtlasStreamError::InvalidLimits)?)?
+                        } else { search };
+                        Ok(if let Some(allocation) = self.context_worker_allocation {
+                            let context = self.report.contexts.as_ref().ok_or(AtlasStreamError::InvalidLimits)?;
+                            search.with_context(context.options(), self.budget, allocation)?
+                        } else { search })
+                    },
                     Err(error) => Err(error),
                 },
                 Err(e) => Err(FileSearchError::Source(e)),
@@ -336,11 +348,17 @@ impl<'atlas, 'catalog, 'worker, A: AtlasStreamSource> AtlasStreamSearch<'atlas, 
         let atlas = self.report.atlas;
         let search = self.active.as_mut().ok_or(AtlasStreamError::InvalidLimits)?;
         let before = search.stats();
+        let regex_before = search.regex_transitions().unwrap_or(0);
         let mut stop = || canceled() || atlas.validate_active().is_err();
         let result = search.step(quantum, self.report.generation, &mut stop);
         let after = search.stats();
         let state = search.state();
         self.report.stats.add_step(before, after)?;
+        // Charge tentative and canceled work before any terminal delivery gate.
+        let regex_delta = search.regex_transitions().unwrap_or(0).checked_sub(regex_before)
+            .ok_or(AtlasStreamError::InvalidLimits)?;
+        self.report.stats.regex_transitions = self.report.stats.regex_transitions.checked_add(regex_delta)
+            .ok_or(AtlasStreamError::InvalidLimits)?;
         if let Err(e) = atlas.validate_active() { self.cancel(); return Err(e.into()); }
         if canceled() || state == StreamReadState::Canceled { self.cancel(); return Err(AtlasStreamError::Canceled); }
         if state == StreamReadState::Pending {
@@ -356,6 +374,7 @@ impl<'atlas, 'catalog, 'worker, A: AtlasStreamSource> AtlasStreamSearch<'atlas, 
             StreamReadState::Truncated => self.stop(AtlasStreamStop::MatchLimit),
             StreamReadState::ByteLimit => self.stop(AtlasStreamStop::ByteLimit),
             StreamReadState::CallLimit => self.stop(AtlasStreamStop::ReadCallLimit),
+            StreamReadState::WorkLimit => self.stop(AtlasStreamStop::RegexWorkLimit),
             _ => self.finish_if_done(),
         }
         Ok(self.state())
@@ -393,15 +412,15 @@ impl<'atlas, 'catalog, 'worker, A: AtlasStreamSource> AtlasStreamSearch<'atlas, 
             let text = if self.report.mode == StreamingMode::OriginalBytes { "" }
                 else { scan.matched_text(ordinal).map_err(FileSearchError::from)? };
             if hit.original_range().len().get() != bytes.len() as u64 { return Err(AtlasStreamError::InvalidHit); }
-            let witness_start = if self.report.case_sensitive { file_witness_start } else { self.report.witnesses.len() };
-            if ordinal == 0 || !self.report.case_sensitive {
+            let witness_start = if self.report.shares_literal() { file_witness_start } else { self.report.witnesses.len() };
+            if ordinal == 0 || !self.report.shares_literal() {
                 if bytes.len() > self.report.witnesses.capacity() - self.report.witnesses.len() {
                     return Err(AtlasStreamError::ResourceDenied);
                 }
                 self.report.witnesses.extend_from_slice(bytes);
             }
             let text_start = self.report.matched_text.len();
-            if !self.report.case_sensitive {
+            if !self.report.shares_literal() {
                 if text.len() > self.report.matched_text.capacity() - text_start { return Err(AtlasStreamError::ResourceDenied); }
                 self.report.matched_text.push_str(text);
             }

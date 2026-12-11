@@ -20,6 +20,7 @@ enum ProgressMode<'a> {
     Occurrences { needle: &'a str, count_all_matches: bool },
     Expression { expression: &'a str },
     RawBytes { needle: &'a [u8], count_all_matches: bool },
+    Regex { pattern: &'a str, count_all_matches: bool, max_regex_work: u64 },
 }
 
 impl AtlasSessions {
@@ -98,6 +99,17 @@ impl AtlasSessions {
             canceled, stopped, progress)
     }
 
+    /// Compile once, then share one matcher-work allowance across the frozen
+    /// source membership. The host retains each match's original byte witness.
+    pub(crate) fn execute_stream_scoped_regex_page_with_progress(&self, handle: u64, pattern: &str,
+        options: AtlasStreamSearchOptions, scope: &AtlasSearchScope, start_after: u64,
+        count_all_matches: bool, max_regex_work: u64, canceled: impl FnMut() -> bool,
+        stopped: impl FnMut() -> bool, progress: impl FnMut(&HostResponse))
+        -> Result<HostResponse, AccessError> {
+        self.execute_stream_progress_inner(handle, options, scope, canceled, stopped, progress,
+            ProgressMode::Regex { pattern, count_all_matches, max_regex_work }, start_after)
+    }
+
     pub(crate) fn execute_stream_scoped_expression_page_with_progress(&self, handle: u64, expression: &str,
         options: AtlasStreamSearchOptions, scope: &AtlasSearchScope, start_after: u64,
         canceled: impl FnMut() -> bool, stopped: impl FnMut() -> bool,
@@ -135,6 +147,9 @@ impl AtlasSessions {
                 ProgressMode::RawBytes { needle, count_all_matches } =>
                     session.stream.search_scoped_raw_page_with_progress(&session.atlas, needle, options, scope.clone(),
                         start_after, count_all_matches, &mut guarded_canceled, stopped, &mut guarded_progress),
+                ProgressMode::Regex { pattern, count_all_matches, max_regex_work } =>
+                    session.stream.search_scoped_regex_page_with_progress(&session.atlas, pattern, options, scope.clone(),
+                        start_after, count_all_matches, max_regex_work, &mut guarded_canceled, stopped, &mut guarded_progress),
             }
         };
         if let Err(error) = cell.validate(epoch) {

@@ -99,7 +99,8 @@ spelling and original bytes are retained. --max-regex-work N bounds transitions\
 across the entire invocation (default 67108864); zero returns work-limit.\n\
 Unlike retained-window regex, continuous regex stops after proving the result\n\
 limit unless --count-all is supplied. Work/byte limits preserve confirmed prefix\n\
-hits and report partial coverage. --stream is supported; --progressive is not.\n\
+hits and report partial coverage. Add --progressive with --workspace and an\n\
+explicit discovery policy to search beyond a frozen catalog's membership.\n\
 --query reuses phrases, required terms, exclusions, path: and lang: filters.\n\
 Example: --query 'anchor required -forbidden path:src lang:rust'. Whitespace\n\
 means conjunction; AND remains literal text. Metadata filters run before reads.\n\
@@ -126,15 +127,18 @@ Progressive whole-project content search without a frozen catalog:\n\
       (--respect-ignores | --include-excluded) [--directory DIR | --directory-hex HEX | --file FILE | --file-hex HEX]\n\
       --text TEXT [--ignore-case] [--count-all] [--json | --stream]\n\
   DIR and FILE are relative to ROOT. Their ancestor ignore rules still apply.\n\
-  --identifier NAME and --query EXPRESSION also use this shared native service.\n\
+  --identifier NAME, --query EXPRESSION and finite-width --regex PATTERN also\n\
+  use this shared native service. Regex adds --max-regex-work 0..1073741824,\n\
+  default 67108864, shared across every file and bounded worker step.\n\
 Discovery and reading interleave; total file/path counts have no catalog quota.\n\
 Four 256-entry catalog pages are retained, independent of files visited. Paths,\n\
 depth, pending directories, rule evaluation and source I/O remain bounded;\n\
 reported omissions make coverage partial. Order is provisional discovery order.\n\
 Choose exactly one discovery policy: --respect-ignores reads bounded repository\n\
 rules; --include-excluded searches ignored/generated files without rule reads.\n\
-Explicit --max-files, --encoding and capture/window controls are rejected.\n\
-Encoding is automatic UTF-8/UTF-16. Query limit: 1024 bytes; --limit: 1..256, or 0 with --count-all;\n\
+Explicit --max-files and capture/window controls are rejected. Text searches\n\
+accept --encoding auto|utf8|utf16le|utf16be, including BOM-less UTF-16. Query\n\
+limit: 1024 bytes; --limit: 1..256, or 0 with --count-all;\n\
 --max-scan-bytes: 1..4294967296 (default 256 MiB); read calls: 1048576.\n\
 --skip-matches and --count-all retain exact witnesses independently of counts.\n\
 Expressions scan/count admitted files to establish same-file predicates.\n\
@@ -156,7 +160,9 @@ transitions/invocation. --max-scan-bytes admits 1..4294967296 bytes of source I/
 JSON/NDJSON use the same progressive schemas; strategy and capture_limits_applied\n\
 identify bounded captures. Long matches retain exact ranges and clipped witnesses\n\
 with witness_complete:false. --limit 0 counts without storing result rows.\n\
---whole-file, --ignore-case and explicit capture/window limits remain rejected.\n\n\
+Adding --whole-file selects continuous finite-width Regex with independent\n\
+source-I/O and matcher-work limits instead. --ignore-case and explicit\n\
+capture/window limits remain rejected on both Regex routes.\n\n\
 File-window options: --offset DECIMAL --bytes DECIMAL --limit DECIMAL\n\
                      --encoding auto|utf8|utf16le|utf16be\n\
 --limit also bounds workspace result/listing rows; -- ends options.\n\

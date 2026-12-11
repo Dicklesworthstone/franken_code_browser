@@ -198,6 +198,9 @@ impl CatalogRegexSearchSession {
             matching_files: self.matching_files, retained_hits: self.hits.len(), matches_seen: self.matches_seen,
             skip_matches: self.options.start_after, count_all: true,
             bytes_read: self.io.bytes, read_calls: self.io.calls, scanned_bytes: self.scanned_bytes,
+            // Complete-capture Regex retains its established transition fields
+            // and separate schema; these fields identify continuous scans only.
+            regex_transitions: 0, max_regex_work: None,
             retained_pages: self.catalog.pages.len(),
             retained_files: self.catalog.pages.iter().map(|page| page.files.len()).sum(),
             stop_reason: self.stop_reason.map(Stop::code),

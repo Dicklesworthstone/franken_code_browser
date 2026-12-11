@@ -23,6 +23,14 @@ impl Session {
         }
         let root = args.file.as_deref().ok_or(AppError::InvalidRange)?;
         if let Some(Needle::Regex(pattern)) = args.needle.as_ref() {
+            if args.whole_file {
+                let options = CatalogContentSearchOptions { mode: CatalogContentSearchMode::Regex,
+                    count_all_matches: args.count_all, start_after: args.skip_matches, scope,
+                    limits: AtlasStreamSearchOptions { max_matches: args.limit,
+                        max_scan_bytes: args.max_scan_bytes, max_read_calls: MAX_ATLAS_STREAM_SEARCH_READ_CALLS } };
+                return Ok(Self::Content(CatalogContentSearchSession::open_regex_with_encoding(owner(), root, 1,
+                    pattern, options, discovery_policy(args), args.encoding, args.max_regex_work, canceled)?));
+            }
             let options = CatalogRegexSearchOptions { scope, max_matches: args.limit,
                 start_after: args.skip_matches, max_scan_bytes: args.max_scan_bytes,
                 ..Default::default() };

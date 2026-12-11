@@ -257,15 +257,14 @@ pub fn parse(args: &[OsString]) -> Result<Arguments, ArgumentError> {
         }
     }
     if parsed.stdin && parsed.file.is_some() { return Err(ArgumentError::MultipleSources); }
-    // Progressive regex walks the catalog while retaining bounded COMPLETE
-    // members. Continuous whole-file regex is a separate explicit route.
+    // Progressive Regex retains bounded complete members unless --whole-file
+    // explicitly selects continuous matching over the same discovery route.
     let regex = matches!(parsed.needle.as_ref(), Some(Needle::Regex(_)));
-    let progressive_regex = regex && parsed.progressive && parsed.workspace;
-    if seen & 67108864 != 0 && (!regex || !parsed.whole_file || parsed.progressive) {
+    let progressive_regex = regex && parsed.progressive && parsed.workspace && !parsed.whole_file;
+    if seen & 67108864 != 0 && (!regex || !parsed.whole_file) {
         return Err(ArgumentError::IncompatibleOptions);
     }
     if regex && (parsed.command != Command::Search || parsed.ignore_case
-        || parsed.whole_file && parsed.progressive
         || (parsed.progressive || parsed.stream) && !progressive_regex && !parsed.whole_file) {
         return Err(ArgumentError::IncompatibleOptions);
     }
@@ -314,6 +313,7 @@ pub fn parse(args: &[OsString]) -> Result<Arguments, ArgumentError> {
         };
         if query_bytes > 1024 || parsed.limit > 256 || (parsed.limit == 0 && !parsed.count_all && !progressive_regex)
             || !(1..=4u64 * 1024 * 1024 * 1024).contains(&parsed.max_scan_bytes)
+            || regex && parsed.whole_file && parsed.max_regex_work > crate::host::atlas_stream_search::MAX_ATLAS_STREAM_REGEX_WORK
             || parsed.skip_matches.checked_add(parsed.limit as u64).and_then(|n| n.checked_add(1)).is_none() {
             return Err(ArgumentError::ProgressiveLimits);
         }
@@ -455,7 +455,7 @@ mod tests {
             }
         }
         for suffix in [vec!["--ignore-case"], vec!["--offset", "0"], vec!["--bytes", "16"],
-            vec!["--workspace", "--progressive", "--respect-ignores"]] {
+            vec!["--progressive", "--respect-ignores"]] {
             let mut input = args(&["search", "file", "--whole-file", "--regex", "id[0-9]{2}"]);
             input.extend(args(&suffix));
             assert!(parse(&input).is_err(), "{suffix:?}");
@@ -534,7 +534,7 @@ mod tests {
                 assert_eq!(parsed.limit, 0, "regex always counts admitted members");
                 assert_eq!(parsed.skip_matches, 9_007_199_254_740_993);
             }
-            for suffix in [vec!["--whole-file"], vec!["--ignore-case"], vec!["--max-files", "100"],
+            for suffix in [vec!["--ignore-case"], vec!["--max-files", "100"],
                 vec!["--max-file-bytes", "1"], vec!["--max-total-bytes", "1"], vec!["--offset", "0"],
                 vec!["--bytes", "4"], vec!["--encoding", "auto"], vec!["--stdin"],
                 vec!["--json", "--stream"], vec!["--limit", "257"], vec!["--max-scan-bytes", "4294967297"]] {
@@ -544,6 +544,33 @@ mod tests {
         }
         assert_eq!(parse(&args(&["search", "root", "--workspace", "--progressive", "--regex", "a+"])),
             Err(ArgumentError::ProgressivePolicy));
+    }
+
+    #[test]
+    fn progressive_continuous_regex_is_explicit_and_preserves_work_encoding_and_window_options() {
+        for policy in ["--respect-ignores", "--include-excluded"] {
+            let base = ["search", "root", "--workspace", "--whole-file", "--progressive", policy,
+                "--regex", "id[0-9]{1,8}"];
+            for output in ["--json", "--stream"] {
+                let mut input = args(&base);
+                input.extend(args(&["--directory", "src", "--encoding", "utf16be", "--count-all",
+                    "--limit", "0", "--skip-matches", "9007199254740993", "--max-regex-work", "1073741824", output]));
+                let parsed = parse(&input).unwrap();
+                assert!(parsed.progressive && parsed.whole_file && parsed.count_all);
+                assert_eq!(parsed.encoding, Encoding::Utf16Be);
+                assert_eq!(parsed.max_regex_work, 1_073_741_824);
+                assert_eq!(parsed.skip_matches, 9_007_199_254_740_993);
+                assert_eq!(parsed.stream, output == "--stream");
+            }
+            for suffix in [vec!["--ignore-case"], vec!["--max-regex-work", "1073741825"],
+                vec!["--limit", "0"], vec!["--max-files", "1"], vec!["--max-file-bytes", "1"],
+                vec!["--max-total-bytes", "1"], vec!["--offset", "0"], vec!["--bytes", "4"]] {
+                let mut input = args(&base); input.extend(args(&suffix));
+                assert!(parse(&input).is_err(), "{suffix:?}");
+            }
+            let mut zero = args(&base); zero.extend(args(&["--max-regex-work", "0"]));
+            assert_eq!(parse(&zero).unwrap().max_regex_work, 0);
+        }
     }
 
     #[test]

@@ -23,6 +23,9 @@ pub struct AtlasStreamStats {
     pub scanned_bytes: u64,
     pub read_calls: u64,
     pub interrupted_calls: u64,
+    /// Actual Regex instructions/comparisons across every started file,
+    /// including an unfinished file discarded by Stop or cancellation.
+    pub regex_transitions: u64,
     pub peak_input_buffer_bytes: usize,
     /// Counts only finalized file reports, including occurrences beyond the row
     /// limit in counting mode. A partial scan is not an exhaustive total.
@@ -122,6 +125,7 @@ pub struct AtlasStreamReport<'atlas, 'catalog, A: AtlasStreamSource = WorkspaceA
     pub(super) selected_ordinals: Option<Vec<usize>>,
     pub(super) literal: String,
     pub(super) raw_literal: Vec<u8>,
+    pub(super) regex_transition_limit: Option<u64>,
     pub(super) stats: AtlasStreamStats,
     pub(super) state: AtlasStreamState,
     pub(super) stop: Option<AtlasStreamStop>,
@@ -159,6 +163,17 @@ impl<'atlas, 'catalog, A: AtlasStreamSource> AtlasStreamReport<'atlas, 'catalog,
     /// Decoded query text, or empty for an explicitly selected OriginalBytes
     /// query. Use `raw_literal` for raw input; no byte sequence is decoded here.
     pub fn literal(&self) -> &str { &self.literal }
+    /// Regex syntax when selected; `literal()` then contains this pattern,
+    /// never a witness for an individual occurrence.
+    pub fn regex_pattern(&self) -> Option<&str> {
+        (self.mode == StreamingMode::Regex).then_some(self.literal.as_str())
+    }
+    pub const fn regex_transition_limit(&self) -> Option<u64> { self.regex_transition_limit }
+    /// Exact literals share a spelling; Regex and lowercase searches retain
+    /// each occurrence's text and original bytes independently.
+    pub fn shares_literal(&self) -> bool {
+        self.case_sensitive && self.mode != StreamingMode::Regex
+    }
     pub fn raw_literal(&self) -> Option<&[u8]> {
         (self.mode == StreamingMode::OriginalBytes).then_some(self.raw_literal.as_slice())
     }
@@ -200,7 +215,7 @@ impl<'atlas, 'catalog, A: AtlasStreamSource> AtlasStreamReport<'atlas, 'catalog,
         if hit.request != file.request || hit.original_range.len().get() != bytes.len() as u64 {
             return Err(AtlasStreamError::InvalidHit);
         }
-        let text = if self.case_sensitive { self.literal.as_str() } else {
+        let text = if self.shares_literal() { self.literal.as_str() } else {
             self.matched_text.get(hit.text_start..hit.text_start + hit.text_len).ok_or(AtlasStreamError::InvalidHit)?
         };
         let context = self.contexts.as_ref().map(|contexts| contexts.get(position, hit.original_range)).transpose()?;

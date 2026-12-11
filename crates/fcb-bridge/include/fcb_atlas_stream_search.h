@@ -208,6 +208,33 @@ char *fcb_atlas_stream_search_scoped_expression_page_progress(uint64_t handle, c
     int32_t (*poll)(void *context), int32_t (*stop)(void *context),
     fcb_atlas_stream_progress_callback progress, void *context);
 
+/* Continuous case-sensitive Regex over the frozen file/path membership,
+ * including a frozen visible-file scope. pattern obeys the 1..1024-byte UTF-8
+ * NUL-terminated needle contract. Finite maximum match width is required;
+ * unbounded expressions report REGEX_UNBOUNDED_MATCH without replacing accepted
+ * results. No complete-source capture or per-file size ceiling is imposed.
+ *
+ * max_regex_work is 0..1073741824 (recommended 67108864). Instructions consumed
+ * by ALL files share this allowance, independently of source I/O. Exhaustion
+ * yields stop_reason=regex-work-limit and explicitly incomplete match counts.
+ * Retained rows have separate exact variable-length witnesses and bounded
+ * same-observation context. Current-context verification can prove unchanged
+ * matched bytes, not that old Regex assertions hold in newly read context.
+ *
+ * max_matches is 1..256; count_all_matches is 0 or 1. start_after plus
+ * max_matches plus 1 must fit uint64_t. As above, later ordinal windows are
+ * NEW observations, while ordinary page/hit reads reuse the accepted generation
+ * without I/O. Callback ownership, Stop and cancellation follow the progress
+ * contract. Invalid scalars refuse before pointer reads or callbacks.
+ */
+char *fcb_atlas_stream_search_scoped_regex_page_progress(uint64_t handle,
+    const char *pattern, uint64_t max_matches, uint64_t max_scan_bytes,
+    uint64_t max_read_calls, uint64_t max_regex_work, const char *extensions,
+    const char *filenames, uint64_t path_kind, const char *path,
+    uint64_t count_all_matches, uint64_t start_after,
+    int32_t (*poll)(void *context), int32_t (*stop)(void *context),
+    fcb_atlas_stream_progress_callback progress, void *context);
+
 /* Exact whole-identifier occurrences through the same bounded streaming
  * decoder, with no per-file capture limit. count_all_matches is exactly 0 or 1;
  * all callbacks may be NULL. Scope and callback ownership match the APIs above.

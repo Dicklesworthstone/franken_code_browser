@@ -6,7 +6,8 @@
 use std::ffi::{c_char, c_void};
 use fcb_app::host::atlas_stream_search::{AtlasStreamSearchOptions,
     MAX_ATLAS_STREAM_SEARCH_HITS, MAX_ATLAS_STREAM_SEARCH_NEEDLE_BYTES,
-    MAX_ATLAS_STREAM_SEARCH_READ_CALLS, MAX_ATLAS_STREAM_SEARCH_SCAN_BYTES};
+    MAX_ATLAS_STREAM_SEARCH_READ_CALLS, MAX_ATLAS_STREAM_SEARCH_SCAN_BYTES,
+    MAX_ATLAS_STREAM_REGEX_WORK};
 use fcb_app::host::atlas_search::{AtlasSearchPathKind, AtlasSearchScope,
     MAX_SEARCH_SCOPE_LIST_BYTES};
 use crate::SearchCancellationCallback;
@@ -402,6 +403,54 @@ pub unsafe extern "C" fn fcb_atlas_stream_search_scoped_page_progress(handle: u6
     }))
 }
 
+/// Search finite-width, case-sensitive Regex over a frozen file/path scope.
+/// Each match retains its own exact bytes and bounded same-observation context;
+/// max_regex_work bounds matcher instructions across all files, independently
+/// of read and byte limits. Zero work yields explicit partial coverage.
+/// # Safety
+/// Pattern is readable through NUL or 1025 bytes, whichever comes first. Scope,
+/// callbacks and owned returns follow fcb_atlas_stream_search_scoped_progress.
+/// Invalid scalars are rejected before reading foreign pointers or invoking
+/// callbacks. Inputs remain stable until return; none is retained.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fcb_atlas_stream_search_scoped_regex_page_progress(handle: u64,
+    pattern: *const c_char, max_matches: u64, max_scan_bytes: u64, max_read_calls: u64,
+    max_regex_work: u64, extensions: *const c_char, filenames: *const c_char,
+    path_kind: u64, path: *const c_char, count_all_matches: u64, start_after: u64,
+    poll: Option<SearchCancellationCallback>, stop: Option<SearchCancellationCallback>,
+    progress: Option<AtlasStreamProgressCallback>, context: *mut c_void) -> *mut c_char {
+    reply(|| answer(handle, |atlases| {
+        if pattern.is_null() || !(1..=MAX_ATLAS_STREAM_SEARCH_HITS as u64).contains(&max_matches)
+            || !(1..=MAX_ATLAS_STREAM_SEARCH_SCAN_BYTES).contains(&max_scan_bytes)
+            || !(1..=MAX_ATLAS_STREAM_SEARCH_READ_CALLS).contains(&max_read_calls)
+            || max_regex_work > MAX_ATLAS_STREAM_REGEX_WORK || count_all_matches > 1 || path_kind > 3
+            || start_after.checked_add(max_matches).is_none_or(|end| end == u64::MAX) {
+            return Err(AccessError::InvalidArgument);
+        }
+        let cancellation_seen = std::cell::Cell::new(false);
+        let canceled = || {
+            let requested = cancellation_seen.get()
+                || poll.is_some_and(|poll| unsafe { poll(context) != 0 });
+            cancellation_seen.set(requested);
+            requested
+        };
+        if canceled() { return Err(AccessError::Canceled); }
+        let pattern = unsafe { bounded_needle(pattern) }?;
+        let scope = unsafe { bounded_scope(extensions, filenames, path_kind, path) }?.with_case_sensitive(true);
+        let options = AtlasStreamSearchOptions { max_matches: number(max_matches)?, max_scan_bytes, max_read_calls };
+        atlases.execute_stream_scoped_regex_page_with_progress(handle, pattern, options, &scope,
+            start_after, count_all_matches == 1, max_regex_work, &canceled,
+            || stop.is_some_and(|stop| unsafe { stop(context) != 0 }),
+            |response| {
+                if canceled() { return; }
+                if let Some(progress) = progress {
+                    let bytes = response.as_str().as_bytes();
+                    unsafe { progress(bytes.as_ptr(), bytes.len() as u64, context) };
+                }
+            })
+    }))
+}
+
 /// Search exact original bytes over a frozen file/path scope. NUL and invalid
 /// text sequences are ordinary needle bytes; no decoder or case folding runs.
 /// Counts, fresh ordinal windows, Stop-and-keep and cancellation have the same
@@ -527,3 +576,7 @@ mod tests;
 #[cfg(all(test, unix))]
 #[path = "atlas_stream_raw_ffi_tests.rs"]
 mod raw_tests;
+
+#[cfg(all(test, unix))]
+#[path = "atlas_stream_regex_ffi_tests.rs"]
+mod regex_tests;

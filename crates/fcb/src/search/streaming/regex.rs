@@ -59,6 +59,13 @@ impl StreamingNeedle {
     pub fn regex_pattern(&self) -> Option<&str> {
         (self.mode == StreamingMode::Regex).then(|| std::str::from_utf8(&self.utf8).ok()).flatten()
     }
+
+    /// Default matching-work allowance carried by this compiled pattern.
+    /// Multi-file hosts deduct actual work from this one query allowance before
+    /// admitting the next worker; it is independent of source I/O limits.
+    pub fn regex_transition_limit(&self) -> Option<u64> {
+        self.regex.as_ref().map(|regex| regex.transition_limit)
+    }
 }
 
 impl<'needle, R: Read> ReaderSearch<'needle, R> {

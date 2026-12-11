@@ -57,7 +57,9 @@ fn discovery_policy(args: &Arguments) -> CatalogDiscoveryPolicy {
     else { CatalogDiscoveryPolicy::RepositoryRules }
 }
 
-fn bounded_captures(args: &Arguments) -> bool { matches!(args.needle.as_ref(), Some(Needle::Regex(_))) }
+fn bounded_captures(args: &Arguments) -> bool {
+    !args.whole_file && matches!(args.needle.as_ref(), Some(Needle::Regex(_)))
+}
 fn scope(bounded_captures: bool) -> &'static str {
     if bounded_captures { "progressively-discovered-bounded-captures" }
     else { "progressively-discovered-whole-files" }
@@ -136,6 +138,10 @@ fn summary(out: &mut Output, p: CatalogSearchProgress, delivered: usize, complet
         ("read_calls", p.read_calls), ("retained_catalog_pages", p.retained_pages as u64),
         ("retained_catalog_files", p.retained_files as u64),
         ("failed_rule_files", p.failed_rule_files as u64), ("unresolved_rule_paths", p.unresolved_rule_paths as u64)] { integer(out, key, value)?; }
+    if let Some(limit) = p.max_regex_work {
+        integer(out, "max_regex_work", limit)?;
+        integer(out, "regex_transitions", p.regex_transitions)?;
+    }
     for (key, value) in [("more", p.more), ("discovery_more", p.discovery_more),
         ("discovery_complete", p.discovery_complete), ("rule_policy_complete", p.rule_policy_complete), ("scan_complete", complete),
         ("match_count_complete", complete), ("count_all_matches", p.count_all),
@@ -194,6 +200,10 @@ fn stream_response<C: FnMut() -> bool>(parsed: Result<Arguments, ArgumentError>,
             integer(out, "max_stream_output_bytes", ndjson::MAX_STREAM_OUTPUT_BYTES)?;
             integer(out, "max_write_calls_per_record", ndjson::MAX_WRITE_CALLS as u64)?;
             integer(out, "max_scan_bytes", args.max_scan_bytes)?;
+            if args.whole_file && let Some(Needle::Regex(pattern)) = &args.needle {
+                out.literal(",\"regex_pattern\":")?; out.quoted(pattern)?;
+                integer(out, "max_regex_work", args.max_regex_work)?;
+            }
             integer(out, "max_retained_hits", args.limit as u64)?;
             integer(out, "page_start_after", args.skip_matches)?;
             out.literal(",\"progress_counts\":\"finalized-file-matches-with-current-io\"")?;
@@ -339,6 +349,7 @@ fn encode_document(out: &mut Output, session: Option<&Session>, policy: Option<C
     } else {
         out.literal("Progressive workspace search; ")?;
         if bounded { out.literal("bounded complete-capture regex; ")?; }
+        else if p.max_regex_work.is_some() { out.literal("continuous finite-width Regex; ")?; }
         out.literal(policy.map_or("discovery policy not admitted", CatalogDiscoveryPolicy::name))?;
         out.literal("; observed discovery order\n")?;
         if let Some(search) = session { search.encode_cli_human_matches(out)?; }
@@ -347,6 +358,10 @@ fn encode_document(out: &mut Output, session: Option<&Session>, policy: Option<C
         out.literal(" retained; ")?; out.literal(&p.examined.to_string())?;
         out.literal(" files examined from ")?; out.literal(&p.catalogued_files.to_string())?;
         out.literal(" discovered files.\n")?;
+        if let Some(limit) = p.max_regex_work {
+            out.literal("Regex work: ")?; out.literal(&p.regex_transitions.to_string())?;
+            out.literal(" of ")?; out.literal(&limit.to_string())?; out.literal(" instructions.\n")?;
+        }
         if !p.discovery_complete { out.literal("Discovery is incomplete; this is not an exhaustive workspace result.\n")?; }
         if p.incomplete != 0 { out.literal("Some files were unavailable, unsupported, or incompletely read.\n")?; }
         if let Some(reason) = p.stop_reason { out.literal("Search stopped: ")?; out.literal(reason)?; out.literal("\n")?; }

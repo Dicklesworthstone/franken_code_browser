@@ -29,6 +29,9 @@ pub const MAX_ATLAS_STREAM_SEARCH_NEEDLE_BYTES: usize = 1024;
 pub const MAX_ATLAS_STREAM_SEARCH_HITS: usize = 256;
 pub const MAX_ATLAS_STREAM_SEARCH_SCAN_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 pub const MAX_ATLAS_STREAM_SEARCH_READ_CALLS: u64 = 1_048_576;
+/// Invocation-wide matcher work, independent of payload bytes and read calls.
+pub const MAX_ATLAS_STREAM_REGEX_WORK: u64 = 1024 * 1024 * 1024;
+pub const DEFAULT_ATLAS_STREAM_REGEX_WORK: u64 = fcb::search::regex::DEFAULT_REGEX_TRANSITIONS;
 /// Rows carry lossless native paths. A bounded page, not the hit limit, bounds
 /// worst-case escaped path output under the ordinary response-byte allowance.
 pub const MAX_ATLAS_STREAM_SEARCH_PAGE: usize = 32;
@@ -118,7 +121,7 @@ struct HitContext {
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
-enum QueryKind { Text, Occurrences, Expression, RawBytes }
+enum QueryKind { Text, Occurrences, Expression, RawBytes, Regex }
 
 /// The query AST and its metadata-filtered universe remain pinned with the
 /// accepted result. Content predicates are implemented by the shared streaming
@@ -168,19 +171,20 @@ struct FrozenScope {
     predicate: AtlasSearchScope,
     occurrences: bool,
     raw_bytes: bool,
+    regex_work_limit: Option<u64>,
     expression: Option<FrozenExpression>,
     region: Option<RegionCoverage>,
     eligible: usize,
     excluded: usize,
 }
 impl FrozenScope {
-    fn admit(predicate: AtlasSearchScope, kind: QueryKind, expression: Option<FrozenExpression>,
+    fn admit(predicate: AtlasSearchScope, kind: QueryKind, expression: Option<FrozenExpression>, regex_work_limit: Option<u64>,
         atlas: &AtlasSession, canceled: &mut impl FnMut() -> bool)
         -> Result<Self, AtlasStreamSearchError> {
         let (eligible, region) = predicate.admission_counts(atlas, canceled)?;
         let excluded = atlas.atlas().file_count().checked_sub(eligible).ok_or(AtlasStreamSearchError::WrongAtlas)?;
         Ok(Self { predicate, occurrences: kind == QueryKind::Occurrences,
-            raw_bytes: kind == QueryKind::RawBytes, expression, region, eligible, excluded })
+            raw_bytes: kind == QueryKind::RawBytes, regex_work_limit, expression, region, eligible, excluded })
     }
     fn projection(&mut self, atlas: &AtlasSession, budget: &ResourceBudget, id: ResourceAllocationId,
         canceled: &mut impl FnMut() -> bool) -> Result<(Option<Vec<usize>>, Option<ResourceLease>), AtlasStreamSearchError> {
@@ -208,9 +212,13 @@ impl FrozenScope {
         self.predicate.encode(out)?;
         out.literal(",\"mode\":")?;
         out.quoted(if self.raw_bytes { "exact-raw-bytes" }
+            else if self.regex_work_limit.is_some() { "decoded-text-regex" }
             else if self.expression.is_some() { "decoded-text-expression" }
             else if self.occurrences { "whole-token-occurrences" }
             else if self.predicate.case_sensitive() { "exact-decoded-literal" } else { "unicode-lowercase-literal" })?;
+        out.literal(",\"capture_kind\":")?;
+        out.quoted(if self.regex_work_limit.is_some() { "match-witnesses-with-context" }
+            else { "literal-witnesses-with-context" })?;
         if let Some(expression) = &self.expression { expression.encode(out, self.eligible)?; }
         if self.occurrences {
             out.literal(",\"evidence_level\":\"whole-token-text-candidate\",\"includes_comments_and_literals\":true,\"compiler_resolved\":false,\"semantic_complete\":false")?;
@@ -430,10 +438,31 @@ impl RetainedAtlasStreamSearch {
             true, count_all_matches, QueryKind::RawBytes, start_after)
     }
 
+    /// Search finite-width Regex through the existing frozen catalog and exact
+    /// scope projection. One matcher allowance covers all files, skipped
+    /// occurrences and progress steps. Each retained occurrence owns its actual
+    /// spelling and original bytes; the pattern is never used as its witness.
+    pub fn search_scoped_regex_page_with_progress(&mut self, atlas: &AtlasSession, pattern: &str,
+        options: AtlasStreamSearchOptions, scope: AtlasSearchScope, start_after: u64,
+        count_all_matches: bool, max_regex_work: u64, canceled: impl FnMut() -> bool,
+        stopped: impl FnMut() -> bool, progress: impl FnMut(&HostResponse))
+        -> Result<HostResponse, AtlasStreamSearchError> {
+        self.search_with_regex_work(atlas, pattern.as_bytes(), options, scope, canceled, stopped, progress,
+            true, count_all_matches, QueryKind::Regex, start_after, Some(max_regex_work))
+    }
+
     fn search_inner(&mut self, atlas: &AtlasSession, needle: &[u8], options: AtlasStreamSearchOptions,
+        scope: AtlasSearchScope, canceled: impl FnMut() -> bool, stopped: impl FnMut() -> bool,
+        progress: impl FnMut(&HostResponse), publish_progress: bool, count_all_matches: bool, kind: QueryKind,
+        start_after: u64) -> Result<HostResponse, AtlasStreamSearchError> {
+        self.search_with_regex_work(atlas, needle, options, scope, canceled, stopped, progress,
+            publish_progress, count_all_matches, kind, start_after, None)
+    }
+
+    fn search_with_regex_work(&mut self, atlas: &AtlasSession, needle: &[u8], options: AtlasStreamSearchOptions,
         scope: AtlasSearchScope, mut canceled: impl FnMut() -> bool, mut stopped: impl FnMut() -> bool,
         mut progress: impl FnMut(&HostResponse), publish_progress: bool, count_all_matches: bool, kind: QueryKind,
-        start_after: u64)
+        start_after: u64, regex_work_limit: Option<u64>)
         -> Result<HostResponse, AtlasStreamSearchError> {
         self.validate(atlas)?;
         let generation = self.next_generation()?;
@@ -448,6 +477,8 @@ impl RetainedAtlasStreamSearch {
         options.validate()?;
         if (kind != QueryKind::Expression && (needle.is_empty() || needle.len() > MAX_ATLAS_STREAM_SEARCH_NEEDLE_BYTES))
             || (kind == QueryKind::RawBytes && !scope.case_sensitive())
+            || (kind == QueryKind::Regex) != regex_work_limit.is_some()
+            || regex_work_limit.is_some_and(|limit| limit > MAX_ATLAS_STREAM_REGEX_WORK || !scope.case_sensitive())
             || start_after.checked_add(options.max_matches as u64).and_then(|n| n.checked_add(1)).is_none() {
             return Err(AtlasStreamSearchError::InvalidLimits);
         }
@@ -457,7 +488,7 @@ impl RetainedAtlasStreamSearch {
             let id = self.next_id()?;
             Some(FrozenExpression::admit(text, self.manifest.owner(), &self.budget, id)?)
         } else { None };
-        let mut scope = FrozenScope::admit(scope, kind, expression, atlas, &mut canceled)?;
+        let mut scope = FrozenScope::admit(scope, kind, expression, regex_work_limit, atlas, &mut canceled)?;
         let projection_id = self.next_id()?;
         let (ordinals, projection_lease) = scope.projection(atlas, &self.budget, projection_id, &mut canceled)?;
         self.source_bytes_read.checked_add(options.max_scan_bytes).ok_or(AtlasStreamSearchError::IdentityExhausted)?;
@@ -475,6 +506,8 @@ impl RetainedAtlasStreamSearch {
         } else { None };
         let pattern = if kind == QueryKind::RawBytes {
             StreamingNeedle::raw(self.manifest.owner(), needle, &self.budget, pattern_id)
+        } else if let Some(limit) = regex_work_limit {
+            StreamingNeedle::regex_with_limit(self.manifest.owner(), text, limit, &self.budget, pattern_id)
         } else if let Some(expression) = &scope.expression {
             StreamingNeedle::expression(self.manifest.owner(), &expression.parsed,
                 scope.predicate.case_sensitive(), &self.budget, pattern_id)
@@ -533,6 +566,10 @@ impl RetainedAtlasStreamSearch {
         snapshot.scope.encode(&mut out)?;
         out.literal(",\"query_generation\":")?; out.integer(snapshot.generation)?;
         encode_needle(&mut out, &snapshot.needle, snapshot.raw_needle())?;
+        if let Some(limit) = snapshot.scope.regex_work_limit {
+            encode_regex_fields(&mut out, &snapshot.needle, limit, snapshot.stats.regex_transitions)?;
+            out.literal(",\"regex_revalidated\":false")?;
+        }
         out.literal(",\"count_all_matches\":")?; out.boolean(snapshot.count_all_matches)?;
         out.literal(",\"match_count_complete\":")?; out.boolean(snapshot.complete)?;
         out.literal(",\"retained_matching_files\":")?; out.integer(snapshot.retained_matching_files as u64)?;
@@ -542,7 +579,7 @@ impl RetainedAtlasStreamSearch {
         out.literal(",\"text\":")?;
         if snapshot.scope.raw_bytes { out.literal("null")?; }
         else {
-            let text = if snapshot.scope.predicate.case_sensitive() { snapshot.needle.as_str() } else {
+            let text = if snapshot.scope.predicate.case_sensitive() && snapshot.scope.regex_work_limit.is_none() { snapshot.needle.as_str() } else {
                 snapshot.matched_text.get(hit.text_start..hit.text_start + hit.text_len).ok_or(AtlasStreamSearchError::MissingHit)?
             };
             out.quoted(text)?;
@@ -595,7 +632,7 @@ impl RetainedAtlasStreamSearch {
         self.validate(atlas)?;
         let generation = self.next_generation()?;
         let mut out = self.output(atlas, "clear")?;
-        out.literal(",\"mode\":\"exact-decoded-literal\"")?;
+        out.literal(",\"mode\":\"exact-decoded-literal\",\"capture_kind\":\"literal-witnesses-with-context\"")?;
         out.literal(",\"query_generation\":")?; out.integer(generation)?;
         out.literal(",\"retained_hits\":\"0\",\"retained_witness_bytes\":\"0\",\"retained_context_bytes\":\"0\"}\n")?;
         let response = self.finish(atlas, out, false, &mut || false)?;
@@ -639,7 +676,7 @@ impl RetainedAtlasStreamSearch {
         }
         out.literal(",\"root_path\":")?; out.path(&self.grant.root_path().to_path_buf())?;
         out.literal(",\"scope\":\"catalogued-whole-files\",\"strategy\":\"streaming-whole-file\"")?;
-        out.literal(",\"capture_kind\":\"literal-witnesses-with-context\",\"source_observation\":\"per-file-streams-not-atomic-workspace\"")?;
+        out.literal(",\"source_observation\":\"per-file-streams-not-atomic-workspace\"")?;
         out.literal(",\"catalogued_files\":")?; out.integer(atlas.atlas().file_count() as u64)?;
         out.literal(",\"discovery_policy\":")?; out.quoted(atlas.atlas().catalog().policy_name())?;
         crate::workspace::rule_output::fields(&mut out, atlas.atlas().catalog())?;
@@ -822,6 +859,7 @@ impl Snapshot {
     }
     fn summary(&self) -> Summary<'_> {
         Summary { generation: self.generation, needle: &self.needle, raw_needle: self.raw_needle(), options: self.options,
+            regex_work_limit: self.scope.regex_work_limit,
             examined: self.examined, unexamined: self.unexamined, unavailable: self.unavailable,
             unsupported: self.unsupported, failed: self.failed, matching_files: self.matching_files,
             retained_matching_files: self.retained_matching_files, count_all_matches: self.count_all_matches,
@@ -868,7 +906,7 @@ impl Snapshot {
             let selected = report.select_hit(position, report.atlas(), report.generation())?;
             if previous.is_none_or(|(file, _, _, _)| file != hit.file_record()) { retained_matching_files += 1; }
             let (witness_start, witness_len, digest) = match previous {
-                Some((file, start, len, digest)) if report.case_sensitive() && file == hit.file_record() => (start, len, digest),
+                Some((file, start, len, digest)) if report.shares_literal() && file == hit.file_record() => (start, len, digest),
                 _ => {
                     let start = witnesses.len();
                     let bytes = selected.original_bytes();
@@ -882,7 +920,7 @@ impl Snapshot {
             };
             let text_start = matched_text.len();
             let text_len = selected.matched_text().len();
-            if !report.case_sensitive() {
+            if !report.shares_literal() {
                 if text_len > matched_text.capacity() - text_start { return Err(AppError::Admission.into()); }
                 matched_text.push_str(selected.matched_text());
             }
@@ -925,6 +963,7 @@ struct Summary<'a> {
     generation: u64,
     needle: &'a str,
     raw_needle: Option<&'a [u8]>,
+    regex_work_limit: Option<u64>,
     options: AtlasStreamSearchOptions,
     examined: usize,
     unexamined: usize,
@@ -976,6 +1015,7 @@ impl ProgressTally {
     fn summary<'a>(&self, report: &'a AtlasStreamReport<'_, '_, RetainedWorkspaceAtlas>,
         options: AtlasStreamSearchOptions) -> Summary<'a> {
         Summary { generation: report.generation().get(), needle: report.literal(), raw_needle: report.raw_literal(), options,
+            regex_work_limit: report.regex_transition_limit(),
             examined: self.examined, unexamined: report.unexamined_files(), unavailable: self.unavailable,
             unsupported: self.unsupported, failed: self.failed,
             matching_files: report.matching_files_seen(),
@@ -990,6 +1030,9 @@ impl ProgressTally {
 fn summary(out: &mut Output, snapshot: Summary<'_>) -> Result<(), AtlasStreamSearchError> {
     out.literal(",\"query_generation\":")?; out.integer(snapshot.generation)?;
     encode_needle(out, snapshot.needle, snapshot.raw_needle)?;
+    if let Some(limit) = snapshot.regex_work_limit {
+        encode_regex_fields(out, snapshot.needle, limit, snapshot.stats.regex_transitions)?;
+    }
     out.literal(",\"discovery_complete\":")?; out.boolean(snapshot.discovery_complete)?;
     out.literal(",\"search_complete\":")?; out.boolean(snapshot.complete)?;
     out.literal(",\"count_all_matches\":")?; out.boolean(snapshot.count_all_matches)?;
@@ -1036,6 +1079,18 @@ fn encode_needle(out: &mut Output, text: &str, raw: Option<&[u8]>) -> Result<(),
         out.literal("null,\"needle_hex\":")?; out.hex(bytes)?;
         out.literal(",\"needle_bytes\":")?; out.integer(bytes.len() as u64)?;
     } else { out.quoted(text)?; }
+    Ok(())
+}
+
+/// Continuous Regex metadata shared by frozen and progressively discovered
+/// workspace searches. It identifies the original observation's assertions;
+/// retrieving a saved witness does not re-evaluate them against current files.
+pub(crate) fn encode_regex_fields(out: &mut Output, pattern: &str, max_work: u64, transitions: u64)
+    -> Result<(), OutputError> {
+    out.literal(",\"regex_pattern\":")?; out.quoted(pattern)?;
+    out.literal(",\"regex_syntax\":\"fcb-bounded-regex/1\",\"match_semantics\":\"leftmost-longest-nonoverlapping\",\"anchor_scope\":\"observed-stream\"")?;
+    out.literal(",\"max_regex_work\":")?; out.integer(max_work)?;
+    out.literal(",\"regex_transitions\":")?; out.integer(transitions)?;
     Ok(())
 }
 fn encode_hit(out: &mut Output, atlas: &AtlasSession, hit: &Hit, position: usize, raw_bytes: bool) -> Result<(), AtlasStreamSearchError> {

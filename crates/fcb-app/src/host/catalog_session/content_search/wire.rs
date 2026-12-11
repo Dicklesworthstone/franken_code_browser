@@ -56,6 +56,7 @@ impl CatalogContentSearchSession {
         if position >= self.hits.len() { return Err(CatalogContentSearchError::MissingHit); }
         check(&mut canceled)?; self.validate_active()?;
         let mut out = self.output("hit")?;
+        if self.regex_work_limit.is_some() { out.literal(",\"regex_revalidated\":false")?; }
         let hit = &self.hits[position];
         out.literal(",\"hit\":{")?; encode_hit(&mut out, hit, position)?;
         out.literal(",\"text\":")?;
@@ -86,8 +87,10 @@ impl CatalogContentSearchSession {
         integer(out, "revision", self.revision)?;
         integer(out, "progress_sequence", self.revision)?;
         out.literal(",\"root_path\":")?; out.path(&self.grant().root_path().to_path_buf())?;
-        out.literal(",\"scope\":\"progressively-discovered-whole-files\",\"strategy\":\"streaming-whole-file\",\
-            \"capture_kind\":\"literal-witnesses-with-context\",\"source_observation\":\"per-file-streams-not-atomic-workspace\",\
+        out.literal(",\"scope\":\"progressively-discovered-whole-files\",\"strategy\":\"streaming-whole-file\",\"capture_kind\":")?;
+        out.quoted(if self.regex_work_limit.is_some() { "match-witnesses-with-context" }
+            else { "literal-witnesses-with-context" })?;
+        out.literal(",\"source_observation\":\"per-file-streams-not-atomic-workspace\",\
             \"ordering\":\"provisional-discovery-order\",\"membership\":\"progressive-observation\",\"discovery_policy\":")?;
         out.quoted(self.catalog.discovery_policy().name())?;
         self.catalog.encode_discovery_scope(out)?;
@@ -99,6 +102,7 @@ impl CatalogContentSearchSession {
         out.literal(",\"mode\":")?;
         out.quoted(match self.options.mode {
             CatalogContentSearchMode::RawBytes => "exact-raw-bytes",
+            CatalogContentSearchMode::Regex => "decoded-text-regex",
             CatalogContentSearchMode::Expression => "decoded-text-expression",
             CatalogContentSearchMode::Occurrences => "whole-token-occurrences",
             CatalogContentSearchMode::Text if self.options.scope.case_sensitive() => "exact-decoded-literal",
@@ -108,7 +112,13 @@ impl CatalogContentSearchSession {
         if let Some(bytes) = self.needle.raw_value() {
             out.literal("null,\"needle_hex\":")?; out.hex(bytes)?;
             integer(out, "needle_bytes", bytes.len() as u64)?;
-        } else { out.quoted(self.needle.text_value().ok_or(CatalogContentSearchError::InvalidLimits)?)?; }
+        } else { out.quoted(self.needle.regex_pattern().or_else(|| self.needle.text_value())
+            .ok_or(CatalogContentSearchError::InvalidLimits)?)?; }
+        if let Some(limit) = self.regex_work_limit {
+            super::super::super::atlas_stream_search::encode_regex_fields(out,
+                self.needle.regex_pattern().ok_or(CatalogContentSearchError::InvalidLimits)?,
+                limit, self.regex_transitions)?;
+        }
         if let Some(expression) = &self.expression {
             out.literal(",\"expression\":")?; out.quoted(&expression.raw_query)?;
             out.literal(",\"primary_needle\":")?; out.quoted(&expression.primary_needle)?;

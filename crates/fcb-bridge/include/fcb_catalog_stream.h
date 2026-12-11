@@ -88,6 +88,29 @@ char *fcb_catalog_stream_open_with_encoding_policy(uint64_t handle, const char *
     const char *path, uint64_t max_matches, uint64_t max_scan_bytes,
     uint64_t max_read_calls, uint64_t discovery_policy, uint64_t encoding);
 
+/* Continuous, case-sensitive Regex over progressively discovered files.
+ * pattern is 1..1024 readable UTF-8 bytes (no terminating NUL required). The
+ * first-party compiler accepts finite maximum match widths; unbounded *, + and
+ * {m,} are refused with REGEX_UNBOUNDED_MATCH before discovery/content reads.
+ * The separate complete-capture Regex API retains its existing syntax.
+ *
+ * max_regex_work is 0..1073741824 (recommended 67108864). One allowance covers
+ * all visited files and survives pause/continue and replayed advance calls.
+ * It is independent of max_scan_bytes/max_read_calls; exhaustion reports
+ * regex-work-limit and incomplete counts, never a complete no-match result.
+ * Counts, fresh ordinal windows, decoder choices, scope and discovery policy
+ * have the contracts above. Every row owns its exact variable-length witness
+ * and bounded context from the same observation. Read boundaries are not EOF.
+ * Info/advance/page/hit/stop/cancel/close reuse this accepted query handle.
+ * All scalars are validated before reading any foreign pointer.
+ */
+char *fcb_catalog_stream_open_regex_with_encoding_policy(uint64_t handle,
+    const char *root, uint64_t generation, const uint8_t *pattern, uint64_t pattern_bytes,
+    uint64_t count_all, uint64_t start_after, const char *extensions, const char *filenames,
+    uint64_t path_kind, const char *path, uint64_t max_matches, uint64_t max_scan_bytes,
+    uint64_t max_read_calls, uint64_t discovery_policy, uint64_t encoding,
+    uint64_t max_regex_work);
+
 /* Exact original-byte variants. query is 1..1024 arbitrary readable bytes;
  * embedded NUL, malformed text, BOMs and partial code units are valid needles.
  * Matching is always case-sensitive and has no decoder/normalization contract.

@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 #![cfg(any(target_os = "macos", all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
 
-//! Public CLI oracles for progressively discovered, fully captured regex members.
+//! Public CLI oracles for both captured and continuous progressive Regex routes.
 //! These tests never infer complete source coverage from a displayed prefix.
 mod support;
 use std::{cell::Cell, ffi::OsString, fs, io::{self, Read, Write}, path::{Path, PathBuf}, rc::Rc,
@@ -56,6 +56,135 @@ fn stream(root: &Path, flags: &[&str]) -> (u8, Vec<Json>) {
 }
 fn bounds(range: &Json) -> (u64, u64) { (range.get("start").number(), range.get("end").number()) }
 fn hex(bytes: &[u8]) -> String { bytes.iter().map(|byte| format!("{byte:02x}")).collect() }
+
+#[test]
+fn continuous_progressive_regex_reaches_large_files_with_distinct_variable_witnesses() {
+    let tree = Tree::new("continuous-large");
+    let source = format!("{} id1 id22 id333 ", "x".repeat(1024 * 1024 + 23));
+    tree.file("src/large.rs", source.as_bytes());
+    tree.file("src-old/decoy.rs", b"id99");
+    let flags = ["--whole-file", "--regex", "id[0-9]{1,3}", "--directory", "src",
+        "--count-all", "--skip-matches", "1", "--limit", "1", "--max-regex-work", "1073741824"];
+    let (code, result) = invoke(&tree.0, &flags);
+    assert_eq!(code, EXIT_PARTIAL, "omitted rows remain separate from complete input");
+    assert!(!result.get("capture_limits_applied").flag());
+    assert_eq!(result.get("scope").text(), "progressively-discovered-whole-files");
+    assert_eq!(result.get("mode").text(), "decoded-text-regex");
+    let summary = result.get("summary");
+    assert!(summary.get("match_count_complete").flag());
+    assert_eq!(summary.get("matches_seen").number(), 3);
+    assert_eq!(summary.get("payload_bytes_read").number(), source.len() as u64);
+    assert_eq!(summary.get("next_match_offset").number(), 2);
+    let hits = result.get("hits").array();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].get("matched_text").text(), "id22");
+    assert_eq!(hits[0].get("original_hex").text(), "69643232");
+    let start = source.find("id22").unwrap() as u64;
+    assert_eq!(bounds(hits[0].get("original_range")), (start, start + 4));
+    let (stream_code, rows) = stream(&tree.0, &flags);
+    assert_eq!(stream_code, code);
+    assert!(!rows[0].get("capture_limits_applied").flag());
+    assert_eq!(rows[0].get("max_regex_work").number(), 1_073_741_824);
+    let streamed: Vec<_> = rows.iter().filter(|row| row.get("type").text() == "match")
+        .map(|row| row.get("match")).collect();
+    assert_eq!(streamed, hits.iter().collect::<Vec<_>>());
+    let terminal = rows.last().unwrap();
+    assert_eq!(terminal.get("regex_transitions"), summary.get("regex_transitions"));
+    assert!(terminal.get("match_count_complete").flag());
+}
+
+#[test]
+fn continuous_project_regex_decodes_bomless_utf16_and_crosses_read_boundaries() {
+    for little in [true, false] {
+        let tree = Tree::new("continuous-utf16");
+        let source = format!("{}😀id12! id345!", "x".repeat(8_191));
+        let mut bytes = Vec::new();
+        for unit in source.encode_utf16() {
+            bytes.extend_from_slice(&if little { unit.to_le_bytes() } else { unit.to_be_bytes() });
+        }
+        tree.file("selected/read.rs", &bytes);
+        tree.file("outside.rs", b"id99!");
+        let flags = ["--whole-file", "--regex", "(?:😀)?id[0-9]{2,3}!", "--directory", "selected",
+            "--encoding", if little { "utf16le" } else { "utf16be" }, "--count-all"];
+        let (code, result) = invoke(&tree.0, &flags);
+        assert_eq!(code, EXIT_OK);
+        assert!(result.get("summary").get("scan_complete").flag());
+        for (hit, expected) in result.get("hits").array().iter().zip(["😀id12!", "id345!"]) {
+            let start = source.find(expected).unwrap();
+            let original_start = source[..start].encode_utf16().count() * 2;
+            let original_end = original_start + expected.encode_utf16().count() * 2;
+            assert_eq!(bounds(hit.get("original_range")), (original_start as u64, original_end as u64));
+            assert_eq!(hit.get("matched_text").text(), expected);
+            assert_eq!(hit.get("original_hex").text(), hex(&bytes[original_start..original_end]));
+        }
+        assert_eq!(result.get("hits").array().len(), 2);
+    }
+}
+
+#[test]
+fn continuous_project_regex_has_one_work_allowance_across_files_and_terminal_records() {
+    let tree = Tree::new("continuous-work");
+    tree.file("a.rs", b"id12 "); tree.file("b.rs", b"id12 "); tree.file("c.rs", b"id12 ");
+    let (_, one) = invoke(&tree.0, &["--whole-file", "--regex", "id[0-9]{2}", "--file", "a.rs", "--count-all"]);
+    let spent = one.get("summary").get("regex_transitions").number();
+    assert!(spent > 0);
+    let allowance = spent.to_string();
+    let flags = ["--whole-file", "--regex", "id[0-9]{2}", "--count-all", "--max-regex-work", allowance.as_str()];
+    let (code, result) = invoke(&tree.0, &flags);
+    assert_eq!(code, EXIT_PARTIAL);
+    assert_eq!(result.get("summary").get("matches_seen").number(), 1);
+    assert_eq!(result.get("summary").get("regex_transitions").number(), spent);
+    assert!(!result.get("summary").get("match_count_complete").flag());
+    let (code, rows) = stream(&tree.0, &flags);
+    assert_eq!(code, EXIT_PARTIAL);
+    let terminal = rows.last().unwrap();
+    assert_eq!(terminal.get("stop_reason").text(), "regex-work-limit");
+    assert_eq!(terminal.get("regex_transitions").number(), spent);
+    assert_eq!(terminal.get("max_regex_work").number(), spent);
+    assert!(!terminal.get("match_count_complete").flag());
+    let (code, zero) = invoke(&tree.0, &["--whole-file", "--regex", "id", "--max-regex-work", "0"]);
+    assert_eq!(code, EXIT_PARTIAL);
+    assert_eq!(zero.get("summary").get("regex_transitions").number(), 0);
+    assert!(!zero.get("summary").get("match_count_complete").flag());
+}
+
+#[test]
+fn continuous_project_regex_keeps_refusal_and_true_eof_separate_from_capture_route() {
+    let tree = Tree::new("continuous-refusal");
+    let missing = tree.0.join("missing-root");
+    for pattern in ["a+", "a.*b", "a{1,}"] {
+        let (code, result) = invoke(&missing, &["--whole-file", "--regex", pattern]);
+        assert_eq!(code, EXIT_ERROR);
+        assert_eq!(result.get("error").get("code").text(), "REGEX_UNBOUNDED_MATCH");
+    }
+    tree.file("one.rs", b"fooX");
+    for pattern in [r"foo\b", "foo$", r"foo\z"] {
+        let (code, result) = invoke(&tree.0, &["--whole-file", "--regex", pattern,
+            "--count-all", "--max-scan-bytes", "3"]);
+        assert_eq!(code, EXIT_PARTIAL);
+        assert_eq!(result.get("summary").get("matches_seen").number(), 0);
+        assert!(!result.get("summary").get("match_count_complete").flag());
+    }
+    let (code, captured) = invoke(&tree.0, &["--regex", "foo.+"]);
+    assert_eq!(code, EXIT_OK);
+    assert!(captured.get("capture_limits_applied").flag());
+    assert_eq!(captured.get("hits").array()[0].get("matched_text").text(), "fooX");
+}
+
+#[test]
+fn continuous_project_regex_counts_past_catalog_retention_with_no_witness_rows() {
+    let tree = Tree::new("continuous-discovery");
+    for index in 0..1031 { tree.file(&format!("f{index:04}.rs"), b"id1 id22"); }
+    let (code, result) = invoke(&tree.0, &["--whole-file", "--regex", "id[0-9]{1,2}",
+        "--count-all", "--limit", "0"]);
+    assert_eq!(code, EXIT_PARTIAL, "counted matches are intentionally omitted");
+    assert!(result.get("hits").array().is_empty());
+    let summary = result.get("summary");
+    assert_eq!(summary.get("matches_seen").number(), 2062);
+    assert!(summary.get("scan_complete").flag() && summary.get("match_count_complete").flag());
+    assert!(summary.get("retained_catalog_files").number() <= 1024);
+    assert!(summary.get("discovery_pages").number() > 4);
+}
 
 #[test]
 fn progressive_regex_crosses_frozen_catalog_prefix_and_retains_later_occurrences() {

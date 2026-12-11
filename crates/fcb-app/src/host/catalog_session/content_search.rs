@@ -28,7 +28,8 @@ use super::{CatalogDiscoveryPolicy, CatalogSession, CatalogSessionError};
 use super::super::{HostResponse, atlas_search::{AtlasSearchError, AtlasSearchScope},
     atlas_stream_search::{AtlasStreamSearchOptions, MAX_ATLAS_STREAM_SEARCH_HITS,
         MAX_ATLAS_STREAM_SEARCH_NEEDLE_BYTES, MAX_ATLAS_STREAM_SEARCH_PAGE,
-        MAX_ATLAS_STREAM_SEARCH_READ_CALLS, MAX_ATLAS_STREAM_SEARCH_SCAN_BYTES}};
+        MAX_ATLAS_STREAM_SEARCH_READ_CALLS, MAX_ATLAS_STREAM_SEARCH_SCAN_BYTES,
+        MAX_ATLAS_STREAM_REGEX_WORK}};
 
 /// One step does one bounded metadata batch, one file admission or one shared
 /// streaming quantum (at most one 16 KiB successful read and 64 primary hits).
@@ -44,7 +45,7 @@ const MAX_DIAGNOSTICS: usize = 32;
 const STATE_BYTES: u64 = 40 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum CatalogContentSearchMode { Text, Occurrences, Expression, RawBytes }
+pub enum CatalogContentSearchMode { Text, Occurrences, Expression, RawBytes, Regex }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CatalogContentSearchOptions {
@@ -137,11 +138,12 @@ struct Active { path: Arc<NormalizedPath>, search: FileSearch<'static> }
 struct Finished { path: Arc<NormalizedPath>, report: FileSearchReport<'static> }
 
 #[derive(Clone, Copy)]
-enum Stop { MatchLimit, ByteLimit, CallLimit, UserStopped, DiscoveryUnavailable }
+enum Stop { MatchLimit, ByteLimit, CallLimit, RegexWorkLimit, UserStopped, DiscoveryUnavailable }
 impl Stop {
     fn code(self) -> &'static str {
         match self { Self::MatchLimit => "match-limit", Self::ByteLimit => "byte-limit",
-            Self::CallLimit => "read-call-limit", Self::UserStopped => "user-stopped",
+            Self::CallLimit => "read-call-limit", Self::RegexWorkLimit => "regex-work-limit",
+            Self::UserStopped => "user-stopped",
             Self::DiscoveryUnavailable => "discovery-unavailable" }
     }
 }
@@ -153,6 +155,8 @@ pub struct CatalogContentSearchSession {
     needle: Arc<StreamingNeedle>,
     encoding: Encoding,
     expression: Option<ParsedQuery>,
+    regex_work_limit: Option<u64>,
+    regex_transitions: u64,
     revision: u64,
     replay_after_revision: Option<u64>,
     next_entry: usize,
@@ -214,10 +218,24 @@ impl CatalogContentSearchSession {
         -> Result<Self, CatalogContentSearchError> {
         // The text entrypoint never reinterprets its UTF-8 representation as a
         // byte query. Raw input has a distinct slice-based public operation.
-        if options.mode == CatalogContentSearchMode::RawBytes {
+        if matches!(options.mode, CatalogContentSearchMode::RawBytes | CatalogContentSearchMode::Regex) {
             return Err(CatalogContentSearchError::InvalidLimits);
         }
-        Self::open_inner(owner, root, generation, query.as_bytes(), options, policy, encoding, canceled)
+        Self::open_inner(owner, root, generation, query.as_bytes(), options, policy, encoding, None, canceled)
+    }
+
+    /// Discover and search finite-width Regex without retaining complete files.
+    /// Work is charged across the entire query, including paused active files
+    /// and skipped result windows. A zero allowance produces explicit partial
+    /// coverage before opening an eligible source; it does not mean unlimited.
+    /// Unbounded patterns retain their separate complete-capture search route.
+    pub fn open_regex_with_encoding(owner: ArenaOwnerId, root: &Path, generation: u64, pattern: &str,
+        mut options: CatalogContentSearchOptions, policy: CatalogDiscoveryPolicy, encoding: Encoding,
+        max_regex_work: u64, canceled: impl FnMut() -> bool)
+        -> Result<Self, CatalogContentSearchError> {
+        options.mode = CatalogContentSearchMode::Regex;
+        Self::open_inner(owner, root, generation, pattern.as_bytes(), options, policy, encoding,
+            Some(max_regex_work), canceled)
     }
 
     pub fn open_raw(owner: ArenaOwnerId, root: &Path, generation: u64, needle: &[u8],
@@ -236,16 +254,19 @@ impl CatalogContentSearchSession {
         canceled: impl FnMut() -> bool)
         -> Result<Self, CatalogContentSearchError> {
         options.mode = CatalogContentSearchMode::RawBytes;
-        Self::open_inner(owner, root, generation, needle, options, policy, Encoding::Auto, canceled)
+        Self::open_inner(owner, root, generation, needle, options, policy, Encoding::Auto, None, canceled)
     }
 
     fn open_inner(owner: ArenaOwnerId, root: &Path, generation: u64, query: &[u8],
         mut options: CatalogContentSearchOptions, policy: CatalogDiscoveryPolicy, encoding: Encoding,
+        regex_work_limit: Option<u64>,
         mut canceled: impl FnMut() -> bool)
         -> Result<Self, CatalogContentSearchError> {
         let limits = options.limits;
         if query.is_empty() || query.len() > MAX_ATLAS_STREAM_SEARCH_NEEDLE_BYTES
             || (options.mode == CatalogContentSearchMode::RawBytes && !options.scope.case_sensitive())
+            || (options.mode == CatalogContentSearchMode::Regex) != regex_work_limit.is_some()
+            || regex_work_limit.is_some_and(|limit| limit > MAX_ATLAS_STREAM_REGEX_WORK || !options.scope.case_sensitive())
             || limits.max_matches > MAX_ATLAS_STREAM_SEARCH_HITS
             || (limits.max_matches == 0 && !options.count_all_matches)
             || !(1..=MAX_ATLAS_STREAM_SEARCH_SCAN_BYTES).contains(&limits.max_scan_bytes)
@@ -257,6 +278,15 @@ impl CatalogContentSearchSession {
             else { std::str::from_utf8(query).map_err(|_| CatalogContentSearchError::InvalidLimits)? };
         let generation = QueryGeneration::new(owner, generation).map_err(|_| CatalogContentSearchError::StaleQuery)?;
         check(&mut canceled)?;
+        // Compile before acquiring any root, ignore metadata or discovery page.
+        // This separate small ledger participates in the process admission
+        // guard; the compiled pattern retains its reservation for the query.
+        let compiled_regex = if let Some(limit) = regex_work_limit {
+            let budget = crate::managed_budget(owner, ByteLength::new(4 * 1024 * 1024))
+                .map_err(|_| AppError::Admission)?;
+            let id = ResourceAllocationId::new(1).map_err(|_| CatalogContentSearchError::IdentityExhausted)?;
+            Some(StreamingNeedle::regex_with_limit(owner, text, limit, &budget, id)?)
+        } else { None };
         let mut catalog = CatalogSession::open_for_search(owner, root, policy, &options.scope, &mut canceled)?;
         let id = catalog.next_id()?;
         let lease = catalog.budget.try_reserve_managed(owner, id,
@@ -270,6 +300,8 @@ impl CatalogContentSearchSession {
         let id = catalog.next_id()?;
         let needle = Arc::new(if options.mode == CatalogContentSearchMode::RawBytes {
             StreamingNeedle::raw(owner, query, &catalog.budget, id)?
+        } else if let Some(needle) = compiled_regex {
+            needle
         } else if let Some(expression) = &expression {
             StreamingNeedle::expression(owner, expression, options.scope.case_sensitive(), &catalog.budget, id)?
         } else if options.mode == CatalogContentSearchMode::Occurrences {
@@ -289,7 +321,8 @@ impl CatalogContentSearchSession {
         let context_decode_ids = [catalog.next_id()?, catalog.next_id()?];
         let diagnostics = reserve(MAX_DIAGNOSTICS)?;
         check(&mut canceled)?; catalog.validate_active()?;
-        Ok(Self { catalog, generation, options, needle, encoding, expression, revision: 1,
+        Ok(Self { catalog, generation, options, needle, encoding, expression,
+            regex_work_limit, regex_transitions: 0, revision: 1,
             replay_after_revision: None, next_entry: 0, candidate: None, active: None, finished: None,
             hits, witnesses, matched_text, contexts, context_decode_ids, diagnostics, eligible: 0, excluded: 0,
             expression_scope_files: 0, region_catalogued: 0, examined: 0, incomplete: 0,
@@ -442,6 +475,7 @@ impl CatalogContentSearchSession {
         if self.finished.is_some() { return self.accept_finished(); }
         if let Some(active) = &mut self.active {
             let before = active.search.stats();
+            let regex_before = active.search.regex_transitions().unwrap_or(0);
             let outcome = active.search.step(StreamReadStep::default(), self.generation, &mut *canceled);
             let after = active.search.stats();
             self.io.bytes_read = add(self.io.bytes_read, after.bytes_read - before.bytes_read)?;
@@ -449,6 +483,9 @@ impl CatalogContentSearchSession {
             self.io.read_calls = add(self.io.read_calls, after.read_calls - before.read_calls)?;
             self.io.interrupted_calls = add(self.io.interrupted_calls, after.interrupted_calls - before.interrupted_calls)?;
             self.io.peak_buffer_bytes = self.io.peak_buffer_bytes.max(after.peak_buffer_bytes);
+            let work = active.search.regex_transitions().unwrap_or(0).checked_sub(regex_before)
+                .ok_or(CatalogContentSearchError::IdentityExhausted)?;
+            self.regex_transitions = add(self.regex_transitions, work)?;
             if active.search.state() == StreamReadState::Canceled || canceled() { return Err(CatalogContentSearchError::Canceled); }
             if active.search.state() != StreamReadState::Pending {
                 let active = self.active.take().expect("active file checked");
@@ -491,6 +528,9 @@ impl CatalogContentSearchSession {
         // it even when the last eligible file consumed the exact byte budget.
         if self.io.bytes_read >= self.options.limits.max_scan_bytes { self.stop_reason = Some(Stop::ByteLimit); return Ok(()); }
         if self.io.read_calls >= self.options.limits.max_read_calls { self.stop_reason = Some(Stop::CallLimit); return Ok(()); }
+        if self.regex_work_limit.is_some_and(|limit| self.regex_transitions >= limit) {
+            self.stop_reason = Some(Stop::RegexWorkLimit); return Ok(());
+        }
         let candidate = self.candidate.as_ref().ok_or(CatalogContentSearchError::MissingHit)?;
         let file_id = candidate.file;
         let path = Arc::clone(&candidate.path);
@@ -520,6 +560,10 @@ impl CatalogContentSearchSession {
         let mut search = FileSearch::new_owned_page(file, request, Arc::clone(&self.needle), options,
             self.options.start_after.saturating_sub(self.matches_seen), self.options.count_all_matches,
             &self.catalog.budget, id)?;
+        if let Some(limit) = self.regex_work_limit {
+            search = search.with_regex_transition_limit(limit.checked_sub(self.regex_transitions)
+                .ok_or(CatalogContentSearchError::IdentityExhausted)?)?;
+        }
         // Once no more rows can be retained, later files only contribute counts.
         // They need neither a context ring nor a copy of each input block.
         if options.max_matches > 0 {
@@ -545,7 +589,7 @@ impl CatalogContentSearchSession {
         let mut bytes = self.witnesses.len();
         let mut text_bytes = self.matched_text.len();
         let mut context_bytes = self.contexts.len();
-        let shared_exact = self.options.scope.case_sensitive();
+        let shared_exact = self.options.scope.case_sensitive() && self.options.mode != CatalogContentSearchMode::Regex;
         for (ordinal, hit) in report.hits().iter().enumerate() {
             let original = report.witness_bytes(ordinal)?;
             let text = if raw_bytes { "" } else { report.matched_text(ordinal)? };
@@ -596,7 +640,9 @@ impl CatalogContentSearchSession {
         self.matches_seen = matches; self.matching_files = matching_files; self.retained_matching_files = retained_files;
         self.stop_reason = match report.state() {
             StreamReadState::Truncated => Some(Stop::MatchLimit), StreamReadState::ByteLimit => Some(Stop::ByteLimit),
-            StreamReadState::CallLimit => Some(Stop::CallLimit), _ => self.stop_reason,
+            StreamReadState::CallLimit => Some(Stop::CallLimit),
+            StreamReadState::WorkLimit => Some(Stop::RegexWorkLimit),
+            _ => self.stop_reason,
         };
         self.record_receipt(receipt)?;
         self.finished = None;
