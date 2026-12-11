@@ -24,7 +24,7 @@ pub struct AtlasStreamStats {
     pub read_calls: u64,
     pub interrupted_calls: u64,
     /// Actual Regex instructions/comparisons across every started file,
-    /// including an unfinished file discarded by Stop or cancellation.
+    /// including the active prefix retained by Stop or discarded by cancellation.
     pub regex_transitions: u64,
     pub peak_input_buffer_bytes: usize,
     /// Counts only finalized file reports, including occurrences beyond the row

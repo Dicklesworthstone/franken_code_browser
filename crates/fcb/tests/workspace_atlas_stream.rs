@@ -579,7 +579,7 @@ fn empty_catalog_is_complete_even_with_zero_io_and_zero_retained_hits() {
 }
 
 #[test]
-fn stopping_keeps_finalized_witnesses_and_charges_discarded_active_file_io() {
+fn stopping_keeps_active_prefix_with_final_metadata_and_without_double_charging_io() {
     let root = Fixture::new();
     root.write("a.rs", b"needle");
     let mut active = b"needle".to_vec(); active.resize(64 * 1024, b'x');
@@ -587,7 +587,9 @@ fn stopping_keeps_finalized_witnesses_and_charges_discarded_active_file_io() {
     let budget = budget(); let catalog = root.catalog(&budget, 10); let atlas = atlas(&catalog, &budget, 2);
     let needle = StreamingNeedle::text(owner(), "needle", &budget, allocation(10)).unwrap();
     let mut job = AtlasStreamSearch::new(&atlas, &needle, revision(100), generation(1), AtlasStreamLimits::default(),
-        &budget, [allocation(11), allocation(12)]).unwrap();
+        &budget, [allocation(11), allocation(12)]).unwrap()
+        .with_context(fcb::search::StreamContextOptions { before_bytes: 2, after_bytes: 8 },
+            [allocation(13), allocation(14)]).unwrap();
     let mut opens = 0;
     for _ in 0..2 {
         job.step(StreamReadStep::default(), generation(1), |_, path| {
@@ -599,12 +601,14 @@ fn stopping_keeps_finalized_witnesses_and_charges_discarded_active_file_io() {
     assert_eq!(job.state(), AtlasStreamState::Pending);
     assert_eq!(job.report().files_examined(), 1);
     assert_eq!(job.report().unexamined_files(), 2);
-    assert_eq!(job.report().hits().len(), 1, "an active file's tentative match is not published");
+    assert_eq!(job.report().hits().len(), 1, "the active prefix awaits its final observation receipt");
     let spent = job.report().stats();
     assert_eq!(spent.bytes_read, 6 + 16 * 1024);
     assert_eq!(spent.read_calls, 2);
     assert_eq!(spent.matches_seen, 1);
     let first = job.report().hits()[0];
+    let replacement = b"changed during scan";
+    root.write("b.rs", replacement);
     assert_eq!(job.stop_and_keep().unwrap(), AtlasStreamState::Finished);
     assert_eq!(job.stop_and_keep().unwrap(), AtlasStreamState::Finished, "Stop is idempotent");
     assert_eq!(job.step(StreamReadStep::default(), generation(1),
@@ -613,13 +617,24 @@ fn stopping_keeps_finalized_witnesses_and_charges_discarded_active_file_io() {
     assert_eq!(report.stop_reason(), Some(AtlasStreamStop::UserStopped));
     assert_eq!(report.stop_reason().unwrap().code(), "user-stopped");
     assert!(!report.is_complete());
-    assert_eq!(report.stats(), spent);
-    assert_eq!(report.files_examined(), 1);
-    assert_eq!(report.unexamined_files(), 2);
-    assert_eq!(report.hits(), &[first]);
+    let mut expected = spent;
+    expected.matches_seen = 2; expected.incomplete_files = 1;
+    assert_eq!(report.stats(), expected, "Stop adds final match/file accounting, not source or matcher work");
+    assert_eq!(report.files_examined(), 2);
+    assert_eq!(report.unexamined_files(), 1);
+    assert_eq!(report.hits().len(), 2); assert_eq!(report.hits()[0], first);
+    let partial = report.files()[1];
+    assert_eq!(partial.state(), AtlasStreamFileState::Scanned(StreamReadState::UserStopped));
+    assert_eq!(partial.observed_length(), Some(ByteLength::new(active.len() as u64)));
+    assert_eq!(partial.final_length(), Some(ByteLength::new(replacement.len() as u64)));
+    assert_eq!(partial.consistency(), Some(fcb_source::ExtentConsistency::ChangedDuringRead));
+    assert!(!partial.is_complete());
     root.write("a.rs", b"changed live source");
     assert_eq!(report.select_hit(0, &atlas, generation(1)).unwrap().original_bytes(), b"needle");
-    assert!(matches!(report.select_hit(1, &atlas, generation(1)), Err(AtlasStreamError::InvalidHit)));
+    let selected = report.select_hit(1, &atlas, generation(1)).unwrap();
+    assert_eq!(selected.original_bytes(), b"needle");
+    assert_eq!(selected.context().unwrap().bytes(), &active[..14]);
+    assert!(matches!(report.select_hit(2, &atlas, generation(1)), Err(AtlasStreamError::InvalidHit)));
 }
 
 #[test]
@@ -885,7 +900,7 @@ fn regex_work_is_shared_across_files_and_zero_remainder_stops_only_actual_matchi
 }
 
 #[test]
-fn regex_stop_and_cancellation_keep_spent_active_work_and_do_not_publish_unfinished_hits() {
+fn regex_stop_keeps_proved_active_witnesses_but_cancellation_revokes_publication() {
     let root = Fixture::new(); root.write("large.rs", &vec![b'x'; 512 * 1024]);
     let budget = budget(); let catalog = root.catalog(&budget, 10); let atlas = atlas(&catalog, &budget, 2);
     let needle = StreamingNeedle::regex(owner(), "x{1,3}", &budget, allocation(10)).unwrap();
@@ -899,18 +914,24 @@ fn regex_stop_and_cancellation_keep_spent_active_work_and_do_not_publish_unfinis
                 File::open(root.0.join(path.raw().to_path_buf())).map_err(|_| SourceError::CaptureUnavailable), || false).unwrap();
             if job.report().stats().regex_transitions > 0 { break; }
         }
-        let spent = job.report().stats().regex_transitions;
-        assert!(spent > 0); assert_eq!(job.report().files_examined(), 0);
+        let spent = job.report().stats();
+        assert!(spent.regex_transitions > 0); assert_eq!(job.report().files_examined(), 0);
         assert!(job.report().hits().is_empty());
         if cancel {
             job.cancel();
-            assert_eq!(job.report().stats().regex_transitions, spent);
+            assert_eq!(job.report().stats(), spent);
             assert!(matches!(job.finish(), Err(AtlasStreamError::Canceled)));
         } else {
             job.stop_and_keep().unwrap();
             let report = job.finish().unwrap();
-            assert_eq!(report.stats().regex_transitions, spent);
-            assert_eq!(report.unexamined_files(), 1); assert!(!report.is_complete());
+            assert_eq!(report.stats().regex_transitions, spent.regex_transitions);
+            assert_eq!(report.stats().bytes_read, spent.bytes_read);
+            assert_eq!(report.stats().read_calls, spent.read_calls);
+            assert_eq!(report.unexamined_files(), 0); assert!(!report.is_complete());
+            assert_eq!(report.files_examined(), 1); assert_eq!(report.hits().len(), 1);
+            assert!(report.stats().matches_seen > 0);
+            assert_eq!(report.files()[0].state(), AtlasStreamFileState::Scanned(StreamReadState::UserStopped));
+            assert_eq!(report.select_hit(0, &atlas, generation(base)).unwrap().original_bytes(), b"xxx");
             assert_eq!(report.stop_reason(), Some(AtlasStreamStop::UserStopped));
         }
     }

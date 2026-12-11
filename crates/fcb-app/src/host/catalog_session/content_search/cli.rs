@@ -59,7 +59,20 @@ impl CatalogContentSearchSession {
         self.advance_work(self.generation.get(), self.revision, 1, &mut || false)
     }
     pub(crate) fn stop_cli(&mut self) -> Result<(), CatalogContentSearchError> {
-        self.stop_work(self.generation.get(), &mut || false)
+        // This is cancellation/error cleanup, not the native user's soft Stop.
+        // Keep completed-file evidence and charged I/O/work, but never promote
+        // active hits after output delivery or query authority was interrupted.
+        self.validate_generation(self.generation.get())?;
+        self.validate_active()?;
+        if self.more() {
+            self.revision = add(self.revision, 1)?;
+            self.replay_after_revision = None;
+            self.candidate = None;
+            self.active = None;
+            self.finished = None;
+            self.stop_reason = Some(Stop::UserStopped);
+        }
+        Ok(())
     }
     /// Counters remain readable after a source/grant failure. They confer no
     /// authority to reopen sources or publish any unverified active candidate.

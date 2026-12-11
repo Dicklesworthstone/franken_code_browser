@@ -159,8 +159,12 @@ char *fcb_catalog_stream_advance(uint64_t handle, uint64_t generation,
     uint64_t after_revision, uint64_t max_steps);
 
 /* Stop scheduling advances, await the bounded in-flight call, then stop. This
- * discards an unfinished file, retains finalized witnesses and explicitly
- * reports user-stopped coverage. A stopped query needs a new handle to restart.
+ * retains proved active-file witnesses and their already-observed context,
+ * finalizes metadata and reports user-stopped partial coverage without another
+ * source read. The active file reports file_state=user-stopped and is incomplete;
+ * unfinished Regex/token boundaries are not EOF, and unqualified expression
+ * candidates are discarded. Existing terminal file/limit outcomes are preserved.
+ * Repeated Stop is idempotent. A stopped query needs a new handle to restart.
  * Cancel is nonblocking epoch revocation for an in-flight call. If it interrupts
  * a shared matcher, the query is revoked and must be restarted on a fresh handle;
  * already delivered JSON remains independently owned. Cancellation before work

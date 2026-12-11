@@ -309,7 +309,7 @@ fn a_full_retained_page_still_detects_an_additional_match_in_the_next_file() {
 }
 
 #[test]
-fn stop_preserves_only_finished_files_and_does_not_promote_an_unfinished_expression() {
+fn stop_keeps_proved_active_matches_and_does_not_promote_an_unfinished_expression() {
     for expression in [false, true] {
         let root = fixture("stop");
         fs::write(root.join("large.rs"), b"needle required ".repeat(16_384)).unwrap();
@@ -324,8 +324,13 @@ fn stop_preserves_only_finished_files_and_does_not_promote_an_unfinished_express
         let reply = session.stop(1, || false).unwrap();
         assert!(session.active.is_none()); assert!(!session.more());
         assert!(reply.as_str().contains("\"stop_reason\":\"user-stopped\""));
-        assert!(reply.as_str().contains("\"retained_hits\":\"0\""));
-        assert!(reply.as_str().contains("\"files_unexamined\":\"1\""));
+        assert_eq!(session.hits.is_empty(), expression);
+        assert!(reply.as_str().contains("\"files_unexamined\":\"0\""));
+        assert_eq!(session.examined, 1); assert_eq!(session.incomplete, 1);
+        if !expression {
+            assert!(session.matches_seen > 0);
+            assert!(session.hits.iter().all(|hit| hit.file.state == StreamReadState::UserStopped && !hit.file.complete));
+        }
         assert!(!session.complete());
     }
     let root = fixture("stop-candidate");

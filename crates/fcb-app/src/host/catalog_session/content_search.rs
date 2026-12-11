@@ -14,6 +14,8 @@ pub(crate) mod cli;
 mod tests;
 #[cfg(all(test, unix))]
 mod regex_tests;
+#[cfg(all(test, unix))]
+mod soft_stop_tests;
 
 use std::{mem::size_of, path::Path, sync::Arc};
 use fcb::{ArenaOwnerId, ByteLength, ByteRange, FileId, QueryGeneration, SourceRevision};
@@ -427,7 +429,7 @@ impl CatalogContentSearchSession {
         if result.as_ref().is_err_and(|error: &CatalogContentSearchError| error.is_canceled())
             && self.active.as_ref().is_some_and(|active| active.search.state() == StreamReadState::Canceled) {
             // Cancellation revokes this query's future publication. Soft stop
-            // is a separate operation retaining only already finalized files.
+            // is a separate operation retaining proved active-file matches.
             self.canceled = true;
             self.candidate = None;
             self.active = None;
@@ -435,6 +437,9 @@ impl CatalogContentSearchSession {
         }
         result
     }
+    /// End this query while keeping proved matches from its active source.
+    /// Unfinished assertions and expression predicates are never finalized as
+    /// EOF. The stopped file and the aggregate observation remain incomplete.
     pub fn stop(&mut self, generation: u64, mut canceled: impl FnMut() -> bool)
         -> Result<HostResponse, CatalogContentSearchError> {
         self.stop_work(generation, &mut canceled)?;
@@ -448,9 +453,22 @@ impl CatalogContentSearchSession {
             self.revision = add(self.revision, 1)?;
             self.replay_after_revision = None;
             self.candidate = None;
-            self.active = None;
-            self.finished = None;
-            self.stop_reason = Some(Stop::UserStopped);
+            if let Some(mut active) = self.active.take() {
+                if active.search.stop_and_keep() == StreamReadState::Canceled {
+                    self.canceled = true;
+                    self.finished = None;
+                    return Err(CatalogContentSearchError::Canceled);
+                }
+                self.finished = Some(Finished { path: active.path, report: active.search.finish()? });
+            }
+            check(canceled)?; self.validate_active()?;
+            // The regular step already charged every read and matching
+            // transition. Finalization adds only receipt, count and witness
+            // accounting, including any report waiting for publication.
+            if self.finished.is_some() { self.accept_finished()?; }
+            // An already-terminal report can carry a real match/byte/work
+            // cutoff. Preserve that stronger outcome instead of relabeling it.
+            self.stop_reason.get_or_insert(Stop::UserStopped);
         }
         Ok(())
     }
@@ -656,6 +674,7 @@ impl CatalogContentSearchSession {
             StreamReadState::Truncated => Some(Stop::MatchLimit), StreamReadState::ByteLimit => Some(Stop::ByteLimit),
             StreamReadState::CallLimit => Some(Stop::CallLimit),
             StreamReadState::WorkLimit => Some(Stop::RegexWorkLimit),
+            StreamReadState::UserStopped => Some(Stop::UserStopped),
             _ => self.stop_reason,
         };
         self.record_receipt(receipt)?;

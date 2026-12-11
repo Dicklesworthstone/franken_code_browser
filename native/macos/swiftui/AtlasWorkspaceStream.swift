@@ -171,7 +171,7 @@ struct AtlasWorkspaceStreamRequest: Equatable, Sendable {
     }
 }
 
-/// A cooperative stop keeps this search's finalized literal evidence. It is
+/// A cooperative stop keeps matches already proved by this search. It is
 /// separate from cancellation, which revokes delivery and discards the attempt.
 final class AtlasWorkspaceStreamStop: @unchecked Sendable {
     private let lock = NSLock()
@@ -423,7 +423,10 @@ struct AtlasWorkspaceStreamSummary: Equatable, Sendable {
         case "byte-limit": result += "The total byte limit stopped the scan. "
         case "read-call-limit": result += "The read-call limit stopped the scan. "
         case "regex-work-limit": result += "The Regex work limit stopped the scan; confirmed prefix matches remain available and later match starts are unsearched. "
-        case "user-stopped": result += "Stopped at your request; matches from finalized files were kept. Any unfinished file remains unexamined. "
+        case "user-stopped":
+            result += request.mode == .expression
+                ? "Stopped at your request; matches from completed expression observations were kept. The unfinished file cannot establish all required and excluded terms, so its matches remain unconfirmed. "
+                : "Stopped at your request; proved matches from completed files and the unfinished file's observed prefix were kept. Remaining input was not searched, and incomplete files do not claim end of input. "
         case "discovery-unavailable": result += "Discovery could not continue; additional project files may be absent. "
         default: break
         }
@@ -621,9 +624,10 @@ struct AtlasWorkspaceStreamHit: Equatable, Identifiable, Sendable {
                 ?? (range.count == UInt64(summary.request.rawNeedle?.count ?? 0) && range.count > 0)),
               range.end <= length, range.end <= summary.scannedBytes,
               encoding == nil || encoding == .utf8 || range.start % 2 == 0,
-              ["complete-observed-input", "match-limit", "byte-limit", "read-call-limit", "short-read", "failed"].contains(state)
+              ["complete-observed-input", "match-limit", "byte-limit", "read-call-limit", "short-read", "failed", "user-stopped"].contains(state)
                 || (summary.request.mode == .regex && ["work-limit", "unsupported-text"].contains(state)),
               state != "unsupported-text" || summary.unsupportedFiles > 0,
+              state != "user-stopped" || (summary.stop == "user-stopped" && summary.incompleteFiles > 0),
               summary.request.mode != .expression || state == "complete-observed-input",
               ["unchanged-metadata-not-atomic", "changed-during-read", "short-read", "metadata-unavailable"].contains(consistency),
               consistency != "unchanged-metadata-not-atomic" || final == length,

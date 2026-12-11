@@ -68,7 +68,9 @@ import AppKit
                     if model.canStopAndKeep || model.stopping {
                         Button(model.stopping ? "Stopping…" : "Stop and keep matches", action: model.stopAndKeep)
                             .disabled(!model.canStopAndKeep)
-                            .help("Finish with matches from finalized file observations; omit matches in the unfinished file")
+                            .help(model.mode == .expression
+                                ? "Keep matches from completed expression observations; the unfinished file cannot prove all required and excluded terms"
+                                : "Keep proved matches from completed files and the unfinished file's observed prefix. Stop does not imply end of input.")
                     }
                     Button(model.searching ? "Cancel and discard" : "Cancel", action: model.cancel)
                 }
@@ -84,6 +86,9 @@ import AppKit
                     Button("Continue search", action: model.resume)
                     Button("Stop and keep matches", action: model.stopAndKeep)
                         .disabled(!model.canStopAndKeep)
+                        .help(model.mode == .expression
+                            ? "Keep completed expression observations; omit unconfirmed matches from the unfinished file"
+                            : "Keep proved matches already read from the unfinished file, without reading its remaining input")
                     Text("Paused with the same query and unfinished file. Continue uses the remaining scan budget.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
@@ -182,7 +187,9 @@ import AppKit
                         Text("Regex work: \(regex.transitions) of \(regex.maximumWork) units across all files")
                             .font(.caption).foregroundStyle(.secondary)
                     }
-                    Text("Matches from finalized files appear below. The unfinished file contributes byte progress; its matches remain pending.")
+                    Text(model.mode == .expression
+                        ? "Matches from completed expression observations appear below. The unfinished file contributes byte progress; its matches remain unconfirmed."
+                        : "Matches from finalized files appear below. The unfinished file contributes byte progress; Stop also keeps matches already proved in its observed prefix.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 .accessibilityElement(children: .combine)
@@ -294,7 +301,7 @@ import AppKit
             } else {
                 ContentUnavailableView(model.busy ? "Searching…" : "Search the project catalog",
                     systemImage: "doc.text.magnifyingglass",
-                    description: Text("Enter a query and press Search. Matching finalized files appear during the scan; stop and keep them when you have enough."))
+                    description: Text("Enter a query and press Search. Matching files appear during the scan; Stop keeps the matches proved so far."))
             }
             Spacer(minLength: 0)
         }.padding(.trailing, 8)

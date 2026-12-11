@@ -222,7 +222,7 @@ impl Default for StreamReadStep {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StreamReadState {
     Pending, Complete, Truncated, ByteLimit, CallLimit, WorkLimit, ShortRead, UnsupportedText,
-    Canceled, Failed(StreamReadError),
+    UserStopped, Canceled, Failed(StreamReadError),
 }
 impl StreamReadState {
     pub const fn code(self) -> &'static str {
@@ -231,7 +231,7 @@ impl StreamReadState {
             Self::Truncated => "match-limit", Self::ByteLimit => "byte-limit", Self::CallLimit => "read-call-limit",
             Self::WorkLimit => "work-limit",
             Self::ShortRead => "short-read", Self::UnsupportedText => "unsupported-text",
-            Self::Canceled => "canceled", Self::Failed(_) => "failed",
+            Self::UserStopped => "user-stopped", Self::Canceled => "canceled", Self::Failed(_) => "failed",
         }
     }
 }
@@ -501,6 +501,20 @@ impl<'needle, R: Read> ReaderSearch<'needle, R> {
     pub const fn generation(&self) -> QueryGeneration { self.options.generation }
     /// Inspect host-owned input status without exposing mutable matcher state.
     pub(crate) fn reader(&self) -> &R { &self.reader }
+    /// Finish a pending observation with only its already proved matches and
+    /// retained original context. This performs no read or matcher work and
+    /// never treats the unobserved suffix as EOF. Unfinished identifiers, Regex
+    /// candidates and unqualified expressions cannot become matches on Stop.
+    /// An incomplete context keeps its actual/requested ranges; existing
+    /// terminal outcomes, including cancellation, are preserved unchanged.
+    pub fn stop_and_keep(&mut self) -> StreamReadState {
+        if self.state == StreamReadState::Pending {
+            self.state = StreamReadState::UserStopped;
+            self.expression_qualified = None;
+            self.discard_expression_candidates();
+        }
+        self.state
+    }
     pub fn cancel(&mut self) {
         self.state = StreamReadState::Canceled;
         if let Some(work) = &mut self.regex { work.cursor.cancel(); }
@@ -1103,6 +1117,99 @@ mod tiny_budget_tests {
             assert_eq!(query.step(step, options.generation, || false).unwrap(), StreamReadState::Pending);
             assert_eq!(query.stats().bytes_read, 0); assert_eq!(query.stats().read_calls, 0);
         }
+    }
+}
+
+#[cfg(test)]
+mod soft_stop_tests {
+    use super::*;
+
+    fn setup() -> (ArenaOwnerId, ResourceBudget, CaptureRequest, StreamReadOptions) {
+        let owner = ArenaOwnerId::new(1520).unwrap();
+        let budget = ResourceBudget::new(owner, ByteLength::new(64 * 1024 * 1024)).unwrap();
+        let request = CaptureRequest::new(FileId::new(owner, 1).unwrap(), SourceRevision::new(owner, 1).unwrap()).unwrap();
+        let options = StreamReadOptions::new(QueryGeneration::new(owner, 1).unwrap());
+        (owner, budget, request, options)
+    }
+    fn allocation(value: u64) -> ResourceAllocationId { ResourceAllocationId::new(value).unwrap() }
+
+    #[test]
+    fn stop_retains_proved_bytes_and_incomplete_context_without_reading_again() {
+        let (owner, budget, request, options) = setup();
+        let needle = StreamingNeedle::text(owner, "needle", &budget, allocation(1)).unwrap();
+        let input = b"needle trailing bytes";
+        let mut query = ReaderSearch::new(input.as_slice(), request, ByteLength::new(input.len() as u64),
+            &needle, options, &budget, allocation(2)).unwrap()
+            .with_context(StreamContextOptions { before_bytes: 2, after_bytes: 8 }, &budget, allocation(3)).unwrap();
+        query.step(StreamReadStep { max_bytes: 6, ..Default::default() }, options.generation, || false).unwrap();
+        assert_eq!(query.state(), StreamReadState::Pending); assert_eq!(query.hits().len(), 1);
+        let spent = query.stats();
+        assert_eq!(query.stop_and_keep(), StreamReadState::UserStopped);
+        assert_eq!(query.stop_and_keep(), StreamReadState::UserStopped);
+        assert_eq!(query.stats(), spent);
+        let (_, report) = query.finish().unwrap();
+        assert!(!report.input_complete()); assert_eq!(report.state().code(), "user-stopped");
+        assert_eq!(report.matches_seen(), 1); assert_eq!(report.witness_bytes(0).unwrap(), b"needle");
+        let context = report.context(0).unwrap().unwrap();
+        assert_eq!(context.bytes(), b"needle"); assert!(!context.is_complete());
+        assert_eq!(context.original_range().end().get(), 6);
+        assert_eq!(context.requested_range().end().get(), 14);
+    }
+
+    #[test]
+    fn stop_does_not_invent_eof_or_qualify_unfinished_expressions() {
+        for mode in 0..3 {
+            let (owner, budget, request, options) = setup();
+            let needle = match mode {
+                0 => StreamingNeedle::regex(owner, "needle$", &budget, allocation(1)).unwrap(),
+                1 => StreamingNeedle::identifier(owner, "needle", &budget, allocation(1)).unwrap(),
+                _ => StreamingNeedle::expression(owner, &fcb_search::ParsedQuery::parse("needle required").unwrap(),
+                    true, &budget, allocation(1)).unwrap(),
+            };
+            let input = b"needle required suffix";
+            let mut query = ReaderSearch::new(input.as_slice(), request, ByteLength::new(input.len() as u64),
+                &needle, options, &budget, allocation(2)).unwrap()
+                .with_context(StreamContextOptions::default(), &budget, allocation(3)).unwrap();
+            query.step(StreamReadStep { max_bytes: 6, ..Default::default() }, options.generation, || false).unwrap();
+            assert_eq!(query.state(), StreamReadState::Pending);
+            assert!(query.hits().is_empty()); assert_eq!(query.matches_seen(), 0);
+            let spent = query.stats(); let work = query.regex_transitions();
+            assert_eq!(query.stop_and_keep(), StreamReadState::UserStopped);
+            assert_eq!(query.stats(), spent); assert_eq!(query.regex_transitions(), work);
+            let (_, report) = query.finish().unwrap();
+            assert!(report.hits().is_empty()); assert_eq!(report.matches_seen(), 0);
+            assert_eq!(report.retained_context_bytes(), 0); assert!(!report.input_complete());
+            assert_eq!(report.expression_qualified(), None);
+        }
+    }
+
+    #[test]
+    fn stop_preserves_completion_limits_and_cancellation() {
+        for (input, max_bytes, expected) in [(b"a".as_slice(), 8, StreamReadState::Complete),
+            (b"abc".as_slice(), 1, StreamReadState::ByteLimit)] {
+            let (owner, budget, request, mut options) = setup(); options.max_bytes = max_bytes;
+            let needle = StreamingNeedle::text(owner, "a", &budget, allocation(1)).unwrap();
+            let mut query = ReaderSearch::new(input, request, ByteLength::new(input.len() as u64),
+                &needle, options, &budget, allocation(2)).unwrap();
+            assert_eq!(query.step(StreamReadStep::default(), options.generation, || false).unwrap(), expected);
+            let spent = query.stats();
+            assert_eq!(query.stop_and_keep(), expected); assert_eq!(query.stats(), spent);
+        }
+        let (owner, budget, request, options) = setup();
+        let needle = StreamingNeedle::regex_with_limit(owner, "a", 0, &budget, allocation(1)).unwrap();
+        let mut limited = ReaderSearch::new(b"a".as_slice(), request, ByteLength::new(1),
+            &needle, options, &budget, allocation(2)).unwrap();
+        for _ in 0..4 {
+            if limited.state() != StreamReadState::Pending { break; }
+            limited.step(StreamReadStep::default(), options.generation, || false).unwrap();
+        }
+        assert_eq!(limited.state(), StreamReadState::WorkLimit);
+        assert_eq!(limited.stop_and_keep(), StreamReadState::WorkLimit);
+        let mut canceled = ReaderSearch::new(b"a".as_slice(), request, ByteLength::new(1),
+            &needle, options, &budget, allocation(3)).unwrap();
+        canceled.cancel();
+        assert_eq!(canceled.stop_and_keep(), StreamReadState::Canceled);
+        assert_eq!(canceled.stats(), StreamReadStats::default());
     }
 }
 

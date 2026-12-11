@@ -547,7 +547,7 @@ private final class AtlasWorkspaceStreamProgressMailbox: @unchecked Sendable {
                 report = accepted; witness = nil; reportAuthorized = true
                 finish(ticket)
                 notice = accepted.summary.stop == "user-stopped"
-                    ? "Stopped and kept \(accepted.summary.retainedHits) matches from finalized file observations."
+                    ? "Stopped and kept \(accepted.summary.retainedHits) proved matches. Remaining input was not searched."
                     : accepted.summary.countLabel
                 if let selected, accepted.admits(selected) {
                     fetchRetainedWitness(selected, preservingContext: true)
@@ -568,7 +568,7 @@ private final class AtlasWorkspaceStreamProgressMailbox: @unchecked Sendable {
         guard canStopAndKeep else { return }
         if canContinue { resume(stopping: true); return }
         pausing = false; stopping = true; stopFlag?.requestStop()
-        notice = "Stopping and keeping matches from finalized files… The unfinished file's matches will be omitted."
+        notice = "Stopping and keeping proved matches… Remaining input will stay unsearched, and unconfirmed matches will be omitted."
     }
 
     func pause() {
@@ -773,7 +773,7 @@ extension AtlasWorkspaceStreamModel {
         let prefix = Array(report.hits.prefix(Int(AtlasWorkspaceStreamLimits.page)))
         let page = AtlasWorkspaceStreamPage(summary: summary, offset: 0,
             next: UInt64(prefix.count) < summary.retainedHits ? UInt64(prefix.count) : nil, hits: prefix)
-        let (ticket, flag) = begin(stopping ? "Stopping and keeping finalized matches…"
+        let (ticket, flag) = begin(stopping ? "Stopping and keeping proved matches…"
             : "Continuing the same project observation…")
         searching = true; self.stopping = stopping; reportAuthorized = false
         previewTarget = selected

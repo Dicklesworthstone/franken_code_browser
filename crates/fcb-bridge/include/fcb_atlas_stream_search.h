@@ -79,8 +79,10 @@ char *fcb_atlas_stream_search_scoped_cancelable(uint64_t handle, const char *nee
  * on it. Do not unwind, reenter the session or retain the pointer/context.
  *
  * poll requests hard cancellation; stop requests Stop and keep results. Stop
- * abandons the active file, preserves spent I/O and accepts finalized-file
- * evidence with stop_reason=user-stopped and search_complete=false. A hard
+ * keeps proved active-file matches and already-observed context without another
+ * source read or synthetic EOF. The stopped file is incomplete with state
+ * user-stopped; unfinished expression candidates are discarded. Spent I/O/work
+ * is preserved, with stop_reason=user-stopped and search_complete=false. A hard
  * cancellation takes precedence. Provisional rows cannot authorize page/hit
  * actions; use the returned terminal generation after successful acceptance.
  * Terminal search/page reports have terminal=true, selection_available=true.

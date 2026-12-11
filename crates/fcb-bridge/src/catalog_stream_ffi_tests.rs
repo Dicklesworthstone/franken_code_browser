@@ -42,6 +42,56 @@ fn open_regex(handle: u64, root: &CStr, pattern: &[u8], encoding: u64, work: u64
 }
 
 #[test]
+fn catalog_stream_c_soft_stop_keeps_active_regex_witnesses_and_replay_without_more_io() {
+    let _guard = FFI_TEST_LOCK.lock().unwrap();
+    for encoding in [1, 2, 3] {
+        let root = root();
+        let path = root.join("large.rs");
+        let text = format!(" id12 \0 id345 {}", "x".repeat(512 * 1024));
+        let bytes: Vec<u8> = if encoding == 1 { text.as_bytes().to_vec() } else {
+            text.encode_utf16().flat_map(|unit| if encoding == 2 { unit.to_le_bytes() } else { unit.to_be_bytes() }).collect()
+        };
+        fs::write(&path, &bytes).unwrap();
+        let croot = CString::new(root.to_str().unwrap()).unwrap();
+        let handle = fcb_catalog_stream_create(); assert_ne!(handle, 0);
+        let mut report = open_regex(handle, &croot, br"id[0-9]{2,3}|\0", encoding, 64 * 1024 * 1024);
+        for _ in 0..1000 {
+            assert!(report.contains("\"status\":\"ok\""), "{report}");
+            if number(&report, "regex_transitions") > 0 { break; }
+            report = take(fcb_catalog_stream_advance(handle, 11, number(&report, "revision"), 1));
+        }
+        assert!(number(&report, "regex_transitions") > 0);
+        assert_eq!(number(&report, "retained_hits"), 0);
+        assert_eq!(number(&report, "files_examined"), 0);
+        assert!(number(&report, "payload_bytes_read") < bytes.len() as u64);
+        let before = [number(&report, "payload_bytes_read"), number(&report, "read_calls"), number(&report, "regex_transitions")];
+        let old_revision = number(&report, "revision");
+        let stopped = take(fcb_catalog_stream_stop(handle, 11));
+        assert!(stopped.contains("\"stop_reason\":\"user-stopped\""), "{stopped}");
+        assert!(stopped.contains("\"file_state\":\"user-stopped\""));
+        assert!(stopped.contains("\"selection_available\":true"));
+        assert!(stopped.contains("\"match_count_complete\":false"));
+        assert_eq!(number(&stopped, "retained_hits"), 3); assert_eq!(number(&stopped, "matches_seen"), 3);
+        assert_eq!(number(&stopped, "incomplete_files"), 1);
+        assert_eq!(number(&stopped, "retained_witness_bytes"), if encoding == 1 { 10 } else { 20 });
+        assert_eq!([number(&stopped, "payload_bytes_read"), number(&stopped, "read_calls"), number(&stopped, "regex_transitions")], before);
+        let revision = number(&stopped, "revision"); assert!(revision > old_revision);
+        assert!(take(fcb_catalog_stream_page(handle, 11, old_revision, 0, 32)).contains("\"status\":\"error\""));
+        assert_eq!(take(fcb_catalog_stream_stop(handle, 11)), stopped);
+        assert!(take(fcb_catalog_stream_advance(handle, 11, revision, 1)).contains("CATALOG_STREAM_NO_MORE_RESULTS"));
+        fs::write(&path, b"live source changed after stop").unwrap();
+        let pointer = fcb_catalog_stream_hit(handle, 11, revision, 1);
+        assert_eq!(fcb_catalog_stream_close(handle), 1);
+        let witness = take(pointer);
+        let expected = if encoding == 1 { "00" } else { "0000" };
+        assert!(witness.contains(&format!("\"original_hex\":\"{expected}\"")), "{witness}");
+        assert!(witness.contains("\"file_state\":\"user-stopped\""));
+        assert!(witness.contains("\"regex_revalidated\":false"));
+        assert!(witness.contains("\"additional_source_bytes_read\":\"0\""));
+    }
+}
+
+#[test]
 fn actual_catalog_stream_c_api_retains_raw_path_utf16_witnesses_after_close() {
     let _guard = FFI_TEST_LOCK.lock().unwrap();
     let root = root();

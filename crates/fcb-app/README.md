@@ -1413,8 +1413,11 @@ suffix or exhausted scan allowance with explicit partial coverage. A later
 older rows as one immutable scan. Counts without rows use `--count-all --limit 0`.
 
 Progress includes the active file's I/O and matching work; result rows publish
-when a file completes or reaches a terminal scan limit. A soft stop preserves
-finalized file results and discards the unfinished file. Native host receipts
+when a file completes or reaches a terminal scan limit. An explicit native soft
+stop also preserves proved matches and observed context from the active file,
+marking it `user-stopped` and incomplete. It performs no additional payload I/O
+or matching work and does not finalize pending assertions as EOF. CLI
+cancellation keeps its separate discard-active behavior. Native host receipts
 use `fcb.catalog-stream/1` with `capture_kind: "match-witnesses-with-context"`,
 `regex_syntax: "fcb-bounded-regex/1"`,
 `match_semantics: "leftmost-longest-nonoverlapping"`, and

@@ -280,6 +280,20 @@ private enum StreamFixture {
         value["additional_source_bytes_read"] = "0"; value["additional_read_calls"] = "0"
         return value
     }
+    /// A stopped input retains only already-proved rows. Its metadata length
+    /// does not establish EOF, and a short surrounding excerpt stays partial.
+    static func userStopped(_ report: [String: Any]) -> [String: Any] {
+        var value = report, rows = report["hits"] as! [[String: Any]]
+        value["search_complete"] = false; value["stop_reason"] = "user-stopped"
+        value["count_all_matches"] = report["count_all_matches"] ?? false
+        value["match_count_complete"] = false
+        value["retained_matching_files"] = report["retained_matching_files"] ?? report["matching_files"]
+        value["incomplete_files"] = "1"; value["terminal"] = true; value["selection_available"] = true
+        if report["more"] != nil { value["more"] = false }
+        for index in rows.indices { rows[index]["file_state"] = "user-stopped"; rows[index]["file_complete"] = false }
+        value["hits"] = rows
+        return withContext(value, followingBytes: 8, digest: String(repeating: "a", count: 64))
+    }
 }
 
 private enum StreamProgressFixture {
@@ -396,6 +410,7 @@ private final class StreamIncrementalProbe: @unchecked Sendable {
     private var gate: ObservedReaderGate?
     private var pageGate: ObservedReaderGate?
     private var poisonRow: Int?
+    private var keepsActivePrefix = false
     private var opens = 0, advances = 0, hits = 0, cancels = 0, stops = 0
     private var completedAdvances = 0
     private func locked<T>(_ work: () throws -> T) rethrows -> T {
@@ -410,6 +425,33 @@ private final class StreamIncrementalProbe: @unchecked Sendable {
     func blockNextAdvance(_ gate: ObservedReaderGate) { locked { self.gate = gate } }
     func blockNextPage(_ gate: ObservedReaderGate) { locked { pageGate = gate } }
     func poisonNextAdvance(at row: Int = 0) { locked { poisonRow = row } }
+    func keepActivePrefixOnStop() { locked { keepsActivePrefix = true } }
+    private func retainActivePrefix(_ report: [String: Any], owner: UInt64, generation: UInt64,
+        request: AtlasWorkspaceStreamRequest) -> [String: Any] {
+        var value = report
+        value["files_examined"] = String(UInt64(value["files_examined"] as! String)! + 1)
+        value["files_unexamined"] = "0"; value["incomplete_files"] = "1"
+        // Required/excluded expression terms need the rest of the file. The
+        // active observation contributes coverage, but cannot publish matches.
+        guard request.mode != .expression else { return value }
+        var prefix = StreamFixture.report(owner, generation, request, count: 1,
+            spellings: request.mode == .regex ? ["olds"] : nil)
+        var row = (prefix["hits"] as! [[String: Any]])[0]
+        let range = row["original_range"] as! [String: String]
+        let width = UInt64(range["end"]!)! - UInt64(range["start"]!)!
+        row["original_range"] = ObservedReaderFixture.range(0, width)
+        row["file_id"] = "20002"; row.removeValue(forKey: "node_ordinal")
+        row["path"] = StreamFixture.path(Array("src/active.txt".utf8))
+        prefix["hits"] = [row]; prefix = StreamFixture.userStopped(prefix)
+        row = (prefix["hits"] as! [[String: Any]])[0]
+        var rows = value["hits"] as! [[String: Any]]
+        row["index"] = String(rows.count); rows.append(row); value["hits"] = rows
+        for key in ["retained_hits", "matches_seen", "matching_files", "retained_matching_files",
+            "retained_witness_bytes", "retained_context_bytes"] {
+            value[key] = String(UInt64(value[key] as! String)! + UInt64(prefix[key] as! String)!)
+        }
+        return value
+    }
     var transport: AtlasWorkspaceStreamTransport {
         .init(create: { self.locked { self.next += 1; return self.next } },
             open: { _, _, _ in nil }, search: { _, _, _ in nil }, page: { _, _, _, _ in nil },
@@ -470,6 +512,15 @@ private final class StreamIncrementalProbe: @unchecked Sendable {
                         report["hits"] = rows
                     }
                     report = StreamFixture.withContext(report)
+                    if self.keepsActivePrefix && revision == 1 {
+                        report["catalogued_files"] = "20003"; report["eligible_files"] = "20002"
+                        report["files_unexamined"] = "1"
+                        report["payload_bytes_read"] = String(StreamFixture.length + 16_384)
+                        report["scanned_input_bytes"] = String(StreamFixture.length + 16_384)
+                        report["read_calls"] = "257"
+                        if request.mode == .expression { report["expression_scope_files"] = "20002" }
+                        if request.mode == .regex { report["regex_transitions"] = "328" }
+                    }
                     self.reports[owner] = report
                     var page = CatalogStreamFixture.page(report); page["command"] = "advance"
                     self.completedAdvances += 1
@@ -480,6 +531,10 @@ private final class StreamIncrementalProbe: @unchecked Sendable {
                     var report = self.reports[owner]!
                     precondition(report["query_generation"] as? String == String(generation))
                     self.stops += 1
+                    if self.keepsActivePrefix {
+                        report = self.retainActivePrefix(report, owner: owner, generation: generation,
+                            request: self.requests[owner]!)
+                    }
                     let revision = UInt64(report["revision"] as! String)! + 1
                     report["revision"] = String(revision); report["progress_sequence"] = String(revision)
                     report["terminal"] = true; report["selection_available"] = true; report["more"] = false
@@ -866,6 +921,8 @@ private final class StreamContextProbe: @unchecked Sendable {
         try regexWireTests()
         try regexProgressWireTests()
         try await regexModelTests()
+        try stoppedPrefixWireTests()
+        try await stoppedPrefixModelTests()
         try await encodingModelTests()
         try discoveryPolicyWireTests()
         try retainedCatalogScopeWireTests()
@@ -891,6 +948,138 @@ private final class StreamContextProbe: @unchecked Sendable {
         try rawCurrentObservationTests()
         try await rawByteModelTests()
         print("Workspace stream wire/model/context fixtures passed; no native presentation qualification claimed")
+    }
+
+    private static func stoppedPrefixWireTests() throws {
+        let owner: UInt64 = 93, generation: UInt64 = 11
+        for progressive in [false, true] {
+            for mode in AtlasWorkspaceStreamMode.allCases {
+                for encoding in [AtlasObservedReaderEncoding.utf8, .utf16le, .utf16be]
+                    where mode != .hexBytes || encoding == .utf8 {
+                    let query = mode == .regex ? "(?:\\0x|olds?)" : mode == .hexBytes ? "00ff00"
+                        : mode == .expression ? "old required -forbidden" : "old"
+                    let request = try AtlasWorkspaceStreamRequest(needle: query, countAllMatches: true, mode: mode,
+                        encoding: progressive && mode != .hexBytes
+                            ? AtlasWorkspaceStreamEncoding(rawValue: encoding.rawValue)! : .automatic)
+                    let catalog: AtlasWorkspaceStreamCatalog
+                    if progressive { catalog = try .ready(owner: owner, root: StreamFixture.root) }
+                    else { catalog = try .decode(StreamFixture.json(StreamFixture.catalog(owner)), owner: owner) }
+                    var value = StreamFixture.report(owner, generation, request, count: 2, encoding: encoding,
+                        spellings: mode == .regex ? ["\u{0}x", "olds"] : nil,
+                        primaryNeedle: mode == .expression ? "old" : nil)
+                    if progressive {
+                        let metadata = CatalogStreamFixture.report(owner, generation, request, discovered: 20_001, count: 2)
+                        for (key, replacement) in metadata where !["hits", "retained_context_bytes", "retained_witness_bytes"].contains(key) {
+                            value[key] = replacement
+                        }
+                        for key in ["source_manifest", "layout_revision", "last_attempt"] { value.removeValue(forKey: key) }
+                        var rows = value["hits"] as! [[String: Any]]
+                        for index in rows.indices { rows[index].removeValue(forKey: "node_ordinal"); rows[index]["file_id"] = "20001" }
+                        value["hits"] = rows
+                    }
+                    value = StreamFixture.userStopped(value)
+                    func decode(_ value: [String: Any]) throws -> AtlasWorkspaceStreamReport {
+                        let page = try AtlasWorkspaceStreamPage.decode(StreamFixture.json(progressive
+                            ? CatalogStreamFixture.page(value) : StreamFixture.page(value)), catalog: catalog,
+                            root: catalog.root, request: request, requireTerminal: true)
+                        return try .init(summary: page.summary, hits: page.hits)
+                    }
+                    if mode == .expression {
+                        rejects("stopped expression file cannot establish required/excluded terms") { _ = try decode(value) }
+                        continue
+                    }
+                    let report = try decode(value), target = report.target(for: report.hits[0])
+                    precondition(report.summary.stop == "user-stopped" && report.hits.count == 2
+                        && !report.summary.complete && !report.summary.matchCountComplete
+                        && report.hits.allSatisfy { $0.state == "user-stopped" && !$0.complete && $0.context?.complete == false })
+                    let witness = try AtlasWorkspaceStreamWitness.decode(StreamFixture.json(StreamFixture.witness(value, index: 0)),
+                        report: report, root: catalog.root, target: target)
+                    precondition(witness.context?.containsWitness(witness.originalHex, at: target.hit.range) == true)
+                    precondition(AtlasWorkspaceStreamWitness.fromExcerpt(target, summary: report.summary)?.originalHex == witness.originalHex)
+                    let kept = AtlasDeskStreamImport(witness: witness, revision: report.summary.revision, kind: .bytes)
+                    precondition(kept != nil && kept?.observation.kind == .bytes)
+                    if mode == .regex {
+                        precondition(witness.text == "\u{0}x")
+                        let edge = StreamFixture.withContext(value, followingBytes: 0, digest: String(repeating: "a", count: 64))
+                        let edgeReport = try decode(edge), edgeTarget = edgeReport.target(for: edgeReport.hits[0])
+                        let edgeWitness = try AtlasWorkspaceStreamWitness.decode(StreamFixture.json(StreamFixture.witness(edge, index: 0)),
+                            report: edgeReport, root: catalog.root, target: edgeTarget)
+                        precondition(edgeWitness.text == witness.text && edgeWitness.originalHex == witness.originalHex
+                            && edgeWitness.context?.displayText == nil
+                            && AtlasWorkspaceStreamWitness.fromExcerpt(edgeTarget, summary: edgeReport.summary) == nil
+                            && AtlasDeskStreamImport(witness: edgeWitness, revision: edgeReport.summary.revision, kind: .bytes) != nil)
+                    }
+                    for reason in [NSNull() as Any, "byte-limit" as Any] {
+                        var forged = value; forged["stop_reason"] = reason
+                        if reason is String { forged["payload_bytes_read"] = String(request.maximumScanBytes) }
+                        rejects("stopped file without the matching global stop") { _ = try decode(forged) }
+                    }
+                    var complete = value
+                    complete["incomplete_files"] = "0"
+                    rejects("stopped file omitted from incomplete accounting") { _ = try decode(complete) }
+                    var eof = value, rows = value["hits"] as! [[String: Any]]
+                    rows[0]["file_complete"] = true; eof["hits"] = rows
+                    rejects("soft stop fabricated EOF") { _ = try decode(eof) }
+                }
+            }
+        }
+    }
+
+    @MainActor private static func stoppedPrefixModelTests() async throws {
+        for mode in AtlasWorkspaceStreamMode.allCases {
+            let probe = StreamIncrementalProbe(), gate = ObservedReaderGate()
+            let deskFixture = StreamDeskFixture()
+            probe.keepActivePrefixOnStop(); probe.blockNextAdvance(gate)
+            let query = mode == .regex ? "olds?" : mode == .hexBytes ? "00ff00"
+                : mode == .expression ? "old required -forbidden" : "old"
+            var transport = probe.transport; transport.domain = deskFixture.domain
+            let model = AtlasWorkspaceStreamModel(transport: transport, query: query, mode: mode)
+            if mode != .hexBytes { model.encoding = .utf16le }
+            model.open(.init(root: StreamFixture.root, project: UUID(), browserOwner: 98, access: nil)); model.search()
+            try await wait("active file entered before soft stop") { gate.entered }
+            model.pause(); gate.release()
+            try await wait("active file paused with prior finalized rows") { !model.busy && model.canContinue }
+            let paused = model.report!
+            precondition(paused.hits.count == 40 && paused.summary.unexaminedFiles == 1
+                && paused.summary.incompleteFiles == 0 && probe.stopCount == 0)
+            model.stopAndKeep()
+            try await wait("active prefix retained at soft stop") { !model.busy && model.reportAuthorized }
+            let stopped = model.report!
+            precondition(stopped.summary.identity == paused.summary.identity && stopped.summary.revision == 3
+                && stopped.summary.stop == "user-stopped" && stopped.summary.incompleteFiles == 1
+                && stopped.summary.unexaminedFiles == 0 && !stopped.summary.complete && !stopped.summary.matchCountComplete
+                && stopped.summary.payloadBytes == paused.summary.payloadBytes && stopped.summary.readCalls == paused.summary.readCalls
+                && Array(stopped.hits.prefix(40)) == paused.hits && probe.openCount == 1
+                && probe.advanceCount == 1 && probe.stopCount == 1 && probe.cancelCount == 0 && !model.canContinue)
+            if mode == .expression {
+                precondition(stopped.hits.count == 40 && stopped.hits.allSatisfy { $0.complete })
+            } else {
+                precondition(stopped.hits.count == 41 && stopped.summary.matchingFiles == 2)
+                let target = stopped.target(for: stopped.hits[40])
+                precondition(target.hit.state == "user-stopped" && !target.hit.complete && target.hit.context?.complete == false)
+                model.select(target)
+                try await wait("stopped active witness remains selectable") { !model.busy && model.witnessForRetention?.target == target }
+                let witness = model.witnessForRetention!
+                precondition(model.displayedWitness?.originalHex == witness.originalHex
+                    && witness.context?.containsWitness(witness.originalHex, at: target.hit.range) == true)
+                let kept = AtlasDeskStreamImport(witness: witness, revision: stopped.summary.revision, kind: .bytes)!
+                precondition(kept.observation.kind == .bytes)
+                let owner = try await model.withRetainedWitness(target: target, revision: stopped.summary.revision) { $0 }
+                precondition(owner == stopped.summary.identity.owner && probe.advanceCount == 1 && probe.stopCount == 1)
+                deskFixture.configure(kept, context: witness.context!)
+                let desk = AtlasReadingDeskModel(transport: deskFixture.transport)
+                let hits = probe.hitCount
+                precondition(desk.canKeepStreamExcerpt(reader: model, kind: .bytes)
+                    && desk.keepStreamExcerpt(reader: model, kind: .bytes) != nil)
+                try await wait("stopped active excerpt kept in Reading Desk") { !desk.busy && desk.state?.observedPassages.count == 1 }
+                let saved = desk.keptStreamExcerpt(kept, excluding: [])!
+                let excerpt = try await desk.readObservedPassage(saved)
+                precondition(excerpt.originalHex == witness.context?.originalHex && probe.hitCount == hits
+                    && probe.advanceCount == 1 && probe.stopCount == 1 && probe.cancelCount == 0)
+                desk.close()
+            }
+            model.close()
+        }
     }
 
     private static func regexWireTests() throws {

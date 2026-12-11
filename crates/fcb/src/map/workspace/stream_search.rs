@@ -252,19 +252,43 @@ impl<'atlas, 'catalog, 'worker, A: AtlasStreamSource> AtlasStreamSearch<'atlas, 
     pub fn report(&self) -> &AtlasStreamReport<'atlas, 'catalog, A> { &self.report }
     pub fn cancel(&mut self) { self.active = None; self.report.state = AtlasStreamState::Canceled; }
 
-    /// Stop a pending observation while preserving its finalized file results.
-    /// Active-file reads are already charged to the report, but its unfinished
-    /// decoder, tentative hits and unverified final metadata are discarded.
-    /// That file remains unexamined. This is a terminal partial answer, distinct
-    /// from cancellation, which cannot publish a replacement result.
+    /// Stop a pending observation while preserving finalized files and the
+    /// active file's proved prefix. No input is read or finalized as EOF. The
+    /// active file receives its normal final metadata check and an explicit
+    /// partial receipt; unqualified expression candidates remain unpublished.
+    /// Active I/O and Regex work are already charged and are not added again.
+    /// Cancellation remains separate and cannot publish a replacement result.
     pub fn stop_and_keep(&mut self) -> Result<AtlasStreamState, AtlasStreamError> {
         if let Err(error) = self.report.atlas.validate_active() {
             self.cancel(); return Err(error.into());
         }
         match self.state() {
             AtlasStreamState::Pending => {
-                self.active = None;
-                self.stop(AtlasStreamStop::UserStopped);
+                let mut reason = AtlasStreamStop::UserStopped;
+                if let Some(mut search) = self.active.take() {
+                    let state = search.stop_and_keep();
+                    if state == StreamReadState::Canceled {
+                        self.cancel(); return Err(AtlasStreamError::Canceled);
+                    }
+                    reason = match state {
+                        StreamReadState::Truncated => AtlasStreamStop::MatchLimit,
+                        StreamReadState::ByteLimit => AtlasStreamStop::ByteLimit,
+                        StreamReadState::CallLimit => AtlasStreamStop::ReadCallLimit,
+                        StreamReadState::WorkLimit => AtlasStreamStop::RegexWorkLimit,
+                        _ => AtlasStreamStop::UserStopped,
+                    };
+                    let report = match search.finish() {
+                        Ok(report) => report,
+                        Err(error) => { self.report.state = AtlasStreamState::Failed; return Err(error.into()); }
+                    };
+                    if let Err(error) = self.report.atlas.validate_active() {
+                        self.cancel(); return Err(error.into());
+                    }
+                    if let Err(error) = self.record(&report) {
+                        self.report.state = AtlasStreamState::Failed; return Err(error);
+                    }
+                }
+                self.stop(reason);
                 Ok(self.state())
             }
             AtlasStreamState::Finished => Ok(self.state()),

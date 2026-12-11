@@ -2271,8 +2271,9 @@ matcher instructions/comparisons, defaulting to 67,108,864. The maximum is
 source-byte and read-call budgets. Progress and the accepted report show spent
 work; work in an unfinished file is still charged. **Pause** / **Continue** on
 progressive discovery preserve the query, decoder, source identities and
-remaining allowance. **Stop and keep matches** retains finalized evidence with
-partial coverage. Exhausting work reports `regex-work-limit`; it cannot prove
+remaining allowance. **Stop and keep matches** retains proved matches from the
+active file as well as earlier files, with partial coverage and no further
+source reads or matching work. Exhausting work reports `regex-work-limit`; it cannot prove
 complete counts or no matches in the remaining sources.
 
 Results retain up to 256 rows, with **Count all matches** continuing beyond row
@@ -3262,7 +3263,7 @@ grant and verifies the original match bytes before highlighting. When the scan
 finishes, pauses or stops, the selected occurrence stays selected in the accepted
 results. A result without a usable excerpt can be selected for inspection when
 that retained result is accepted. Matches in the unfinished file appear after
-that file observation finishes.
+that file observation finishes or you choose **Stop and keep matches**.
 
 For progressive workspace, folder and exact-file searches, **Pause** stops
 scheduling after the current bounded batch and makes all retained matches
@@ -3301,13 +3302,21 @@ occurrence rows. Without this option, the first additional match beyond the row
 allowance still stops Text, Hex bytes and Occurrences scans. Changing the option revokes the previous query's
 results and requires a new search.
 
-Choose **Stop and keep matches** to accept the finalized-file results immediately
-after the current scanner quantum drains. The unfinished file is abandoned and
-remains unexamined; bytes and read calls already spent remain counted. The
-accepted partial result makes all retained matches available for selection,
-copying and verified current-context reads. Stop is also available while paused,
-and ends the resumable query. If the search finishes before Stop is observed,
-its completed result is preserved.
+Choose **Stop and keep matches** to accept proved results immediately after the
+current scanner quantum drains, including matches already found in the active
+file. That file is recorded as `user-stopped` and incomplete; its exact match
+bytes and available surrounding context remain readable. Stop performs no new
+source reads or matching work. If the requested context extends beyond observed
+bytes, the excerpt stays explicitly incomplete.
+
+Only matches already established by the scanner are kept. Stop does not supply
+an end-of-file assertion, complete an unfinished identifier, or qualify an
+expression whose required/excluded predicates remain unresolved. The accepted
+partial result supports selection, exact copying, verified current-context
+reads and keeping evidence in the Reading Desk. Stop is also available while
+paused and ends the resumable query. If the search finishes before Stop is
+observed, its completed result is preserved; repeating Stop preserves the same
+accepted result. Counts remain partial when the source or discovery is unfinished.
 
 **Cancel and discard**, query edits and replacement searches revoke the current
 attempt's delivery while entered work drains on the worker. They do not convert

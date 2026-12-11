@@ -126,6 +126,10 @@ impl<'needle> FileSearch<'needle> {
     pub fn regex_transition_limit(&self) -> Option<u64> { self.search.regex_transition_limit() }
     pub fn generation(&self) -> QueryGeneration { self.search.generation() }
     pub fn count_all_matches(&self) -> bool { self.search.count_all_matches() }
+    /// Keep the proved prefix without another read or an invented EOF. Consume
+    /// the stopped worker with `finish` to perform the ordinary final metadata
+    /// check and retain the resulting partial-observation consistency receipt.
+    pub fn stop_and_keep(&mut self) -> StreamReadState { self.search.stop_and_keep() }
     pub fn cancel(&mut self) { self.search.cancel(); }
     pub fn step(&mut self, step: StreamReadStep, generation: QueryGeneration,
         canceled: impl FnMut() -> bool) -> Result<StreamReadState, FileSearchError> {

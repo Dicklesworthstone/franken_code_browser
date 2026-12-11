@@ -187,16 +187,23 @@ fn unbounded_or_invalid_streaming_regex_never_silently_selects_the_capture_route
     }
 }
 
-struct CancelOnProgress { bytes: Vec<u8>, canceled: Rc<Cell<bool>>, work: Rc<Cell<u64>> }
-impl Write for CancelOnProgress {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> { self.bytes.extend_from_slice(bytes); Ok(bytes.len()) }
+struct InterruptOnProgress { bytes: Vec<u8>, canceled: Rc<Cell<bool>>, work: Rc<Cell<u64>>, fail_flush: bool }
+impl Write for InterruptOnProgress {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        assert!(!self.fail_flush || self.work.get() == 0, "continued output after a failed flush");
+        self.bytes.extend_from_slice(bytes); Ok(bytes.len())
+    }
     fn flush(&mut self) -> io::Result<()> {
         if self.work.get() == 0 {
             if let Some(line) = self.bytes.rsplit(|byte| *byte == b'\n').find(|line| !line.is_empty()) {
                 if let Ok(row) = parse(line) {
                     if row.get("type").text() == "progress" {
                         let work = row.get("search").get("regex_transitions").number();
-                        if work > 0 { self.work.set(work); self.canceled.set(true); }
+                        if work > 0 {
+                            self.work.set(work);
+                            if self.fail_flush { return Err(io::Error::other("progress flush failed")); }
+                            self.canceled.set(true);
+                        }
                     }
                 }
             }
@@ -206,12 +213,14 @@ impl Write for CancelOnProgress {
 }
 
 #[test]
-fn cancellation_keeps_active_regex_work_visible_at_a_clean_stream_record_boundary() {
-    let tree = Tree::new("cancel"); tree.file("large.rs", &vec![b'x'; 1024 * 1024 + 1]);
+fn cancellation_discards_active_hits_but_retains_spent_regex_work() {
+    let tree = Tree::new("cancel");
+    let mut source = b"id12 ".to_vec(); source.resize(1024 * 1024 + 1, b'x'); tree.file("large.rs", &source);
     let (canceled, work) = (Rc::new(Cell::new(false)), Rc::new(Cell::new(0)));
-    let mut out = CancelOnProgress { bytes: Vec::new(), canceled: Rc::clone(&canceled), work: Rc::clone(&work) };
+    let mut out = InterruptOnProgress { bytes: Vec::new(), canceled: Rc::clone(&canceled),
+        work: Rc::clone(&work), fail_flush: false };
     let mut err = Vec::new();
-    let code = run(&arguments(&tree.0, &["--regex", "absent", "--count-all"], "--stream"),
+    let code = run(&arguments(&tree.0, &["--regex", "id[0-9]{2}", "--count-all"], "--stream"),
         &mut NoStdin, &mut out, &mut err, || canceled.get());
     assert_eq!(code, EXIT_CANCELED); assert!(err.is_empty()); assert!(work.get() > 0);
     let rows = records(&out.bytes); let terminal = rows.last().unwrap();
@@ -220,4 +229,35 @@ fn cancellation_keeps_active_regex_work_visible_at_a_clean_stream_record_boundar
     assert_eq!(terminal.get("max_regex_work").number(), 67_108_864);
     assert!(!terminal.get("scan_complete").flag() && !terminal.get("match_count_complete").flag());
     assert_eq!(terminal.get("matches_seen").number(), 0);
+    assert_eq!(terminal.get("retained_hits").number(), 0);
+    assert_eq!(terminal.get("delivered_hits").number(), 0);
+    assert_eq!(terminal.get("files_examined").number(), 0);
+    assert!(terminal.get("payload_bytes_read").number() > 0);
+    assert!(terminal.get("payload_bytes_read").number() < source.len() as u64);
+    assert!(rows.iter().all(|row| row.get("type").text() != "match"));
+}
+
+#[test]
+fn failed_progress_flush_cannot_publish_active_hits_or_repair_the_stream() {
+    let tree = Tree::new("output-failure");
+    let mut source = b"id12 ".to_vec(); source.resize(1024 * 1024 + 1, b'x'); tree.file("large.rs", &source);
+    let (canceled, work) = (Rc::new(Cell::new(false)), Rc::new(Cell::new(0)));
+    let mut out = InterruptOnProgress { bytes: Vec::new(), canceled: Rc::clone(&canceled),
+        work: Rc::clone(&work), fail_flush: true };
+    let mut err = Vec::new();
+    let code = run(&arguments(&tree.0, &["--regex", "id[0-9]{2}", "--count-all"], "--stream"),
+        &mut NoStdin, &mut out, &mut err, || canceled.get());
+    assert_eq!(code, EXIT_ERROR); assert!(!canceled.get()); assert!(work.get() > 0);
+    assert!(String::from_utf8_lossy(&err).contains("CLI_OUTPUT_INTERRUPTED"));
+    let rows: Vec<_> = out.bytes.split(|byte| *byte == b'\n').filter(|line| !line.is_empty())
+        .map(|line| parse(line).unwrap()).collect();
+    assert!(rows.iter().all(|row| !["match", "terminal"].contains(&row.get("type").text())));
+    let progress = rows.last().unwrap(); assert_eq!(progress.get("type").text(), "progress");
+    let search = progress.get("search");
+    assert_eq!(search.get("regex_transitions").number(), work.get());
+    assert_eq!(search.get("matches_seen").number(), 0);
+    assert_eq!(search.get("retained_hits").number(), 0);
+    assert_eq!(search.get("files_examined").number(), 0);
+    assert!(search.get("payload_bytes_read").number() > 0);
+    assert!(search.get("payload_bytes_read").number() < source.len() as u64);
 }
