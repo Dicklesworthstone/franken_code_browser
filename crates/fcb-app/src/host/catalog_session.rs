@@ -21,7 +21,8 @@ mod document_links;
 pub use document_links::{CatalogDocumentLinkSelection, CatalogReaderAcceptance, FIRST_CATALOG_LINK_FILE_ID, MAX_CATALOG_READER_RECEIPTS};
 mod content_search;
 pub use content_search::{CatalogContentSearchError, CatalogContentSearchMode, CatalogContentSearchOptions,
-    CatalogContentSearchSession, MAX_CATALOG_STREAM_STEPS};
+    CatalogContentSearchSession, DEFAULT_CATALOG_STREAM_REGEX_TRANSITIONS, MAX_CATALOG_STREAM_REGEX_TRANSITIONS,
+    MAX_CATALOG_STREAM_STEPS};
 pub(crate) use content_search::cli::CatalogSearchProgress;
 mod structure_search;
 pub use structure_search::{CatalogStructureSearchError, CatalogStructureSearchMode,

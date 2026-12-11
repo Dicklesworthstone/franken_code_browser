@@ -1395,7 +1395,10 @@ quota. Discovery keeps four bounded metadata pages; source I/O is limited to
 1–4,294,967,296 bytes per invocation. Regex work defaults to 67,108,864 and admits
 0–1,073,741,824 instructions across **all** visited files. It never resets at a
 file, pause or reply-replay boundary. Work spent by an unfinished file remains
-in progress and terminal counters. Exhaustion reports `regex-work-limit` and
+in progress and terminal counters. Empty sources need no matching work and can
+complete with a zero allowance. A query that spends its exact allowance can
+still finish remaining empty members and exclude out-of-scope paths. A source
+that actually needs more work reports `regex-work-limit` and
 incomplete counts. Finite maximum match width, the 1,024-byte pattern limit and
 all existing decoder, scope, resource, count and omission rules still apply.
 
@@ -1408,6 +1411,17 @@ context from the same observation. Finalized prefix matches survive a malformed
 suffix or exhausted scan allowance with explicit partial coverage. A later
 `--skip-matches` window starts a new live observation; it cannot be appended to
 older rows as one immutable scan. Counts without rows use `--count-all --limit 0`.
+
+Progress includes the active file's I/O and matching work; result rows publish
+when a file completes or reaches a terminal scan limit. A soft stop preserves
+finalized file results and discards the unfinished file. Native host receipts
+use `fcb.catalog-stream/1` with `capture_kind: "match-witnesses-with-context"`,
+`regex_syntax: "fcb-bounded-regex/1"`,
+`match_semantics: "leftmost-longest-nonoverlapping"`, and
+`anchor_scope: "observed-stream"`. Each file's anchors apply to its own continuous
+observation. Retrieving a retained witness reports `regex_revalidated: false`:
+its original bytes remain evidence, while its Regex assertions are not tested
+again against the live source.
 
 The additive host entry points are
 `CatalogContentSearchSession::open_regex_with_encoding` and

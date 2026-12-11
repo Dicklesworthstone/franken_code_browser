@@ -817,7 +817,7 @@ fn regex_scoped_windows_retain_each_utf8_and_utf16_spelling_beyond_capture_limit
 }
 
 #[test]
-fn regex_work_is_shared_across_files_and_zero_work_never_opens_a_source() {
+fn regex_work_is_shared_across_files_and_zero_remainder_stops_only_actual_matching_work() {
     let root = Fixture::new();
     root.write("a.rs", b"A1 A22 A333"); root.write("b.rs", b"A1 A22 A333");
     let budget = budget(); let catalog = root.catalog(&budget, 10); let atlas = atlas(&catalog, &budget, 2);
@@ -846,8 +846,8 @@ fn regex_work_is_shared_across_files_and_zero_work_never_opens_a_source() {
             }, || false).unwrap();
         }
         let report = job.finish().unwrap();
-        assert_eq!(opens, index);
-        assert_eq!(report.files_examined(), index);
+        assert_eq!(opens, index + 1);
+        assert_eq!(report.files_examined(), index + 1);
         assert_eq!(report.stats().regex_transitions, limit);
         assert_eq!(report.stats().matches_seen, 3 * index as u64);
         assert_eq!(report.stop_reason(), Some(AtlasStreamStop::RegexWorkLimit));
@@ -858,6 +858,30 @@ fn regex_work_is_shared_across_files_and_zero_work_never_opens_a_source() {
         AtlasStreamLimits::default(), &[], &budget, [allocation(41), allocation(42)]).unwrap().finish().unwrap();
     assert!(empty.is_complete()); assert_eq!(empty.stats().regex_transitions, 0);
     assert_eq!(empty.stop_reason(), None);
+
+    // An unchanged atlas path can now observe an empty source. Do not infer a
+    // matcher cutoff from its old size or from an exhausted query allowance.
+    root.write("b.rs", b"");
+    for (index, (limit, ordinals, expected_matches)) in
+        [(0, vec![1], 0), (exact_first_file, vec![0, 1], 3)].into_iter().enumerate() {
+        let base = 50 + index as u64 * 10;
+        let needle = StreamingNeedle::regex_with_limit(owner(), "A[0-9]{1,3}", limit,
+            &budget, allocation(base)).unwrap();
+        let mut job = AtlasStreamSearch::new_scoped_counting(&atlas, &needle, revision(base * 100), generation(base),
+            AtlasStreamLimits::default(), &ordinals, &budget, [allocation(base + 1), allocation(base + 2)]).unwrap();
+        let mut opens = 0;
+        while job.state() == AtlasStreamState::Pending {
+            job.step(StreamReadStep::default(), generation(base), |_, path| {
+                opens += 1;
+                File::open(root.0.join(path.raw().to_path_buf())).map_err(|_| SourceError::CaptureUnavailable)
+            }, || false).unwrap();
+        }
+        let report = job.finish().unwrap();
+        assert!(report.is_complete()); assert_eq!(report.stop_reason(), None);
+        assert_eq!(opens, ordinals.len()); assert_eq!(report.files_examined(), ordinals.len());
+        assert_eq!(report.stats().regex_transitions, limit);
+        assert_eq!(report.stats().matches_seen, expected_matches);
+    }
 }
 
 #[test]

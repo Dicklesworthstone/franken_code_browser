@@ -12,6 +12,8 @@ mod wire;
 pub(crate) mod cli;
 #[cfg(all(test, unix))]
 mod tests;
+#[cfg(all(test, unix))]
+mod regex_tests;
 
 use std::{mem::size_of, path::Path, sync::Arc};
 use fcb::{ArenaOwnerId, ByteLength, ByteRange, FileId, QueryGeneration, SourceRevision};
@@ -34,6 +36,9 @@ use super::super::{HostResponse, atlas_search::{AtlasSearchError, AtlasSearchSco
 /// One step does one bounded metadata batch, one file admission or one shared
 /// streaming quantum (at most one 16 KiB successful read and 64 primary hits).
 pub const MAX_CATALOG_STREAM_STEPS: usize = 256;
+pub const DEFAULT_CATALOG_STREAM_REGEX_TRANSITIONS: u64 =
+    super::super::atlas_stream_search::DEFAULT_ATLAS_STREAM_REGEX_WORK;
+pub const MAX_CATALOG_STREAM_REGEX_TRANSITIONS: u64 = MAX_ATLAS_STREAM_REGEX_WORK;
 const MAX_DIAGNOSTICS: usize = 32;
 // At most 256 retained rows, each with <= 3 * (12 * 1024) witness/text/context
 // bytes plus 320 neighboring original bytes,
@@ -224,10 +229,19 @@ impl CatalogContentSearchSession {
         Self::open_inner(owner, root, generation, query.as_bytes(), options, policy, encoding, None, canceled)
     }
 
+    /// Discover and stream finite-width Regex using repository discovery rules
+    /// and automatic decoding. One work allowance covers the entire query.
+    pub fn open_regex(owner: ArenaOwnerId, root: &Path, generation: u64, pattern: &str,
+        options: CatalogContentSearchOptions, max_transitions: u64, canceled: impl FnMut() -> bool)
+        -> Result<Self, CatalogContentSearchError> {
+        Self::open_regex_with_encoding(owner, root, generation, pattern, options,
+            CatalogDiscoveryPolicy::RepositoryRules, Encoding::Auto, max_transitions, canceled)
+    }
+
     /// Discover and search finite-width Regex without retaining complete files.
     /// Work is charged across the entire query, including paused active files
-    /// and skipped result windows. A zero allowance produces explicit partial
-    /// coverage before opening an eligible source; it does not mean unlimited.
+    /// and skipped result windows. A zero allowance can complete empty sources;
+    /// a source that requires matching work reports explicit partial coverage.
     /// Unbounded patterns retain their separate complete-capture search route.
     pub fn open_regex_with_encoding(owner: ArenaOwnerId, root: &Path, generation: u64, pattern: &str,
         mut options: CatalogContentSearchOptions, policy: CatalogDiscoveryPolicy, encoding: Encoding,
@@ -528,9 +542,6 @@ impl CatalogContentSearchSession {
         // it even when the last eligible file consumed the exact byte budget.
         if self.io.bytes_read >= self.options.limits.max_scan_bytes { self.stop_reason = Some(Stop::ByteLimit); return Ok(()); }
         if self.io.read_calls >= self.options.limits.max_read_calls { self.stop_reason = Some(Stop::CallLimit); return Ok(()); }
-        if self.regex_work_limit.is_some_and(|limit| self.regex_transitions >= limit) {
-            self.stop_reason = Some(Stop::RegexWorkLimit); return Ok(());
-        }
         let candidate = self.candidate.as_ref().ok_or(CatalogContentSearchError::MissingHit)?;
         let file_id = candidate.file;
         let path = Arc::clone(&candidate.path);
@@ -561,6 +572,9 @@ impl CatalogContentSearchSession {
             self.options.start_after.saturating_sub(self.matches_seen), self.options.count_all_matches,
             &self.catalog.budget, id)?;
         if let Some(limit) = self.regex_work_limit {
+            // Exact exhaustion is not itself a cutoff: an empty source needs
+            // no matching work. Let the file worker decide whether its input
+            // actually exceeds the remaining allowance, including at zero.
             search = search.with_regex_transition_limit(limit.checked_sub(self.regex_transitions)
                 .ok_or(CatalogContentSearchError::IdentityExhausted)?)?;
         }

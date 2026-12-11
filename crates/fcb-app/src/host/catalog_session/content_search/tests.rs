@@ -4,7 +4,7 @@ use super::*;
 use std::{fs, path::PathBuf, sync::atomic::{AtomicU64, Ordering}};
 use super::super::super::atlas_search::AtlasSearchPathKind;
 
-fn fixture(label: &str) -> PathBuf {
+pub(super) fn fixture(label: &str) -> PathBuf {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let path = std::env::temp_dir().join(format!("fcb-catalog-stream-{label}-{}-{}-{}", std::process::id(),
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
@@ -12,11 +12,11 @@ fn fixture(label: &str) -> PathBuf {
     fs::create_dir(&path).unwrap();
     path // Fixtures remain available to the independent qualification runner.
 }
-fn owner(value: u64) -> ArenaOwnerId { ArenaOwnerId::new(value).unwrap() }
-fn counted() -> CatalogContentSearchOptions {
+pub(super) fn owner(value: u64) -> ArenaOwnerId { ArenaOwnerId::new(value).unwrap() }
+pub(super) fn counted() -> CatalogContentSearchOptions {
     CatalogContentSearchOptions { count_all_matches: true, ..CatalogContentSearchOptions::default() }
 }
-fn finish(session: &mut CatalogContentSearchSession) {
+pub(super) fn finish(session: &mut CatalogContentSearchSession) {
     for _ in 0..10_000 {
         if !session.more() { return; }
         let before = session.io;
@@ -31,7 +31,7 @@ fn finish(session: &mut CatalogContentSearchSession) {
     }
     panic!("catalog content scan did not reach a bounded terminal state");
 }
-fn utf16(text: &str, little: bool) -> Vec<u8> {
+pub(super) fn utf16(text: &str, little: bool) -> Vec<u8> {
     let mut bytes = if little { vec![0xff, 0xfe] } else { vec![0xfe, 0xff] };
     for unit in text.encode_utf16() {
         bytes.extend_from_slice(&if little { unit.to_le_bytes() } else { unit.to_be_bytes() });

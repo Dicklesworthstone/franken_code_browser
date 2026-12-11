@@ -299,9 +299,6 @@ impl<'atlas, 'catalog, 'worker, A: AtlasStreamSource> AtlasStreamSearch<'atlas, 
             if position == self.report.eligible_files() { self.report.state = AtlasStreamState::Finished; return Ok(self.state()); }
             let stop = if self.report.stats.bytes_read >= self.report.limits.max_bytes { Some(AtlasStreamStop::ByteLimit) }
                 else if self.report.stats.read_calls >= self.report.limits.max_read_calls { Some(AtlasStreamStop::ReadCallLimit) }
-                else if self.report.regex_transition_limit.is_some_and(|limit| self.report.stats.regex_transitions >= limit) {
-                    Some(AtlasStreamStop::RegexWorkLimit)
-                }
                 else { None };
             if let Some(stop) = stop { self.stop(stop); return Ok(self.state()); }
             let ordinal = self.report.selected_ordinals.as_ref().map_or(position, |values| values[position]);
@@ -323,6 +320,9 @@ impl<'atlas, 'catalog, 'worker, A: AtlasStreamSource> AtlasStreamSearch<'atlas, 
                     self.report.count_all_matches, self.budget, self.worker_allocation) {
                     Ok(search) => {
                         let search = if let Some(limit) = self.report.regex_transition_limit {
+                            // Empty sources can finish at zero remaining work.
+                            // Only an actual worker cutoff makes this query
+                            // partial; spending the exact allowance does not.
                             search.with_regex_transition_limit(limit.checked_sub(self.report.stats.regex_transitions)
                                 .ok_or(AtlasStreamError::InvalidLimits)?)?
                         } else { search };

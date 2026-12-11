@@ -70,6 +70,10 @@ fn continuous_progressive_regex_reaches_large_files_with_distinct_variable_witne
     assert!(!result.get("capture_limits_applied").flag());
     assert_eq!(result.get("scope").text(), "progressively-discovered-whole-files");
     assert_eq!(result.get("mode").text(), "decoded-text-regex");
+    assert_eq!(result.get("capture_kind").text(), "match-witnesses-with-context");
+    assert_eq!(result.get("regex_syntax").text(), "fcb-bounded-regex/1");
+    assert_eq!(result.get("match_semantics").text(), "leftmost-longest-nonoverlapping");
+    assert_eq!(result.get("anchor_scope").text(), "observed-stream");
     let summary = result.get("summary");
     assert!(summary.get("match_count_complete").flag());
     assert_eq!(summary.get("matches_seen").number(), 3);
@@ -81,6 +85,7 @@ fn continuous_progressive_regex_reaches_large_files_with_distinct_variable_witne
     assert_eq!(hits[0].get("original_hex").text(), "69643232");
     let start = source.find("id22").unwrap() as u64;
     assert_eq!(bounds(hits[0].get("original_range")), (start, start + 4));
+    assert_eq!(hits[0].get("context").get("match_range"), hits[0].get("original_range"));
     let (stream_code, rows) = stream(&tree.0, &flags);
     assert_eq!(stream_code, code);
     assert!(!rows[0].get("capture_limits_applied").flag());
@@ -103,6 +108,8 @@ fn continuous_project_regex_decodes_bomless_utf16_and_crosses_read_boundaries() 
             bytes.extend_from_slice(&if little { unit.to_le_bytes() } else { unit.to_be_bytes() });
         }
         tree.file("selected/read.rs", &bytes);
+        tree.file("selected/ignored.rs", b"unread invalid UTF16");
+        tree.file(".gitignore", b"selected/ignored.rs\n");
         tree.file("outside.rs", b"id99!");
         let flags = ["--whole-file", "--regex", "(?:😀)?id[0-9]{2,3}!", "--directory", "selected",
             "--encoding", if little { "utf16le" } else { "utf16be" }, "--count-all"];
@@ -116,8 +123,15 @@ fn continuous_project_regex_decodes_bomless_utf16_and_crosses_read_boundaries() 
             assert_eq!(bounds(hit.get("original_range")), (original_start as u64, original_end as u64));
             assert_eq!(hit.get("matched_text").text(), expected);
             assert_eq!(hit.get("original_hex").text(), hex(&bytes[original_start..original_end]));
+            assert_eq!(hit.get("context").get("match_range"), hit.get("original_range"));
         }
         assert_eq!(result.get("hits").array().len(), 2);
+        assert_eq!(result.get("summary").get("payload_bytes_read").number(), bytes.len() as u64);
+        let (stream_code, rows) = stream(&tree.0, &flags);
+        assert_eq!(stream_code, code);
+        let streamed: Vec<_> = rows.iter().filter(|row| row.get("type").text() == "match")
+            .map(|row| row.get("match")).collect();
+        assert_eq!(streamed, result.get("hits").array().iter().collect::<Vec<_>>());
     }
 }
 
@@ -390,7 +404,7 @@ fn unsupported_patterns_and_scope_options_fail_explicitly_before_member_matching
         assert!(result.get("error").get("code").text().starts_with("REGEX_"));
         assert_eq!(result.get("summary").get("payload_bytes_read").number(), 0);
     }
-    for flags in [vec!["--whole-file"], vec!["--ignore-case"], vec!["--max-files", "10"], vec!["--encoding", "auto"]] {
+    for flags in [vec!["--max-regex-work", "1"], vec!["--ignore-case"], vec!["--max-files", "10"], vec!["--encoding", "auto"]] {
         let mut query = vec!["--regex", "a+"]; query.extend(flags);
         let (code, result) = invoke(&tree.0.join("unused-root"), &query);
         assert_eq!(code, EXIT_ERROR);

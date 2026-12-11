@@ -96,7 +96,7 @@ bound such as {1,80}. At most 255 decoded scalars can belong to one match under\
 the 256-state compiler limit. Lines, word boundaries and matches cross buffers;\n\
 only observed EOF establishes end-of-input assertions. Exact per-hit UTF-8/UTF-16\n\
 spelling and original bytes are retained. --max-regex-work N bounds transitions\n\
-across the entire invocation (default 67108864); zero returns work-limit.\n\
+across the entire invocation (default 67108864); zero stops nonempty observations.\n\
 Unlike retained-window regex, continuous regex stops after proving the result\n\
 limit unless --count-all is supplied. Work/byte limits preserve confirmed prefix\n\
 hits and report partial coverage. Add --progressive with --workspace and an\n\

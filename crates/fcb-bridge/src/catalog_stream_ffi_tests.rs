@@ -35,6 +35,12 @@ fn drain(handle: u64) -> String {
     panic!("bounded C query failed to finish: {report}");
 }
 
+fn open_regex(handle: u64, root: &CStr, pattern: &[u8], encoding: u64, work: u64) -> String {
+    take(unsafe { fcb_catalog_stream_open_regex_with_encoding_policy(handle, root.as_ptr(), 11,
+        pattern.as_ptr(), pattern.len() as u64, 1, 0, std::ptr::null(), std::ptr::null(),
+        0, std::ptr::null(), 32, 64 * 1024 * 1024, 1_048_576, 0, encoding, work) })
+}
+
 #[test]
 fn actual_catalog_stream_c_api_retains_raw_path_utf16_witnesses_after_close() {
     let _guard = FFI_TEST_LOCK.lock().unwrap();
@@ -165,6 +171,9 @@ fn catalog_stream_c_signatures_match_public_header() {
     let _: unsafe extern "C" fn(u64, *const c_char, u64, *const u8, u64, u64, u64, u64,
         u64, *const c_char, *const c_char, u64, *const c_char, u64, u64, u64, u64, u64)
         -> *mut c_char = fcb_catalog_stream_open_with_encoding_policy;
+    let _: unsafe extern "C" fn(u64, *const c_char, u64, *const u8, u64, u64, u64,
+        *const c_char, *const c_char, u64, *const c_char, u64, u64, u64, u64, u64, u64)
+        -> *mut c_char = fcb_catalog_stream_open_regex_with_encoding_policy;
     let _: extern "C" fn(u64) -> *mut c_char = fcb_catalog_stream_info;
     let _: extern "C" fn(u64, u64, u64, u64) -> *mut c_char = fcb_catalog_stream_advance;
     let _: extern "C" fn(u64, u64, u64, u64, u64) -> *mut c_char = fcb_catalog_stream_page;
@@ -173,7 +182,7 @@ fn catalog_stream_c_signatures_match_public_header() {
     let _: extern "C" fn(u64) -> u8 = fcb_catalog_stream_cancel;
     let _: extern "C" fn(u64) -> u8 = fcb_catalog_stream_close;
     let header = include_str!("../include/fcb_catalog_stream.h");
-    for name in ["create", "open", "open_with_encoding_policy", "info", "advance", "page", "hit", "stop", "cancel", "close"] {
+    for name in ["create", "open", "open_with_encoding_policy", "open_regex_with_encoding_policy", "info", "advance", "page", "hit", "stop", "cancel", "close"] {
         let symbol = format!("fcb_catalog_stream_{name}(");
         assert_eq!(header.matches(&symbol).count(), 1, "{symbol}");
     }
@@ -449,4 +458,168 @@ fn explicit_catalog_decoder_and_window_refusals_precede_every_foreign_pointer_re
     assert!(initial.contains("\"status\":\"ok\""), "{initial}");
     assert_eq!(number(&drain(handle), "matches_seen"), 1);
     assert_eq!(fcb_catalog_stream_close(handle), 1);
+}
+
+#[test]
+fn catalog_stream_regex_c_retains_distinct_utf16_and_nul_witnesses_after_close() {
+    let _guard = FFI_TEST_LOCK.lock().unwrap();
+    for (encoding, name, first_hex, last_hex) in [
+        (2, "utf16le", "3ed880dd6900640031003200", "3ed880dd69006400330034003500"),
+        (3, "utf16be", "d83edd800069006400310032", "d83edd8000690064003300340035"),
+    ] {
+        let root = root();
+        let path = root.join("source.rs");
+        let bytes: Vec<_> = "🦀id12 \0 🦀id345".encode_utf16().flat_map(|unit|
+            if encoding == 2 { unit.to_le_bytes() } else { unit.to_be_bytes() }).collect();
+        fs::write(&path, &bytes).unwrap();
+        let croot = CString::new(root.to_str().unwrap()).unwrap();
+        let handle = fcb_catalog_stream_create(); assert_ne!(handle, 0);
+        let mut pattern = r"🦀id[0-9]{2,3}|\0".as_bytes().to_vec();
+        let initial = open_regex(handle, &croot, &pattern, encoding, 64 * 1024 * 1024);
+        pattern.fill(b'x');
+        assert!(initial.contains("\"mode\":\"decoded-text-regex\""), "{initial}");
+        assert!(initial.contains("\"capture_kind\":\"match-witnesses-with-context\""));
+        assert!(initial.contains("\"anchor_scope\":\"observed-stream\""));
+        assert_eq!(number(&initial, "payload_bytes_read"), 0);
+        assert_eq!(number(&initial, "regex_transitions"), 0);
+        let complete = drain(handle);
+        assert!(complete.contains("\"search_complete\":true"), "{complete}");
+        assert!(complete.contains(&format!("\"requested_encoding\":\"{name}\"")));
+        assert_eq!(number(&complete, "matches_seen"), 3);
+        assert_eq!(number(&complete, "retained_hits"), 3);
+        assert_eq!(number(&complete, "payload_bytes_read"), bytes.len() as u64);
+        assert!(number(&complete, "regex_transitions") > 0);
+        let revision = number(&complete, "revision");
+        let page = take(fcb_catalog_stream_page(handle, 11, revision, 1, 2));
+        assert_eq!(number(&page, "payload_bytes_read"), bytes.len() as u64);
+        fs::write(&path, b"the live source changed").unwrap();
+        let pointers = [fcb_catalog_stream_hit(handle, 11, revision, 0),
+            fcb_catalog_stream_hit(handle, 11, revision, 1),
+            fcb_catalog_stream_hit(handle, 11, revision, 2)];
+        assert_eq!(fcb_catalog_stream_close(handle), 1);
+        // Every returned string owns its response even after the source and
+        // native session have gone away; each variable-length hit owns its bytes.
+        for (pointer, start, end, original) in [
+            (pointers[0], 0, 12, first_hex), (pointers[1], 14, 16, "0000"),
+            (pointers[2], 18, 32, last_hex),
+        ] {
+            let hit = take(pointer);
+            assert!(hit.contains(&format!("\"original_range\":{{\"start\":\"{start}\",\"end\":\"{end}\"}}")), "{hit}");
+            assert!(hit.contains(&format!("\"original_hex\":\"{original}\"")), "{hit}");
+            assert!(hit.contains("\"additional_source_bytes_read\":\"0\""));
+        }
+    }
+}
+
+#[test]
+fn catalog_stream_regex_c_shares_work_across_files_and_completes_empty_zero_work() {
+    let _guard = FFI_TEST_LOCK.lock().unwrap();
+    let reference = root();
+    let text = b"r1 ".repeat(1024);
+    fs::write(reference.join("one.rs"), &text).unwrap();
+    let reference = CString::new(reference.to_str().unwrap()).unwrap();
+    let single = fcb_catalog_stream_create(); assert_ne!(single, 0);
+    assert!(open_regex(single, &reference, b"r[0-9]", 0, 64 * 1024 * 1024).contains("\"status\":\"ok\""));
+    let single_report = drain(single);
+    assert!(single_report.contains("\"search_complete\":true"), "{single_report}");
+    let one_file_work = number(&single_report, "regex_transitions");
+    assert!(one_file_work > 1);
+    assert_eq!(fcb_catalog_stream_close(single), 1);
+
+    let files = root();
+    for name in ["a.rs", "b.rs", "c.rs"] { fs::write(files.join(name), &text).unwrap(); }
+    let files = CString::new(files.to_str().unwrap()).unwrap();
+    let handle = fcb_catalog_stream_create(); assert_ne!(handle, 0);
+    let allowance = one_file_work + one_file_work / 2;
+    assert!(open_regex(handle, &files, b"r[0-9]", 0, allowance).contains("\"status\":\"ok\""));
+    let partial = drain(handle);
+    assert!(partial.contains("\"stop_reason\":\"regex-work-limit\""), "{partial}");
+    assert!(partial.contains("\"search_complete\":false"));
+    assert!(partial.contains("\"match_count_complete\":false"));
+    assert_eq!(number(&partial, "files_examined"), 2);
+    assert_eq!(number(&partial, "max_regex_work"), allowance);
+    assert_eq!(number(&partial, "regex_transitions"), allowance);
+    assert!(number(&partial, "matches_seen") >= 1024);
+    assert!(number(&partial, "matches_seen") < 3072);
+    assert!(number(&partial, "payload_bytes_read") <= 2 * text.len() as u64);
+    assert_eq!(fcb_catalog_stream_close(handle), 1);
+
+    let empty = root();
+    fs::write(empty.join("a.rs"), b"").unwrap();
+    fs::write(empty.join("b.rs"), b"").unwrap();
+    let cempty = CString::new(empty.to_str().unwrap()).unwrap();
+    for nonempty in [false, true] {
+        if nonempty { fs::write(empty.join("a.rs"), b"r1").unwrap(); }
+        let handle = fcb_catalog_stream_create(); assert_ne!(handle, 0);
+        assert!(open_regex(handle, &cempty, b"r[0-9]", 0, 0).contains("\"status\":\"ok\""));
+        let report = drain(handle);
+        assert_eq!(number(&report, "regex_transitions"), 0);
+        assert_eq!(number(&report, "matches_seen"), 0);
+        if nonempty {
+            assert!(report.contains("\"stop_reason\":\"regex-work-limit\""), "{report}");
+            assert!(report.contains("\"search_complete\":false"));
+        } else {
+            assert!(report.contains("\"search_complete\":true"), "{report}");
+            assert_eq!(number(&report, "files_examined"), 2);
+            assert_eq!(number(&report, "payload_bytes_read"), 0);
+        }
+        assert_eq!(fcb_catalog_stream_close(handle), 1);
+    }
+}
+
+#[test]
+fn catalog_stream_regex_c_refuses_invalid_inputs_without_fallback_and_recovers_idle_cancel() {
+    let _guard = FFI_TEST_LOCK.lock().unwrap();
+    let handle = fcb_catalog_stream_create(); assert_ne!(handle, 0);
+    let dangling = std::ptr::NonNull::<u8>::dangling().as_ptr();
+    for (index, invalid) in [(0, 0), (1, 0), (1, 1025), (1, u64::MAX), (2, 2),
+        (3, u64::MAX), (4, 4), (5, 257), (6, 0), (6, 4 * 1024 * 1024 * 1024 + 1),
+        (7, 0), (7, 1_048_577), (8, 2), (9, 4), (10, 1024 * 1024 * 1024 + 1)] {
+        let mut args = [11, 1, 1, 0, 0, 32, 1024, 1024, 0, 0, 64 * 1024 * 1024];
+        args[index] = invalid;
+        let [generation, length, count, start, kind, rows, bytes, calls, policy, encoding, work] = args;
+        let error = take(unsafe { fcb_catalog_stream_open_regex_with_encoding_policy(handle, dangling.cast(), generation,
+            dangling, length, count, start, dangling.cast(), dangling.cast(), kind,
+            dangling.cast(), rows, bytes, calls, policy, encoding, work) });
+        assert!(error.contains("CATALOG_STREAM_HANDLE_INVALID_ARGUMENT"), "{error}");
+        assert!(error.len() < 4096);
+        assert!(take(fcb_catalog_stream_info(handle)).contains("CATALOG_STREAM_HANDLE_NOT_OPEN"));
+    }
+    let root = root();
+    fs::write(root.join("source.rs"), b"id12").unwrap();
+    let root = CString::new(root.to_str().unwrap()).unwrap();
+    for (root_pointer, pattern, length) in [(root.as_ptr(), std::ptr::null(), 1),
+        (std::ptr::null(), b"id12".as_ptr(), 4), (root.as_ptr(), b"\xff".as_ptr(), 1)] {
+        let error = take(unsafe { fcb_catalog_stream_open_regex_with_encoding_policy(handle, root_pointer, 11,
+            pattern, length, 1, 0, std::ptr::null(), std::ptr::null(), 0,
+            std::ptr::null(), 32, 1024, 1024, 0, 0, 1024) });
+        assert!(error.contains("CATALOG_STREAM_HANDLE_INVALID_ARGUMENT"), "{error}");
+        assert!(take(fcb_catalog_stream_info(handle)).contains("CATALOG_STREAM_HANDLE_NOT_OPEN"));
+    }
+    for (pattern, code) in [("a+", "REGEX_UNBOUNDED_MATCH"), ("a?", "REGEX_NULLABLE_PATTERN"),
+        ("(?i:a)", "REGEX_UNSUPPORTED_SYNTAX")] {
+        let error = open_regex(handle, &root, pattern.as_bytes(), 0, 1024);
+        assert!(error.contains(code), "{error}");
+        assert!(take(fcb_catalog_stream_info(handle)).contains("CATALOG_STREAM_HANDLE_NOT_OPEN"));
+    }
+    for mode in [3, 4] {
+        let error = open(handle, &root, b"id[0-9]{2}", mode, 1);
+        assert!(error.contains("CATALOG_STREAM_HANDLE_INVALID_ARGUMENT"), "{error}");
+        assert!(take(fcb_catalog_stream_info(handle)).contains("CATALOG_STREAM_HANDLE_NOT_OPEN"));
+    }
+    let initial = open_regex(handle, &root, b"id[0-9]{2}", 0, 1024);
+    assert!(initial.contains("\"status\":\"ok\""), "{initial}");
+    // Cancel interrupts work currently using an epoch. An idle query remains
+    // recoverable, whereas close always retires the handle and its authority.
+    assert_eq!(fcb_catalog_stream_cancel(handle), 1);
+    let recovered = take(fcb_catalog_stream_info(handle));
+    assert!(recovered.contains("\"status\":\"ok\""), "{recovered}");
+    assert_eq!(number(&recovered, "payload_bytes_read"), 0);
+    let complete = drain(handle);
+    assert_eq!(number(&complete, "matches_seen"), 1);
+    let revision = number(&complete, "revision");
+    assert_eq!(fcb_catalog_stream_close(handle), 1);
+    assert_eq!(fcb_catalog_stream_cancel(handle), 0);
+    assert_eq!(fcb_catalog_stream_close(handle), 0);
+    assert!(take(fcb_catalog_stream_hit(handle, 11, revision, 0)).contains("CATALOG_STREAM_HANDLE_UNKNOWN"));
 }

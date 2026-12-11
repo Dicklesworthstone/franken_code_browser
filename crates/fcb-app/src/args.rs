@@ -552,15 +552,20 @@ mod tests {
             let base = ["search", "root", "--workspace", "--whole-file", "--progressive", policy,
                 "--regex", "id[0-9]{1,8}"];
             for output in ["--json", "--stream"] {
-                let mut input = args(&base);
-                input.extend(args(&["--directory", "src", "--encoding", "utf16be", "--count-all",
-                    "--limit", "0", "--skip-matches", "9007199254740993", "--max-regex-work", "1073741824", output]));
-                let parsed = parse(&input).unwrap();
-                assert!(parsed.progressive && parsed.whole_file && parsed.count_all);
-                assert_eq!(parsed.encoding, Encoding::Utf16Be);
-                assert_eq!(parsed.max_regex_work, 1_073_741_824);
-                assert_eq!(parsed.skip_matches, 9_007_199_254_740_993);
-                assert_eq!(parsed.stream, output == "--stream");
+                for encoding in ["auto", "utf8", "utf16le", "utf16be"] {
+                    for work in ["0", "67108864", "1073741824"] {
+                        let mut input = args(&base);
+                        input.extend(args(&["--directory", "src", "--encoding", encoding, "--count-all",
+                            "--limit", "0", "--skip-matches", "9007199254740993", "--max-regex-work", work, output]));
+                        let parsed = parse(&input).unwrap();
+                        assert!(parsed.progressive && parsed.whole_file && parsed.count_all);
+                        assert_eq!(parsed.encoding.name(), encoding);
+                        assert_eq!(parsed.max_regex_work.to_string(), work);
+                        assert_eq!(parsed.skip_matches, 9_007_199_254_740_993);
+                        assert_eq!(parsed.limit, 0);
+                        assert_eq!(parsed.stream, output == "--stream");
+                    }
+                }
             }
             for suffix in [vec!["--ignore-case"], vec!["--max-regex-work", "1073741825"],
                 vec!["--limit", "0"], vec!["--max-files", "1"], vec!["--max-file-bytes", "1"],
@@ -568,9 +573,9 @@ mod tests {
                 let mut input = args(&base); input.extend(args(&suffix));
                 assert!(parse(&input).is_err(), "{suffix:?}");
             }
-            let mut zero = args(&base); zero.extend(args(&["--max-regex-work", "0"]));
-            assert_eq!(parse(&zero).unwrap().max_regex_work, 0);
         }
+        assert!(parse(&args(&["search", "root", "--workspace", "--progressive", "--respect-ignores",
+            "--regex", "a+", "--max-regex-work", "1"])).is_err());
     }
 
     #[test]
