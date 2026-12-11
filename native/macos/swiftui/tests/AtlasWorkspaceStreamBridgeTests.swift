@@ -5,6 +5,7 @@ import Foundation
 @_silgen_name("workspace_stream_fixture_raw_expected") private func rawExpected(_ bytes: UnsafePointer<UInt8>?, _ count: UInt64)
 @_silgen_name("workspace_stream_fixture_scope") private func scope(_ value: UInt32)
 @_silgen_name("workspace_stream_fixture_discovery_policy") private func discoveryPolicy(_ value: UInt64)
+@_silgen_name("workspace_stream_fixture_regex_expected") private func regexExpected(_ work: UInt64, _ counted: UInt64, _ start: UInt64)
 @_silgen_name("workspace_stream_fixture_count") private func count(_ kind: UInt32) -> UInt32
 @_silgen_name("workspace_stream_fixture_allocations") private func allocations() -> UInt32
 @_silgen_name("workspace_stream_fixture_frees") private func frees() -> UInt32
@@ -21,6 +22,44 @@ private final class WorkspaceProgressCopies: @unchecked Sendable {
 }
 
 @main private enum AtlasWorkspaceStreamBridgeTests {
+
+    private static func regexArgumentsAndLifetimes() throws {
+        let transport = AtlasWorkspaceStreamTransport.native, owner: UInt64 = 0xfedcba9876543210
+        let pattern = "(?:exact é😀|ERROR[^\\n]{0,120})"
+        for work in [UInt64(0), AtlasWorkspaceStreamLimits.regexWork, AtlasWorkspaceStreamLimits.maximumRegexWork] {
+            for counted in [false, true] {
+                for start in [UInt64(0), 9_007_199_254_740_993] {
+                    reset(); scope(1); regexExpected(work, counted ? 1 : 0, start)
+                    let request = try AtlasWorkspaceStreamRequest(needle: pattern, maximumScanBytes: 1 << 32,
+                        fileScope: .init(extensions: ["rs", "swift"], filenames: ["Cargo.toml"]),
+                        pathScope: .init(kind: .directory, path: "src/é"),
+                        countAllMatches: counted, mode: .regex, pageStartAfter: start, maximumRegexWork: work)
+                    let found = try transport.search(owner, request, AtlasSearchCancellation())
+                    precondition(found == "{\"fixture\":\"workspace-stream\"}" && count(41) == 1 && count(42) == 0)
+                    let copied = WorkspaceProgressCopies(), stop = AtlasWorkspaceStreamStop()
+                    _ = try transport.progressiveSearch!(owner, request, AtlasSearchCancellation(), stop) {
+                        copied.append($0); stop.requestStop()
+                    }
+                    precondition(count(42) == 1 && count(12) == 1 && copied.values.count == 1 && allocations() == frees())
+                    let canceled = AtlasSearchCancellation(); canceled.cancel()
+                    do {
+                        _ = try transport.search(owner, request, canceled)
+                        preconditionFailure("Canceled Regex crossed the ABI")
+                    } catch AtlasWorkspaceStreamError.canceled { }
+                    precondition(count(41) == 1)
+                    mode(8)
+                    do {
+                        _ = try transport.progressiveSearch!(owner, request, AtlasSearchCancellation(), AtlasWorkspaceStreamStop()) { _ in
+                            preconditionFailure("Malformed Regex progress escaped its borrowed range")
+                        }
+                        preconditionFailure("Malformed Regex progress accepted")
+                    } catch AtlasWorkspaceStreamError.invalidResponse { }
+                    precondition(count(13) == 1 && allocations() == frees())
+                }
+            }
+        }
+        reset()
+    }
 
     private static func scopedCatalogOpening() throws {
         let directory = try AtlasSearchCatalogScope(directory: [0x73, 0x72, 0x63, 0x2f, 0xff, 0x5c])
@@ -91,6 +130,7 @@ private final class WorkspaceProgressCopies: @unchecked Sendable {
     }
 
     static func main() throws {
+        try regexArgumentsAndLifetimes()
         try scopedCatalogOpening()
         try unsupportedEncoding()
         reset()

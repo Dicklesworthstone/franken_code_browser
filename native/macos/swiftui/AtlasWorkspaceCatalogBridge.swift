@@ -15,6 +15,13 @@ import Foundation
     _ extensions: UnsafePointer<CChar>?, _ filenames: UnsafePointer<CChar>?,
     _ pathKind: UInt64, _ path: UnsafePointer<CChar>?, _ maximumMatches: UInt64,
     _ maximumBytes: UInt64, _ maximumCalls: UInt64, _ policy: UInt64) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("fcb_catalog_stream_open_regex_with_encoding_policy") private func catalogStreamOpenRegexWithEncodingPolicy(
+    _ owner: UInt64, _ root: UnsafePointer<CChar>?, _ generation: UInt64,
+    _ pattern: UnsafePointer<UInt8>?, _ patternBytes: UInt64, _ countAll: UInt64, _ startAfter: UInt64,
+    _ extensions: UnsafePointer<CChar>?, _ filenames: UnsafePointer<CChar>?,
+    _ pathKind: UInt64, _ path: UnsafePointer<CChar>?, _ maximumMatches: UInt64,
+    _ maximumBytes: UInt64, _ maximumCalls: UInt64, _ policy: UInt64,
+    _ encoding: UInt64, _ maximumRegexWork: UInt64) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("fcb_catalog_stream_advance") private func catalogStreamAdvance(
     _ owner: UInt64, _ generation: UInt64, _ revision: UInt64, _ steps: UInt64) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("fcb_catalog_stream_page") private func catalogStreamPage(
@@ -62,6 +69,13 @@ private func catalogStreamOpen(owner: UInt64, root: String, generation: UInt64,
         try bytes.withUnsafeBufferPointer { query in
             try request.fileScope.withCStrings { extensions, filenames in
                 try request.pathScope.withCString { kind, path in
+                    if request.mode == .regex {
+                        return try catalogStreamTake(catalogStreamOpenRegexWithEncodingPolicy(owner, root, generation,
+                            query.baseAddress, UInt64(query.count), request.countAllMatches ? 1 : 0,
+                            request.pageStartAfter, extensions, filenames, kind, path,
+                            request.maximumMatches, request.maximumScanBytes, request.maximumReadCalls,
+                            request.discoveryPolicy.rawValue, request.encoding.abi, request.maximumRegexWork))
+                    }
                     if request.rawNeedle != nil {
                         return try catalogStreamTake(catalogStreamOpenRawWithPolicy(owner, root, generation,
                             query.baseAddress, UInt64(query.count), request.countAllMatches ? 1 : 0,

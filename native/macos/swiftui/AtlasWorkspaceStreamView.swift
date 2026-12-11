@@ -30,7 +30,7 @@ import AppKit
                 .font(.system(.caption, design: .monospaced)).textSelection(.enabled).lineLimit(2)
             Text(verbatim: "Search scope: " + presentation.source.scopeDescription)
                 .font(.callout).textSelection(.enabled).lineLimit(3)
-            Text("Search text, original bytes, expressions or whole identifiers in the selected location and file types, including large files. No per-file byte cap applies; the total byte budget limits the scan.")
+            Text("Search text, original bytes, expressions, whole identifiers or finite-length Regex in the selected location and file types, including large files. No per-file byte cap applies; the total byte budget limits the scan.")
                 .font(.caption).foregroundStyle(.secondary)
             Text(presentation.source.pathScope.isVisible
                 ? "This sheet keeps the displayed files and file-type selection fixed. Discovery uses the same file or folder focus and ignore policy as the atlas; missing requested paths are reported as incomplete coverage."
@@ -101,9 +101,13 @@ import AppKit
                         Text("Encoding: Auto (BOM)").font(.caption).foregroundStyle(.secondary)
                             .help("This frozen atlas-file search supports UTF-8 and BOM-declared UTF-16. Choose Workspace, Folder or File scope to select an explicit decoder.")
                     }
-                    Toggle("Match case", isOn: Binding(get: { model.caseSensitive },
-                        set: { model.caseSensitive = $0 })).toggleStyle(.checkbox)
-                        .help("When off, use Unicode lowercase matching while retaining the original spelling and byte ranges")
+                    if model.mode == .regex {
+                        Text("Case-sensitive Regex").font(.caption).foregroundStyle(.secondary)
+                    } else {
+                        Toggle("Match case", isOn: Binding(get: { model.caseSensitive },
+                            set: { model.caseSensitive = $0 })).toggleStyle(.checkbox)
+                            .help("When off, use Unicode lowercase matching while retaining the original spelling and byte ranges")
+                    }
                 }
                 Toggle("Count all matches", isOn: Binding(get: { model.effectiveCountAllMatches },
                     set: { model.countAllMatches = $0 })).toggleStyle(.checkbox)
@@ -118,14 +122,25 @@ import AppKit
                         : "The search stops when the result limit is reached.")
                     .font(.caption).foregroundStyle(.secondary)
             }
-            if model.mode == .hexBytes {
+            if model.mode == .regex {
+                HStack(alignment: .top, spacing: 10) {
+                    Picker("Regex work", selection: $model.regexWork) {
+                        Text("64 Mi units").tag(AtlasWorkspaceStreamLimits.regexWork)
+                        Text("256 Mi units").tag(UInt64(256 * 1024 * 1024))
+                        Text("1 Gi units").tag(AtlasWorkspaceStreamLimits.maximumRegexWork)
+                    }.frame(width: 235)
+                        .help("Bounds matcher instructions and comparisons across the whole search, separately from file I/O. Continue uses the same remaining allowance.")
+                    Text("Use bounded counts such as {1,80}, alternatives, groups, classes, word boundaries and m/s flags. Patterns require a finite maximum match length, with up to 255 matched scalars. Unbounded *, + and {m,} remain available in Search project Regex. Counts and highlights use the exact retained match, which can differ in length for each result.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            } else if model.mode == .hexBytes {
                 Text("Enter complete hexadecimal byte pairs, with optional spaces or newlines between pairs (1–1024 bytes). Matches can include NUL, BOMs, malformed text or partial character encodings. Results keep exact bytes and do not claim a text spelling.")
                     .font(.caption).foregroundStyle(.secondary)
             } else if model.mode == .occurrences {
                 Text("Occurrences match one complete identifier with the selected case policy, including comments and literals. ASCII letters, digits, _ and $ are token characters; an identifier cannot start with an ASCII digit. Non-ASCII runs use conservative boundaries. These are text candidates, without compiler resolution.")
                     .font(.caption).foregroundStyle(.secondary)
             } else if model.mode == .expression {
-                Text("Use literal terms, quoted phrases, -excluded terms, path: and lang: filters. The first positive literal supplies matches and highlights. Every required or excluded term is checked through the end of the same file observation before that file supplies hits. Regular expressions are unavailable.")
+                Text("Use literal terms, quoted phrases, -excluded terms, path: and lang: filters. The first positive literal supplies matches and highlights. Every required or excluded term is checked through the end of the same file observation before that file supplies hits. Choose Regex for a regular-expression pattern.")
                     .font(.caption).foregroundStyle(.secondary)
             }
             HStack {
@@ -143,7 +158,8 @@ import AppKit
                     ? "Up to 256 retained results · whole-identifier text candidates"
                     : model.mode == .expression
                         ? "Up to 256 retained results · primary literal matches"
-                        : "Up to 256 retained results · literal text, not regular expressions")
+                        : model.mode == .regex ? "Up to 256 retained results · exact Regex match witnesses"
+                        : "Up to 256 retained results · literal text")
                     .font(.caption).foregroundStyle(.secondary)
             }
             if let progress = model.progress {
@@ -160,6 +176,10 @@ import AppKit
                         .font(.caption).foregroundStyle(.secondary)
                     if let expression = progress.summary.expression {
                         Text("Expression path/language filters excluded \(expression.excludedFiles) of \(progress.summary.eligibleFiles) location/type-eligible files.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    if let regex = progress.summary.regex {
+                        Text("Regex work: \(regex.transitions) of \(regex.maximumWork) units across all files")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                     Text("Matches from finalized files appear below. The unfinished file contributes byte progress; its matches remain pending.")
@@ -195,6 +215,7 @@ import AppKit
         .onDisappear { presentation.close() }
         .onChange(of: model.queryText) { _, _ in copyNotice = "" }
         .onChange(of: model.scanBytes) { _, _ in copyNotice = "" }
+        .onChange(of: model.regexWork) { _, _ in copyNotice = "" }
         .onChange(of: model.countAllMatches) { _, _ in copyNotice = "" }
         .onChange(of: model.caseSensitive) { _, _ in copyNotice = "" }
         .onChange(of: model.mode) { _, _ in copyNotice = "" }
@@ -337,6 +358,11 @@ import AppKit
                     Text("This is a primary-literal match from a file observation that satisfied the expression. Other predicates were checked across that same file observation.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
+                if let regex = summary.regex {
+                    Text(verbatim: "Regex: " + regex.pattern).font(.caption).textSelection(.enabled)
+                    Text("This exact match was verified in its original file observation. File anchors, word boundaries and longest-match decisions remain tied to that search.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 ScrollView([.horizontal, .vertical]) {
                     VStack(alignment: .leading, spacing: 8) {
                         if let context = witness.context, let parts = context.parts {
@@ -386,10 +412,14 @@ import AppKit
                     .disabled(!model.canReadCurrentContext)
                 Text(witness.isRaw
                     ? "Opens the current pathname as a separate observation with an explicit UTF-8 display. The original bytes are compared independently of text boundaries; no text highlight is invented. Bytes outside the decoded page remain unverified."
-                    : "Explicitly opens the current canonical pathname under this project's access grant. The retained literal must match the newly read original bytes before a highlight is applied.")
+                    : "Explicitly opens the current canonical pathname under this project's access grant. The retained match must agree with the newly read original bytes before a highlight is applied.")
                     .font(.caption).foregroundStyle(.secondary)
                 if summary.expression != nil {
                     Text("Current context rechecks only these primary literal bytes. It does not recheck the expression's other required or excluded terms against the current file.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                if summary.regex != nil {
+                    Text("Current context rechecks only the retained match bytes. It does not recheck Regex anchors, word boundaries or longest-match alternatives against the changed file.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
             } else if let selected = model.previewTarget {

@@ -1037,8 +1037,10 @@ struct AtlasObservedReaderExternalMatch: Sendable {
     let encoding: AtlasObservedReaderEncoding
     let text, originalHex: String
     private var isRaw = false
+    private var isRegex = false
     init(input: AtlasObservedReaderInput, range: AtlasObservedByteRange,
-         encoding: AtlasObservedReaderEncoding, text: String, originalHex: String) throws {
+         encoding: AtlasObservedReaderEncoding, text: String, originalHex: String,
+         regexWitness: Bool = false) throws {
         guard !text.isEmpty, text.utf8.count <= AtlasObservedReaderSearchLimits.maximumWitnessBytes * 2,
               range.count <= UInt64(AtlasObservedReaderSearchLimits.maximumWitnessBytes) else {
             throw AtlasObservedReaderError.invalidInput
@@ -1048,7 +1050,11 @@ struct AtlasObservedReaderExternalMatch: Sendable {
               originalHex == AtlasObservedReaderWire.hex(bytes),
               encoding == .utf8 || range.start % 2 == 0 else { throw AtlasObservedReaderError.invalidInput }
         self.input = input; self.range = range; self.encoding = encoding
-        self.text = text; self.originalHex = originalHex
+        self.text = text; self.originalHex = originalHex; self.isRegex = regexWitness
+        if regexWitness {
+            guard AtlasObservedReaderSearchRequest.validRegexWitnessText(text, hex: originalHex,
+                range: range, encoding: encoding) else { throw AtlasObservedReaderError.invalidInput }
+        }
         _ = try request()
     }
     /// A raw witness selects no source decoder. The independent current reader
@@ -1077,7 +1083,11 @@ struct AtlasObservedReaderExternalMatch: Sendable {
             return bytes[start..<(start + count)].elementsEqual(originalHex.utf8)
                 ? .verified(selection: nil) : .changed
         }
-        return Self.verifyLiteral(context: page, range: range, encoding: encoding, text: text, originalHex: originalHex)
+        let result = Self.verifyLiteral(context: page, range: range, encoding: encoding, text: text, originalHex: originalHex)
+        if isRegex, case .verified(let selection) = result {
+            return .regexMatchVerified(selection: selection)
+        }
+        return result
     }
     static func verifyLiteral(context page: AtlasObservedReaderPage, range: AtlasObservedByteRange,
                               encoding: AtlasObservedReaderEncoding, text: String,

@@ -241,19 +241,22 @@ private final class AtlasWorkspaceStreamProgressMailbox: @unchecked Sendable {
     private(set) var reportAuthorized = false
     private(set) var notice = "Open the project catalog, then search the selected location and file types."
     var queryText: String {
-        didSet { if !oldValue.utf8.elementsEqual(queryText.utf8) { revokeQuery() } }
+        didSet { if !oldValue.utf8.elementsEqual(queryText.utf8) { revokeQuery(keepingEvidence: keepsRegexEvidence) } }
     }
     var scanBytes: UInt64 = AtlasWorkspaceStreamLimits.scanBytes {
-        didSet { if oldValue != scanBytes { revokeQuery() } }
+        didSet { if oldValue != scanBytes { revokeQuery(keepingEvidence: keepsRegexEvidence) } }
+    }
+    var regexWork: UInt64 = AtlasWorkspaceStreamLimits.regexWork {
+        didSet { if oldValue != regexWork { revokeQuery(keepingEvidence: true) } }
     }
     var countAllMatches = false {
-        didSet { if oldValue != countAllMatches { revokeQuery() } }
+        didSet { if oldValue != countAllMatches { revokeQuery(keepingEvidence: keepsRegexEvidence) } }
     }
     var caseSensitive = true {
-        didSet { if oldValue != caseSensitive { revokeQuery() } }
+        didSet { if oldValue != caseSensitive { revokeQuery(keepingEvidence: keepsRegexEvidence) } }
     }
     var mode: AtlasWorkspaceStreamMode = .text {
-        didSet { if oldValue != mode { revokeQuery() } }
+        didSet { if oldValue != mode { revokeQuery(keepingEvidence: keepsRegexEvidence || oldValue == .regex) } }
     }
     var encoding: AtlasWorkspaceStreamEncoding = .automatic {
         didSet { if oldValue != encoding { revokeQuery(keepingEvidence: true) } }
@@ -284,6 +287,7 @@ private final class AtlasWorkspaceStreamProgressMailbox: @unchecked Sendable {
     static func retryRetirements() { AtlasWorkspaceStreamRetirement.shared.retry() }
 
     var effectiveCountAllMatches: Bool { mode == .expression || countAllMatches }
+    private var keepsRegexEvidence: Bool { mode == .regex || report?.summary.request.mode == .regex }
     var supportsExplicitEncoding: Bool { transport.supportsExplicitEncoding && transport.catalogSearch != nil }
     var supportsDiscoveryPolicy: Bool {
         transport.supportsDiscoveryPolicy && transport.catalogSearch != nil && authority?.pathScope.isVisible == false
@@ -310,7 +314,7 @@ private final class AtlasWorkspaceStreamProgressMailbox: @unchecked Sendable {
             countAllMatches: effectiveCountAllMatches, caseSensitive: caseSensitive,
             mode: mode, pageStartAfter: startAfter, discoveryPolicy: discoveryPolicy,
             catalogScope: transport.retainedCatalogScope,
-            encoding: mode == .hexBytes ? .automatic : encoding)
+            encoding: mode == .hexBytes ? .automatic : encoding, maximumRegexWork: regexWork)
     }
     var canRefresh: Bool { !closed && authority != nil }
     var canPause: Bool {
@@ -618,7 +622,8 @@ private final class AtlasWorkspaceStreamProgressMailbox: @unchecked Sendable {
     }
 
     /// This is an explicit new open under the current native root grant. Only
-    /// matching literal bytes can earn a highlight in the new observed page.
+    /// matching original bytes can earn a highlight in the new observed page.
+    /// Regex assertions retain their original observation; they are not replayed.
     func readCurrentContext(transport: AtlasObservedReaderTransport) {
         guard canReadCurrentContext, let witness = displayedWitness, let authority,
               let root = String(bytes: witness.target.identity.root, encoding: .utf8) else { return }
@@ -627,7 +632,8 @@ private final class AtlasWorkspaceStreamProgressMailbox: @unchecked Sendable {
             let match: AtlasObservedReaderExternalMatch
             if let encoding = witness.target.hit.encoding {
                 match = try AtlasObservedReaderExternalMatch(input: input, range: witness.target.hit.range,
-                    encoding: encoding, text: witness.text, originalHex: witness.originalHex)
+                    encoding: encoding, text: witness.text, originalHex: witness.originalHex,
+                    regexWitness: (progress?.summary ?? report?.summary)?.request.mode == .regex)
             } else {
                 match = try AtlasObservedReaderExternalMatch(input: input, range: witness.target.hit.range,
                     originalHex: witness.originalHex)

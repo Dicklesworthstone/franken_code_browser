@@ -511,6 +511,10 @@ private struct AtlasPreparedProjectRefresh: Sendable {
     }
 
     private func openWorkspaceStreamSearch() {
+        openWorkspaceStreamSearch(continuousRegex: false)
+    }
+
+    private func openWorkspaceStreamSearch(continuousRegex: Bool) {
         guard let authority = snapshotExportSource else { return }
         let pathScope: AtlasSearchPathScope
         let streamTransport: AtlasWorkspaceStreamTransport
@@ -537,7 +541,7 @@ private struct AtlasPreparedProjectRefresh: Sendable {
         let source = AtlasWorkspaceStreamSource(root: authority.root,
             project: authority.identity.project, browserOwner: authority.identity.browserOwner,
             access: authority.access, fileScope: types, pathScope: pathScope)
-        if searchMode == .regex {
+        if searchMode == .regex && !continuousRegex {
             workspaceStructureSearch = AtlasWorkspaceStructurePresentation(source: source, query: query,
                 mode: .regex, nameMode: .contains, caseSensitive: true,
                 discoveryPolicy: projectBrowser.discoveryPolicy, transport: .regex)
@@ -550,7 +554,7 @@ private struct AtlasPreparedProjectRefresh: Sendable {
             workspaceStreamSearch = AtlasWorkspaceStreamPresentation(source: source,
                 query: query, caseSensitive: searchCaseSensitive,
                 countAllMatches: searchCountAllMatches,
-                mode: searchMode == .occurrences ? .occurrences : searchMode == .expression ? .expression : .text,
+                mode: continuousRegex ? .regex : searchMode == .occurrences ? .occurrences : searchMode == .expression ? .expression : .text,
                 transport: streamTransport)
         }
     }
@@ -1420,6 +1424,14 @@ private struct AtlasPreparedProjectRefresh: Sendable {
                 ? "Discover symbols or Markdown headings beyond the atlas file-count limit. The sheet keeps the selected location, file types and discovery policy fixed and reports sources it cannot analyze."
                 : "Search text with optional Unicode lowercase matching in the selected location and file types, including sources beyond capture limits. The sheet keeps this scope fixed and offers a total I/O budget.")
             .padding(.horizontal, 10).padding(.top, 8)
+            if searchMode == .regex {
+                Button { openWorkspaceStreamSearch(continuousRegex: true) } label: {
+                    Label("Search Regex in large files…", systemImage: "doc.text.magnifyingglass")
+                }
+                .disabled(snapshotExportSource == nil)
+                .help("Stream finite-length Regex through the selected project, folder, file or frozen visible scope beyond complete-capture limits. Choose separate source-I/O and matcher-work budgets; retain exact matches and excerpts with pause and continuation.")
+                .padding(.horizontal, 10).padding(.top, 4)
+            }
             if wantsCapturedIndex {
                 Text("The first search captures the selected scope. Later queries reuse those bytes; Refresh captures the current scope and file edits. Limits within that scope: 4096 files, 1 MiB per file, 32 MiB total.")
                     .font(.caption2).foregroundStyle(.secondary)

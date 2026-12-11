@@ -2246,6 +2246,70 @@ Unicode witnesses, wide match selection and activation while discovery
 continues. These sources have not been compiled or executed in this code-first
 session; independent executable and physical-Mac qualification remain pending.
 
+### Continuous Regex across large projects
+
+Select **Regex** in the project sidebar, then **Search Regex in large files…**.
+You can also choose **Regex** inside the existing **Search large project
+files…** sheet. This route uses the continuous first-party matcher through files
+beyond the 1 MiB complete-capture ceiling. Workspace, folder and exact-file
+scopes use progressive discovery; visible-atlas scope preserves the explicitly
+selected file set. File types, native access and discovery policy still apply.
+
+Use finite-width patterns such as `id[0-9]{1,8}`, `\bTODO\b|\bFIXME\b`, or
+`(?m)^ERROR[^\n]{0,80}`. Grouping, alternatives, classes, bounded counts, word
+assertions and `m`/`s` flags share the existing Regex language. Matching is
+case-sensitive, leftmost-longest and nonoverlapping. A pattern must have a finite
+maximum match width; unbounded `*`, `+` and `{m,}` receive a compiler error. The
+separate **Search project Regex…** route continues to support those constructs
+inside its complete-capture limits. No fallback silently changes the pattern's
+meaning. At most 1,024 pattern bytes, 256 compiled states and 255 matched scalars
+are admitted.
+
+**Regex work** offers **64 Mi units**, **256 Mi units** or **1 Gi units** of
+matcher instructions/comparisons, defaulting to 67,108,864. The maximum is
+1,073,741,824. All files share that one allowance, independently of the existing
+source-byte and read-call budgets. Progress and the accepted report show spent
+work; work in an unfinished file is still charged. **Pause** / **Continue** on
+progressive discovery preserve the query, decoder, source identities and
+remaining allowance. **Stop and keep matches** retains finalized evidence with
+partial coverage. Exhausting work reports `regex-work-limit`; it cannot prove
+complete counts or no matches in the remaining sources.
+
+Results retain up to 256 rows, with **Count all matches** continuing beyond row
+retention within the same budgets. Later match windows start a new observation
+using the selected ordinal offset. Opening ordinary retained result pages does
+not read source again. UTF-8 and UTF-16 matches carry their own exact spellings,
+original ranges, original bytes and bounded context from the same observation.
+Progressive Text encoding controls also admit explicit BOM-less UTF-16; frozen
+visible-file scans retain automatic UTF-8/BOM-marked UTF-16 detection. Read,
+pause, budget and decoder boundaries never manufacture end-of-file assertions.
+
+Select a match to inspect its captured excerpt, copy its exact text or bytes,
+or keep evidence in the Reading Desk. Editing the pattern or work controls keeps
+old evidence labeled with its accepted query and requires a new search for
+result actions. **Read current context** opens a separate observation under the
+current project grant. It verifies the old matched bytes before highlighting,
+and explicitly leaves the original Regex's file anchors, word boundaries and
+longest-match decisions attached to the original search. It does not claim
+that the full Regex still matches a changed file.
+
+The same progressive engine is available from the CLI:
+
+```sh
+fcb search ./project --workspace --whole-file --progressive --respect-ignores \
+  --regex '(?m)^ERROR[^\n]{0,80}' --count-all --max-regex-work 1073741824 --stream
+fcb search ./project --workspace --whole-file --progressive --include-excluded \
+  --directory generated --regex 'id[0-9]{1,8}' --encoding utf16le --json
+```
+
+Additive C entry points are
+`fcb_catalog_stream_open_regex_with_encoding_policy` and
+`fcb_atlas_stream_search_scoped_regex_page_progress`; ordinary page, witness,
+pause, Stop, cancellation and retirement operations keep their existing
+ownership contracts. Regression sources cover the real core/host/CLI/C routes
+and native receipt, bridge and model behavior. They are authored for independent
+qualification; executable and physical-Mac verification remain pending.
+
 ## Workspace expression search
 
 Select **Expression** in the search-mode picker to combine literal text with
@@ -3075,7 +3139,8 @@ executable Rust/Swift verification and physical-Mac qualification.
 ## Searching large files across a project
 
 Choose **Search large project files…** in the search sidebar to search text,
-hexadecimal byte patterns, expressions or whole identifiers in the sidebar's selected location and file types,
+hexadecimal byte patterns, expressions, whole identifiers or finite-width Regex
+in the sidebar's selected location and file types,
 using independent, progressive project discovery for workspace, folder and exact-file
 scopes. Content search continues beyond the atlas's 20,000-file ceiling without
 building a larger map or retaining every discovered pathname. Frozen visible-atlas
@@ -3091,7 +3156,7 @@ Hex bytes mode searches 1–1024 original bytes independently of text encoding.
 
 For progressive workspace, folder and exact-file searches, **Text encoding**
 offers **Auto (BOM)**, **UTF-8**, **UTF-16 LE** and **UTF-16 BE** in Text,
-Expression and Occurrences modes. Auto uses UTF-8 unless a supported BOM declares
+Expression, Occurrences and Regex modes. Auto uses UTF-8 unless a supported BOM declares
 UTF-16. An explicit UTF-16 decoder also searches files without a BOM; it applies
 to every admitted file and never guesses a different byte order from the data.
 A matching BOM is skipped, while malformed text remains incomplete coverage.
@@ -3119,8 +3184,9 @@ as `-generated`, and `path:` or `lang:` filters. For example,
 `retry request` in admitted files whose observed text also contains `timeout`
 and does not contain `deprecated`. The first positive literal supplies the
 counts, retained bytes and highlights. The shared engine parser admits up to
-64 terms and filters within the 1,024-byte query limit; regular expressions
-remain unavailable. **Match case** applies to all text predicates. Opening the
+64 terms and filters within the 1,024-byte query limit. Select the separate
+**Regex** mode for a pattern; see [continuous project Regex](#continuous-regex-across-large-projects).
+**Match case** applies to all expression text predicates. Opening the
 sheet from the sidebar's Expression mode preserves that mode and the raw query.
 
 Every required and excluded term is checked against the same continuous file

@@ -53,7 +53,9 @@ private enum StreamFixture {
         // duplicate the production expression parser, even in this test seam.
         precondition(request.mode != .expression || primaryNeedle != nil)
         let primary = primaryNeedle ?? request.needle
-        let literals = spellings ?? Array(repeating: primary, count: count)
+        let literals = spellings ?? (request.mode == .regex
+            ? (0..<count).map { $0.isMultiple(of: 2) ? "old" : "olds" }
+            : Array(repeating: primary, count: count))
         precondition(literals.count == count)
         let bytes = request.rawNeedle ?? AtlasObservedReaderSearchRequest.originalBytes(primary, encoding: encoding)
         value["mode"] = request.mode.wireMode(caseSensitive: request.caseSensitive)
@@ -76,6 +78,17 @@ private enum StreamFixture {
             value["retained_matching_files"] = count == 0 ? "0" : "1"
             value["terminal"] = true; value["selection_available"] = true
         }
+        if request.mode == .regex {
+            value["regex_pattern"] = request.needle; value["regex_syntax"] = "fcb-bounded-regex/1"
+            value["match_semantics"] = "leftmost-longest-nonoverlapping"; value["anchor_scope"] = "observed-stream"
+            value["max_regex_work"] = String(request.maximumRegexWork)
+            value["regex_transitions"] = String(min(request.maximumRegexWork, UInt64(count * 8)))
+            value["count_all_matches"] = request.countAllMatches; value["match_count_complete"] = true
+            value["retained_matching_files"] = count == 0 ? "0" : "1"
+            value["terminal"] = true; value["selection_available"] = true
+            value["page_start_after"] = String(request.pageStartAfter); value["skipped_matches"] = "0"
+            value["page_has_more_matches"] = false
+        }
         value["needle"] = primary; value["discovery_complete"] = true
         value["search_complete"] = true; value["truncated"] = false; value["stop_reason"] = NSNull()
         value["files_examined"] = "1"; value["files_unexamined"] = "0"
@@ -86,19 +99,19 @@ private enum StreamFixture {
         value["payload_bytes_read"] = String(length); value["scanned_input_bytes"] = String(length)
         value["read_calls"] = "256"; value["interrupted_read_calls"] = "0"
         value["peak_input_buffer_bytes"] = "16384"
-        value["retained_witness_bytes"] = String(request.caseSensitive ? (count == 0 ? 0 : bytes.count)
+        value["retained_witness_bytes"] = String(!request.usesVariableWitnesses ? (count == 0 ? 0 : bytes.count)
             : literals.reduce(0) { $0 + AtlasObservedReaderSearchRequest.originalBytes($1, encoding: encoding).count })
         value["limits"] = ["max_matches": String(request.maximumMatches),
             "max_scan_bytes": String(request.maximumScanBytes), "max_read_calls": String(request.maximumReadCalls)]
         value["hits"] = (0..<count).map { index -> [String: Any] in
             let original = request.rawNeedle ?? AtlasObservedReaderSearchRequest.originalBytes(literals[index], encoding: encoding)
-            let distance = index * (request.rawNeedle == nil ? 8 : 2048)
+            let distance = index * (request.rawNeedle == nil ? request.mode == .regex ? 2048 : 8 : 2048)
             return ["index": String(index), "occurrence_id": String(index + 1), "file_id": "1", "node_ordinal": "5",
              "source_revision": String(generation), "path": path([0x73, 0x72, 0x63, 0x2f, 0xff, 0x2e, 0x74, 0x78, 0x74]),
              "original_range": ObservedReaderFixture.range(start + UInt64(distance), start + UInt64(distance + original.count)),
              "encoding": request.rawNeedle == nil ? encoding.rawValue : "raw-bytes", "observed_length": String(length), "final_observed_length": String(length),
              "consistency": "unchanged-metadata-not-atomic", "file_state": "complete-observed-input", "file_complete": true,
-             "witness_sha256": String(repeating: request.caseSensitive || index % 2 == 0 ? "b" : "c", count: 64),
+             "witness_sha256": String(repeating: !request.usesVariableWitnesses || index % 2 == 0 ? "b" : "c", count: 64),
              "fixture_spelling": literals[index]]
         }
         // Keep default receipts legacy to exercise backward compatibility.
@@ -118,7 +131,7 @@ private enum StreamFixture {
             value["terminal"] = true; value["selection_available"] = true
             value = withContext(value)
         }
-        return value
+        return request.mode == .regex ? withContext(value) : value
     }
     /// One live-file observation containing total matching occurrences. Window
     /// ordinals are regenerated on each call and never appended to old evidence.
@@ -216,7 +229,8 @@ private enum StreamFixture {
             if let digest { context["extent_sha256"] = digest }
             rows[index]["context"] = context
         }
-        value["hits"] = rows; value["capture_kind"] = "literal-witnesses-with-context"
+        value["hits"] = rows; value["capture_kind"] = report["mode"] as? String == "decoded-text-regex"
+            ? "match-witnesses-with-context" : "literal-witnesses-with-context"
         value["retained_context_bytes"] = String(total)
         var limits = value["limits"] as! [String: String]
         limits["context_before_bytes"] = "160"; limits["context_after_bytes"] = "160"
@@ -252,6 +266,7 @@ private enum StreamFixture {
     }
     static func witness(_ report: [String: Any], index: Int) -> [String: Any] {
         var value = report; value["command"] = "hit"
+        if report["mode"] as? String == "decoded-text-regex" { value["regex_revalidated"] = false }
         var row = (report["hits"] as! [[String: Any]])[index]
         if report["mode"] as? String == "exact-raw-bytes" {
             row["text"] = NSNull(); row["original_hex"] = report["needle_hex"]
@@ -283,7 +298,7 @@ private enum StreamProgressFixture {
         value["files_examined"] = stopped ? String(examined) : "2"
         value["files_unexamined"] = stopped ? String(2 - examined) : "0"
         value["search_complete"] = !stopped; value["stop_reason"] = stopped ? "user-stopped" as Any : NSNull()
-        if request.countAllMatches || request.mode == .occurrences || request.mode == .hexBytes { value["match_count_complete"] = !stopped }
+        if request.countAllMatches || request.mode == .occurrences || request.mode == .hexBytes || request.mode == .regex { value["match_count_complete"] = !stopped }
         let bytes = stopped ? payload : 2 * StreamFixture.length
         value["payload_bytes_read"] = String(bytes); value["scanned_input_bytes"] = String(bytes)
         value["read_calls"] = String((bytes + 16_383) / 16_384)
@@ -361,7 +376,8 @@ private enum CatalogStreamFixture {
         var value = Self.report(owner, generation, request, count: 0)
         for key in ["retained_hits", "matches_seen", "matching_files", "retained_matching_files", "retained_witness_bytes",
             "page_start_after", "skipped_matches", "page_has_more_matches", "truncated", "search_complete",
-            "match_count_complete", "stop_reason", "incomplete_files"] { value[key] = window[key] }
+            "match_count_complete", "stop_reason", "incomplete_files", "regex_transitions",
+            "retained_context_bytes"] { value[key] = window[key] }
         var rows = window["hits"] as! [[String: Any]]
         for index in rows.indices { rows[index].removeValue(forKey: "node_ordinal"); rows[index]["file_id"] = "20001" }
         value["hits"] = rows; value["retained_selection_available"] = !rows.isEmpty
@@ -381,11 +397,13 @@ private final class StreamIncrementalProbe: @unchecked Sendable {
     private var pageGate: ObservedReaderGate?
     private var poisonRow: Int?
     private var opens = 0, advances = 0, hits = 0, cancels = 0, stops = 0
+    private var completedAdvances = 0
     private func locked<T>(_ work: () throws -> T) rethrows -> T {
         lock.lock(); defer { lock.unlock() }; return try work()
     }
     var openCount: Int { locked { opens } }
     var advanceCount: Int { locked { advances } }
+    var completedAdvanceCount: Int { locked { completedAdvances } }
     var hitCount: Int { locked { hits } }
     var cancelCount: Int { locked { cancels } }
     var stopCount: Int { locked { stops } }
@@ -454,6 +472,7 @@ private final class StreamIncrementalProbe: @unchecked Sendable {
                     report = StreamFixture.withContext(report)
                     self.reports[owner] = report
                     var page = CatalogStreamFixture.page(report); page["command"] = "advance"
+                    self.completedAdvances += 1
                     return try StreamFixture.json(page)
                 }
             }, stop: { owner, generation in
@@ -844,6 +863,9 @@ private final class StreamContextProbe: @unchecked Sendable {
         try progressWireTests()
         try catalogWireTests()
         try encodingWireTests()
+        try regexWireTests()
+        try regexProgressWireTests()
+        try await regexModelTests()
         try await encodingModelTests()
         try discoveryPolicyWireTests()
         try retainedCatalogScopeWireTests()
@@ -869,6 +891,232 @@ private final class StreamContextProbe: @unchecked Sendable {
         try rawCurrentObservationTests()
         try await rawByteModelTests()
         print("Workspace stream wire/model/context fixtures passed; no native presentation qualification claimed")
+    }
+
+    private static func regexWireTests() throws {
+        let owner: UInt64 = 0xfedcba9876543210, generation: UInt64 = 0x8000000100000007
+        let pattern = "(?:é|😀|\\0x|word)"
+        let zero = try AtlasWorkspaceStreamRequest(needle: pattern, caseSensitive: false, mode: .regex, maximumRegexWork: 0)
+        let bounded = try AtlasWorkspaceStreamRequest(needle: pattern, mode: .regex)
+        precondition(zero.caseSensitive && zero.maximumRegexWork == 0 && zero != bounded)
+        rejects("Regex work above the engine allowance") {
+            _ = try AtlasWorkspaceStreamRequest(needle: pattern, mode: .regex,
+                maximumRegexWork: AtlasWorkspaceStreamLimits.maximumRegexWork + 1)
+        }
+        for encoding in [AtlasObservedReaderEncoding.utf8, .utf16le, .utf16be] {
+            for progressive in [false, true] {
+                let request = try AtlasWorkspaceStreamRequest(needle: pattern, mode: .regex)
+                let catalog: AtlasWorkspaceStreamCatalog
+                if progressive { catalog = try .ready(owner: owner, root: StreamFixture.root) }
+                else { catalog = try .decode(StreamFixture.json(StreamFixture.catalog(owner)), owner: owner) }
+                let spellings = ["é", "😀", "\u{0}x", "word"]
+                var value = StreamFixture.report(owner, generation, request, count: spellings.count,
+                    encoding: encoding, spellings: spellings)
+                if progressive {
+                    let metadata = CatalogStreamFixture.report(owner, generation, request, count: spellings.count)
+                    for (key, replacement) in metadata where !["hits", "retained_context_bytes", "retained_witness_bytes"].contains(key) {
+                        value[key] = replacement
+                    }
+                    value.removeValue(forKey: "source_manifest"); value.removeValue(forKey: "layout_revision")
+                    value.removeValue(forKey: "last_attempt")
+                    var rows = value["hits"] as! [[String: Any]]
+                    for index in rows.indices { rows[index].removeValue(forKey: "node_ordinal"); rows[index]["file_id"] = "20001" }
+                    value["hits"] = rows
+                }
+                func decode(_ object: [String: Any]) throws -> AtlasWorkspaceStreamReport {
+                    let page = try AtlasWorkspaceStreamPage.decode(StreamFixture.json(progressive
+                        ? CatalogStreamFixture.page(object) : StreamFixture.page(object)), catalog: catalog,
+                        root: catalog.root, request: request, requireTerminal: true)
+                    return try .init(summary: page.summary, hits: page.hits)
+                }
+                let report = try decode(value)
+                let expectedBytes = spellings.reduce(0) { $0 + AtlasObservedReaderSearchRequest.originalBytes($1, encoding: encoding).count }
+                precondition(report.summary.witnessBytes == UInt64(expectedBytes)
+                    && report.summary.regex?.pattern == pattern && report.summary.regex?.transitions == 32)
+                for index in spellings.indices {
+                    let target = report.target(for: report.hits[index]), wire = StreamFixture.witness(value, index: index)
+                    let witness = try AtlasWorkspaceStreamWitness.decode(StreamFixture.json(wire), report: report,
+                        root: catalog.root, target: target)
+                    precondition(witness.text == spellings[index] && witness.target.hit.encoding == encoding
+                        && witness.context?.containsWitness(witness.originalHex, at: target.hit.range) == true)
+                    let excerpt = AtlasWorkspaceStreamWitness.fromExcerpt(target, summary: report.summary)
+                    precondition(excerpt?.text == witness.text && excerpt?.originalHex == witness.originalHex)
+                    for replacement in [true as Any, NSNull()] {
+                        var bad = wire; bad["regex_revalidated"] = replacement
+                        rejects("fresh Regex claim or absent witness policy") {
+                            _ = try AtlasWorkspaceStreamWitness.decode(StreamFixture.json(bad), report: report,
+                                root: catalog.root, target: target)
+                        }
+                    }
+                }
+                for key in ["regex_pattern", "regex_syntax", "match_semantics", "anchor_scope", "max_regex_work", "regex_transitions"] {
+                    var bad = value; bad.removeValue(forKey: key)
+                    rejects("missing Regex identity \(key)") { _ = try decode(bad) }
+                }
+                for (key, replacement) in [("regex_pattern", "different" as Any), ("regex_syntax", "unknown" as Any),
+                    ("match_semantics", "first-alternative" as Any), ("anchor_scope", "viewport" as Any),
+                    ("regex_transitions", "0" as Any), ("max_regex_work", "0" as Any),
+                    ("regex_transitions", String(request.maximumRegexWork + 1) as Any),
+                    ("capture_kind", "literal-witnesses-with-context" as Any), ("case_sensitive", false as Any)] {
+                    var bad = value; bad[key] = replacement
+                    rejects("substituted Regex proof \(key)") { _ = try decode(bad) }
+                }
+                var overlap = value, rows = value["hits"] as! [[String: Any]]
+                rows[1] = rows[0]; rows[1]["index"] = "1"; rows[1]["occurrence_id"] = "2"
+                overlap["hits"] = rows
+                rejects("overlapping Regex match order") { _ = try decode(overlap) }
+                var omittedContext = value
+                rows = value["hits"] as! [[String: Any]]; rows[0].removeValue(forKey: "context")
+                omittedContext["hits"] = rows
+                rejects("Regex match without captured context") { _ = try decode(omittedContext) }
+            }
+        }
+        // The engine's maximum finite width is independent of the pattern's
+        // byte count. A short pattern may prove a 1020-byte UTF-8 spelling.
+        let request = try AtlasWorkspaceStreamRequest(needle: "😀{255}", mode: .regex)
+        let catalog = try AtlasWorkspaceStreamCatalog.decode(StreamFixture.json(StreamFixture.catalog(owner)), owner: owner)
+        let value = StreamFixture.report(owner, generation, request, count: 1,
+            spellings: [String(repeating: "😀", count: 255)])
+        let page = try AtlasWorkspaceStreamPage.decode(StreamFixture.json(StreamFixture.page(value)),
+            catalog: catalog, root: catalog.root, request: request)
+        let report = try AtlasWorkspaceStreamReport(summary: page.summary, hits: page.hits)
+        let witness = try AtlasWorkspaceStreamWitness.decode(StreamFixture.json(StreamFixture.witness(value, index: 0)),
+            report: report, root: catalog.root, target: report.target(for: report.hits[0]))
+        precondition(witness.text.unicodeScalars.count == 255 && report.summary.witnessBytes == 1020)
+        let oversized = StreamFixture.report(owner, generation, request, count: 1,
+            spellings: [String(repeating: "😀", count: 256)])
+        rejects("Regex witness outside the admitted maximum width") {
+            _ = try AtlasWorkspaceStreamPage.decode(StreamFixture.json(StreamFixture.page(oversized)),
+                catalog: catalog, root: catalog.root, request: request)
+        }
+    }
+
+    private static func regexProgressWireTests() throws {
+        let owner: UInt64 = 91, generation: UInt64 = 7
+        let request = try AtlasWorkspaceStreamRequest(needle: "olds?", countAllMatches: true,
+            mode: .regex, maximumRegexWork: 640)
+        let catalog = try AtlasWorkspaceStreamCatalog.decode(StreamFixture.json(StreamProgressFixture.catalog(owner)), owner: owner)
+        let firstWire = StreamProgressFixture.progress(owner, generation, request, sequence: 1, count: 2)
+        let first = try AtlasWorkspaceStreamProgress.decode(StreamFixture.json(firstWire), catalog: catalog, request: request)
+        var nextWire = StreamProgressFixture.progress(owner, generation, request, sequence: 2, count: 2)
+        nextWire["regex_transitions"] = "640"
+        let next = try AtlasWorkspaceStreamProgress.decode(StreamFixture.json(nextWire), catalog: catalog,
+            request: request, previous: first)
+        precondition(next.summary.regex?.transitions == 640 && !next.summary.matchCountComplete)
+        var regressed = nextWire; regressed["regex_transitions"] = "15"
+        rejects("cumulative Regex work regressed") {
+            _ = try AtlasWorkspaceStreamProgress.decode(StreamFixture.json(regressed), catalog: catalog,
+                request: request, previous: first)
+        }
+        var limited = StreamProgressFixture.report(owner, generation, request, stopped: true, count: 2)
+        limited["stop_reason"] = "regex-work-limit"; limited["regex_transitions"] = "640"
+        limited["incomplete_files"] = "1"; limited["files_examined"] = "2"; limited["files_unexamined"] = "0"
+        let page = try AtlasWorkspaceStreamPage.decode(StreamFixture.json(StreamFixture.page(limited)),
+            catalog: catalog, root: catalog.root, request: request, requireTerminal: true)
+        try next.validateTerminal(page)
+        let report = try AtlasWorkspaceStreamReport(summary: page.summary, hits: page.hits)
+        precondition(report.summary.stop == "regex-work-limit" && !report.summary.complete
+            && !report.summary.matchCountComplete && report.summary.coverage.contains("confirmed prefix matches"))
+        _ = try AtlasWorkspaceStreamWitness.decode(StreamFixture.json(StreamFixture.witness(limited, index: 1)),
+            report: report, root: catalog.root, target: report.target(for: report.hits[1]))
+        var partialFile = limited, rows = limited["hits"] as! [[String: Any]]
+        for index in rows.indices { rows[index]["file_state"] = "work-limit"; rows[index]["file_complete"] = false }
+        partialFile["hits"] = rows
+        let partialPage = try AtlasWorkspaceStreamPage.decode(StreamFixture.json(StreamFixture.page(partialFile)),
+            catalog: catalog, root: catalog.root, request: request, requireTerminal: true)
+        let partialReport = try AtlasWorkspaceStreamReport(summary: partialPage.summary, hits: partialPage.hits)
+        _ = try AtlasWorkspaceStreamWitness.decode(StreamFixture.json(StreamFixture.witness(partialFile, index: 1)),
+            report: partialReport, root: catalog.root, target: partialReport.target(for: partialReport.hits[1]))
+
+        let zeroRequest = try AtlasWorkspaceStreamRequest(needle: "old", mode: .regex, maximumRegexWork: 0)
+        let oneFile = try AtlasWorkspaceStreamCatalog.decode(StreamFixture.json(StreamFixture.catalog(owner)), owner: owner)
+        var empty = StreamFixture.report(owner, generation, zeroRequest, count: 0)
+        empty["search_complete"] = false; empty["match_count_complete"] = false
+        empty["stop_reason"] = "regex-work-limit"; empty["incomplete_files"] = "1"
+        for key in ["payload_bytes_read", "scanned_input_bytes", "read_calls", "peak_input_buffer_bytes"] { empty[key] = "0" }
+        let zeroPage = try AtlasWorkspaceStreamPage.decode(StreamFixture.json(StreamFixture.page(empty)),
+            catalog: oneFile, root: oneFile.root, request: zeroRequest)
+        precondition(zeroPage.hits.isEmpty && zeroPage.summary.regex?.transitions == 0 && !zeroPage.summary.complete)
+        let forged = StreamFixture.report(owner, generation, zeroRequest, count: 1)
+        rejects("match reported without any Regex work") {
+            _ = try AtlasWorkspaceStreamPage.decode(StreamFixture.json(StreamFixture.page(forged)),
+                catalog: oneFile, root: oneFile.root, request: zeroRequest)
+        }
+    }
+
+    @MainActor private static func regexModelTests() async throws {
+        let probe = StreamProbe(); probe.enableMatchWindows()
+        let model = AtlasWorkspaceStreamModel(transport: probe.catalogTransport, query: "olds?",
+            countAllMatches: true, mode: .regex)
+        model.encoding = .utf16be; model.regexWork = 256 * 1024 * 1024
+        model.open(.init(root: StreamFixture.root, project: UUID(), browserOwner: 91, access: nil))
+        model.search(); try await wait("Regex first inventory") { !model.busy && model.reportAuthorized }
+        let first = model.report!, oldTarget = first.target(for: first.hits[1])
+        model.select(oldTarget); try await wait("variable Regex witness") { !model.busy && model.witness != nil }
+        precondition(model.witness?.text == "olds" && model.witness?.originalHex == "006f006c00640073"
+            && first.summary.matchesSeen == 600 && first.summary.request.maximumRegexWork == 256 * 1024 * 1024)
+        model.scanLater(); try await wait("Regex later inventory") { !model.busy && model.reportAuthorized }
+        let later = model.report!
+        precondition(later.summary.request.pageStartAfter == 256 && later.summary.request.encoding == .utf16be
+            && later.summary.request.maximumRegexWork == first.summary.request.maximumRegexWork
+            && later.summary.identity != first.summary.identity && !later.admits(oldTarget))
+        let target = later.target(for: later.hits[0])
+        model.select(target); try await wait("later Regex exact witness") { !model.busy && model.witness != nil }
+        let retained = model.witness!
+        model.regexWork = AtlasWorkspaceStreamLimits.regexWork
+        precondition(model.report?.summary.identity == later.summary.identity && model.witness?.target == retained.target
+            && model.witness?.originalHex == retained.originalHex
+            && !model.reportAuthorized && !model.canReadCurrentContext && !model.canScanLater)
+        model.queryText = "old+"; probe.failPage(); model.search()
+        try await wait("rejected Regex replacement") { !model.busy }
+        precondition(model.report?.summary.identity == later.summary.identity && model.witness?.target == retained.target
+            && model.witness?.originalHex == retained.originalHex && !model.canSelect)
+        model.close(); try await wait("Regex owners retired") { probe.closedCount == probe.createCount }
+
+        // An edit during an entered batch revokes its authority. Its delayed
+        // response cannot replace the earlier paused, read-only evidence.
+        for edit in 0..<3 {
+            let cursor = StreamIncrementalProbe(), firstGate = ObservedReaderGate()
+            cursor.blockNextAdvance(firstGate)
+            let model = AtlasWorkspaceStreamModel(transport: cursor.transport, query: "olds?", mode: .regex)
+            model.encoding = .utf16le
+            model.open(.init(root: StreamFixture.root, project: UUID(), browserOwner: 92, access: nil))
+            model.search(); try await wait("Regex batch entered") { firstGate.entered }
+            model.pause(); firstGate.release()
+            try await wait("Regex batch paused") { !model.busy && model.canContinue }
+            let accepted = model.report!, held = ObservedReaderGate()
+            cursor.blockNextAdvance(held); model.resume()
+            try await wait("Regex continuation entered") { held.entered }
+            if edit == 0 { model.regexWork = AtlasWorkspaceStreamLimits.maximumRegexWork }
+            else if edit == 1 { model.encoding = .utf16be }
+            else { model.mode = .text }
+            held.release(); try await wait("edited Regex batch drained") { cursor.completedAdvanceCount == 2 }
+            await Task.yield()
+            precondition(model.report?.summary.identity == accepted.summary.identity
+                && model.report?.summary.revision == accepted.summary.revision && !model.reportAuthorized
+                && !model.canContinue && cursor.openCount == 1 && cursor.cancelCount == 1)
+            model.close()
+        }
+
+        // A current observation proves only the matched original bytes. Changed
+        // neighbors must not turn this into a fresh anchor/boundary assertion.
+        for encoding in [AtlasObservedReaderEncoding.utf8, .utf16le, .utf16be] {
+            let input = try AtlasObservedReaderInput(root: StreamFixture.root, relativePath: Array("current.txt".utf8))
+            let unit: UInt64 = encoding == .utf8 ? 1 : 2
+            let original = AtlasObservedReaderSearchRequest.originalBytes("old", encoding: encoding)
+            let external = try AtlasObservedReaderExternalMatch(input: input, range: .init(start: unit, end: 4 * unit),
+                encoding: encoding, text: "old", originalHex: ObservedReaderFixture.hex(original), regexWitness: true)
+            let request = try external.request()
+            func context(_ text: String) throws -> AtlasObservedReaderPage {
+                let bytes = AtlasObservedReaderSearchRequest.originalBytes(text, encoding: encoding)
+                let value = ObservedReaderFixture.page(52, input, 1, request, length: UInt64(bytes.count),
+                    text: text, originalHex: ObservedReaderFixture.hex(bytes))
+                return try .decode(ObservedReaderFixture.encode(value), handle: 52, input: input, request: request)
+            }
+            let unchanged = try context("xoldy"), changed = try context("xnewy")
+            precondition(external.verify(context: unchanged) == .regexMatchVerified(selection: NSRange(location: 1, length: 3)))
+            precondition(external.verify(context: changed) == .changed)
+        }
     }
 
     private static func rawByteWireTests() throws {
@@ -1104,7 +1352,7 @@ private final class StreamContextProbe: @unchecked Sendable {
             let probe = StreamIncrementalProbe(), gate = ObservedReaderGate()
             probe.blockNextAdvance(gate)
             let model = AtlasWorkspaceStreamModel(transport: probe.transport,
-                query: mode == .expression ? "old required -excluded" : mode == .hexBytes ? "00 ff 00" : "old", mode: mode)
+                query: mode == .expression ? "old required -excluded" : mode == .hexBytes ? "00 ff 00" : mode == .regex ? "olds?" : "old", mode: mode)
             model.open(.init(root: StreamFixture.root, project: UUID(), browserOwner: 70, access: nil))
             model.search()
             try await wait("entered bounded batch") { probe.advanceCount == 1 }

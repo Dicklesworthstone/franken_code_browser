@@ -15,7 +15,8 @@ enum { CREATE, OPEN, SEARCH, PAGE, HIT, CLEAR, CANCEL, CLOSE, POLLS,
     WINDOW_SEARCH, WINDOW_PROGRESS, WINDOW_COUNTED, WINDOW_OCCURRENCES, WINDOW_LOWERCASE,
     EXPRESSION_SEARCH, EXPRESSION_PROGRESS, EXPRESSION_CASE_SENSITIVE,
     EXPRESSION_WINDOW_SEARCH, EXPRESSION_WINDOW_PROGRESS, EXPRESSION_WINDOW_CASE_SENSITIVE,
-    POLICY_OPEN, DIRECTORY_OPEN, FILE_OPEN, RAW_SEARCH, RAW_PROGRESS, RAW_COUNTED, COUNTERS };
+    POLICY_OPEN, DIRECTORY_OPEN, FILE_OPEN, RAW_SEARCH, RAW_PROGRESS, RAW_COUNTED,
+    REGEX_SEARCH, REGEX_PROGRESS, COUNTERS };
 static uint32_t counts[COUNTERS], allocations, frees;
 static int32_t mode;
 static uint32_t expected_scope;
@@ -23,6 +24,7 @@ static uint64_t expected_discovery_policy;
 static char *owned;
 static uint8_t expected_raw[1024];
 static uint64_t expected_raw_bytes;
+static uint64_t expected_regex_work, expected_regex_count, expected_regex_start;
 static const uint64_t owner_value = UINT64_C(0xfedcba9876543210);
 static const uint64_t generation_value = UINT64_C(0x8000000100000007);
 typedef int32_t (*workspace_fixture_poll)(void *context);
@@ -39,6 +41,9 @@ void workspace_stream_fixture_raw_expected(const uint8_t *bytes, uint64_t length
 void workspace_stream_fixture_mode(int32_t value) { mode = value; }
 void workspace_stream_fixture_scope(uint32_t value) { expected_scope = value; }
 void workspace_stream_fixture_discovery_policy(uint64_t value) { expected_discovery_policy = value; }
+void workspace_stream_fixture_regex_expected(uint64_t work, uint64_t counted, uint64_t start) {
+    expected_regex_work = work; expected_regex_count = counted; expected_regex_start = start;
+}
 uint32_t workspace_stream_fixture_count(uint32_t kind) { assert(kind < COUNTERS); return counts[kind]; }
 uint32_t workspace_stream_fixture_allocations(void) { return allocations; }
 uint32_t workspace_stream_fixture_frees(void) { return frees; }
@@ -424,6 +429,30 @@ char *fcb_atlas_stream_search_scoped_raw_page_progress(uint64_t owner, const uin
             poll, stop, progress, context, "raw");
     }
     assert(memcmp(needle, expected_raw, (size_t)needle_bytes) == 0);
+    check_scope(extensions, filenames, path_kind, path);
+    return result;
+}
+
+char *fcb_atlas_stream_search_scoped_regex_page_progress(uint64_t owner, const char *pattern,
+    uint64_t maximum_matches, uint64_t maximum_bytes, uint64_t maximum_calls, uint64_t maximum_work,
+    const char *extensions, const char *filenames, uint64_t path_kind, const char *path,
+    uint64_t count_all_matches, uint64_t start_after,
+    workspace_fixture_poll poll, workspace_fixture_poll stop,
+    fcb_atlas_stream_progress_callback progress, void *context) {
+    assert(maximum_work == expected_regex_work && maximum_work <= UINT64_C(1073741824));
+    assert(count_all_matches == expected_regex_count && start_after == expected_regex_start);
+    const char *expected = "(?:exact \xc3\xa9\xf0\x9f\x98\x80|ERROR[^\\n]{0,120})";
+    check_scope(extensions, filenames, path_kind, path);
+    char *result;
+    if (stop == NULL && progress == NULL) {
+        ++counts[REGEX_SEARCH];
+        result = fixture_search(owner, pattern, maximum_matches, maximum_bytes, maximum_calls,
+            poll, context, expected);
+    } else {
+        assert(stop != NULL && progress != NULL); ++counts[REGEX_PROGRESS];
+        result = fixture_progress(owner, pattern, maximum_matches, maximum_bytes, maximum_calls,
+            poll, stop, progress, context, expected);
+    }
     check_scope(extensions, filenames, path_kind, path);
     return result;
 }

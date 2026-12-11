@@ -636,6 +636,28 @@ Library, CLI, host, C and Swift regression sources cover boundaries, cancellatio
 malformed input and work limits; independent executable and physical-Mac
 verification remain pending.
 
+**Continuous Regex now reaches large files throughout a project.** Select
+**Regex** in the sidebar and choose **Search Regex in large files…**. The existing
+large-file search sheet streams finite-width patterns through progressively
+discovered workspace, folder or file scopes; visible-atlas scope keeps its
+explicit file membership. A single adjustable Regex-work allowance covers the
+whole query, including pauses and later files, separately from source I/O.
+Results retain each match's exact UTF-8/UTF-16 bytes and surrounding excerpt,
+with count-all, later match windows, pause/continue, Stop, copying and keeping
+evidence in the Reading Desk. Fresh context verifies the retained match bytes
+and identifies the Regex assertions that remain tied to the old observation.
+The CLI exposes the same discovery service:
+
+```sh
+fcb search ./project --workspace --whole-file --progressive --respect-ignores \
+  --regex '(?m)^ERROR[^\n]{0,80}' --count-all --max-regex-work 1073741824 --stream
+```
+
+The separate **Search project Regex…** route still admits unbounded patterns in
+complete captures. See [continuous project Regex](native/macos/README.md#continuous-regex-across-large-projects)
+for pattern, work, scope and evidence limits. This integration is code-first;
+independent executable and physical-Mac verification remain pending.
+
 **Project relationships keep your reading place.** Documentation links and
 backlinks open exact captured sources. Their Markdown preview can follow local
 links through the retained inventory, with Back/Forward across three retained

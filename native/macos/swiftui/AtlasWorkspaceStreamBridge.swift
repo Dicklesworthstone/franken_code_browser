@@ -83,6 +83,13 @@ private typealias WorkspaceStreamProgress = @convention(c) (
     _ pathKind: UInt64, _ path: UnsafePointer<CChar>?, _ countAllMatches: UInt64, _ startAfter: UInt64,
     _ poll: WorkspaceStreamPoll?, _ stop: WorkspaceStreamPoll?, _ progress: WorkspaceStreamProgress?,
     _ context: UnsafeMutableRawPointer?) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("fcb_atlas_stream_search_scoped_regex_page_progress") private func workspaceStreamRegexPageProgress(
+    _ owner: UInt64, _ pattern: UnsafePointer<CChar>?, _ maximumMatches: UInt64,
+    _ maximumBytes: UInt64, _ maximumCalls: UInt64, _ maximumRegexWork: UInt64,
+    _ extensions: UnsafePointer<CChar>?, _ filenames: UnsafePointer<CChar>?,
+    _ pathKind: UInt64, _ path: UnsafePointer<CChar>?, _ countAllMatches: UInt64, _ startAfter: UInt64,
+    _ poll: WorkspaceStreamPoll?, _ stop: WorkspaceStreamPoll?, _ progress: WorkspaceStreamProgress?,
+    _ context: UnsafeMutableRawPointer?) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("fcb_atlas_stream_search_hit") private func workspaceStreamHit(
     _ owner: UInt64, _ generation: UInt64, _ position: UInt64) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("fcb_atlas_stream_search_clear") private func workspaceStreamClear(_ owner: UInt64) -> UnsafeMutablePointer<CChar>?
@@ -101,6 +108,12 @@ extension AtlasWorkspaceStreamTransport {
             request.needle.withCString { needle in
                 request.fileScope.withCStrings { extensions, filenames in
                     request.pathScope.withCString { kind, path in
+                        if request.mode == .regex {
+                            return workspaceStreamRegexPageProgress(owner, needle, request.maximumMatches,
+                                request.maximumScanBytes, request.maximumReadCalls, request.maximumRegexWork,
+                                extensions, filenames, kind, path, request.countAllMatches ? 1 : 0,
+                                request.pageStartAfter, poll, nil, nil, context)
+                        }
                         if let bytes = request.rawNeedle {
                             return bytes.withUnsafeBufferPointer { raw in
                                 workspaceStreamRawPageProgress(owner, raw.baseAddress, UInt64(raw.count),
@@ -278,6 +291,12 @@ private func workspaceStreamProgressive(_ owner: UInt64, _ request: AtlasWorkspa
             let pointer = request.needle.withCString { needle in
                 request.fileScope.withCStrings { extensions, filenames in
                     request.pathScope.withCString { kind, path in
+                        if request.mode == .regex {
+                            return workspaceStreamRegexPageProgress(owner, needle, request.maximumMatches,
+                                request.maximumScanBytes, request.maximumReadCalls, request.maximumRegexWork,
+                                extensions, filenames, kind, path, request.countAllMatches ? 1 : 0,
+                                request.pageStartAfter, poll, stopped, receive, Unmanaged.passUnretained(box).toOpaque())
+                        }
                         if let bytes = request.rawNeedle {
                             return bytes.withUnsafeBufferPointer { raw in
                                 workspaceStreamRawPageProgress(owner, raw.baseAddress, UInt64(raw.count),
