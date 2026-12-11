@@ -37,7 +37,23 @@ pub(super) fn compile(pattern: &str) -> Result<RegexPattern, RegexError> {
     for state in 0..instructions.len() {
         ordered(state, &instructions, &mut visited, &mut order)?;
     }
-    Ok(RegexPattern { instructions, start, order })
+    let max_match_scalars = maximum_width(&parser.nodes, root);
+    Ok(RegexPattern { instructions, start, order, max_match_scalars })
+}
+
+fn maximum_width(nodes: &[Node], node: usize) -> Option<usize> {
+    match &nodes[node].kind {
+        NodeKind::Empty | NodeKind::Anchor(_) => Some(0),
+        NodeKind::Atom(_) => Some(1),
+        NodeKind::Concat(left, right) =>
+            maximum_width(nodes, *left)?.checked_add(maximum_width(nodes, *right)?),
+        NodeKind::Alt(left, right) => Some(maximum_width(nodes, *left)?.max(maximum_width(nodes, *right)?)),
+        NodeKind::Repeat { child, kind: '?' } => maximum_width(nodes, *child),
+        NodeKind::Repeat { .. } | NodeKind::Counted { maximum: None, .. } => None,
+        NodeKind::Counted { maximum: Some(0), .. } => Some(0),
+        NodeKind::Counted { child, maximum: Some(maximum), .. } =>
+            maximum_width(nodes, *child)?.checked_mul(*maximum),
+    }
 }
 
 impl Parser<'_> {

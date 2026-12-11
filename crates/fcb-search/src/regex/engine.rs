@@ -20,6 +20,23 @@ pub fn scan_regex_text(text: &str, pattern: &RegexPattern, options: RegexOptions
 
 pub(super) fn scan_text(text: &str, pattern: &RegexPattern, options: RegexOptions,
     canceled: &mut impl FnMut() -> bool) -> Result<RegexResult, RegexError> {
+    scan_window(text, pattern, options, WindowContext {
+        at_start: true, at_end: true, previous: None, start_at: 0, starts_before: text.len(),
+    }, canceled)
+}
+
+/// Only the streaming adapter constructs an incomplete domain. Its width proof
+/// ensures every admitted start has all consuming and assertion lookahead.
+pub(super) struct WindowContext {
+    pub at_start: bool,
+    pub at_end: bool,
+    pub previous: Option<char>,
+    pub start_at: usize,
+    pub starts_before: usize,
+}
+
+pub(super) fn scan_window(text: &str, pattern: &RegexPattern, options: RegexOptions,
+    context: WindowContext, canceled: &mut impl FnMut() -> bool) -> Result<RegexResult, RegexError> {
     let mut result = RegexResult::empty(RegexCoverage::Complete, options);
     result.scanned_bytes = text.len() as u64;
     let mut endpoints = Vec::new();
@@ -64,15 +81,21 @@ pub(super) fn scan_text(text: &str, pattern: &RegexPattern, options: RegexOption
                 Instruction::Split(left, right) => current[*left].max(current[*right]),
                 Instruction::Assert(anchor, target) => {
                     let admitted = match anchor {
-                        Anchor::Start => offset == 0,
-                        Anchor::End => offset == text.len(),
-                        Anchor::LineStart => offset == 0 || bytes[offset - 1] == b'\n',
-                        Anchor::LineEnd => offset == bytes.len() || bytes[offset] == b'\n',
+                        Anchor::Start => context.at_start && offset == 0,
+                        Anchor::End => context.at_end && offset == text.len(),
+                        Anchor::LineStart => if offset == 0 {
+                            context.at_start || context.previous == Some('\n')
+                        } else { bytes[offset - 1] == b'\n' },
+                        Anchor::LineEnd => if offset == bytes.len() {
+                            context.at_end
+                        } else { bytes[offset] == b'\n' },
                         Anchor::WordBoundary(inverted) => {
                             // Offsets are scalar boundaries. A byte from a
                             // multibyte scalar is never an ASCII word byte, so
                             // both neighbours are classified in constant time.
-                            let before = offset != 0 && word_byte(bytes[offset - 1]);
+                            let before = if offset == 0 {
+                                context.previous.is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+                            } else { word_byte(bytes[offset - 1]) };
                             let after = offset < bytes.len() && word_byte(bytes[offset]);
                             (before != after) != *inverted
                         }
@@ -86,8 +109,9 @@ pub(super) fn scan_text(text: &str, pattern: &RegexPattern, options: RegexOption
     }
     result.transitions = work.used;
     reserve(&mut result.matches, options.max_matches.min(text.len()))?;
-    let mut through = 0;
+    let mut through = context.start_at;
     for (start, _) in text.char_indices() {
+        if start >= context.starts_before { break; }
         if canceled() {
             // No partial ordinal/count claim survives a canceled enumeration.
             return Ok(incomplete(result, RegexCoverage::Canceled));

@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Bounded, first-party regular-expression search over an explicitly complete input.
+//! Bounded, first-party regular-expression search over exact decoded source.
 //!
 //! The version-one repertoire is case-sensitive Unicode scalar matching. It supports
 //! literals, `.`, classes/ranges/negation, groups (including `(?:...)`), alternation,
@@ -28,17 +28,25 @@
 //! Checked state-cost admission includes every expanded repetition, split,
 //! assertion and final accepting state before any repeated NFA predicates are
 //! copied. Erased zero-count subtrees consume no compiled-state budget.
+//!
+//! Complete-capture scans admit the full repertoire within the source limit.
+//! [`RegexStreamCursor`] also searches arbitrarily long continuous observations
+//! for patterns with a proven finite consumed width. It preserves exact scalar
+//! provenance, publishes only finalized prefix matches, and distinguishes true
+//! EOF from read boundaries, pauses and incomplete work.
 
 mod capture;
 mod collection;
 mod engine;
 mod manifest;
 mod parser;
+mod stream;
 
 use fcb_core::{ByteRange, DecodedUtf8Range};
 pub use capture::{regex_workspace_bytes, scan_regex_capture};
 pub use collection::{RegexAccumulator, RegexCollectionStats, RegexMemberResult};
 pub use engine::scan_regex_text;
+pub use stream::{RegexStreamCursor, REGEX_STREAM_WORKSPACE_BYTES};
 pub use manifest::{ManifestRegexQuery, RegexManifestReport, RegexQueryError,
     RegexQueryHit, RegexQueryPlan, RegexQueryState, RegexIncompleteFile,
     MAX_REGEX_QUERY_STEP_FILES};
@@ -57,7 +65,7 @@ pub const REGEX_PATTERN_WORKSPACE_BYTES: usize = 1024 * 1024;
 pub enum RegexError {
     EmptyPattern, PatternTooLong, Syntax, UnsupportedSyntax, StateLimit,
     NestingLimit, NullablePattern, NullableRepetition, InvalidOptions,
-    AllocationFailed, InvalidRange,
+    AllocationFailed, InvalidRange, UnboundedMatch,
 }
 impl RegexError {
     pub const fn code(self) -> &'static str {
@@ -73,6 +81,7 @@ impl RegexError {
             Self::InvalidOptions => "REGEX_INVALID_OPTIONS",
             Self::AllocationFailed => "REGEX_ALLOCATION_FAILED",
             Self::InvalidRange => "REGEX_INVALID_RANGE",
+            Self::UnboundedMatch => "REGEX_UNBOUNDED_MATCH",
         }
     }
 }
@@ -171,10 +180,15 @@ pub struct RegexPattern {
     start: usize,
     /// Each same-position dependency precedes its consuming instruction.
     order: Vec<usize>,
+    max_match_scalars: Option<usize>,
 }
 impl RegexPattern {
     pub fn compile(pattern: &str) -> Result<Self, RegexError> { parser::compile(pattern) }
     pub fn state_count(&self) -> usize { self.instructions.len() }
+    /// Maximum consumed Unicode scalars, or `None` for an unbounded repetition.
+    /// Zero-count subtrees are erased just as they are in the compiled program.
+    /// This is a conservative syntax bound, not a guessed limit on source data.
+    pub const fn max_match_scalars(&self) -> Option<usize> { self.max_match_scalars }
 }
 
 fn reserve<T>(items: &mut Vec<T>, count: usize) -> Result<(), RegexError> {
