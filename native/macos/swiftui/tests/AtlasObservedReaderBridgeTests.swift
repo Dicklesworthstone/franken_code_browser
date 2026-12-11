@@ -2,6 +2,7 @@ import Foundation
 
 @_silgen_name("observed_reader_fixture_reset") private func reset()
 @_silgen_name("observed_reader_fixture_mode") private func mode(_ value: Int32)
+@_silgen_name("observed_reader_fixture_regex_work") private func regexWork() -> UInt64
 @_silgen_name("observed_reader_fixture_count") private func count(_ kind: UInt32) -> UInt32
 @_silgen_name("observed_reader_fixture_allocations") private func allocations() -> UInt32
 @_silgen_name("observed_reader_fixture_frees") private func frees() -> UInt32
@@ -67,7 +68,7 @@ import Foundation
         precondition(verifiedHit == expected && count(11) == 1 && allocations() == 12 && frees() == 12)
         let legacy = AtlasObservedReaderSearchTransport(find: search.find, hit: search.hit)
         precondition(legacy.observeHit == nil && legacy.findPage == nil && legacy.openExcerpt == nil
-            && legacy.findBytesPage == nil,
+            && legacy.findBytesPage == nil && legacy.findRegexPage == nil,
             "Existing search-only transports retain their optional capability boundary")
         guard let readLines = transport.lines else { preconditionFailure("Native physical-line transport is missing") }
         let lineRequest = try AtlasObservedReaderLineRequest(firstLine: offset, lines: 4096,
@@ -477,6 +478,66 @@ import Foundation
             }
             mode(0)
         }
+        guard let findRegex = search.findRegexPage else { preconditionFailure("Native Regex Find transport is missing") }
+        let regexPattern = #"(?:exact_é){1,2}\b"#
+        let regexBaseline = count(35), regexCounts = count(36), regexPages = count(37)
+        let nonRegexEntries = [count(9), count(13), count(14), count(16), count(20), count(24), count(32)]
+        for encoding in AtlasObservedReaderEncoding.allCases {
+            for countAll in [false, true] {
+                for start in [UInt64(0), offset] {
+                    for work in [UInt64(0), 64 * 1024 * 1024, 1024 * 1024 * 1024] {
+                        let selected = try AtlasObservedReaderSearchRequest(generation: observation,
+                            needle: regexPattern, encoding: encoding, maximumScanBytes: 1 << 32,
+                            countAllMatches: countAll, mode: .regex, pageStartAfter: start, maximumRegexWork: work)
+                        let result = try findRegex(handle, selected, AtlasSearchCancellation())
+                        precondition(result == expected && regexWork() == work && allocations() == frees())
+                    }
+                }
+            }
+        }
+        precondition(count(35) == regexBaseline + 36 && count(36) == regexCounts + 18 && count(37) == regexPages + 18,
+            "Regex preserves pattern bytes, encoding, count policy, full-width offset and work allowance")
+        precondition(nonRegexEntries == [count(9), count(13), count(14), count(16), count(20), count(24), count(32)])
+        let regexRequest = try AtlasObservedReaderSearchRequest(generation: observation,
+            needle: regexPattern, encoding: .utf16be, maximumScanBytes: 1 << 32,
+            countAllMatches: true, mode: .regex, pageStartAfter: offset, maximumRegexWork: 256 * 1024 * 1024)
+        let initialRegexRequest = try AtlasObservedReaderSearchRequest(generation: observation,
+            needle: regexPattern, encoding: .utf16be, maximumScanBytes: 1 << 32, mode: .regex)
+        do { _ = try search.find(handle, initialRegexRequest, AtlasSearchCancellation()); preconditionFailure("Regex reached legacy Find") }
+        catch AtlasObservedReaderError.invalidInput { }
+        do { _ = try findPage(handle, regexRequest, AtlasSearchCancellation()); preconditionFailure("Regex reached legacy page Find") }
+        catch AtlasObservedReaderError.invalidInput { }
+        precondition(nonRegexEntries == [count(9), count(13), count(14), count(16), count(20), count(24), count(32)])
+        let enteredRegex = count(35), releasedRegex = frees()
+        do { _ = try findRegex(handle, searchRequest, AtlasSearchCancellation()); preconditionFailure("Literal reached Regex ABI") }
+        catch AtlasObservedReaderError.invalidInput { }
+        do { _ = try findRegex(handle, regexRequest, canceled); preconditionFailure("Canceled Regex crossed ABI") }
+        catch AtlasObservedReaderError.canceled { }
+        precondition(count(35) == enteredRegex && frees() == releasedRegex)
+        mode(1)
+        let absentRegex = try findRegex(handle, regexRequest, AtlasSearchCancellation())
+        precondition(absentRegex == nil && allocations() == frees())
+        for invalid in [Int32(2), Int32(3)] {
+            mode(invalid); let released = frees()
+            do { _ = try findRegex(handle, regexRequest, AtlasSearchCancellation()); preconditionFailure("Malformed Regex response accepted") }
+            catch AtlasObservedReaderError.invalidResponse { }
+            precondition(frees() == released + 1 && allocations() == frees())
+        }
+        for late in [Int32(4), Int32(5)] {
+            mode(late)
+            weak var released: AtlasSearchCancellation?
+            let priorAllocations = allocations(), priorFrees = frees(), priorPolls = count(8)
+            do {
+                let flag = AtlasSearchCancellation(); released = flag
+                do { _ = try findRegex(handle, regexRequest, flag); preconditionFailure("Late Regex cancellation accepted") }
+                catch AtlasObservedReaderError.canceled { }
+                precondition(flag.isCanceled && count(8) == priorPolls + 2)
+            }
+            let increment: UInt32 = late == 4 ? 1 : 0
+            precondition(released == nil && allocations() == priorAllocations + increment
+                && frees() == priorFrees + increment && allocations() == frees())
+        }
+        mode(0)
         precondition(transport.cancel(handle) && transport.close(handle))
         mode(6)
         precondition(transport.create() == 0 && !transport.cancel(handle) && !transport.close(handle))

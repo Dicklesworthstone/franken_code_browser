@@ -3644,7 +3644,7 @@ remains code-first; Rust/Swift execution and physical-Mac qualification are pend
 
 The **Observed Range Reader** can search a file without capturing its complete
 contents. Open it from the current source or Quick Open, choose UTF-8, UTF-16 LE,
-or UTF-16 BE, and select **Text**, **Expression**, or **Occurrences**. Text uses a
+or UTF-16 BE, and select **Text**, **Expression**, **Occurrences**, or **Regex**. Text uses a
 literal; **Match case** chooses exact spelling or Unicode scalar lowercase
 matching. Occurrences uses one whole identifier with the same case control;
 its complete transformed token must match, and the original spelling and byte
@@ -3655,13 +3655,12 @@ Reopen explicitly to observe the replacement file.
 Each search starts at byte zero and reads through a 16 KiB streaming buffer.
 The selected scan limit bounds source I/O; the default is 256 MiB and the maximum
 is 4 GiB. At most 256 hits are retained. Text admits 4,096 UTF-8 query bytes;
-Expression and Occurrences admit 1,024. Overlapping
-matches and matches split across read buffers retain exact original byte ranges,
+Expression, Occurrences and Regex admit 1,024. Matches split across read buffers retain exact original byte ranges,
 including UTF-16 surrogate pairs. Enable **Count all matches** to continue
 counting after the retained-hit table fills without retaining more rows or source
 bytes. A completed unchanged observation can then report an exhaustive count;
 byte/read-call limits, decoding failures, source changes and cancellation keep
-that count explicitly partial. Without the option, Text and Occurrences stop
+that count explicitly partial. Without the option, Text, Occurrences and Regex stop
 after the first match beyond the retained result allowance. The result reports actual bytes scanned and
 read, and distinguishes reaching the observed end from stopping at a byte,
 read-call, result, or encoding limit. A completed scan is an observation of a
@@ -3673,7 +3672,7 @@ example, `"retry request" timeout -deprecated` finds the primary phrase
 does not contain `deprecated`. The first positive literal supplies the counts,
 highlights and retained byte witnesses; **Match case** applies to every text
 predicate. The shared parser admits at most 64 terms within the 1,024-byte query
-limit. Regular expressions are unavailable. Path, language and type filters are
+limit. Choose the separate Regex mode for regular expressions. Path, language and type filters are
 rejected because this reader searches one explicitly opened file.
 
 Expression searches check all required and excluded terms through the end of
@@ -3723,14 +3722,16 @@ old match or treat unchecked source as a proven negative.
 
 **Go to verified match** reads fresh context and asks the shared source adapter
 to verify the retained match before accepting the page. It checks original bytes,
-the decoded literal and the exact source-to-text range together. A changed or
+the decoded match and the exact source-to-text range together. A changed or
 unavailable match leaves the accepted reader page intact. Verified selections
 remain attached to retained pages, so Back/Forward can restore the same highlight
 without source I/O even after another query replaces the active search. For an
 Expression hit, this fresh context check verifies only the primary matched
 bytes. The page retains the expression and its qualification from the original
 search observation; it does not claim to recheck required or excluded terms
-elsewhere in the current file. This
+elsewhere in the current file. For a Regex hit, it verifies the original matched
+bytes without rerunning anchors, word boundaries or longest-match selection;
+the page labels those assertions as belonging to the original search observation. This
 action also handles valid matches beside malformed neighboring text through the
 shared decoder's source map. **Read current context** remains available when the
 intent is to inspect what changed.
@@ -3778,6 +3779,52 @@ does not evict the reader's eight retained byte observations. The backend, C ABI
 and native model regression suites cover these contracts. The focus-scoped
 commands and transactional match-selection regressions are code-first additions;
 independent strict-RCH execution and physical-Mac qualification remain pending.
+
+### Regex in the Observed Range Reader
+
+Choose **Regex** to search beyond the retained reader's 1 MiB Regex capture
+limit. For example, `\bTODO\b|FIXME[0-9]{0,3}` finds exact markers, and
+`(?m)^ERROR[^\n]{0,80}` includes a bounded part of an error line. The pattern
+must have a finite maximum match length. Use a bound such as `{1,80}` for a live
+stream; unbounded `*`, `+` and `{m,}` return `REGEX_UNBOUNDED_MATCH`. The shared
+compiler admits at most 1,024 UTF-8 pattern bytes and 256 engine states, which
+limits a match to at most 255 decoded scalars. Complete-capture Regex retains
+its existing support for unbounded repetition.
+
+Regex is case sensitive and uses leftmost-longest, nonoverlapping matches.
+The existing classes, alternatives, word boundaries, multiline/dot-all flags
+and scoped flags work across read boundaries. Unlike literal Text mode, Regex
+does not report overlapping occurrences. Absolute anchors and word boundaries
+refer to the continuous decoded observation. A buffer edge, pause, byte limit,
+decoding failure or work limit cannot become a false end of file. Only proven
+prefix matches survive a cutoff; the remaining count stays partial.
+
+The **Regex work** control offers 64 Mi, 256 Mi and 1 Gi transitions, independently
+of **Scan up to** and the retained-row allowance. Its default is 64 Mi transitions.
+The receipt reports the work used, and exhaustion reports `work-limit` with the
+confirmed prefix still available. A larger source or pattern can require a
+larger work allowance even when it fits the byte limit. **Count all matches**
+and later result-page rescans follow the same policies as Text Find. Changing
+the pattern, encoding or work allowance revokes old result actions until a new
+Find is accepted; failed or canceled replacements preserve the previously
+accepted evidence.
+
+Each hit retains its own spelling, original bytes, digest and bounded excerpt,
+including differing match lengths, UTF-16 and a NUL scalar matched by `\0`.
+Selecting or opening the captured excerpt uses those retained bytes without
+reading the file again. **Read current context** and **Go to verified match**
+can establish that the original bytes still agree in a new observation. They
+do not recheck Regex assertions against the changed source. This distinction
+and the frozen pattern survive Back/Forward and replacement of the active query.
+
+Rust hosts use `ObservedReaderSession::find_regex_page`; native transports use
+the additive `fcb_observed_reader_find_regex_page` ABI. Existing numeric Find
+modes keep their meanings, and hosts without this transport leave Regex unavailable.
+Receipts identify `fcb-bounded-regex/1`, `leftmost-longest-nonoverlapping`, and
+the original assertion scope. Host, C-boundary and Swift regression sources
+cover large files, read boundaries, variable witnesses, work limits, later pages,
+and retained history. They are code-first additions; independent strict-RCH
+execution and physical-Mac qualification remain pending.
 
 ## Line navigation in large files
 
@@ -4418,8 +4465,10 @@ The additive `fcb_reader_find_regex_page` ABI carries a pattern and an occurrenc
 offset. Its flags are reserved and must be zero; the receipt identifies
 `fcb-bounded-regex/1` and `leftmost-longest-nonoverlapping`. Older native hosts
 without that transport keep their supported Find modes and cannot silently
-interpret a regex as literal text. Observed Range Reader and progressive
-large-file search do not acquire regex support from this retained-reader mode.
+interpret a regex as literal text. The Observed Range Reader has a separate
+[continuous finite-width Regex route](#regex-in-the-observed-range-reader).
+Progressive project Regex continues to use complete captures and their per-file
+limits.
 
 Native regression sources exercise variable match lengths, UTF-16 and NUL
 witnesses, exact selection, later pages, compatibility refusals and canceled

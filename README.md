@@ -627,9 +627,14 @@ fcb search ./project --workspace --whole-file --regex '\bTODO\b|\bFIXME\b' \
 Read boundaries and pauses never act as file boundaries. Longest nonoverlapping
 matches, later result windows, original-byte copying and explicit partial counts
 are preserved; `--max-regex-work` bounds instruction/comparison work across the
-entire invocation, separately from source I/O. This library/CLI addition includes
-boundary, cancellation, malformed-input and work-limit regression sources;
-independent executable verification remains pending.
+entire invocation, separately from source I/O. The native **Observed Range Reader**
+also offers **Regex**, with explicit work controls, later result pages, exact
+captured excerpts and retained navigation history. It verifies old match bytes
+separately from the original Regex assertions when reading fresh context. See
+[Regex in the Observed Range Reader](native/macos/README.md#regex-in-the-observed-range-reader).
+Library, CLI, host, C and Swift regression sources cover boundaries, cancellation,
+malformed input and work limits; independent executable and physical-Mac
+verification remain pending.
 
 **Project relationships keep your reading place.** Documentation links and
 backlinks open exact captured sources. Their Markdown preview can follow local

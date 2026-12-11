@@ -285,6 +285,7 @@ extension AtlasObservedReaderModel {
         .onChange(of: model.searchMode) { _, _ in copyNotice = "" }
         .onChange(of: model.textSelection?.id) { _, _ in copyNotice = "" }
         .onChange(of: model.searchCaseSensitive) { _, _ in copyNotice = "" }
+        .onChange(of: model.searchRegexWork) { _, _ in copyNotice = "" }
         .onChange(of: model.countAllSearchMatches) { _, _ in copyNotice = "" }
         .onChange(of: model.encoding) { _, _ in copyNotice = "" }
     }
@@ -418,18 +419,20 @@ extension AtlasObservedReaderModel {
                 Picker("Find mode", selection: $model.searchMode) {
                     ForEach(AtlasObservedReaderSearchMode.allCases) { mode in
                         Text(mode.label).tag(mode)
-                            .disabled(mode == .hexBytes && !model.supportsRawByteSearch)
+                            .disabled(mode == .hexBytes && !model.supportsRawByteSearch
+                                || mode == .regex && !model.supportsRegexSearch)
                     }
                 }.frame(width: 185)
                 Toggle("Match case", isOn: Binding(get: { model.effectiveSearchCaseSensitive },
                     set: { model.searchCaseSensitive = $0 })).toggleStyle(.checkbox)
-                    .disabled(model.searchMode == .hexBytes)
+                    .disabled(model.searchMode == .hexBytes || model.searchMode == .regex)
                     .help(model.searchMode == .hexBytes ? "Original-byte matching is always exact."
+                        : model.searchMode == .regex ? "Regex uses exact case-sensitive matching."
                         : "When off, use Unicode lowercase matching and retain the original spelling and byte ranges")
                 Toggle("Count all matches", isOn: Binding(get: { model.effectiveSearchCountAllMatches },
                     set: { model.countAllSearchMatches = $0 })).toggleStyle(.checkbox)
                     .disabled(model.searchMode == .expression)
-                    .help("Continue counting beyond this page’s 256 retained matches, within the selected scan and read-call limits")
+                    .help("Continue counting beyond this page’s 256 retained matches, within the selected scan, work and read-call limits")
                 Text(model.searchMode == .expression
                     ? "Expression predicates require the complete bounded input. Counts and highlights use the first positive literal."
                     : model.effectiveSearchCountAllMatches
@@ -437,12 +440,26 @@ extension AtlasObservedReaderModel {
                     : "Find stops at the first match beyond the requested result page.")
                     .font(.caption2).foregroundStyle(.secondary)
             }
+            if model.searchMode == .regex {
+                HStack(spacing: 7) {
+                    Picker("Regex work", selection: $model.searchRegexWork) {
+                        Text("64 Mi transitions").tag(UInt64(64 * 1024 * 1024))
+                        Text("256 Mi transitions").tag(UInt64(256 * 1024 * 1024))
+                        Text("1 Gi transitions").tag(UInt64(1024 * 1024 * 1024))
+                    }.frame(width: 265)
+                    .help("Bound matcher work separately from source bytes. A higher allowance can finish larger or more complex scans; work exhaustion leaves partial results.")
+                    Text("Matches require finite upper bounds. Confirmed matches remain available when a scan or work allowance is exhausted.")
+                        .font(.caption2).foregroundStyle(.secondary)
+                }
+            }
             Text(model.searchMode == .hexBytes
                 ? "Enter hexadecimal byte pairs, optionally separated by spaces, up to 1024 bytes. Find scans original bytes from offset 0, including BOMs, NUL and malformed text. The selected decoding does not change byte matching."
                 : model.searchMode == .occurrences
                 ? "Occurrences use shared whole-token rules and the selected case policy, including comments and literals. Compiler resolution is not claimed. Scanning starts at byte 0; at most 256 matches are retained."
                 : model.searchMode == .expression
                 ? "Use required terms, quoted phrases and -excluded terms, within 1024 UTF-8 bytes and 64 tokens. All predicates use the same observed stream. A scan cutoff leaves the expression undecided; primary matches alone are not published. Path/language/type filters and regex are unavailable here."
+                : model.searchMode == .regex
+                ? "Regex scans from byte 0 with case-sensitive, leftmost-longest nonoverlapping matches. Use groups, classes, finite counts such as {1,80}, ASCII word boundaries and m/s flags. Patterns are limited to 1024 UTF-8 bytes and 256 states; unbounded match widths are refused. Anchors use the continuous stream, including across read boundaries."
                 : "Find starts at byte 0 using the selected decoding, with at most 256 retained matches. A scan limit or file change leaves the total count unknown.")
                 .font(.caption2).foregroundStyle(.secondary)
             if let report = model.searchReport {
@@ -472,6 +489,14 @@ extension AtlasObservedReaderModel {
                             Text(verbatim: "Expression: " + expression.query)
                                 .font(.caption2).lineLimit(2).textSelection(.enabled)
                         }
+                        if let regex = report.regex {
+                            Text(verbatim: "Pattern: " + regex.pattern)
+                                .font(.caption2.monospaced()).lineLimit(2).textSelection(.enabled)
+                            if let work = regex.transitions, let allowance = regex.maximumWork {
+                                Text("Regex work: \(work) / \(allowance) transitions")
+                                    .font(.caption2).foregroundStyle(.secondary)
+                            }
+                        }
                         if !report.hits.isEmpty {
                             ScrollView {
                                 LazyVStack(alignment: .leading, spacing: 2) {
@@ -498,7 +523,8 @@ extension AtlasObservedReaderModel {
                             Text(witness.mode == .hexBytes
                                 ? "Retained byte match · \(witness.target.hit.range.count) bytes"
                                 : (witness.mode == .occurrences ? "Retained identifier"
-                                    : witness.mode == .expression ? "Retained primary literal" : "Verified retained literal")
+                                    : witness.mode == .expression ? "Retained primary literal"
+                                    : witness.mode == .regex ? "Retained Regex match" : "Verified retained literal")
                                     + " · \(witness.encoding.label)").font(.caption.bold())
                             if let text = witness.text {
                                 ScrollView {
@@ -515,6 +541,10 @@ extension AtlasObservedReaderModel {
                                 Text("Required and excluded terms were checked in the original search observation. Reading current context rechecks only these primary literal bytes.")
                                     .font(.caption2).foregroundStyle(.secondary)
                             }
+                            if witness.regex != nil {
+                                Text("This match satisfied the pattern in the original search observation. Reading current context verifies the retained match bytes; it does not re-evaluate Regex anchors or neighboring conditions.")
+                                    .font(.caption2).foregroundStyle(.secondary)
+                            }
                             HStack {
                                 if witness.text != nil {
                                     Button("Copy match") { copyWitness(witness, hex: false) }
@@ -527,7 +557,9 @@ extension AtlasObservedReaderModel {
                                     .help("Read a new observation around this result. Select the match only if its original bytes still agree.")
                                 Button("Go to verified match", action: model.goToVerifiedMatch)
                                     .disabled(!model.canGoToVerifiedMatch)
-                                    .help("Read fresh context and move only after the shared engine verifies the retained match. A changed match leaves this page intact.")
+                                    .help(witness.mode == .regex
+                                        ? "Read fresh context and move only after the retained match bytes and decoded spelling agree. Regex conditions keep their original search observation; run Find again to re-evaluate the pattern."
+                                        : "Read fresh context and move only after the shared engine verifies the retained match. A changed match leaves this page intact.")
                             }.controlSize(.small)
                         }.frame(maxWidth: .infinity, alignment: .leading)
                     } else {

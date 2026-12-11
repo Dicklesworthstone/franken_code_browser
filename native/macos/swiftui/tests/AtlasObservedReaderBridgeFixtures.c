@@ -10,19 +10,21 @@ enum { CREATE, OPEN, INFO, WINDOW, RETAINED, COPY, CANCEL, CLOSE, POLLS, FIND, H
     MATCHING_FIND, MATCHING_COUNTED, OCCURRENCES_FIND, OCCURRENCES_COUNTED, RESOLVE_SELECTION, OPEN_FILE,
     PAGED_FIND, PAGED_COUNTED, PAGED_LOWERCASE, PAGED_OCCURRENCES,
     EXPRESSION_FIND, EXPRESSION_COUNTED, EXPRESSION_LOWERCASE, PAGED_EXPRESSION, SEARCH_EXCERPT, POSITION, OCCURRENCES_LOWERCASE, TAIL,
-    RAW_FIND, RAW_COUNTED, RAW_PAGED, COUNTERS };
+    RAW_FIND, RAW_COUNTED, RAW_PAGED, REGEX_FIND, REGEX_COUNTED, REGEX_PAGED, COUNTERS };
 static uint32_t counts[COUNTERS], allocations, frees, encoding_bits, position_kind_bits;
+static uint64_t regex_work;
 static int32_t mode;
 static char *owned;
 static const uint64_t handle_value = UINT64_C(0xfedcba9876543210);
 static const uint64_t offset_value = UINT64_C(0x0020000100000047);
 static const uint64_t observation_value = UINT64_C(0x8000000100000007);
 static const char expression_query[] = "\"exact \xc3\xa9\xf0\x9f\x98\x80\" required -excluded";
+static const char regex_pattern[] = "(?:exact_\xc3\xa9){1,2}\\b";
 extern void observed_reader_fixture_cancel(void *context);
 
 void observed_reader_fixture_reset(void) {
     assert(owned == NULL && allocations == frees);
-    memset(counts, 0, sizeof(counts)); allocations = frees = encoding_bits = position_kind_bits = 0; mode = 0;
+    memset(counts, 0, sizeof(counts)); allocations = frees = encoding_bits = position_kind_bits = 0; mode = 0; regex_work = 0;
 }
 void observed_reader_fixture_mode(int32_t value) { mode = value; }
 uint32_t observed_reader_fixture_count(uint32_t kind) { assert(kind < COUNTERS); return counts[kind]; }
@@ -30,6 +32,7 @@ uint32_t observed_reader_fixture_allocations(void) { return allocations; }
 uint32_t observed_reader_fixture_frees(void) { return frees; }
 uint32_t observed_reader_fixture_encodings(void) { return encoding_bits; }
 uint32_t observed_reader_fixture_position_kinds(void) { return position_kind_bits; }
+uint64_t observed_reader_fixture_regex_work(void) { return regex_work; }
 
 static void poll_context(fcb_observed_reader_poll poll, void *context) {
     assert(poll != NULL && context != NULL);
@@ -192,6 +195,24 @@ char *fcb_observed_reader_find_bytes_page(uint64_t handle, uint64_t generation,
     poll_context(poll, context);
     /* Binary borrowing must survive callback execution, including bytes after NUL. */
     assert(needle_len == sizeof(expected) && memcmp(needle, expected, sizeof(expected)) == 0);
+    return response();
+}
+char *fcb_observed_reader_find_regex_page(uint64_t handle, uint64_t generation,
+    const char *pattern, uint64_t encoding, uint64_t count_all_matches, uint64_t start_after,
+    uint64_t max_matches, uint64_t max_scan_bytes, uint64_t max_transitions,
+    fcb_observed_reader_poll poll, void *context) {
+    assert(handle == handle_value && generation == observation_value);
+    assert(pattern != NULL && strcmp(pattern, regex_pattern) == 0);
+    assert(encoding >= 1 && encoding <= 3 && count_all_matches <= 1);
+    assert(start_after == 0 || start_after == offset_value);
+    assert(max_matches == 256 && max_scan_bytes == UINT64_C(4294967296));
+    assert(max_transitions <= UINT64_C(1073741824));
+    regex_work = max_transitions;
+    ++counts[REGEX_FIND]; counts[REGEX_COUNTED] += (uint32_t)count_all_matches;
+    counts[REGEX_PAGED] += start_after != 0;
+    encoding_bits |= 1u << (unsigned)encoding;
+    poll_context(poll, context);
+    assert(strcmp(pattern, regex_pattern) == 0);
     return response();
 }
 char *fcb_observed_reader_find_counted(uint64_t handle, uint64_t generation, const char *needle,

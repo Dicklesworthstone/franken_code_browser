@@ -286,6 +286,9 @@ private final class AtlasObservedReaderSession: @unchecked Sendable {
     var searchScanBytes: UInt64 = AtlasObservedReaderSearchLimits.scanBytes {
         didSet { if oldValue != searchScanBytes { revokeSearch() } }
     }
+    var searchRegexWork: UInt64 = 64 * 1024 * 1024 {
+        didSet { if oldValue != searchRegexWork { revokeSearch() } }
+    }
     var countAllSearchMatches = false {
         didSet { if oldValue != countAllSearchMatches { revokeSearch() } }
     }
@@ -602,15 +605,18 @@ private final class AtlasObservedReaderSession: @unchecked Sendable {
         return true
     }
 
-    var effectiveSearchCaseSensitive: Bool { searchMode == .hexBytes || searchCaseSensitive }
+    var effectiveSearchCaseSensitive: Bool { searchMode == .hexBytes || searchMode == .regex || searchCaseSensitive }
     var supportsRawByteSearch: Bool { transport.search?.findBytesPage != nil }
+    var supportsRegexSearch: Bool { transport.search?.findRegexPage != nil }
     var effectiveSearchCountAllMatches: Bool { searchMode == .expression || countAllSearchMatches }
     var canSearch: Bool {
         !closed && !exporting && session != nil && transport.search != nil && lastSearchGeneration < UInt64.max
             && (searchMode != .hexBytes || supportsRawByteSearch)
+            && (searchMode != .regex || supportsRegexSearch)
             && (try? AtlasObservedReaderSearchRequest(generation: 1, needle: searchText,
                 encoding: encoding, maximumScanBytes: searchScanBytes,
-                countAllMatches: effectiveSearchCountAllMatches, caseSensitive: effectiveSearchCaseSensitive, mode: searchMode)) != nil
+                countAllMatches: effectiveSearchCountAllMatches, caseSensitive: effectiveSearchCaseSensitive, mode: searchMode,
+                maximumRegexWork: searchRegexWork)) != nil
     }
     var canSelectSearchHit: Bool {
         searchAuthorized && !closed && !busy && !exporting && session != nil && !(searchReport?.hits.isEmpty ?? true)
@@ -633,7 +639,11 @@ private final class AtlasObservedReaderSession: @unchecked Sendable {
         return report.matchesSeen > 0 && canPreviousSearchPage
     }
     var supportsSearchPages: Bool {
-        searchMode == .hexBytes ? supportsRawByteSearch : transport.search?.findPage != nil
+        switch searchMode {
+        case .hexBytes: supportsRawByteSearch
+        case .regex: supportsRegexSearch
+        default: transport.search?.findPage != nil
+        }
     }
     var canPreviousSearchPage: Bool {
         canSearch && searchAuthorized && !busy && supportsSearchPages && (searchReport?.request.pageStartAfter ?? 0) > 0
@@ -664,16 +674,19 @@ private final class AtlasObservedReaderSession: @unchecked Sendable {
         if hit.isCapturedExcerpt {
             return "Captured excerpt from Find observation \(hit.searchObservation), occurrence \(hit.occurrence). The match and surrounding bytes belong to that search; no current file bytes were read."
         }
-        let expressionNotice = hit.expression == nil ? ""
+        let predicateNotice = hit.regex != nil
+            ? " Only the matched bytes were verified in this page. Regex anchors and surrounding conditions belong to the original search observation; run Find again to evaluate the pattern on current bytes."
+            : hit.expression == nil ? ""
             : " Only primary literal bytes were verified in this page. Other expression predicates belong to the original search observation."
+        let retainedLabel = hit.regex == nil ? "Verified match retained" : "Verified match bytes retained"
         guard let report = searchReport, hit.generation == report.request.generation,
               hit.searchObservation == report.observation else {
-            return "Verified match retained from an earlier Find." + expressionNotice
+            return retainedLabel + " from an earlier Find." + predicateNotice
         }
         guard selectedSearchWitness?.target.hit.index == hit.index else {
-            return "Verified match retained from another result of this Find." + expressionNotice
+            return retainedLabel + " from another result of this Find." + predicateNotice
         }
-        return expressionNotice.isEmpty ? nil : expressionNotice
+        return predicateNotice.isEmpty ? nil : predicateNotice
     }
 
     var coverage: String {
@@ -1145,6 +1158,9 @@ private final class AtlasObservedReaderSession: @unchecked Sendable {
         if searchMode == .hexBytes {
             guard let findBytesPage = search.findBytesPage else { return }
             execute = findBytesPage
+        } else if searchMode == .regex {
+            guard let findRegexPage = search.findRegexPage else { return }
+            execute = findRegexPage
         } else if rescan {
             guard let findPage = search.findPage else { return }
             execute = findPage
@@ -1154,7 +1170,7 @@ private final class AtlasObservedReaderSession: @unchecked Sendable {
             request = try .init(generation: lastSearchGeneration + 1, needle: searchText,
                 encoding: encoding, maximumScanBytes: searchScanBytes,
                 countAllMatches: effectiveSearchCountAllMatches, caseSensitive: effectiveSearchCaseSensitive, mode: searchMode,
-                pageStartAfter: pageStartAfter)
+                pageStartAfter: pageStartAfter, maximumRegexWork: searchRegexWork)
         } catch {
             notice = searchMode == .hexBytes
                 ? "Enter 1–1024 hexadecimal byte pairs, with optional whitespace between whole pairs, and choose a bounded scan limit."
@@ -1162,6 +1178,8 @@ private final class AtlasObservedReaderSession: @unchecked Sendable {
                 ? "Enter one identifier of at most 1024 UTF-8 bytes, and choose a bounded scan limit."
                 : searchMode == .expression
                 ? "Enter an expression of at most 1024 UTF-8 bytes and choose a bounded scan limit. Path and language filters are unavailable in a single opened file."
+                : searchMode == .regex
+                ? "Enter a case-sensitive Regex pattern of 1–1024 UTF-8 bytes with a finite maximum match width, and choose bounded scan and work limits."
                 : "Enter text of 1–4096 UTF-8 bytes without NUL, and choose a bounded scan limit."
             return
         }
@@ -1184,6 +1202,7 @@ private final class AtlasObservedReaderSession: @unchecked Sendable {
                 guard accepts(ticket, flag), self.session === session,
                       searchText.utf8.elementsEqual(request.needle.utf8), encoding == request.encoding,
                       searchScanBytes == request.maximumScanBytes,
+                      request.mode != .regex || searchRegexWork == request.maximumRegexWork,
                       effectiveSearchCountAllMatches == request.countAllMatches,
                       effectiveSearchCaseSensitive == request.caseSensitive, searchMode == request.mode else { return }
                 guard report.observation > latestObservation else { throw AtlasObservedReaderError.invalidResponse }
@@ -1354,8 +1373,10 @@ private final class AtlasObservedReaderSession: @unchecked Sendable {
                 }
                 install(page, append: true)
                 finish(ticket)
-                notice = "Match verified in new observation \(page.observation.id). Its exact selection is retained with this page; Back restores earlier bytes."
+                let matchLabel = witness.mode == .regex ? "Match bytes verified" : "Match verified"
+                notice = "\(matchLabel) in new observation \(page.observation.id). Its exact selection is retained with this page; Back restores earlier bytes."
                     + (witness.mode == .expression ? " Only the primary literal was rechecked; other expression predicates retain their original search observation." : "")
+                    + (witness.mode == .regex ? " Regex anchors and surrounding conditions retain their original search observation. Run Find again to evaluate the pattern on current bytes." : "")
             } catch { fail(error, ticket: ticket) }
         }
     }
@@ -1436,7 +1457,11 @@ private final class AtlasObservedReaderSession: @unchecked Sendable {
                 case "QUERY_EMPTY":
                     return "Enter at least one positive text term or quoted phrase. Excluded terms alone cannot identify a primary match."
                 case "QUERY_REGEX_UNQUALIFIED":
-                    return "Regular expressions are unavailable. Use required literal terms, quoted phrases and -excluded terms. The accepted range is unchanged."
+                    return "Choose Regex mode for a regular expression. Expression mode accepts required literal terms, quoted phrases and -excluded terms."
+                case "REGEX_UNBOUNDED_MATCH":
+                    return "Continuous Regex requires a finite maximum match width. Replace an unbounded repetition such as + or * with an upper bound such as {1,80}."
+                case let code where code.hasPrefix("REGEX_"):
+                    return AtlasSearchError.query(code).message
                 case "QUERY_LIMIT_EXCEEDED", "QUERY_SYNTAX_ERROR":
                     return "The expression syntax was refused (\(code)). Use required terms, quoted phrases and -excluded terms, within 64 tokens. The accepted range is unchanged."
                 case "STREAM_READ_INVALID_IDENTIFIER":
@@ -1496,6 +1521,7 @@ private final class AtlasObservedReaderSession: @unchecked Sendable {
                 searchContext = hit.isCapturedExcerpt ? .capturedBytes : .verifiedBytes
             } else {
                 searchContext = hit.isCapturedExcerpt ? .captured(selection: searchSelection)
+                    : hit.regex != nil ? .regexMatchVerified(selection: searchSelection)
                     : hit.expression == nil ? .verified(selection: searchSelection)
                     : .expressionPrimaryVerified(selection: searchSelection)
             }

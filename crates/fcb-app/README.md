@@ -1363,6 +1363,17 @@ progressive Regex route below continues to use bounded complete captures.
 Regression source lives in `tests/whole_file_regex_cli.rs`; execution and native
 qualification remain separate.
 
+The native Observed Range Reader uses this same scanner through
+`ObservedReaderSession::find_regex_page` and the additive
+`fcb_observed_reader_find_regex_page` C ABI. Its work allowance defaults to
+67,108,864 and admits up to 1,073,741,824 transitions. The host retains each
+match's own exact spelling, original bytes, digest and bounded context; accepted
+evidence and history survive failed replacements. Fresh context verifies the
+old matched bytes without rerunning the original Regex assertions, and receipts
+label that distinction. See [native Regex Find](../../native/macos/README.md#regex-in-the-observed-range-reader)
+for work controls, paging and history, and `tests/observed_reader_regex.rs` for
+the host regression source. Existing numeric C Find modes retain their meanings.
+
 ### Progressive project Regex from the CLI
 
 Add `--progressive` to workspace Regex search to interleave discovery and

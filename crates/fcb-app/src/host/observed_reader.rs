@@ -20,7 +20,7 @@
 //! Declared encoding belongs to each observation; no earlier BOM is reused.
 //! Logical text is not qualified paragraph shaping or a global line index.
 //! Explicit bounded searches scan this same open object and retain only exact
-//! literal witnesses. Showing surrounding current bytes is a separate window
+//! match witnesses. Showing surrounding current bytes is a separate window
 //! observation; it cannot silently replace the bytes behind an older hit.
 
 mod export;
@@ -34,6 +34,7 @@ pub use lines::{MAX_OBSERVED_READER_LINES, MAX_OBSERVED_READER_LINE_READ_CALLS,
     MAX_OBSERVED_READER_LINE_SCAN_BYTES};
 pub use search::{ObservedReaderSearchKind, MAX_OBSERVED_READER_MATCHES, MAX_OBSERVED_READER_NEEDLE_BYTES,
     MAX_OBSERVED_READER_OCCURRENCE_BYTES, MAX_OBSERVED_READER_RAW_NEEDLE_BYTES,
+    MAX_OBSERVED_READER_REGEX_WORK, MAX_OBSERVED_READER_REGEX_PATTERN_BYTES,
     MAX_OBSERVED_READER_SCAN_BYTES, MAX_OBSERVED_READER_SEARCH_CALLS};
 
 use std::{fs, mem::size_of, path::{Path, PathBuf}, sync::Arc};

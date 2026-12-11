@@ -6,7 +6,8 @@
 
 use std::{ffi::{c_char, c_void}, path::Path, sync::OnceLock};
 use fcb_app::host::{HostResponse, observed_reader::{ObservedReaderEncoding, ObservedReaderSearchKind,
-    MAX_OBSERVED_READER_NEEDLE_BYTES, MAX_OBSERVED_READER_RAW_NEEDLE_BYTES}};
+    MAX_OBSERVED_READER_NEEDLE_BYTES, MAX_OBSERVED_READER_RAW_NEEDLE_BYTES,
+    MAX_OBSERVED_READER_REGEX_PATTERN_BYTES, MAX_OBSERVED_READER_REGEX_WORK}};
 use super::{reply, string_out, SearchCancellationCallback};
 use super::observed_reader_sessions::{AccessError, Command, ObservedReaderSessions};
 
@@ -312,6 +313,30 @@ pub unsafe extern "C" fn fcb_observed_reader_find_page(handle: u64, generation: 
         readers.execute(handle, Command::FindPage { generation, needle, encoding, kind,
             case_sensitive: case_sensitive == 1, count_all_matches: count_all_matches == 1,
             start_after, max_matches, max_scan_bytes }, || poll.is_some_and(|poll| unsafe { poll(context) != 0 }))
+    }))
+}
+
+/// Search a finite-width Regex with an explicit instruction/comparison budget.
+/// This additive entry point preserves the legacy numeric find modes. Every
+/// result owns its exact original spelling and bytes from this observation.
+/// # Safety
+/// pattern is readable NUL-terminated UTF-8 through return; at most 1024 bytes
+/// plus the terminator are inspected. Callback requirements match find_page.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fcb_observed_reader_find_regex_page(handle: u64, generation: u64,
+    pattern: *const c_char, encoding: u64, count_all_matches: u64, start_after: u64,
+    max_matches: u64, max_scan_bytes: u64, max_transitions: u64,
+    poll: Option<SearchCancellationCallback>, context: *mut c_void) -> *mut c_char {
+    reply(|| answer(handle, |readers| {
+        if count_all_matches > 1 || max_transitions > MAX_OBSERVED_READER_REGEX_WORK {
+            return Err(AccessError::InvalidArgument);
+        }
+        let pattern = unsafe { bounded_text(pattern, MAX_OBSERVED_READER_REGEX_PATTERN_BYTES) }?;
+        let encoding = decode_encoding(encoding)?;
+        let max_matches = usize::try_from(max_matches).map_err(|_| AccessError::InvalidArgument)?;
+        readers.execute(handle, Command::FindRegexPage { generation, pattern, encoding,
+            count_all_matches: count_all_matches == 1, start_after, max_matches, max_scan_bytes, max_transitions },
+            || poll.is_some_and(|poll| unsafe { poll(context) != 0 }))
     }))
 }
 

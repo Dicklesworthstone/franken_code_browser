@@ -4,6 +4,10 @@ enum AtlasObservedReaderSearchLimits {
     static let needleBytes = 4096
     static let rawNeedleBytes = 1024
     static let expressionBytes = 1024
+    static let regexBytes = 1024
+    static let regexWitnessBytes: UInt64 = 255 * 4
+    static let regexWork: UInt64 = 64 * 1024 * 1024
+    static let maximumRegexWork: UInt64 = 1024 * 1024 * 1024
     static let maximumWitnessBytes = needleBytes * 12
     static let matches: UInt64 = 256
     static let scanBytes: UInt64 = 256 * 1024 * 1024
@@ -70,7 +74,7 @@ struct AtlasRetainedSearchContext: Equatable, Sendable {
 
     static func decode(_ w: Wire, matched: AtlasObservedByteRange,
         observedLength: UInt64, encoding: AtlasObservedReaderEncoding,
-        caseSensitive: Bool, primary: String, rawBytes: Bool = false) throws -> Self {
+        caseSensitive: Bool, primary: String, rawBytes: Bool = false, regex: Bool = false) throws -> Self {
         guard matched.count > 0, matched.count <= UInt64(AtlasObservedReaderSearchLimits.maximumWitnessBytes),
               matched.end <= observedLength else { throw AtlasObservedReaderError.invalidResponse }
         let requested = w.requested_range, original = w.original_range
@@ -104,8 +108,12 @@ struct AtlasRetainedSearchContext: Equatable, Sendable {
             let matchStart = Int(matched.start - original.start) * 2
             let matchEnd = Int(matched.end - original.start) * 2
             let matchHex = String(decoding: raw[matchStart..<matchEnd], as: UTF8.self)
-            guard AtlasObservedReaderSearchRequest.validWitnessText(parts.match, hex: matchHex,
-                range: matched, needle: primary, encoding: encoding, caseSensitive: caseSensitive) else {
+            let validMatch = regex
+                ? AtlasObservedReaderSearchRequest.validRegexWitnessText(parts.match, hex: matchHex,
+                    range: matched, encoding: encoding)
+                : AtlasObservedReaderSearchRequest.validWitnessText(parts.match, hex: matchHex,
+                    range: matched, needle: primary, encoding: encoding, caseSensitive: caseSensitive)
+            guard validMatch else {
                 throw AtlasObservedReaderError.invalidResponse
             }
             if !replacements {
@@ -163,16 +171,19 @@ struct AtlasRetainedSearchContext: Equatable, Sendable {
 }
 
 enum AtlasObservedReaderSearchMode: String, CaseIterable, Identifiable, Sendable {
-    case text, occurrences, expression, hexBytes
+    case text, occurrences, expression, hexBytes, regex
     var id: String { rawValue }
-    var label: String { switch self { case .text: "Text"; case .occurrences: "Occurrences"; case .expression: "Expression"; case .hexBytes: "Hex bytes" } }
-    var abi: UInt64 { switch self { case .text: 0; case .occurrences: 1; case .expression: 2; case .hexBytes: 3 } }
+    var label: String { switch self { case .text: "Text"; case .occurrences: "Occurrences"; case .expression: "Expression"; case .hexBytes: "Hex bytes"; case .regex: "Regex" } }
+    /// Regex uses its separate transport; this value never selects an older
+    /// numeric-mode ABI or silently falls back to literal matching.
+    var abi: UInt64 { switch self { case .text: 0; case .occurrences: 1; case .expression: 2; case .hexBytes: 3; case .regex: 4 } }
     var prompt: String {
         switch self {
         case .text: "Find text in the opened file"
         case .hexBytes: "Hex bytes, e.g. FF 00 7A"
         case .occurrences: "Find whole identifier"
         case .expression: "Expression, e.g. \"request failed\" timeout -deprecated"
+        case .regex: "Regex, e.g. \\bid[0-9]{2,8}\\b"
         }
     }
     var help: String {
@@ -181,6 +192,7 @@ enum AtlasObservedReaderSearchMode: String, CaseIterable, Identifiable, Sendable
         case .hexBytes: "Exact original bytes, including NUL, BOMs and malformed text. Enter whole hexadecimal byte pairs, optionally separated by spaces; up to 1024 bytes. Text encoding does not affect matching."
         case .occurrences: "One whole identifier, up to 1024 UTF-8 bytes, with optional Unicode lowercase matching. Includes comments and literals; compiler references are not established."
         case .expression: "Required terms, quoted phrases and -excluded terms in this opened file. Up to 1024 UTF-8 bytes. Path/language filters and regular expressions are unavailable."
+        case .regex: "Case-sensitive regex with finite upper bounds, up to 1024 UTF-8 pattern bytes and 255 matched scalars. Use {1,80} instead of unbounded +, * or {m,}. Supports m/s flags, groups, classes and word boundaries; matching work is separately bounded."
         }
     }
 }
@@ -197,12 +209,14 @@ struct AtlasObservedReaderSearchRequest: Equatable, Sendable {
     let caseSensitive: Bool
     let mode: AtlasObservedReaderSearchMode
     let pageStartAfter: UInt64
+    let maximumRegexWork: UInt64
 
     init(generation: UInt64, needle: String, encoding: AtlasObservedReaderEncoding,
          maximumMatches: UInt64 = AtlasObservedReaderSearchLimits.matches,
          maximumScanBytes: UInt64 = AtlasObservedReaderSearchLimits.scanBytes,
          countAllMatches: Bool = false, caseSensitive: Bool = true,
-         mode: AtlasObservedReaderSearchMode = .text, pageStartAfter: UInt64 = 0) throws {
+         mode: AtlasObservedReaderSearchMode = .text, pageStartAfter: UInt64 = 0,
+         maximumRegexWork: UInt64 = AtlasObservedReaderSearchLimits.regexWork) throws {
         let raw = mode == .hexBytes
             ? AtlasHexBytePattern.bytes(needle, maximumBytes: AtlasObservedReaderSearchLimits.rawNeedleBytes) : nil
         guard generation > 0,
@@ -211,6 +225,8 @@ struct AtlasObservedReaderSearchRequest: Equatable, Sendable {
                 && !needle.utf8.contains(0))),
               mode != .occurrences || needle.utf8.count <= 1024,
               mode != .expression || needle.utf8.count <= AtlasObservedReaderSearchLimits.expressionBytes,
+              mode != .regex || needle.utf8.count <= AtlasObservedReaderSearchLimits.regexBytes,
+              maximumRegexWork <= AtlasObservedReaderSearchLimits.maximumRegexWork,
               (1...AtlasObservedReaderSearchLimits.matches).contains(maximumMatches),
               (1...AtlasObservedReaderSearchLimits.maximumScanBytes).contains(maximumScanBytes) else {
             throw AtlasObservedReaderError.invalidInput
@@ -218,8 +234,9 @@ struct AtlasObservedReaderSearchRequest: Equatable, Sendable {
         self.generation = generation; self.needle = needle; self.rawNeedle = raw; self.encoding = encoding
         self.maximumMatches = maximumMatches; self.maximumScanBytes = maximumScanBytes
         self.countAllMatches = countAllMatches
-        self.caseSensitive = mode == .hexBytes || caseSensitive; self.mode = mode
+        self.caseSensitive = mode == .hexBytes || mode == .regex || caseSensitive; self.mode = mode
         self.pageStartAfter = pageStartAfter
+        self.maximumRegexWork = maximumRegexWork
     }
 
     static func == (a: Self, b: Self) -> Bool {
@@ -227,7 +244,10 @@ struct AtlasObservedReaderSearchRequest: Equatable, Sendable {
             && a.rawNeedle == b.rawNeedle && a.encoding == b.encoding && a.maximumMatches == b.maximumMatches
             && a.maximumScanBytes == b.maximumScanBytes && a.countAllMatches == b.countAllMatches
             && a.caseSensitive == b.caseSensitive && a.mode == b.mode && a.pageStartAfter == b.pageStartAfter
+            && a.maximumRegexWork == b.maximumRegexWork
     }
+
+    var usesVariableWitnesses: Bool { mode == .regex || !caseSensitive }
 
     /// Reverse encoding is only a correlation check against engine receipts;
     /// source decoding and exact matching remain in the shared Rust engine.
@@ -249,6 +269,7 @@ struct AtlasObservedReaderSearchRequest: Equatable, Sendable {
         case .occurrences: "whole-token-occurrences"
         case .expression: "decoded-text-expression"
         case .hexBytes: "raw-bytes"
+        case .regex: "decoded-text-regex"
         }
     }
 
@@ -268,6 +289,24 @@ struct AtlasObservedReaderSearchRequest: Equatable, Sendable {
         let bytes = originalBytes(text, encoding: encoding)
         return UInt64(bytes.count) == range.count && hex == AtlasObservedReaderWire.hex(bytes)
     }
+
+    static func validRegexWitnessRange(_ range: AtlasObservedByteRange,
+        encoding: AtlasObservedReaderEncoding) -> Bool {
+        range.count > 0 && range.count <= AtlasObservedReaderSearchLimits.regexWitnessBytes
+            && (encoding == .utf8 || (range.start % 2 == 0 && range.end % 2 == 0))
+    }
+
+    /// A regex witness is its original spelling, independently of pattern
+    /// length. Escaped \\0 may match NUL; only the CString pattern forbids NUL.
+    /// This checks encoding/range evidence without adding a native regex engine.
+    static func validRegexWitnessText(_ text: String, hex: String,
+        range: AtlasObservedByteRange, encoding: AtlasObservedReaderEncoding) -> Bool {
+        guard validRegexWitnessRange(range, encoding: encoding), !text.isEmpty,
+              text.utf8.count <= Int(AtlasObservedReaderSearchLimits.regexWitnessBytes),
+              text.unicodeScalars.count <= 255 else { return false }
+        let bytes = originalBytes(text, encoding: encoding)
+        return UInt64(bytes.count) == range.count && hex == AtlasObservedReaderWire.hex(bytes)
+    }
 }
 
 /// The engine's bounded expression receipt, not a second native query parser.
@@ -280,6 +319,18 @@ struct AtlasObservedReaderExpression: Equatable, Sendable {
         a.query.utf8.elementsEqual(b.query.utf8) && a.primaryNeedle.utf8.elementsEqual(b.primaryNeedle.utf8)
             && a.qualified == b.qualified
     }
+}
+
+/// Pattern provenance from the shared engine. Work counters belong to a Find
+/// observation; retained history keeps the pattern without inventing a replay.
+struct AtlasObservedReaderRegex: Equatable, Sendable {
+    let pattern: String
+    let transitions, maximumWork: UInt64?
+    static func == (a: Self, b: Self) -> Bool {
+        a.pattern.utf8.elementsEqual(b.pattern.utf8)
+            && a.transitions == b.transitions && a.maximumWork == b.maximumWork
+    }
+    func hasSamePattern(as other: Self) -> Bool { pattern.utf8.elementsEqual(other.pattern.utf8) }
 }
 
 struct AtlasObservedReaderSearchTransport: Sendable {
@@ -296,6 +347,10 @@ struct AtlasObservedReaderSearchTransport: Sendable {
     /// Pointer-and-length byte input; one route handles initial and later pages.
     /// Absence preserves text-only capability on older injected transports.
     var findBytesPage: (@Sendable (UInt64, AtlasObservedReaderSearchRequest,
+        AtlasSearchCancellation) throws -> String?)? = nil
+    /// Additive finite-width Regex route. Missing support cannot use the
+    /// literal/identifier numeric-mode entry points as an implicit fallback.
+    var findRegexPage: (@Sendable (UInt64, AtlasObservedReaderSearchRequest,
         AtlasSearchCancellation) throws -> String?)? = nil
 }
 
@@ -324,6 +379,7 @@ struct AtlasObservedReaderHitNavigation: Equatable, Sendable, Decodable {
     let mode: String?
     let caseSensitive, tokenBoundariesVerified: Bool?
     let expression: AtlasObservedReaderExpression?
+    let regex: AtlasObservedReaderRegex?
     let verification: String
     var isCapturedExcerpt: Bool { verification == "retained-original-search-bytes" }
 
@@ -343,7 +399,7 @@ struct AtlasObservedReaderHitNavigation: Equatable, Sendable, Decodable {
         tokenBoundariesVerified = try c.decodeIfPresent(Bool.self, forKey: .token_boundaries_verified)
         if mode != nil || caseSensitive != nil || tokenBoundariesVerified != nil {
             guard let mode, let caseSensitive, let tokenBoundariesVerified,
-                  ["exact-decoded-text", "unicode-lowercase-text", "whole-token-occurrences", "decoded-text-expression", "raw-bytes"].contains(mode),
+                  ["exact-decoded-text", "unicode-lowercase-text", "whole-token-occurrences", "decoded-text-expression", "raw-bytes", "decoded-text-regex"].contains(mode),
                   mode == "decoded-text-expression" || mode == "whole-token-occurrences"
                     || caseSensitive == (mode != "unicode-lowercase-text"),
                   tokenBoundariesVerified == (mode == "whole-token-occurrences") else {
@@ -359,11 +415,23 @@ struct AtlasObservedReaderHitNavigation: Equatable, Sendable, Decodable {
         if mode == "raw-bytes" {
             try AtlasObservedReaderModeEvidence(from: decoder).validate(.hexBytes)
         }
+        if mode == "decoded-text-regex" {
+            try AtlasObservedReaderModeEvidence(from: decoder).validate(.regex)
+        }
         expression = try AtlasObservedReaderExpressionEvidence(from: decoder)
             .validate(mode: mode == "decoded-text-expression" ? .expression : .text,
                 scope: "original-search-observation")
         if let expression {
             guard expression.qualified == true else { throw AtlasObservedReaderError.invalidResponse }
+        }
+        regex = try AtlasObservedReaderRegexEvidence(from: decoder)
+            .validate(mode: mode == "decoded-text-regex" ? .regex : .text,
+                scope: "original-search-observation")
+        if regex != nil {
+            guard originalRange.count <= AtlasObservedReaderSearchLimits.regexWitnessBytes,
+                  let decodedRange, decodedRange.count <= AtlasObservedReaderSearchLimits.regexWitnessBytes else {
+                throw AtlasObservedReaderError.invalidResponse
+            }
         }
         let (ordinal, overflow) = pageStartAfter.addingReportingOverflow(index)
         let (expectedOccurrence, occurrenceOverflow) = ordinal.addingReportingOverflow(1)
@@ -452,6 +520,7 @@ struct AtlasObservedReaderSearchReport: Sendable {
     let hits: [AtlasObservedReaderSearchHit]
     let skippedMatches: UInt64
     let pageHasMoreMatches: Bool
+    var regex: AtlasObservedReaderRegex? = nil
 
     func target(for hit: AtlasObservedReaderSearchHit) -> AtlasObservedReaderSearchTarget {
         .init(identity: identity, generation: request.generation, observation: observation, hit: hit)
@@ -497,8 +566,11 @@ struct AtlasObservedReaderSearchReport: Sendable {
         case "match-limit": reason = "Stopped after verifying a match beyond this result page. The total match count is unknown."
         case "byte-limit": reason = "Stopped at the byte limit. Remaining bytes are unsearched."
         case "read-call-limit": reason = "Stopped at the read-call limit. Remaining bytes are unsearched."
+        case "work-limit": reason = "Stopped at the regex matching-work limit. Confirmed prefix matches remain available; later starts are unsearched."
         case "short-read": reason = "The opened file ended before its initially observed length."
-        default: reason = "The selected encoding could not verify text near byte \(unsupportedAt ?? 0); no matches from this scan are retained."
+        default: reason = "The selected encoding could not verify text near byte \(unsupportedAt ?? 0)."
+            + (request.mode == .regex ? " Only matches proved before that decoding window are retained."
+                : " No matches from this scan are retained.")
         }
         let changed = consistency == "unchanged-metadata-not-atomic"
             ? " Metadata checks did not detect a change; this is not an atomic snapshot."
@@ -516,6 +588,9 @@ struct AtlasObservedReaderSearchReport: Sendable {
             + " Rescanning a result page reads current bytes from the beginning and creates a new observation; edits can change occurrence numbers."
             + (request.mode == .occurrences
                 ? " Whole-token spelling matches include comments and literals; compiler references are not established." : "")
+            + (regex.map { value in
+                " Regex used \(value.transitions ?? 0) of \(value.maximumWork ?? 0) admitted transitions. Matches are leftmost-longest and nonoverlapping; only the observed input end establishes end anchors."
+            } ?? "")
             + (expression.map { value in
                 value.qualified == nil
                     ? " Required and excluded terms could not all be decided in the bounded observation; an observed primary literal alone is not a qualifying result."
@@ -536,8 +611,12 @@ struct AtlasObservedReaderSearchReport: Sendable {
             let expression = try decoder.decode(AtlasObservedReaderExpressionEvidence.self, from: data)
                 .validate(mode: request.mode, query: request.needle, primary: w.literal_text,
                     scope: "same-observed-stream", requireNeedle: true)
+            let regex = try decoder.decode(AtlasObservedReaderRegexEvidence.self, from: data)
+                .validate(mode: request.mode, query: request.needle, scope: "observed-stream",
+                    maximumWork: request.maximumRegexWork, requireNeedle: true)
             let primary = expression?.primaryNeedle ?? request.needle
             let raw = request.mode == .hexBytes
+            let variable = request.usesVariableWitnesses
             let encoded = raw ? request.originalHex
                 : AtlasObservedReaderWire.hex(AtlasObservedReaderSearchRequest.originalBytes(primary, encoding: request.encoding))
             if let expression {
@@ -565,6 +644,8 @@ struct AtlasObservedReaderSearchReport: Sendable {
                 .validate(startAfter: request.pageStartAfter, skipped: skippedMatches, hasMore: pageHasMoreMatches)
             guard w.mode == request.wireMode, w.case_sensitive == request.caseSensitive,
                   (raw ? (w.literal_text == nil && w.needleIsNull && w.needle_hex == encoded)
+                     : request.mode == .regex ? (w.literal_text == nil && !w.needleIsNull && w.needle_hex == nil
+                        && w.literalWitnessFieldsPresent)
                      : (w.literal_text?.utf8.elementsEqual(primary.utf8) == true && w.needle_hex == nil)),
                   w.max_matches.value == request.maximumMatches, w.max_scan_bytes.value == request.maximumScanBytes,
                   w.max_read_calls.value == AtlasObservedReaderSearchLimits.readCalls,
@@ -585,9 +666,11 @@ struct AtlasObservedReaderSearchReport: Sendable {
                   w.observation.state != "read-call-limit" || w.read_calls.value == AtlasObservedReaderSearchLimits.readCalls,
                   (!raw || (w.observation.state != "unsupported-text" && w.unsupported_at == nil)),
                   (w.observation.state == "unsupported-text") == (w.unsupported_at != nil),
-                  w.observation.state != "unsupported-text" || (count == 0 && w.matches_seen.value == 0),
+                  w.observation.state != "unsupported-text" || request.mode == .regex || (count == 0 && w.matches_seen.value == 0),
+                  w.observation.state != "work-limit" || (request.mode == .regex
+                    && regex?.transitions == regex?.maximumWork),
                   w.unsupported_at.map({ $0.value < w.payload_bytes_read.value }) ?? true,
-                  (count == 0 || !request.caseSensitive ? (w.literal_original_hex == nil && w.literal_sha256 == nil)
+                  (count == 0 || variable ? (w.literal_original_hex == nil && w.literal_sha256 == nil)
                     : (w.literal_original_hex == encoded
                       && w.literal_sha256.map { AtlasObservedReaderWire.validHex($0, bytes: 32) } == true)) else {
                 throw AtlasObservedReaderError.invalidResponse
@@ -603,27 +686,29 @@ struct AtlasObservedReaderSearchReport: Sendable {
             var hits: [AtlasObservedReaderSearchHit] = []; hits.reserveCapacity(w.hits.count)
             var witnessBytes: UInt64 = 0
             for (index, hit) in w.hits.enumerated() {
-                let digest = request.caseSensitive ? w.literal_sha256 : hit.witness_sha256
+                let digest = variable ? hit.witness_sha256 : w.literal_sha256
                 let (ordinal, overflow) = request.pageStartAfter.addingReportingOverflow(UInt64(index))
                 let (occurrence, occurrenceOverflow) = ordinal.addingReportingOverflow(1)
                 guard !overflow, !occurrenceOverflow,
                       hit.index.value == UInt64(index), hit.occurrence_id.value == occurrence,
                       (raw ? hit.original_range.count == UInt64(request.rawNeedle?.count ?? 0)
+                         : request.mode == .regex ? AtlasObservedReaderSearchRequest.validRegexWitnessRange(hit.original_range,
+                            encoding: request.encoding)
                          : AtlasObservedReaderSearchRequest.validWitnessRange(hit.original_range, needle: primary,
                             encoding: request.encoding, caseSensitive: request.caseSensitive)),
                       hit.original_range.end <= w.scanned_input_bytes.value,
                       let digest, AtlasObservedReaderWire.validHex(digest, bytes: 32),
-                      !request.caseSensitive || hit.witness_sha256 == nil || hit.witness_sha256 == digest,
-                      hits.last.map({ previous in request.caseSensitive
+                      variable || hit.witness_sha256 == nil || hit.witness_sha256 == digest,
+                      hits.last.map({ previous in request.mode == .regex ? previous.range.end <= hit.original_range.start : request.caseSensitive
                         ? previous.range.start < hit.original_range.start
                         : previous.range.start <= hit.original_range.start && previous.range.end <= hit.original_range.end }) ?? true else {
                     throw AtlasObservedReaderError.invalidResponse
                 }
-                if !request.caseSensitive || index == 0 { witnessBytes += hit.original_range.count }
+                if variable || index == 0 { witnessBytes += hit.original_range.count }
                 hits.append(.init(index: hit.index.value, occurrence: hit.occurrence_id.value,
                     range: hit.original_range, witnessSHA256: digest))
             }
-            guard request.caseSensitive || w.retained_witness_bytes != nil,
+            guard !variable || w.retained_witness_bytes != nil,
                   w.retained_witness_bytes.map({ $0.value == witnessBytes }) ?? true else {
                 throw AtlasObservedReaderError.invalidResponse
             }
@@ -648,7 +733,7 @@ struct AtlasObservedReaderSearchReport: Sendable {
                 matchesSeen: w.matches_seen.value, unsupportedAt: w.unsupported_at?.value,
                 originalHex: w.literal_original_hex, witnessSHA256: w.literal_sha256,
                 retainedWitnessBytes: witnessBytes, retainedContextBytes: observation.contextBytes, hits: hits,
-                skippedMatches: skippedMatches, pageHasMoreMatches: pageHasMoreMatches)
+                skippedMatches: skippedMatches, pageHasMoreMatches: pageHasMoreMatches, regex: regex)
         } catch { throw AtlasObservedReaderError.invalidResponse }
     }
 
@@ -658,6 +743,7 @@ struct AtlasObservedReaderSearchReport: Sendable {
         let literal_text, needle_hex: String?
         let needleIsNull: Bool
         let literal_original_hex, literal_sha256: String?
+        let literalWitnessFieldsPresent: Bool
         let case_sensitive, truncated: Bool
         let count_all_matches, match_count_complete: Bool?
         let max_matches, max_scan_bytes, max_read_calls: AtlasObservedReaderWire.Number
@@ -681,6 +767,7 @@ struct AtlasObservedReaderSearchReport: Sendable {
             else { needleIsNull = false }
             literal_original_hex = try c.decodeIfPresent(String.self, forKey: .literal_original_hex)
             literal_sha256 = try c.decodeIfPresent(String.self, forKey: .literal_sha256)
+            literalWitnessFieldsPresent = c.contains(.literal_original_hex) && c.contains(.literal_sha256)
             case_sensitive = try c.decode(Bool.self, forKey: .case_sensitive); truncated = try c.decode(Bool.self, forKey: .truncated)
             count_all_matches = try c.decodeIfPresent(Bool.self, forKey: .count_all_matches)
             match_count_complete = try c.decodeIfPresent(Bool.self, forKey: .match_count_complete)
@@ -717,6 +804,7 @@ struct AtlasObservedReaderSearchWitness: Sendable {
     var mode: AtlasObservedReaderSearchMode = .text
     var caseSensitive = true
     var expression: AtlasObservedReaderExpression? = nil
+    var regex: AtlasObservedReaderRegex? = nil
     var context: AtlasRetainedSearchContext? = nil
 
     static func decode(_ json: String?, handle: UInt64, input: AtlasObservedReaderInput,
@@ -732,8 +820,12 @@ struct AtlasObservedReaderSearchWitness: Sendable {
             let expression = try decoder.decode(AtlasObservedReaderExpressionEvidence.self, from: data)
                 .validate(mode: report.request.mode, query: report.request.needle,
                     primary: report.primaryNeedle, scope: "same-observed-stream")
+            let regex = try decoder.decode(AtlasObservedReaderRegexEvidence.self, from: data)
+                .validate(mode: report.request.mode, query: report.request.needle, scope: "observed-stream",
+                    maximumWork: report.request.maximumRegexWork)
             guard expression == report.expression,
-                  expression == nil || expression?.qualified == true else { throw AtlasObservedReaderError.invalidResponse }
+                  expression == nil || expression?.qualified == true,
+                  regex == report.regex else { throw AtlasObservedReaderError.invalidResponse }
             try decoder.decode(AtlasObservedReaderSearchPageEvidence.self, from: data)
                 .validate(startAfter: report.request.pageStartAfter, skipped: report.skippedMatches,
                     hasMore: report.pageHasMoreMatches)
@@ -747,9 +839,12 @@ struct AtlasObservedReaderSearchWitness: Sendable {
                 validWitness = w.text == nil && w.original_hex == report.request.originalHex
                     && target.hit.range.count == UInt64(report.request.rawNeedle?.count ?? 0)
             } else if let text = w.text {
-                validWitness = AtlasObservedReaderSearchRequest.validWitnessText(text, hex: w.original_hex,
-                    range: target.hit.range, needle: report.primaryNeedle,
-                    encoding: report.request.encoding, caseSensitive: report.request.caseSensitive)
+                validWitness = report.request.mode == .regex
+                    ? AtlasObservedReaderSearchRequest.validRegexWitnessText(text, hex: w.original_hex,
+                        range: target.hit.range, encoding: report.request.encoding)
+                    : AtlasObservedReaderSearchRequest.validWitnessText(text, hex: w.original_hex,
+                        range: target.hit.range, needle: report.primaryNeedle,
+                        encoding: report.request.encoding, caseSensitive: report.request.caseSensitive)
             } else { validWitness = false }
             guard report.admits(target), identity == report.identity, observation.id == report.observation,
                   observation.length == report.observedLength, observation.finalLength == report.finalObservedLength,
@@ -769,7 +864,7 @@ struct AtlasObservedReaderSearchWitness: Sendable {
                 let retained = try AtlasRetainedSearchContext.decode(wire, matched: target.hit.range,
                     observedLength: report.observedLength, encoding: report.request.encoding,
                     caseSensitive: report.request.caseSensitive, primary: report.primaryNeedle,
-                    rawBytes: report.request.mode == .hexBytes)
+                    rawBytes: report.request.mode == .hexBytes, regex: report.request.mode == .regex)
                 guard retained.containsWitness(w.original_hex, at: target.hit.range),
                       retained.originalRange.end <= report.payloadBytesRead,
                       retained.originalRange.count <= retainedBytes,
@@ -783,7 +878,7 @@ struct AtlasObservedReaderSearchWitness: Sendable {
             }
             return .init(target: target, encoding: report.request.encoding, text: w.text,
                 originalHex: w.original_hex, sha256: w.witness_sha256, mode: report.request.mode,
-                caseSensitive: report.request.caseSensitive, expression: expression, context: context)
+                caseSensitive: report.request.caseSensitive, expression: expression, regex: regex, context: context)
         } catch { throw AtlasObservedReaderError.invalidResponse }
     }
     private struct Wire: Decodable {
@@ -824,6 +919,7 @@ struct AtlasObservedReaderSearchWitness: Sendable {
                     return page.findHit?.isCapturedExcerpt == true ? .capturedBytes : .verifiedBytes
                 }
                 if page.findHit?.isCapturedExcerpt == true { return .captured(selection: page.verifiedSearchSelection) }
+                if mode == .regex { return .regexMatchVerified(selection: page.verifiedSearchSelection) }
                 return mode == .expression ? .expressionPrimaryVerified(selection: page.verifiedSearchSelection)
                     : .verified(selection: page.verifiedSearchSelection)
             } catch { return .unavailable }
@@ -845,6 +941,9 @@ struct AtlasObservedReaderSearchWitness: Sendable {
         if mode == .occurrences, case .verified = result { return .tokenBoundariesUnverified }
         if mode == .expression, case .verified(let selection) = result {
             return .expressionPrimaryVerified(selection: selection)
+        }
+        if mode == .regex, case .verified(let selection) = result {
+            return .regexMatchVerified(selection: selection)
         }
         return result
     }
@@ -881,6 +980,13 @@ struct AtlasObservedReaderSearchWitness: Sendable {
             }
             return
         }
+        if mode == .regex {
+            guard selected.mode == "decoded-text-regex", selected.caseSensitive == true,
+                  selected.tokenBoundariesVerified == false, selected.expression == nil,
+                  let regex, let history = selected.regex, history.hasSamePattern(as: regex) else {
+                throw AtlasObservedReaderError.invalidResponse
+            }
+        }
         guard !page.isByteOnly, let text, let decodedRange = selected.decodedRange,
               page.visibleRange.contains(target.hit.range),
               decodedRange.end <= UInt64(page.text.utf8.count),
@@ -891,7 +997,8 @@ struct AtlasObservedReaderSearchWitness: Sendable {
                 && selected.caseSensitive == caseSensitive && selected.tokenBoundariesVerified == false
                 && expression != nil && selected.expression == expression)),
               (mode != .text || (selected.mode != "whole-token-occurrences"
-                && selected.mode != "raw-bytes" && selected.expression == nil)) else {
+                && selected.mode != "raw-bytes" && selected.mode != "decoded-text-regex"
+                && selected.expression == nil && selected.regex == nil)) else {
             throw AtlasObservedReaderError.invalidResponse
         }
         let start = Int(target.hit.range.start - page.visibleRange.start) * 2
@@ -1002,9 +1109,9 @@ struct AtlasObservedReaderExternalMatch: Sendable {
 }
 
 enum AtlasObservedReaderSearchContext: Equatable, Sendable {
-    case verified(selection: NSRange?), expressionPrimaryVerified(selection: NSRange?), captured(selection: NSRange?), verifiedBytes, capturedBytes, changed, unavailable, tokenBoundariesUnverified
+    case verified(selection: NSRange?), expressionPrimaryVerified(selection: NSRange?), regexMatchVerified(selection: NSRange?), captured(selection: NSRange?), verifiedBytes, capturedBytes, changed, unavailable, tokenBoundariesUnverified
     var selection: NSRange? {
-        switch self { case .verified(let range), .expressionPrimaryVerified(let range), .captured(let range): range; default: nil }
+        switch self { case .verified(let range), .expressionPrimaryVerified(let range), .regexMatchVerified(let range), .captured(let range): range; default: nil }
     }
     var message: String {
         switch self {
@@ -1022,6 +1129,9 @@ enum AtlasObservedReaderSearchContext: Equatable, Sendable {
         case .expressionPrimaryVerified(let selection):
             return "Primary literal bytes still agree in this new observation. Other required and excluded terms belong to the original search observation and were not rechecked."
                 + (selection == nil ? " An exact native selection is unavailable." : " The primary literal is selected.")
+        case .regexMatchVerified(let selection):
+            return "The original regex match bytes still agree in this new observation. Regex anchors, word boundaries and longest-match alternatives were not rechecked; the match belongs to the original search observation."
+                + (selection == nil ? " An exact native selection is unavailable." : " The retained match is selected.")
         case .changed: return "The bytes at this result changed. Current context is shown without an old-match highlight; the retained literal remains available."
         case .unavailable: return "The result range is unavailable in this new observation. No old-match highlight was applied."
         }
@@ -1068,6 +1178,12 @@ private struct AtlasObservedReaderModeEvidence: Decodable {
             }
         } else if mode == .hexBytes {
             guard requested_mode == "raw-bytes", realized_mode == "raw-bytes",
+                  evidence_level == nil, includes_comments_and_literals == nil,
+                  compiler_resolved != true, semantic_complete != true else {
+                throw AtlasObservedReaderError.invalidResponse
+            }
+        } else if mode == .regex {
+            guard requested_mode == "regex", realized_mode == "decoded-text-regex",
                   evidence_level == nil, includes_comments_and_literals == nil,
                   compiler_resolved != true, semantic_complete != true else {
                 throw AtlasObservedReaderError.invalidResponse
@@ -1127,6 +1243,72 @@ private struct AtlasObservedReaderExpressionEvidence: Decodable {
     }
 }
 
+/// Regex proof fields are atomic. A literal receipt cannot acquire Regex
+/// authority, and retained history never claims to have rerun its assertions.
+private struct AtlasObservedReaderRegexEvidence: Decodable {
+    private let anyPresent, allPresent, workPresent, allWorkPresent, revalidationPresent: Bool
+    private let regex_pattern, regex_syntax, match_semantics, anchor_scope, needle: String?
+    private let regex_transitions, max_regex_work: AtlasObservedReaderWire.Number?
+    private let regex_revalidated: Bool?
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let required: [CodingKeys] = [.regex_pattern, .regex_syntax, .match_semantics, .anchor_scope]
+        let work: [CodingKeys] = [.regex_transitions, .max_regex_work]
+        let hasWork = work.contains { c.contains($0) }
+        let hasRevalidation = c.contains(.regex_revalidated)
+        workPresent = hasWork
+        allWorkPresent = work.allSatisfy { c.contains($0) }
+        revalidationPresent = hasRevalidation
+        anyPresent = required.contains { c.contains($0) } || hasWork || hasRevalidation
+        allPresent = required.allSatisfy { c.contains($0) }
+        regex_pattern = try c.decodeIfPresent(String.self, forKey: .regex_pattern)
+        regex_syntax = try c.decodeIfPresent(String.self, forKey: .regex_syntax)
+        match_semantics = try c.decodeIfPresent(String.self, forKey: .match_semantics)
+        anchor_scope = try c.decodeIfPresent(String.self, forKey: .anchor_scope)
+        needle = try c.decodeIfPresent(String.self, forKey: .needle)
+        regex_transitions = try c.decodeIfPresent(AtlasObservedReaderWire.Number.self, forKey: .regex_transitions)
+        max_regex_work = try c.decodeIfPresent(AtlasObservedReaderWire.Number.self, forKey: .max_regex_work)
+        regex_revalidated = try c.decodeIfPresent(Bool.self, forKey: .regex_revalidated)
+    }
+
+    func validate(mode: AtlasObservedReaderSearchMode, query: String? = nil,
+        scope: String, maximumWork: UInt64? = nil, requireNeedle: Bool = false) throws -> AtlasObservedReaderRegex? {
+        guard mode == .regex else {
+            guard !anyPresent else { throw AtlasObservedReaderError.invalidResponse }
+            return nil
+        }
+        guard allPresent, let regex_pattern, !regex_pattern.isEmpty,
+              regex_pattern.utf8.count <= AtlasObservedReaderSearchLimits.regexBytes,
+              !regex_pattern.utf8.contains(0),
+              query.map({ $0.utf8.elementsEqual(regex_pattern.utf8) }) ?? true,
+              regex_syntax == "fcb-bounded-regex/1",
+              match_semantics == "leftmost-longest-nonoverlapping", anchor_scope == scope,
+              !requireNeedle || needle?.utf8.elementsEqual(regex_pattern.utf8) == true,
+              needle.map({ $0.utf8.elementsEqual(regex_pattern.utf8) }) ?? true else {
+            throw AtlasObservedReaderError.invalidResponse
+        }
+        if scope == "original-search-observation" {
+            guard revalidationPresent, regex_revalidated == false, !workPresent else {
+                throw AtlasObservedReaderError.invalidResponse
+            }
+        } else {
+            guard scope == "observed-stream", !revalidationPresent, allWorkPresent,
+                  let work = regex_transitions?.value, let limit = max_regex_work?.value,
+                  limit <= AtlasObservedReaderSearchLimits.maximumRegexWork, work <= limit,
+                  maximumWork.map({ $0 == limit }) ?? true else {
+                throw AtlasObservedReaderError.invalidResponse
+            }
+        }
+        return .init(pattern: regex_pattern, transitions: regex_transitions?.value,
+            maximumWork: max_regex_work?.value)
+    }
+    private enum CodingKeys: CodingKey {
+        case regex_pattern, regex_syntax, match_semantics, anchor_scope,
+             regex_transitions, max_regex_work, regex_revalidated, needle
+    }
+}
+
 private enum AtlasObservedReaderSearchWire {
     struct Observation: Decodable {
         let query_generation, search_observation, observed_length: AtlasObservedReaderWire.Number
@@ -1136,17 +1318,21 @@ private enum AtlasObservedReaderSearchWire {
         let context_before_bytes, context_after_bytes, retained_context_bytes: AtlasObservedReaderWire.Number?
         func value(request: AtlasObservedReaderSearchRequest) throws
             -> (id: UInt64, length: UInt64, finalLength: UInt64?, inputComplete: Bool, searchComplete: Bool, contextBytes: UInt64?) {
+            let contextRetention = request.mode == .regex
+                ? "match-witnesses-and-bounded-context" : "literal-witnesses-and-bounded-context"
+            let witnessRetention = request.mode == .regex ? "match-witnesses-only" : "literal-witnesses-only"
             guard query_generation.value == request.generation, search_observation.value > 0,
                   encoding == request.encoding.rawValue,
                   encoding_basis == (request.mode == .hexBytes ? "display-only-for-raw-search" : "explicit-for-this-search"),
-                  ["literal-witnesses-only", "literal-witnesses-and-bounded-context"].contains(retention),
-                  ["complete-observed-input", "match-limit", "byte-limit", "read-call-limit", "short-read", "unsupported-text"].contains(state),
+                  [witnessRetention, contextRetention].contains(retention),
+                  ["complete-observed-input", "match-limit", "byte-limit", "read-call-limit", "short-read", "unsupported-text", "work-limit"].contains(state),
+                  state != "work-limit" || request.mode == .regex,
                   ["unchanged-metadata-not-atomic", "changed-during-read", "short-read", "metadata-unavailable"].contains(consistency),
                   input_complete == (state == "complete-observed-input"),
                   search_complete == (input_complete && consistency == "unchanged-metadata-not-atomic"),
                   consistency != "unchanged-metadata-not-atomic" || final_observed_length?.value == observed_length.value,
                   state != "short-read" || !search_complete else { throw AtlasObservedReaderError.invalidResponse }
-            if retention == "literal-witnesses-and-bounded-context" {
+            if retention == contextRetention {
                 guard context_before_bytes?.value == AtlasRetainedSearchContext.beforeBytes,
                       context_after_bytes?.value == AtlasRetainedSearchContext.afterBytes,
                       retained_context_bytes != nil else { throw AtlasObservedReaderError.invalidResponse }

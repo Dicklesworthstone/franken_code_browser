@@ -612,3 +612,137 @@ fn c_lowercase_occurrences_support_both_case_policies_and_original_witness_pages
         assert_eq!(fcb_observed_reader_close(handle), 1);
     }
 }
+
+fn find_regex_page(handle: u64, generation: u64, pattern: &str, encoding: u64,
+    count_all: u64, start_after: u64, hits: u64, bytes: u64, work: u64) -> String {
+    let pattern = CString::new(pattern).unwrap();
+    take(unsafe { fcb_observed_reader_find_regex_page(handle, generation, pattern.as_ptr(), encoding,
+        count_all, start_after, hits, bytes, work, None, std::ptr::null_mut()) })
+}
+
+#[test]
+fn c_regex_pages_keep_variable_utf16_witnesses_after_live_file_replacement() {
+    let _guard = FFI_TEST_LOCK.lock().unwrap();
+    for encoding in [2, 3] {
+        let encode = |text: &str| -> Vec<u8> {
+            if encoding == 2 { text.encode_utf16().flat_map(u16::to_le_bytes).collect() }
+            else { text.encode_utf16().flat_map(u16::to_be_bytes).collect() }
+        };
+        let (root, croot) = root();
+        fs::write(root.join("source"), encode("\u{feff}🦀ref12 🦀ref345 🦀ref67")).unwrap();
+        let handle = open(&croot);
+        let found = find_regex_page(handle, 1, "🦀ref[0-9]{2,3}", encoding, 1, 1, 2, 1024, 64 * 1024 * 1024);
+        for expected in ["\"requested_mode\":\"regex\"", "\"mode\":\"decoded-text-regex\"",
+            "\"realized_mode\":\"decoded-text-regex\"", "\"case_sensitive\":true",
+            "\"regex_syntax\":\"fcb-bounded-regex/1\"", "\"anchor_scope\":\"observed-stream\"",
+            "\"match_semantics\":\"leftmost-longest-nonoverlapping\"", "\"literal_text\":null",
+            "\"literal_original_hex\":null", "\"literal_sha256\":null", "\"search_complete\":true",
+            "\"page_has_more_matches\":false", "\"retention\":\"match-witnesses-and-bounded-context\""] {
+            assert!(found.contains(expected), "missing {expected}: {found}");
+        }
+        assert_eq!(number(&found, "matches_seen"), 3);
+        assert_eq!(number(&found, "skipped_matches"), 1);
+        assert_eq!(number(&found, "retained_hits"), 2);
+        assert!(number(&found, "regex_transitions") > 0);
+        let before = take(fcb_observed_reader_info(handle));
+        fs::write(root.join("source"), b"new live bytes").unwrap();
+        for (index, spelling) in ["🦀ref345", "🦀ref67"].into_iter().enumerate() {
+            let selected = take(fcb_observed_reader_search_hit(handle, 1, index as u64));
+            let original_hex: String = encode(spelling).iter().map(|byte| format!("{byte:02x}")).collect();
+            assert!(selected.contains(&format!("\"text\":\"{spelling}\"")), "{selected}");
+            assert!(selected.contains(&format!("\"original_hex\":\"{original_hex}\"")));
+            assert!(selected.contains("\"witness_sha256\":\""));
+            assert_eq!(number(&selected, "occurrence_id"), index as u64 + 2);
+            assert_eq!(number(&selected, "additional_source_bytes_read"), 0);
+        }
+        assert_eq!(take(fcb_observed_reader_info(handle)), before);
+        assert_eq!(fcb_observed_reader_close(handle), 1);
+    }
+}
+
+#[test]
+fn c_regex_context_keeps_original_assertion_scope_and_frozen_history() {
+    let _guard = FFI_TEST_LOCK.lock().unwrap();
+    let (root, croot) = root();
+    fs::write(root.join("source"), b"before\nref12\nafter\n").unwrap();
+    let handle = open(&croot);
+    let pattern = "(?m:^ref[0-9]{2}$)";
+    let found = find_regex_page(handle, 1, pattern, 1, 1, 0, 8, 1024, 64 * 1024 * 1024);
+    assert_eq!(number(&found, "matches_seen"), 1);
+    let selected = take(fcb_observed_reader_search_hit(handle, 1, 0));
+    fs::write(root.join("source"), b"beforexref12xafter\n").unwrap();
+    let fresh = hit(handle, 1, 0);
+    assert!(fresh.contains("\"witness_verified\":true"), "{fresh}");
+    assert!(fresh.contains("\"regex_revalidated\":false"));
+    assert!(fresh.contains("\"anchor_scope\":\"original-search-observation\""));
+    assert!(fresh.contains("\"token_boundaries_verified\":false"));
+    assert!(fresh.contains(&format!("\"regex_pattern\":\"{pattern}\"")));
+    let fresh_id = number(&fresh, "observation");
+    let before = take(fcb_observed_reader_info(handle));
+    let excerpt = take(unsafe { fcb_observed_reader_search_excerpt(handle, 1, 0, None, std::ptr::null_mut()) });
+    assert!(excerpt.contains("\"text\":\"before\\nref12\\nafter\\n\""), "{excerpt}");
+    assert!(excerpt.contains("\"verification\":\"retained-original-search-bytes\""));
+    assert_eq!(number(&excerpt, "additional_source_bytes_read"), 0);
+    let excerpt_id = number(&excerpt, "observation");
+    assert_eq!(number(&take(fcb_observed_reader_info(handle)), "payload_bytes_read"), number(&before, "payload_bytes_read"));
+    fs::write(root.join("source"), b"beforexREF12xafter\n").unwrap();
+    assert!(hit(handle, 1, 0).contains("OBSERVED_READER_SEARCH_HIT_CHANGED"));
+    assert_eq!(take(fcb_observed_reader_search_hit(handle, 1, 0)), selected);
+    assert!(find(handle, 2, "after", 1, 8, 1024).contains("\"search_complete\":true"));
+    for observation in [fresh_id, excerpt_id] {
+        let history = take(fcb_observed_reader_retained(handle, observation));
+        assert!(history.contains(&format!("\"regex_pattern\":\"{pattern}\"")), "{history}");
+        assert!(history.contains("\"query_generation\":\"1\""));
+        assert!(history.contains("\"regex_revalidated\":false"));
+        assert_eq!(number(&history, "additional_source_bytes_read"), 0);
+    }
+    assert_eq!(fcb_observed_reader_close(handle), 1);
+}
+
+#[test]
+fn c_regex_rejects_bad_arguments_and_preserves_queries_until_a_partial_scan_is_accepted() {
+    let _guard = FFI_TEST_LOCK.lock().unwrap();
+    let (root, croot) = root();
+    fs::write(root.join("source"), b"ref12x ref345").unwrap();
+    let handle = open(&croot);
+    let found = find_regex_page(handle, 1, "ref[0-9]{2,3}", 1, 1, 0, 8, 1024, 64 * 1024 * 1024);
+    assert_eq!(number(&found, "matches_seen"), 2);
+    let selected = take(fcb_observed_reader_search_hit(handle, 1, 1));
+    let before = take(fcb_observed_reader_info(handle));
+    for (generation, pattern, code) in [(2, "a+", "REGEX_UNBOUNDED_MATCH"),
+        (3, "(?i:a)", "REGEX_UNSUPPORTED_SYNTAX"), (4, "a{3,2}", "REGEX_SYNTAX")] {
+        let rejected = find_regex_page(handle, generation, pattern, 1, 1, 0, 8, 1024, 64 * 1024 * 1024);
+        assert!(rejected.contains(code), "{rejected}");
+    }
+    let pattern = CString::new("ref12").unwrap();
+    let overlong = CString::new("x".repeat(1025)).unwrap();
+    let invalid_utf8 = [255u8, 0];
+    for pointer in [std::ptr::null(), overlong.as_ptr(), invalid_utf8.as_ptr().cast()] {
+        let rejected = take(unsafe { fcb_observed_reader_find_regex_page(handle, 5, pointer, 1,
+            1, 0, 8, 1024, 1024, None, std::ptr::null_mut()) });
+        assert!(rejected.contains("OBSERVED_READER_HANDLE_INVALID_ARGUMENT"), "{rejected}");
+    }
+    for (generation, encoding, count, hits, work) in [(6, 0, 1, 8, 1024), (7, 1, 2, 8, 1024),
+        (8, 1, 1, 257, 1024), (9, 1, 1, 8, 1024 * 1024 * 1024 + 1)] {
+        let rejected = find_regex_page(handle, generation, "ref12", encoding, count, 0, hits, 1024, work);
+        assert!(rejected.contains("\"status\":\"error\""), "{rejected}");
+    }
+    let canceled = take(unsafe { fcb_observed_reader_find_regex_page(handle, 10, pattern.as_ptr(), 1,
+        1, 0, 8, 1024, 1024, Some(cancel_now), std::ptr::null_mut()) });
+    assert!(canceled.contains("\"exit_code\":\"130\""), "{canceled}");
+    assert_eq!(take(fcb_observed_reader_search_hit(handle, 1, 1)), selected);
+    assert_eq!(take(fcb_observed_reader_info(handle)), before);
+
+    let partial = find_regex_page(handle, 11, "ref12$", 1, 1, 0, 8, 5, 1024);
+    assert!(partial.contains("\"state\":\"byte-limit\""), "{partial}");
+    assert_eq!(number(&partial, "matches_seen"), 0);
+    assert!(partial.contains("\"match_count_complete\":false"));
+    let work = find_regex_page(handle, 12, "ref[0-9]{2,3}", 1, 1, 0, 8, 1024, 0);
+    assert!(work.contains("\"state\":\"work-limit\""), "{work}");
+    assert_eq!(number(&work, "max_regex_work"), 0);
+    assert_eq!(number(&work, "regex_transitions"), 0);
+    assert!(work.contains("\"search_complete\":false"));
+    assert_eq!(fcb_observed_reader_close(handle), 1);
+    let closed = find_regex_page(handle, 13, "ref12", 1, 1, 0, 8, 1024, 1024);
+    assert!(closed.contains("OBSERVED_READER_HANDLE_UNKNOWN"), "{closed}");
+}

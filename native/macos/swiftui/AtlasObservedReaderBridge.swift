@@ -56,6 +56,11 @@ private typealias ObservedReaderPoll = @convention(c) (UnsafeMutableRawPointer?)
     _ encoding: UInt64, _ countAllMatches: UInt64, _ startAfter: UInt64,
     _ maximumMatches: UInt64, _ maximumScanBytes: UInt64,
     _ poll: ObservedReaderPoll?, _ context: UnsafeMutableRawPointer?) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("fcb_observed_reader_find_regex_page") private func observedReaderFindRegexPage(
+    _ handle: UInt64, _ generation: UInt64, _ pattern: UnsafePointer<CChar>?, _ encoding: UInt64,
+    _ countAllMatches: UInt64, _ startAfter: UInt64, _ maximumMatches: UInt64,
+    _ maximumScanBytes: UInt64, _ maximumTransitions: UInt64,
+    _ poll: ObservedReaderPoll?, _ context: UnsafeMutableRawPointer?) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("fcb_observed_reader_search_hit") private func observedReaderSearchHit(
     _ handle: UInt64, _ generation: UInt64, _ index: UInt64) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("fcb_observed_reader_search_excerpt") private func observedReaderSearchExcerpt(
@@ -98,7 +103,9 @@ extension AtlasObservedReaderTransport {
         cancel: { observedReaderCancel($0) != 0 }, close: { observedReaderClose($0) != 0 },
         retirementFailed: { NSLog("Observed range reader retirement could not be confirmed") },
         search: .init(find: { handle, request, cancellation in
-            guard request.pageStartAfter == 0, request.mode != .hexBytes else { throw AtlasObservedReaderError.invalidInput }
+            guard request.pageStartAfter == 0, request.mode != .hexBytes, request.mode != .regex else {
+                throw AtlasObservedReaderError.invalidInput
+            }
             return try observedReaderPolling(cancellation) { poll, context in
                 request.needle.withCString { needle in
                     if request.mode != .text {
@@ -147,7 +154,7 @@ extension AtlasObservedReaderTransport {
                 observedReaderObserveHit(handle, target.generation, target.hit.index, prefix, request.bytes, poll, context)
             }
         }, findPage: { handle, request, cancellation in
-            guard request.mode != .hexBytes else { throw AtlasObservedReaderError.invalidInput }
+            guard request.mode != .hexBytes, request.mode != .regex else { throw AtlasObservedReaderError.invalidInput }
             return try observedReaderPolling(cancellation) { poll, context in
                 request.needle.withCString { needle in
                     observedReaderFindPage(handle, request.generation, needle, request.encoding.abi,
@@ -177,6 +184,17 @@ extension AtlasObservedReaderTransport {
                     observedReaderFindBytesPage(handle, request.generation, buffer.baseAddress,
                         UInt64(buffer.count), request.encoding.abi, request.countAllMatches ? 1 : 0,
                         request.pageStartAfter, request.maximumMatches, request.maximumScanBytes, poll, context)
+                }
+            }
+        }, findRegexPage: { handle, request, cancellation in
+            guard request.mode == .regex, request.caseSensitive, request.rawNeedle == nil else {
+                throw AtlasObservedReaderError.invalidInput
+            }
+            return try observedReaderPolling(cancellation) { poll, context in
+                request.needle.withCString { pattern in
+                    observedReaderFindRegexPage(handle, request.generation, pattern, request.encoding.abi,
+                        request.countAllMatches ? 1 : 0, request.pageStartAfter, request.maximumMatches,
+                        request.maximumScanBytes, request.maximumRegexWork, poll, context)
                 }
             }
         }), lines: { handle, request, cancellation in

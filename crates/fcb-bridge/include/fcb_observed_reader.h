@@ -303,6 +303,39 @@ char *fcb_observed_reader_find_page(uint64_t handle, uint64_t generation,
     uint64_t count_all_matches, uint64_t start_after, uint64_t max_matches,
     uint64_t max_scan_bytes, fcb_observed_reader_poll poll, void *context);
 
+/* Continuous finite-width Regex with the same decoder, observation, paging and
+ * cancellation rules as find_page. Existing numeric find modes are unchanged.
+ * pattern is NUL-terminated UTF-8, at most 1024 bytes; the compiler admits at
+ * most 256 states and a finite maximum width of at most 255 Unicode scalars.
+ * Unbounded repetitions return REGEX_UNBOUNDED_MATCH before source I/O. The
+ * complete-capture Regex APIs keep their existing syntax and size limits.
+ * Matching is case-sensitive, leftmost-longest and nonoverlapping. count_all
+ * is 0/1. max_transitions is 0..1073741824, separate from max_scan_bytes; a
+ * work cutoff reports state="work-limit", incomplete counts and only already
+ * finalized prefix hits. Read boundaries and I/O cutoffs are not EOF.
+ *
+ * Find/search-hit receipts use requested_mode="regex", mode/realized_mode=
+ * "decoded-text-regex", regex_pattern, regex_syntax="fcb-bounded-regex/1",
+ * match_semantics="leftmost-longest-nonoverlapping", anchor_scope=
+ * "observed-stream", and decimal-string regex_transitions/max_regex_work.
+ * needle is the pattern; literal_text/literal_original_hex/literal_sha256 are
+ * null. Every row has its own witness_sha256; search_hit returns that exact
+ * text and original_hex with no source I/O. Retention is
+ * "match-witnesses-and-bounded-context". Escaped \0 can match embedded NULs;
+ * the pattern itself remains a C string.
+ *
+ * Retained excerpts and history preserve original pattern provenance.
+ * observe_hit verifies the old matched bytes/text against a NEW observation;
+ * it does not re-run assertions or establish current longest-match selection.
+ * find_hit uses anchor_scope="original-search-observation" and
+ * regex_revalidated=false. Changed matched bytes refuse navigation without
+ * replacing the prior accepted page. Pointer/callback lifetimes match find_page.
+ */
+char *fcb_observed_reader_find_regex_page(uint64_t handle, uint64_t generation,
+    const char *pattern, uint64_t encoding, uint64_t count_all_matches,
+    uint64_t start_after, uint64_t max_matches, uint64_t max_scan_bytes,
+    uint64_t max_transitions, fcb_observed_reader_poll poll, void *context);
+
 /* Exact original-byte Find. The needle is a byte pointer and length, not a
  * C string or hexadecimal text: embedded NUL, BOMs, malformed text and partial
  * Unicode units are all searchable. needle_bytes is 1..1024; null, empty and
