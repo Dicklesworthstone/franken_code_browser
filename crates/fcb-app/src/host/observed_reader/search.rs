@@ -621,6 +621,7 @@ impl AcceptedSearch {
             StreamingMode::Identifier => (ObservedReaderSearchKind::Occurrences, true),
             StreamingMode::LowercaseIdentifier => (ObservedReaderSearchKind::Occurrences, false),
             StreamingMode::OriginalBytes => (ObservedReaderSearchKind::RawBytes, true),
+            StreamingMode::Regex => return Err(ObservedReaderError::InvalidRange),
         };
         let kind = if expression.is_some() { ObservedReaderSearchKind::Expression } else { kind };
         let witness = if search.hits().is_empty() || !case_sensitive { &[][..] }
@@ -810,3 +811,4 @@ fn reserve<T>(capacity: usize) -> Result<Vec<T>, ObservedReaderError> {
     if values.capacity() > capacity { return Err(AppError::Admission.into()); }
     Ok(values)
 }
+

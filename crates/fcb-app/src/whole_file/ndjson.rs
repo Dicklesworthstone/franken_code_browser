@@ -104,6 +104,8 @@ struct Summary {
     bytes: u64,
     scanned: u64,
     calls: u64,
+    regex_work: Option<u64>,
+    regex_limit: u64,
     seen: u64,
     skip_matches: u64,
     stored: usize,
@@ -114,10 +116,17 @@ struct Summary {
     stopped: Option<&'static str>,
 }
 impl Summary {
-    fn work(&mut self, baseline: (u64, u64, u64), stats: StreamReadStats) {
+    fn work(&mut self, baseline: (u64, u64, u64, Option<u64>), stats: StreamReadStats,
+        regex_work: Option<u64>) -> Result<(), AppError> {
         self.bytes = baseline.0 + stats.bytes_read;
         self.calls = baseline.1 + stats.read_calls;
         self.scanned = baseline.2 + stats.scanned_bytes;
+        self.regex_work = match (baseline.3, regex_work) {
+            (Some(before), Some(current)) => Some(before.checked_add(current).ok_or(AppError::InvalidRange)?),
+            (None, None) => None,
+            _ => return Err(AppError::InvalidRange),
+        };
+        Ok(())
     }
     fn complete(&self) -> bool {
         self.discovery_complete && self.scope_files == Some(self.finished)
@@ -142,6 +151,10 @@ impl Summary {
         super::window_fields(self.skip_matches, self.seen, self.stored,
             self.delivered_hits == self.stored as u64, out)?;
         out.literal(",\"truncated\":")?; out.boolean(self.truncated)?;
+        if let Some(work) = self.regex_work {
+            out.literal(",\"regex_transitions\":")?; out.integer(work)?;
+            out.literal(",\"max_regex_work\":")?; out.integer(self.regex_limit)?;
+        }
         Ok(())
     }
 }
@@ -237,6 +250,10 @@ fn search<W: Write, C: FnMut() -> bool>(args: &Arguments, budget: &ResourceBudge
     summary.skip_matches = args.skip_matches;
     if canceled() { return Err(AppError::Canceled.into()); }
     let pattern = super::needle(args, budget)?;
+    if let Some(Needle::Regex(_)) = args.needle.as_ref() {
+        summary.regex_work = Some(0);
+        summary.regex_limit = args.max_regex_work;
+    }
     let _paths = budget.try_reserve_managed(owner(), allocation(42), ByteLength::new(128 * 1024))
         .map_err(|_| AppError::Admission)?;
     sink.emit("start", canceled, |out, _| {
@@ -248,6 +265,10 @@ fn search<W: Write, C: FnMut() -> bool>(args: &Arguments, budget: &ResourceBudge
         out.path(args.file.as_deref().ok_or(AppError::InvalidRange)?)?;
         out.literal(",\"strategy\":\"streaming-whole-file\",\"capture_limits_applied\":false")?;
         super::matching_fields(pattern.mode(), super::expression(args).is_some(), out)?;
+        if let Some(Needle::Regex(pattern)) = args.needle.as_ref() {
+            super::regex_fields(pattern, out)?;
+            out.literal(",\"max_regex_work\":")?; out.integer(args.max_regex_work)?;
+        }
         super::expression_fields(args, if args.workspace { "root-relative-utf8-or-escaped-search-key" }
             else { "absolute-named-path-utf8-or-escaped-search-key" }, out)?;
         out.literal(",\"query\":{")?;
@@ -257,6 +278,7 @@ fn search<W: Write, C: FnMut() -> bool>(args: &Arguments, budget: &ResourceBudge
             }
             Some(Needle::Raw(bytes)) => { out.literal("\"raw_hex\":")?; out.hex(bytes)?; }
             Some(Needle::Query(query)) => { out.literal("\"expression\":")?; out.quoted(&query.raw_query)?; }
+            Some(Needle::Regex(pattern)) => { out.literal("\"regex\":")?; out.quoted(pattern)?; }
             _ => return Err(AppError::InvalidRange),
         }
         out.literal("},\"count_all_matches\":")?; out.boolean(args.count_all)?;
@@ -352,16 +374,17 @@ fn observe<W: Write, C: FnMut() -> bool>(args: &Arguments, opened: Result<File, 
     sink: &mut Sink<'_, W>, summary: &mut Summary, canceled: &mut C) -> Result<(), Failure> {
     summary.examined += 1;
     summary.in_flight = true;
-    let baseline = (summary.bytes, summary.calls, summary.scanned);
+    let baseline = (summary.bytes, summary.calls, summary.scanned, summary.regex_work);
     let options = super::options(args, args.max_scan_bytes.saturating_sub(summary.bytes),
         super::MAX_READ_CALLS.saturating_sub(summary.calls), args.limit.saturating_sub(summary.stored));
     let skip_matches = args.skip_matches.saturating_sub(summary.seen);
+    let regex_work = args.max_regex_work.saturating_sub(summary.regex_work.unwrap_or(0));
     let mut steps = 0u64;
     let result = match opened {
-        Ok(file) => super::scan_with_progress(file, request, pattern, options, skip_matches, args.count_all, budget, canceled,
-            |stats, canceled| {
+        Ok(file) => super::scan_with_progress(file, request, pattern, options, skip_matches, args.count_all, regex_work, budget, canceled,
+            |stats, regex_work, canceled| {
                 // Work is charged even when delivery fails on this very step.
-                summary.work(baseline, stats);
+                summary.work(baseline, stats, regex_work)?;
                 steps += 1;
                 if steps == 1 || steps % PROGRESS_STEPS == 0 {
                     sink.emit("progress", canceled, |out, _| {
@@ -391,7 +414,7 @@ fn observe<W: Write, C: FnMut() -> bool>(args: &Arguments, opened: Result<File, 
         }
         Err(error) => return Err(error),
     };
-    summary.work(baseline, report.search().stats());
+    summary.work(baseline, report.search().stats(), report.search().regex_transitions())?;
     summary.in_flight = false; summary.finished += 1;
     if !report.is_complete() { summary.incomplete += 1; }
     let search = report.search();
@@ -403,6 +426,7 @@ fn observe<W: Write, C: FnMut() -> bool>(args: &Arguments, opened: Result<File, 
         StreamReadState::Truncated => Some("match-limit"),
         StreamReadState::ByteLimit => Some("byte-limit"),
         StreamReadState::CallLimit => Some("read-call-limit"),
+        StreamReadState::WorkLimit => Some("work-limit"),
         _ => None,
     };
     sink.emit("file", canceled, |out, canceled| {

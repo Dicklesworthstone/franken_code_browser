@@ -59,7 +59,7 @@ case-sensitive literals, ., classes/ranges, (?:...) groups, alternation,\n\
 \\A/\\z always anchor the complete domain; chunks never create boundaries.\n\
 Matches are leftmost-longest and nonoverlapping; empty matches, backreferences,\n\
 lookaround, other flags and unsupported syntax are refused before source I/O.\n\
-Regex always counts the admitted input, including with --limit 0; --count-all\n\
+Retained-window regex always counts the admitted input, including with --limit 0; --count-all\n\
 is accepted for consistency. Source coverage and omitted rows stay separate.\n\
 File/stdin uses the bounded decoded window; workspace uses complete captures\n\
 without a substring prefilter. UTF-8/UTF-16 hits keep original byte ranges.\n\
@@ -67,8 +67,9 @@ Limits: 1024 pattern bytes, 256 states, 1 MiB original/decoded bytes per capture
 67,108,864 transitions per invocation, 4096 retained hits. Incomplete scans\n\
 never become complete no-match results. A partial window's ^/$ applies only\n\
 to that retained window; it does not establish whole-file match coverage.\n\
---ignore-case and --whole-file are incompatible with regex. Progressive workspace\n\
-regex below has a separate bounded capture route and supports --stream.\n\n\
+--ignore-case is incompatible with regex. --whole-file selects the continuous\n\
+finite-width route below. Progressive workspace regex has a separate bounded\n\
+capture route and supports --stream.\n\n\
 Continuous whole-file search, without retaining full source:\n\
   fcb search FILE --whole-file --text TEXT [--ignore-case] [--json]\n\
   fcb search ROOT --workspace --whole-file --text TEXT [--ignore-case] [--json]\n\
@@ -76,6 +77,8 @@ Continuous whole-file search, without retaining full source:\n\
   fcb search ROOT --workspace --whole-file --query EXPRESSION [--ignore-case] [--json]\n\
   fcb search FILE --whole-file --identifier NAME [--json]\n\
   fcb search ROOT --workspace --whole-file --identifier NAME [--json]\n\
+  fcb search FILE --whole-file --regex 'id[0-9]{2,8}' [--count-all] [--json]\n\
+  fcb search ROOT --workspace --whole-file --regex PATTERN [--count-all] [--json]\n\
   Add --stream for progressive fcb.search-stream/1 NDJSON (exclusive with --json).\n\
   Each record is bounded to 8 MiB; all output to 256 MiB. EOF without a terminal\n\
   means interrupted output. Cancellation between records emits a canceled terminal;\n\
@@ -87,6 +90,16 @@ Continuous whole-file search, without retaining full source:\n\
   Use --count-all --limit 0 for counts without retaining occurrence rows.\n\
   --raw-hex HEX also works; --max-scan-bytes N admits source I/O separately.\n\
 Default scan allowance: 256 MiB GLOBAL, maximum 1 TiB; input buffer: 16 KiB.\n\
+--regex uses the same syntax with a finite maximum match width. Patterns whose\n\
+match width is unbounded are refused before opening the source; use an explicit upper\n\
+bound such as {1,80}. At most 255 decoded scalars can belong to one match under\n\
+the 256-state compiler limit. Lines, word boundaries and matches cross buffers;\n\
+only observed EOF establishes end-of-input assertions. Exact per-hit UTF-8/UTF-16\n\
+spelling and original bytes are retained. --max-regex-work N bounds transitions\n\
+across the entire invocation (default 67108864); zero returns work-limit.\n\
+Unlike retained-window regex, continuous regex stops after proving the result\n\
+limit unless --count-all is supplied. Work/byte limits preserve confirmed prefix\n\
+hits and report partial coverage. --stream is supported; --progressive is not.\n\
 --query reuses phrases, required terms, exclusions, path: and lang: filters.\n\
 Example: --query 'anchor required -forbidden path:src lang:rust'. Whitespace\n\
 means conjunction; AND remains literal text. Metadata filters run before reads.\n\
@@ -102,7 +115,7 @@ strings, not compiler references. --ignore-case selects Unicode lowercase token\
 matching. Token boundaries cross buffers; a byte limit does not imply token end.\n\
 ASCII letters/digits/_/$ and conservative non-ASCII runs form tokens; NAME must\n\
 not start with an ASCII digit and has a 1024-byte UTF-8 limit.\n\
-Only literal witnesses are retained. The scan has separate read-call and result\n\
+Only exact match witnesses and bounded same-scan context are retained. The scan has separate read-call and result\n\
 limits, preserves cross-buffer hits, and reports incomplete files.\n\
 match_count_complete reports exhaustive observed counts separately from truncated\n\
 rows; omitted rows still exit 3 even when the admitted scan/count is complete.\n\
@@ -195,7 +208,7 @@ pub(crate) fn capabilities(args: &Arguments, out: &mut Output) -> Result<u8, App
         ("progressive-workspace-content-search", file_state, "Explicit --progressive with --respect-ignores or --include-excluded interleaves bounded discovery and whole-file search without an aggregate catalog cap; separate JSON/NDJSON schemas and truthful omissions."),
         ("persistent-cli-index", "unavailable", "No store is opened or implicitly created."),
         ("markdown-preview", "unavailable", "No integrated upstream document renderer in this lane."),
-        ("regex-search", implemented, "Explicit --regex over retained UTF-8/UTF-16 windows or captured workspaces; bounded case-sensitive NFA, original-byte ranges, no literal prefilter or streaming support."),
+        ("regex-search", implemented, "Explicit --regex over retained UTF-8/UTF-16 windows or captured workspaces, plus finite-width --whole-file scans; case-sensitive NFA, original-byte witnesses, explicit invocation-wide work limits."),
         ("trail-export", "unavailable", "No source packs or destinations are written."),
     ];
     if args.json {
@@ -210,7 +223,7 @@ pub(crate) fn capabilities(args: &Arguments, out: &mut Output) -> Result<u8, App
             out.literal(",\"reason\":")?; out.quoted(reason)?; out.literal("}")?;
         }
         out.literal("],\"whole_file_search\":{\"state\":")?; out.quoted(file_state)?;
-        out.literal(",\"stream_flag\":\"--stream\",\"stream_schema\":\"fcb.search-stream/1\",\"stream_identity_scope\":\"invocation-local\",\"stream_max_record_bytes\":\"8388608\",\"stream_max_output_bytes\":\"268435456\",\"stream_terminal_required\":true,\"ordinary_json_single_document\":true,\"flag\":\"--whole-file\",\"count_all_flag\":\"--count-all\",\"match_offset_flag\":\"--skip-matches\",\"match_offset_scope\":\"observed-matches-in-catalog-order\",\"result_window_reopens_source\":true,\"ignore_case_flag\":\"--ignore-case\",\"identifier_flag\":\"--identifier\",\"expression_flag\":\"--query\",\"expression_predicate_scope\":\"same-observed-stream\",\"expression_requires_complete_input\":true,\"expression_counts_full_observation\":true,\"identifier_semantics\":\"whole-token-text-candidate\",\"identifier_case_sensitive\":true,\"identifier_case_insensitive\":true,\"case_insensitive_semantics\":\"unicode-lowercase\",\"normalization\":\"exact\",\"input_buffer_bytes\":\"16384\",\"default_max_scan_bytes\":\"268435456\",\"maximum_max_scan_bytes\":\"1099511627776\",\"retention\":\"literal-witnesses-only\"}}\n")?;
+        out.literal(",\"stream_flag\":\"--stream\",\"stream_schema\":\"fcb.search-stream/1\",\"stream_identity_scope\":\"invocation-local\",\"stream_max_record_bytes\":\"8388608\",\"stream_max_output_bytes\":\"268435456\",\"stream_terminal_required\":true,\"ordinary_json_single_document\":true,\"flag\":\"--whole-file\",\"count_all_flag\":\"--count-all\",\"match_offset_flag\":\"--skip-matches\",\"match_offset_scope\":\"observed-matches-in-catalog-order\",\"result_window_reopens_source\":true,\"ignore_case_flag\":\"--ignore-case\",\"identifier_flag\":\"--identifier\",\"regex_flag\":\"--regex\",\"regex_requires_finite_width\":true,\"regex_work_flag\":\"--max-regex-work\",\"regex_default_max_work\":\"67108864\",\"regex_work_scope\":\"invocation\",\"regex_match_semantics\":\"leftmost-longest-nonoverlapping\",\"expression_flag\":\"--query\",\"expression_predicate_scope\":\"same-observed-stream\",\"expression_requires_complete_input\":true,\"expression_counts_full_observation\":true,\"identifier_semantics\":\"whole-token-text-candidate\",\"identifier_case_sensitive\":true,\"identifier_case_insensitive\":true,\"case_insensitive_semantics\":\"unicode-lowercase\",\"normalization\":\"exact\",\"input_buffer_bytes\":\"16384\",\"default_max_scan_bytes\":\"268435456\",\"maximum_max_scan_bytes\":\"1099511627776\",\"retention\":\"literal-witnesses-only\"}}\n")?;
     } else {
         out.literal("FrankenCodeBrowser: headless source tools; independent verification pending.\n")?;
         if diagnostic { out.literal("Static diagnostic only: no source scans, benchmarks, database opens, or repairs.\n")?; }

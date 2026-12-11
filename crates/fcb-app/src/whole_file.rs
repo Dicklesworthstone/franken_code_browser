@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 //! CLI composition for continuous whole-file scans. No full-source capture,
-//! persistent index, spool file or new matcher. The byte/call/result budgets are
+//! persistent index or spool file. The byte/call/result/regex-work budgets are
 //! GLOBAL for a workspace, including work spent before a source failure.
 
 pub(crate) mod ndjson;
@@ -11,7 +11,7 @@ use std::{fs::File, path::Path};
 use fcb::source::path::{NormalizedPath, RawPath};
 use fcb::ByteLength;
 use fcb::search::{CaptureRequest, DetectedEncoding, ExtentConsistency, FileSearch, FileSearchReport,
-    ParsedQuery, ReferenceScanOracle, ResourceBudget, StreamContextOptions, StreamReadOptions, StreamReadState, StreamReadStats, StreamReadStep,
+    ParsedQuery, ReferenceScanOracle, ResourceBudget, StreamContextOptions, StreamReadError, StreamReadOptions, StreamReadState, StreamReadStats, StreamReadStep,
     StreamingMode, StreamingNeedle};
 use fcb::search::workspace::WorkspaceCatalog;
 use crate::{AppError, SCHEMA, EXIT_OK, EXIT_NO_MATCH, EXIT_PARTIAL, allocation, owner, generation, revision, file_id};
@@ -28,6 +28,11 @@ fn needle(args: &Arguments, budget: &ResourceBudget) -> Result<StreamingNeedle, 
         Some(Needle::Raw(bytes)) => Ok(StreamingNeedle::raw(owner(), bytes, budget, allocation(40))?),
         Some(Needle::Identifier(name)) => Ok(StreamingNeedle::identifier_matching(owner(), name, !args.ignore_case, budget, allocation(40))?),
         Some(Needle::Query(query)) => Ok(StreamingNeedle::expression(owner(), query, !args.ignore_case, budget, allocation(40))?),
+        Some(Needle::Regex(pattern)) => StreamingNeedle::regex_with_limit(owner(), pattern, args.max_regex_work,
+            budget, allocation(40)).map_err(|error| match error {
+                StreamReadError::Regex(error) => AppError::Regex(error),
+                error => AppError::Stream(error),
+            }),
         _ => Err(AppError::InvalidRange),
     }
 }
@@ -58,15 +63,21 @@ fn expression_human(args: &Arguments, out: &mut Output) -> Result<(), AppError> 
     }
     Ok(())
 }
+fn regex_fields(pattern: &str, out: &mut Output) -> Result<(), AppError> {
+    out.literal(",\"regex_pattern\":")?; out.quoted(pattern)?;
+    out.literal(",\"regex_syntax\":\"fcb-bounded-regex/1\",\"match_semantics\":\"leftmost-longest-nonoverlapping\",\"anchor_scope\":\"observed-stream\"")?;
+    Ok(())
+}
 fn options(args: &Arguments, bytes: u64, calls: u64, matches: usize) -> StreamReadOptions {
     StreamReadOptions { generation: generation(), max_matches: matches, max_bytes: bytes, max_read_calls: calls,
         encoding: args.encoding.stream_override() }
 }
 #[allow(clippy::too_many_arguments)]
 fn scan<'needle>(file: File, request: CaptureRequest, needle: &'needle StreamingNeedle,
-    options: StreamReadOptions, skip_matches: u64, count_all: bool, budget: &ResourceBudget, canceled: &mut impl FnMut() -> bool)
+    options: StreamReadOptions, skip_matches: u64, count_all: bool, regex_work: u64,
+    budget: &ResourceBudget, canceled: &mut impl FnMut() -> bool)
     -> Result<FileSearchReport<'needle>, AppError> {
-    scan_with_progress(file, request, needle, options, skip_matches, count_all, budget, canceled, |_, _| Ok(()))
+    scan_with_progress(file, request, needle, options, skip_matches, count_all, regex_work, budget, canceled, |_, _, _| Ok(()))
 }
 
 /// The ordinary response and explicit NDJSON driver share one scanner. The
@@ -75,18 +86,22 @@ fn scan<'needle>(file: File, request: CaptureRequest, needle: &'needle Streaming
 #[allow(clippy::too_many_arguments)]
 fn scan_with_progress<'needle, C: FnMut() -> bool, E: From<AppError>>(
     file: File, request: CaptureRequest, needle: &'needle StreamingNeedle,
-    options: StreamReadOptions, skip_matches: u64, count_all: bool, budget: &ResourceBudget, canceled: &mut C,
-    mut progress: impl FnMut(StreamReadStats, &mut C) -> Result<(), E>)
+    options: StreamReadOptions, skip_matches: u64, count_all: bool, regex_work: u64,
+    budget: &ResourceBudget, canceled: &mut C,
+    mut progress: impl FnMut(StreamReadStats, Option<u64>, &mut C) -> Result<(), E>)
     -> Result<FileSearchReport<'needle>, E> {
     let mut scan = FileSearch::new_page(file, request, needle, options, skip_matches,
-        count_all, budget, allocation(41)).map_err(AppError::from)?
-        .with_pooled_context(StreamContextOptions { before_bytes: stream_context::BEFORE_BYTES,
+        count_all, budget, allocation(41)).map_err(AppError::from)?;
+    if needle.mode() == StreamingMode::Regex {
+        scan = scan.with_regex_transition_limit(regex_work).map_err(AppError::from)?;
+    }
+    scan = scan.with_pooled_context(StreamContextOptions { before_bytes: stream_context::BEFORE_BYTES,
             after_bytes: stream_context::AFTER_BYTES }, budget, allocation(43)).map_err(AppError::from)?;
     while scan.state() == StreamReadState::Pending {
         // Read/decoder failures are retained terminal report states. No retry
         // restarts at byte zero and silently double-counts a partial observation.
         let _ = scan.step(StreamReadStep::default(), generation(), &mut *canceled);
-        progress(scan.stats(), canceled)?;
+        progress(scan.stats(), scan.regex_transitions(), canceled)?;
     }
     if canceled() || scan.state() == StreamReadState::Canceled { return Err(AppError::Canceled.into()); }
     Ok(scan.finish().map_err(AppError::from)?)
@@ -107,7 +122,7 @@ pub(crate) fn single(args: &Arguments, out: &mut Output, budget: &ResourceBudget
     let (file, _) = input::open_regular(&path)?;
     let request = CaptureRequest::new(file_id(), revision()).map_err(|_| AppError::InvalidRange)?;
     let report = scan(file, request, &pattern, options(args, args.max_scan_bytes, MAX_READ_CALLS, args.limit),
-        args.skip_matches, args.count_all, budget, canceled)?;
+        args.skip_matches, args.count_all, args.max_regex_work, budget, canceled)?;
     if args.json {
         out.literal("{\"schema\":")?; out.quoted(SCHEMA)?;
         out.literal(",\"status\":\"ok\",\"command\":\"search\",\"scope\":\"named-file\",\"identity_scope\":\"response-local\",\"path\":")?;
@@ -170,6 +185,7 @@ pub(crate) fn workspace(args: &Arguments, catalog: &WorkspaceCatalog, root: &Pat
     let metadata_excluded = catalog.entries().len() - scope_files;
     let (mut bytes, mut calls, mut stored, mut seen, mut examined, mut failed) = (0u64, 0u64, 0usize, 0u64, 0usize, 0usize);
     let mut matching_files = 0usize;
+    let mut regex_work = 0u64;
     let mut complete = catalog.discovery_complete();
     let mut truncated = false;
     let mut stopped = None;
@@ -180,12 +196,16 @@ pub(crate) fn workspace(args: &Arguments, catalog: &WorkspaceCatalog, root: &Pat
         out.literal(",\"max_read_calls\":")?; out.integer(MAX_READ_CALLS)?;
         out.literal(",\"count_all_matches\":")?; out.boolean(args.count_all)?;
         matching_fields(pattern.mode(), expression(args).is_some(), out)?;
+        if let Some(Needle::Regex(pattern)) = args.needle.as_ref() {
+            regex_fields(pattern, out)?;
+            out.literal(",\"max_regex_work\":")?; out.integer(args.max_regex_work)?;
+        }
         expression_fields(args, "root-relative-utf8-or-escaped-search-key", out)?;
         out.literal(",\"scope_files\":")?; out.integer(scope_files as u64)?;
         out.literal(",\"metadata_excluded_files\":")?; out.integer(metadata_excluded as u64)?;
         out.literal(",\"files\":[")?;
     } else {
-        out.literal("Streaming workspace search; literal witnesses and bounded same-scan context are retained\n")?;
+        out.literal("Streaming workspace search; exact match witnesses and bounded same-scan context are retained\n")?;
         expression_human(args, out)?;
     }
     for (ordinal, entry) in catalog.entries().iter().enumerate() {
@@ -202,7 +222,8 @@ pub(crate) fn workspace(args: &Arguments, catalog: &WorkspaceCatalog, root: &Pat
                 let mut stop = || canceled() || catalog.validate_active().is_err();
                 scan(file, request, &pattern, options(args, args.max_scan_bytes.saturating_sub(bytes),
                     MAX_READ_CALLS.saturating_sub(calls), args.limit.saturating_sub(stored)),
-                    args.skip_matches.saturating_sub(seen), args.count_all, budget, &mut stop)
+                    args.skip_matches.saturating_sub(seen), args.count_all,
+                    args.max_regex_work.saturating_sub(regex_work), budget, &mut stop)
             }
             Err(error) => Err(error),
         };
@@ -217,6 +238,7 @@ pub(crate) fn workspace(args: &Arguments, catalog: &WorkspaceCatalog, root: &Pat
             Ok(report) => {
                 let search = report.search();
                 bytes += search.stats().bytes_read; calls += search.stats().read_calls;
+                regex_work = regex_work.checked_add(search.regex_transitions().unwrap_or(0)).ok_or(AppError::InvalidRange)?;
                 stored += search.hits().len(); seen += search.matches_seen();
                 if search.matches_seen() > 0 { matching_files += 1; }
                 truncated |= search.hits_truncated();
@@ -227,6 +249,7 @@ pub(crate) fn workspace(args: &Arguments, catalog: &WorkspaceCatalog, root: &Pat
                     StreamReadState::Truncated => { truncated = true; stopped = Some("match-limit"); }
                     StreamReadState::ByteLimit => stopped = Some("byte-limit"),
                     StreamReadState::CallLimit => stopped = Some("read-call-limit"),
+                    StreamReadState::WorkLimit => stopped = Some("work-limit"),
                     _ => {},
                 }
             }
@@ -258,6 +281,9 @@ pub(crate) fn workspace(args: &Arguments, catalog: &WorkspaceCatalog, root: &Pat
         out.literal(",\"matches_seen\":")?; out.integer(seen)?;
         out.literal(",\"stored_hits\":")?; out.integer(stored as u64)?;
         out.literal(",\"matching_files\":")?; out.integer(matching_files as u64)?;
+        if matches!(args.needle.as_ref(), Some(Needle::Regex(_))) {
+            out.literal(",\"regex_transitions\":")?; out.integer(regex_work)?;
+        }
         window_fields(args.skip_matches, seen, stored, true, out)?;
         out.literal(",\"stop_reason\":")?;
         if let Some(reason) = stopped { out.quoted(reason)?; } else { out.literal("null")?; }
@@ -272,6 +298,10 @@ pub(crate) fn workspace(args: &Arguments, catalog: &WorkspaceCatalog, root: &Pat
         out.literal("; skipped preceding matches: ")?; out.literal(&args.skip_matches.min(seen).to_string())?;
         out.literal("; retained hits: ")?; out.literal(&stored.to_string())?;
         if truncated { out.literal(" (additional matches omitted)")?; }
+        if matches!(args.needle.as_ref(), Some(Needle::Regex(_))) {
+            out.literal("; regex transitions: ")?; out.literal(&regex_work.to_string())?;
+            out.literal("/")?; out.literal(&args.max_regex_work.to_string())?;
+        }
         out.literal("\n")?;
     }
     Ok(if !complete || truncated { EXIT_PARTIAL } else if seen == 0 { EXIT_NO_MATCH } else { EXIT_OK })
@@ -292,6 +322,7 @@ fn matching_fields(mode: StreamingMode, is_expression: bool, out: &mut Output) -
         StreamingMode::ExactText => "exact-decoded-text",
         StreamingMode::LowercaseText => "unicode-lowercase-text",
         StreamingMode::Identifier | StreamingMode::LowercaseIdentifier => "whole-token-occurrences",
+        StreamingMode::Regex => "decoded-text-regex",
     } })?;
     out.literal(",\"case_sensitive\":")?;
     if mode == StreamingMode::OriginalBytes { out.literal("null")?; }
@@ -329,6 +360,11 @@ fn fields(report: &FileSearchReport<'_>, out: &mut Output, budget: &ResourceBudg
     out.literal(",\"revision\":")?; out.integer(search.request().revision().get())?;
     out.literal(",\"query_generation\":")?; out.integer(search.generation().get())?;
     matching_fields(search.mode(), search.is_expression(), out)?;
+    if let Some(pattern) = search.regex_pattern() {
+        regex_fields(pattern, out)?;
+        out.literal(",\"regex_transitions\":")?; out.integer(search.regex_transitions().ok_or(AppError::InvalidRange)?)?;
+        out.literal(",\"max_regex_work\":")?; out.integer(search.regex_transition_limit().ok_or(AppError::InvalidRange)?)?;
+    }
     if search.is_expression() {
         out.literal(",\"expression_qualified\":")?;
         if let Some(qualified) = search.expression_qualified() { out.boolean(qualified)?; }
@@ -366,10 +402,12 @@ fn fields(report: &FileSearchReport<'_>, out: &mut Output, budget: &ResourceBudg
     out.quoted(match report.consistency() { ExtentConsistency::UnchangedMetadata => "unchanged-metadata-not-atomic",
         ExtentConsistency::ChangedDuringRead => "changed-during-read", ExtentConsistency::ShortRead => "short-read",
         _ => "metadata-unavailable" })?;
-    out.literal(",\"retention\":\"literal-witnesses-with-context\",\"literal_text\":")?;
+    out.literal(",\"retention\":")?;
+    out.quoted(if search.mode() == StreamingMode::Regex { "match-witnesses-with-context" } else { "literal-witnesses-with-context" })?;
+    out.literal(",\"literal_text\":")?;
     if let Some(text) = search.text_literal() { out.quoted(text)?; } else { out.literal("null")?; }
     out.literal(",\"literal_original_hex\":")?;
-    if search.hits().is_empty() || matches!(search.mode(), StreamingMode::LowercaseText | StreamingMode::LowercaseIdentifier) {
+    if search.hits().is_empty() || matches!(search.mode(), StreamingMode::LowercaseText | StreamingMode::LowercaseIdentifier | StreamingMode::Regex) {
         out.literal("null")?;
     } else { out.hex(search.witness_bytes(0)?)?; }
     out.literal(",\"hits\":[")?;
@@ -379,7 +417,7 @@ fn fields(report: &FileSearchReport<'_>, out: &mut Output, budget: &ResourceBudg
         out.literal("{\"occurrence_id\":")?; out.integer(hit.occurrence_id())?;
         out.literal(",\"original_range\":")?; out.range(hit.original_range())?;
         out.literal(",\"decoded_range\":null")?;
-        if matches!(search.mode(), StreamingMode::LowercaseText | StreamingMode::LowercaseIdentifier) {
+        if matches!(search.mode(), StreamingMode::LowercaseText | StreamingMode::LowercaseIdentifier | StreamingMode::Regex) {
             out.literal(",\"matched_text\":")?; out.quoted(search.matched_text(index)?)?;
             out.literal(",\"original_hex\":")?; out.hex(search.witness_bytes(index)?)?;
         }
@@ -400,8 +438,15 @@ fn human(report: &FileSearchReport<'_>, out: &mut Output, budget: &ResourceBudge
         StreamingMode::LowercaseText => "Unicode lowercase text; exact normalization",
         StreamingMode::Identifier => "exact whole-token occurrences, including comments and strings; not compiler references",
         StreamingMode::LowercaseIdentifier => "Unicode lowercase whole-token occurrences, including comments and strings; not compiler references",
+        StreamingMode::Regex => "finite-width case-sensitive regex; leftmost-longest nonoverlapping matches",
     })?;
     out.literal("\n")?;
+    if let Some(pattern) = search.regex_pattern() {
+        out.literal("  Pattern: ")?; out.human_text(pattern)?;
+        out.literal("; transitions ")?; out.literal(&search.regex_transitions().ok_or(AppError::InvalidRange)?.to_string())?;
+        out.literal("/")?; out.literal(&search.regex_transition_limit().ok_or(AppError::InvalidRange)?.to_string())?;
+        out.literal("\n")?;
+    }
     if search.is_expression() {
         out.literal("  Expression: ")?;
         out.literal(match search.expression_qualified() {
@@ -434,3 +479,4 @@ fn retained_context<'a>(report: &'a FileSearchReport<'_>, index: usize) -> Resul
         requested: context.requested_range(), original: context.original_range(),
         matched: context.match_range(), bytes: context.bytes() })
 }
+

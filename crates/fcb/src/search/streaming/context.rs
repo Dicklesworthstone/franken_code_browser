@@ -84,7 +84,7 @@ impl RetainedContexts {
 }
 
 impl ContextCapture {
-    fn new(owner: ArenaOwnerId, maximum_witness: usize, maximum_entries: usize,
+    fn new(owner: ArenaOwnerId, maximum_witness: usize, extra_history: usize, maximum_entries: usize,
         options: StreamContextOptions, pooled: bool, budget: &ResourceBudget,
         allocation: ResourceAllocationId) -> Result<Self, StreamReadError> {
         if options.before_bytes > MAX_STREAM_CONTEXT_SIDE_BYTES || options.after_bytes > MAX_STREAM_CONTEXT_SIDE_BYTES {
@@ -97,10 +97,12 @@ impl ContextCapture {
         let output_bytes = output_bytes.min(MAX_STREAM_CONTEXT_BYTES);
         // A match can begin in a previous input buffer. Identifier matches are
         // established by the following scalar (up to four original bytes).
+        // Regex can defer a batch of candidate starts before publishing hits.
         // Keep that lookahead plus a whole read block until matching consumes it.
         let ring_bytes = if maximum_entries == 0 { 0 } else {
             maximum_witness.checked_add(options.before_bytes)
                 .and_then(|bytes| bytes.checked_add(STREAM_BUFFER_BYTES + 4))
+                .and_then(|bytes| bytes.checked_add(extra_history))
                 .ok_or(StreamReadError::InvalidLimits)?
         };
         let charge = maximum_entries.checked_mul(size_of::<Entry>())
@@ -203,8 +205,9 @@ impl<'needle, R: Read> ReaderSearch<'needle, R> {
             || !self.hits.is_empty() || !matches!(self.state, StreamReadState::Pending | StreamReadState::Complete) {
             return Err(StreamReadError::InvalidLimits);
         }
+        let extra_history = if self.needle.mode == StreamingMode::Regex { MAX_STREAM_STEP_HITS * 4 } else { 0 };
         self.context = Some(ContextCapture::new(self.request.file().owner(), self.needle.max_witness_bytes,
-            self.options.max_matches, options, pooled, budget, allocation)?);
+            extra_history, self.options.max_matches, options, pooled, budget, allocation)?);
         Ok(self)
     }
 }

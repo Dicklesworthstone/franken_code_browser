@@ -609,6 +609,28 @@ existing 256-state limit before expansion; exact captured ranges, counts and
 later result pages retain their existing semantics. Regression sources are
 included; executable and physical-Mac qualification remain pending.
 
+**Continuous Regex search reaches files beyond the capture ceiling.** The CLI's
+`--whole-file --regex` route streams a named file or a frozen workspace inventory,
+keeping exact UTF-8/UTF-16 match witnesses and bounded surrounding bytes. Patterns
+must have a finite maximum match length: literals, alternatives, assertions,
+optional terms and bounded counts share the existing Regex syntax. Unbounded
+`*`, `+` and `{m,}` receive `REGEX_UNBOUNDED_MATCH` on this route; they remain
+available in complete-capture searches.
+
+```sh
+fcb search large.log --whole-file --regex '(?m)^ERROR[^\n]{0,120}' \
+  --count-all --max-regex-work 1073741824 --json
+fcb search ./project --workspace --whole-file --regex '\bTODO\b|\bFIXME\b' \
+  --count-all --stream
+```
+
+Read boundaries and pauses never act as file boundaries. Longest nonoverlapping
+matches, later result windows, original-byte copying and explicit partial counts
+are preserved; `--max-regex-work` bounds instruction/comparison work across the
+entire invocation, separately from source I/O. This library/CLI addition includes
+boundary, cancellation, malformed-input and work-limit regression sources;
+independent executable verification remains pending.
+
 **Project relationships keep your reading place.** Documentation links and
 backlinks open exact captured sources. Their Markdown preview can follow local
 links through the retained inventory, with Back/Forward across three retained

@@ -115,8 +115,15 @@ impl<'needle> FileSearch<'needle> {
         budget: &ResourceBudget, allocation: ResourceAllocationId) -> Result<Self, FileSearchError> {
         Ok(Self { search: self.search.with_pooled_context(options, budget, allocation)?, before: self.before })
     }
+    /// Set this file's remaining Regex work allowance before any read. Hosts
+    /// can share one compiled pattern and enforce an aggregate workspace limit.
+    pub fn with_regex_transition_limit(self, max_transitions: u64) -> Result<Self, FileSearchError> {
+        Ok(Self { search: self.search.with_regex_transition_limit(max_transitions)?, before: self.before })
+    }
     pub fn state(&self) -> StreamReadState { self.search.state() }
     pub fn stats(&self) -> StreamReadStats { self.search.stats() }
+    pub fn regex_transitions(&self) -> Option<u64> { self.search.regex_transitions() }
+    pub fn regex_transition_limit(&self) -> Option<u64> { self.search.regex_transition_limit() }
     pub fn generation(&self) -> QueryGeneration { self.search.generation() }
     pub fn count_all_matches(&self) -> bool { self.search.count_all_matches() }
     pub fn cancel(&mut self) { self.search.cancel(); }
@@ -154,9 +161,9 @@ impl FileSearchReport<'_> {
     pub fn is_complete(&self) -> bool {
         self.report.input_complete() && self.consistency == ExtentConsistency::UnchangedMetadata
     }
-    /// Materialize ONLY a verified literal witness for the selected hit, without
-    /// rereading the live file. KMP equality and the declared exact encoding prove
-    /// the bytes; no text outside the hit is synthesized. The returned extent is
+    /// Materialize ONLY the verified witness for the selected hit, without
+    /// rereading the live file. Literal equality or retained decoded spelling and
+    /// its exact encoding prove the bytes; no text outside the hit is synthesized. The returned extent is
     /// host-supplied witness backing, with this report carrying native consistency.
     /// It can be opened through BrowserSession::open_extent after the report/file
     /// has closed. `retain_context` can instead use surrounding source admitted

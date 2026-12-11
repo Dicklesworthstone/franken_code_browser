@@ -1293,12 +1293,75 @@ catalog order. Each hit keeps its member-local `occurrence_id` and its
 page is available. Inputs are captured anew on each live invocation. Use a
 saved snapshot for pagination across a fixed set of source bytes.
 
-`--ignore-case` and `--whole-file` are incompatible with regex.
+`--ignore-case` is incompatible with regex. `--whole-file` selects the separate
+continuous finite-width route described below.
 The retained-window and frozen-workspace routes do not accept `--stream`;
 the explicit progressive workspace route below supports it. Window/stdin
 `--max-scan-bytes` is rejected; use `--bytes` for the retained domain.
 The capability is **implemented-unqualified**. Regression coverage lives in
 `tests/regex_search_cli.rs`; this does not close native qualification gates.
+
+### Continuous Regex across large files
+
+Use `--whole-file --regex` to scan a named file or an explicitly selected
+workspace without the 1 MiB complete-capture limit. This route reads each file
+continuously with the existing 16 KiB input buffer and retains exact matched
+bytes plus bounded surrounding context:
+
+```sh
+fcb search large.log --whole-file --regex '\bERROR\b[^\n]{0,80}' --count-all --json
+fcb search repo --workspace --whole-file --regex 'id[0-9]{2,8}' \
+  --count-all --max-regex-work 268435456 --stream
+fcb search generated.rs --whole-file --regex '(?:get|set)_[A-Za-z_]{1,40}' \
+  --skip-matches 100 --limit 100 --json
+```
+
+The expression must have a **finite maximum match width**. An unbounded width
+returns `REGEX_UNBOUNDED_MATCH` before opening source payloads; replace a live
+unbounded repetition with an upper bound such as `{1,80}`. The existing compiler
+still admits at most 1,024 pattern bytes and 256 states, which limits a match to
+at most 255 decoded scalars. An erased `{0}` subtree contributes no match width.
+This is an explicit admission rule; the scanner does not truncate unbounded
+matches or reinterpret the pattern as a literal.
+
+The matcher preserves leftmost-longest, nonoverlapping results across read
+boundaries, including UTF-8 scalars, UTF-16 surrogate pairs, word assertions and
+multiline/scoped `m`/`s` flags. `^`, `$`, `\A`, `\z`, `\b` and `\B` use the
+continuous decoded stream. A byte limit, malformed suffix or work cutoff cannot
+invent EOF or finalize a match whose right context is still unknown. Already
+finalized prefix matches remain available with partial coverage.
+
+`--max-regex-work N` admits one invocation-wide transition budget, default
+67,108,864. Workspace files consume the remaining allowance in catalog order;
+the budget never resets per member. Zero is accepted; nonempty observations
+report `work-limit` with incomplete counts. The independent `--max-scan-bytes`, read-call, managed
+memory and result limits also apply. Increase work explicitly for larger scans;
+matching cost depends on the compiled pattern as well as the number of bytes.
+
+Continuous Regex follows the whole-file result policy: without `--count-all`,
+it stops after establishing that a result exceeds the retained row limit.
+`--count-all` continues through the admitted observation, and
+`--count-all --limit 0` counts without retaining rows. A complete count with
+omitted rows still exits 3. `--skip-matches` preserves observed occurrence IDs
+and starts a new observation from byte zero on each invocation.
+
+JSON and `fcb.search-stream/1` NDJSON identify `mode: "decoded-text-regex"`,
+`regex_pattern`, `regex_syntax: "fcb-bounded-regex/1"`,
+`match_semantics: "leftmost-longest-nonoverlapping"` and
+`anchor_scope: "observed-stream"`. `regex_transitions` and `max_regex_work`
+report consumed and admitted work; a workspace summary reports the cumulative
+work, while each file reports its remaining allowance at admission. NDJSON
+progress includes work spent by the active file. Each retained hit carries
+`matched_text`, `original_hex` and its exact `original_range`. The shared literal
+fields are null because different Regex matches can have different spellings
+and lengths. `state: "work-limit"` cannot claim complete input or complete
+negative counts.
+
+This route supports named-file and frozen-workspace JSON, human output, and
+explicit `--stream`. It does not combine with `--progressive`; the existing
+progressive Regex route below continues to use bounded complete captures.
+Regression source lives in `tests/whole_file_regex_cli.rs`; execution and native
+qualification remain separate.
 
 ### Progressive project Regex from the CLI
 
@@ -1412,7 +1475,8 @@ The direct route captures granted sources. An accepted captured index also
 supports Regex through `RetainedAtlasSearch::begin_indexed_regex_scoped` and
 `fcb_atlas_search_indexed_begin_regex`, verifying every eligible retained
 capture without source-path reads. It does not use literal grams to exclude
-Regex candidates. Live large-file streaming remains unavailable for Regex.
+Regex candidates. The native project sheet uses this captured route; the CLI
+also offers the continuous finite-width `--whole-file --regex` route above.
 Selecting Regex does not reinterpret it as a literal query.
 The shared `RegexAccumulator` provides cumulative limits and occurrence windows;
 `RegexQueryPlan` and `ManifestRegexQuery` provide leased, owner-checked queries

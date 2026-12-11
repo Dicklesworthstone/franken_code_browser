@@ -52,6 +52,8 @@ pub struct Arguments {
     pub respect_ignores: bool,
     pub max_files: usize, pub max_file_bytes: usize, pub max_total_bytes: usize,
     pub whole_file: bool, pub max_scan_bytes: u64, pub ignore_case: bool,
+    /// One invocation-wide transition allowance for continuous regex scans.
+    pub max_regex_work: u64,
     /// Continue the admitted literal/expression scan after retained rows fill.
     pub count_all: bool,
     /// Skip observed matches before retaining a bounded whole-file result window.
@@ -102,7 +104,7 @@ fn output_flag_requested(args: &[OsString], flag: &str) -> bool {
         if argument == "--" { break; }
         if argument == flag { return true; }
         if matches!(argument.to_str(), Some("--offset" | "--bytes" | "--limit" | "--encoding" | "--text" | "--raw-hex"
-            | "--query" | "--identifier" | "--regex" | "--directory" | "--file" | "--directory-hex" | "--file-hex" | "--skip-matches" | "--path" | "--max-files" | "--max-file-bytes" | "--max-total-bytes" | "--max-scan-bytes")) { cursor += 1; }
+            | "--query" | "--identifier" | "--regex" | "--directory" | "--file" | "--directory-hex" | "--file-hex" | "--skip-matches" | "--path" | "--max-files" | "--max-file-bytes" | "--max-total-bytes" | "--max-scan-bytes" | "--max-regex-work")) { cursor += 1; }
     }
     false
 }
@@ -120,7 +122,8 @@ pub fn parse(args: &[OsString]) -> Result<Arguments, ArgumentError> {
         stdin: false, stream: false, progressive: false, progressive_target: None, progressive_raw_target: None, offset: 0, bytes: 64 * 1024, limit: 100, encoding: Encoding::Auto, needle: None,
         workspace: false, include_excluded: false, respect_ignores: false, max_files: 4096,
         max_file_bytes: 1024 * 1024, max_total_bytes: 32 * 1024 * 1024,
-        whole_file: false, max_scan_bytes: 256 * 1024 * 1024, ignore_case: false, count_all: false, skip_matches: 0 };
+        whole_file: false, max_scan_bytes: 256 * 1024 * 1024, ignore_case: false,
+        max_regex_work: fcb::search::regex::DEFAULT_REGEX_TRANSITIONS, count_all: false, skip_matches: 0 };
     if args.is_empty() { return Ok(parsed); }
     let mut start = 1;
     parsed.command = match args[0].to_str() {
@@ -154,6 +157,7 @@ pub fn parse(args: &[OsString]) -> Result<Arguments, ArgumentError> {
                 "--progressive" => 8388608,
                 "--directory" | "--file" | "--directory-hex" | "--file-hex" => 16777216,
                 "--regex" => 33554432,
+                "--max-regex-work" => 67108864,
                 _ => return Err(ArgumentError::UnknownOption),
             };
             if seen & bit != 0 { return Err(ArgumentError::DuplicateOption); }
@@ -190,6 +194,7 @@ pub fn parse(args: &[OsString]) -> Result<Arguments, ArgumentError> {
             match option {
                 "--offset" => parsed.offset = decimal(value)?,
                 "--skip-matches" => parsed.skip_matches = decimal(value)?,
+                "--max-regex-work" => parsed.max_regex_work = decimal(value)?,
                 "--bytes" => {
                     let value = decimal(value)?;
                     if !(4..=MAX_WINDOW_BYTES as u64).contains(&value) { return Err(ArgumentError::Limit); }
@@ -253,11 +258,15 @@ pub fn parse(args: &[OsString]) -> Result<Arguments, ArgumentError> {
     }
     if parsed.stdin && parsed.file.is_some() { return Err(ArgumentError::MultipleSources); }
     // Progressive regex walks the catalog while retaining bounded COMPLETE
-    // members. It never falls through to the continuous whole-file matcher.
+    // members. Continuous whole-file regex is a separate explicit route.
     let regex = matches!(parsed.needle.as_ref(), Some(Needle::Regex(_)));
     let progressive_regex = regex && parsed.progressive && parsed.workspace;
-    if regex && (parsed.command != Command::Search || parsed.whole_file || parsed.ignore_case
-        || (parsed.progressive || parsed.stream) && !progressive_regex) {
+    if seen & 67108864 != 0 && (!regex || !parsed.whole_file || parsed.progressive) {
+        return Err(ArgumentError::IncompatibleOptions);
+    }
+    if regex && (parsed.command != Command::Search || parsed.ignore_case
+        || parsed.whole_file && parsed.progressive
+        || (parsed.progressive || parsed.stream) && !progressive_regex && !parsed.whole_file) {
         return Err(ArgumentError::IncompatibleOptions);
     }
     if parsed.stream && (parsed.json || parsed.command != Command::Search || !parsed.whole_file && !progressive_regex) {
@@ -314,7 +323,7 @@ pub fn parse(args: &[OsString]) -> Result<Arguments, ArgumentError> {
             return Err(ArgumentError::IncompatibleOptions);
         }
         if parsed.file.is_none() { return Err(ArgumentError::MissingSource); }
-        if !matches!(parsed.needle.as_ref(), Some(Needle::Text(_) | Needle::Raw(_) | Needle::Identifier(_) | Needle::Query(_))) { return Err(ArgumentError::InvalidNeedle); }
+        if !matches!(parsed.needle.as_ref(), Some(Needle::Text(_) | Needle::Raw(_) | Needle::Identifier(_) | Needle::Query(_) | Needle::Regex(_))) { return Err(ArgumentError::InvalidNeedle); }
         if matches!(parsed.needle.as_ref(), Some(Needle::Raw(_))) && seen & 32 != 0 { return Err(ArgumentError::IncompatibleOptions); }
         if !parsed.workspace && seen & (512 | 1024) != 0 { return Err(ArgumentError::IncompatibleOptions); }
         return Ok(parsed);
@@ -408,7 +417,7 @@ mod tests {
             vec!["search", "--stdin", "--regex", "a+", "--skip-matches", "18446744073709551615"]] {
             assert!(matches!(parse(&args(&source)).unwrap().needle, Some(Needle::Regex(_))));
         }
-        for suffix in [vec!["--ignore-case"], vec!["--whole-file"], vec!["--progressive"],
+        for suffix in [vec!["--ignore-case"], vec!["--progressive"],
             vec!["--stream"], vec!["--text", "x"],
             vec!["--query", "x"], vec!["--identifier", "x"], vec!["--raw-hex", "78"]] {
             let mut input = args(&["search", "file", "--regex", "a+"]);
@@ -426,6 +435,41 @@ mod tests {
             assert!(!progressive_requested(&input));
             assert_eq!(parse(&input).unwrap().needle, Some(Needle::Regex(flag.to_owned())));
         }
+    }
+    #[test]
+    fn whole_file_regex_uses_continuous_scan_options_without_implicit_capture_fallback() {
+        for scope in [vec!["file"], vec!["root", "--workspace"]] {
+            for output in ["--json", "--stream"] {
+                let mut input = args(&["search"]);
+                input.extend(args(&scope));
+                input.extend(args(&["--whole-file", "--regex", r"\bid[0-9]{2,4}\b", "--count-all",
+                    "--limit", "0", "--skip-matches", "9007199254740993", "--max-regex-work", "9007199254740993",
+                    "--encoding", "utf16be", output]));
+                let parsed = parse(&input).unwrap();
+                assert!(parsed.whole_file && parsed.count_all);
+                assert_eq!(parsed.stream, output == "--stream");
+                assert_eq!(parsed.limit, 0);
+                assert_eq!(parsed.skip_matches, 9_007_199_254_740_993);
+                assert_eq!(parsed.max_regex_work, 9_007_199_254_740_993);
+                assert!(matches!(parsed.needle, Some(Needle::Regex(_))));
+            }
+        }
+        for suffix in [vec!["--ignore-case"], vec!["--offset", "0"], vec!["--bytes", "16"],
+            vec!["--workspace", "--progressive", "--respect-ignores"]] {
+            let mut input = args(&["search", "file", "--whole-file", "--regex", "id[0-9]{2}"]);
+            input.extend(args(&suffix));
+            assert!(parse(&input).is_err(), "{suffix:?}");
+        }
+        for input in [vec!["search", "file", "--regex", "a", "--max-regex-work", "1"],
+            vec!["search", "file", "--whole-file", "--text", "a", "--max-regex-work", "1"],
+            vec!["search", "file", "--whole-file", "--regex", "a", "--max-regex-work", "18446744073709551616"]] {
+            assert!(parse(&args(&input)).is_err(), "{input:?}");
+        }
+        let zero = parse(&args(&["search", "file", "--whole-file", "--regex", "a", "--max-regex-work", "0"])).unwrap();
+        assert_eq!(zero.max_regex_work, 0);
+        let data = args(&["search", "file", "--whole-file", "--regex", "a", "--max-regex-work", "--stream"]);
+        assert!(!stream_requested(&data));
+        assert_eq!(parse(&data), Err(ArgumentError::InvalidNumber));
     }
     #[test]
     fn progressive_output_is_explicit_and_only_for_continuous_file_search() {

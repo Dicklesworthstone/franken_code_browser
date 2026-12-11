@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Whole-observation literal and expression search without retaining the whole source.
+//! Whole-observation literal, expression and finite-width Regex search.
 //!
 //! The host explicitly supplies one reader positioned at byte zero and its
 //! observed length. Reads are one continuous observation, not concatenated
@@ -19,6 +19,8 @@
 //! wait for a delimiter or actual input end, including across read boundaries.
 //! Expressions feed bounded predicate cursors from the same validated observation
 //! and withhold primary witnesses until the entire declared input qualifies.
+//! Regex retains bounded scalar lookahead and each hit's exact original spelling.
+//! Only the actual input end supplies EOF; exhausted work budgets remain partial.
 
 use std::{io::{self, Read}, mem::size_of, ops::Deref, sync::Arc};
 use fcb_core::{ArenaOwnerId, ByteLength, ByteOffset, ByteRange, DecodedUtf8Offset, FileId, QueryGeneration,
@@ -28,9 +30,12 @@ use fcb_search::stream::{ByteSearchCursor, StreamError, MAX_STREAM_NEEDLE_BYTES}
 use fcb_search::identifier::{IdentifierCursor, validate_identifier};
 use fcb_search::{SearchMode, UnicodeNormalization};
 use fcb_search::normalized::{NormalizedCursor, SourceScalar, Units, matched_text_capacity};
+use fcb_search::regex::{RegexError, REGEX_STREAM_WORKSPACE_BYTES};
 
 mod expression;
 use expression::{ExpressionNeedle, ExpressionWork};
+mod regex;
+use regex::{RegexNeedle, RegexWork};
 mod context;
 pub use context::{StreamContextOptions, StreamingContext, MAX_STREAM_CONTEXT_SIDE_BYTES, MAX_STREAM_CONTEXT_BYTES};
 use context::{ContextCapture, RetainedContexts};
@@ -44,13 +49,14 @@ pub const MAX_STREAM_STEP_CALLS: usize = 32;
 pub enum StreamReadError {
     InvalidLimits, InvalidRange, InvalidIdentifier, InvalidExpression, OwnerMismatch, ResourceDenied, AllocationFailed,
     Io, InvalidReadCount, Pending, StaleGeneration,
-    Decoder(SourceError), Matcher(StreamError),
+    Decoder(SourceError), Matcher(StreamError), Regex(RegexError),
 }
 impl std::fmt::Display for StreamReadError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Decoder(error) => write!(f, "{error}"),
             Self::Matcher(error) => write!(f, "{error}"),
+            Self::Regex(error) => write!(f, "{error}"),
             _ => f.write_str(match self {
                 Self::InvalidLimits => "STREAM_READ_INVALID_LIMITS",
                 Self::InvalidRange => "STREAM_READ_INVALID_RANGE",
@@ -68,13 +74,15 @@ impl std::fmt::Display for StreamReadError {
 }
 impl std::error::Error for StreamReadError {}
 impl From<StreamError> for StreamReadError { fn from(error: StreamError) -> Self { Self::Matcher(error) } }
+impl From<RegexError> for StreamReadError { fn from(error: RegexError) -> Self { Self::Regex(error) } }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum StreamingMode { OriginalBytes, ExactText, LowercaseText, Identifier, LowercaseIdentifier }
+pub enum StreamingMode { OriginalBytes, ExactText, LowercaseText, Identifier, LowercaseIdentifier, Regex }
 
-/// Reusable immutable primary literal with optional content predicates.
+/// Reusable immutable literal, content expression or finite-width Regex.
 /// Pre-encoded alternatives avoid a self-referential cursor and allow reports
-/// to share ONE exact literal witness across all hits.
+/// to share ONE exact literal witness across all literal hits. Regex and
+/// insensitive matches retain their original spelling independently per hit.
 /// The pattern's lease remains alive while any query/report borrows it.
 pub struct StreamingNeedle {
     owner: ArenaOwnerId,
@@ -84,6 +92,7 @@ pub struct StreamingNeedle {
     big: Vec<u8>,
     max_witness_bytes: usize,
     expression: Option<ExpressionNeedle>,
+    regex: Option<RegexNeedle>,
     _lease: ResourceLease,
 }
 impl StreamingNeedle {
@@ -164,11 +173,15 @@ impl StreamingNeedle {
             }
         }
         Ok(Self { owner, mode: if text.is_some() { StreamingMode::ExactText } else { StreamingMode::OriginalBytes },
-            max_witness_bytes: bytes.len().max(utf16), utf8, little, big, expression: None, _lease: lease })
+            max_witness_bytes: bytes.len().max(utf16), utf8, little, big, expression: None, regex: None, _lease: lease })
     }
     pub const fn mode(&self) -> StreamingMode { self.mode }
     pub fn text_value(&self) -> Option<&str> {
-        (self.mode != StreamingMode::OriginalBytes).then(|| std::str::from_utf8(&self.utf8).ok()).flatten()
+        (!matches!(self.mode, StreamingMode::OriginalBytes | StreamingMode::Regex))
+            .then(|| std::str::from_utf8(&self.utf8).ok()).flatten()
+    }
+    fn retains_spellings(&self) -> bool {
+        matches!(self.mode, StreamingMode::LowercaseText | StreamingMode::LowercaseIdentifier | StreamingMode::Regex)
     }
     /// The original-byte needle only for an explicitly selected raw query.
     /// Text needles expose their declared Unicode value through `text_value`;
@@ -208,7 +221,7 @@ impl Default for StreamReadStep {
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StreamReadState {
-    Pending, Complete, Truncated, ByteLimit, CallLimit, ShortRead, UnsupportedText,
+    Pending, Complete, Truncated, ByteLimit, CallLimit, WorkLimit, ShortRead, UnsupportedText,
     Canceled, Failed(StreamReadError),
 }
 impl StreamReadState {
@@ -216,6 +229,7 @@ impl StreamReadState {
         match self {
             Self::Pending => "pending", Self::Complete => "complete-observed-input",
             Self::Truncated => "match-limit", Self::ByteLimit => "byte-limit", Self::CallLimit => "read-call-limit",
+            Self::WorkLimit => "work-limit",
             Self::ShortRead => "short-read", Self::UnsupportedText => "unsupported-text",
             Self::Canceled => "canceled", Self::Failed(_) => "failed",
         }
@@ -326,6 +340,7 @@ pub struct ReaderSearch<'needle, R: Read> {
     expression_qualified: Option<bool>,
     lowercase: Option<LowercaseWork>,
     identifier: Option<IdentifierWork<'needle>>,
+    regex: Option<RegexWork>,
     witnesses: Vec<RetainedWitness>,
     context: Option<ContextCapture>,
     buffer: Vec<u8>,
@@ -402,9 +417,11 @@ impl<'needle, R: Read> ReaderSearch<'needle, R> {
         // Decoder vectors/strings can grow geometrically. Charge conservative
         // transient reallocation overlap, the KMP table, input, batches and hits.
         // The source length is deliberately absent from this allocation formula.
-        let retains_spellings = matches!(needle.mode, StreamingMode::LowercaseText | StreamingMode::LowercaseIdentifier);
+        let retains_spellings = needle.retains_spellings();
         let lowercase_charge = if retains_spellings {
-            let scratch = if needle.mode == StreamingMode::LowercaseIdentifier {
+            let scratch = if needle.mode == StreamingMode::Regex {
+                REGEX_STREAM_WORKSPACE_BYTES
+            } else if needle.mode == StreamingMode::LowercaseIdentifier {
                 needle.max_witness_bytes
             } else {
                 needle.max_witness_bytes * (size_of::<char>() + size_of::<usize>() + size_of::<SourceScalar>())
@@ -445,21 +462,23 @@ impl<'needle, R: Read> ReaderSearch<'needle, R> {
             Some(IdentifierWork { cursor: needle.identifier()?,
                 window: None, decoded_base: 0, position: 0, token_start: 0, token_end: 0, spelling })
         } else { None };
+        let regex = needle.regex.as_ref().map(RegexWork::new).transpose()?;
         let witnesses = reserve(if retains_spellings { options.max_matches } else { 0 })?;
         let expression_enabled = needle.is_expression();
         let mut search = Self { reader, needle, expression_enabled, request, length, options, count_all_matches, skip_matches, encoding: options.encoding,
             header: 0, initialized: cursor.is_some(), cursor, expression: None, expression_qualified: None,
-            lowercase, identifier, witnesses, context: None,
+            lowercase, identifier, regex, witnesses, context: None,
             buffer, base: 0, filled: 0, ready: 0, consumed: 0, eof: false,
             hits: reserve(options.max_matches)?, matches_seen: 0, unsupported_at: None,
             state: StreamReadState::Pending, stats: StreamReadStats::default(), lease };
         if length.get() == 0 { search.prepare()?; search.set_terminal(); }
         Ok(search)
     }
-    /// Count every overlapping occurrence while retaining at most `max_matches`
+    /// Count every occurrence while retaining at most `max_matches`
     /// witnesses, including a count-only scan when that limit is zero. Byte,
     /// call, per-step and cancellation limits still apply; a count is exact only
     /// when the report completes its declared input under the requested semantics.
+    /// Literals overlap; Regex uses leftmost-longest nonoverlapping matches.
     pub fn new_counting(reader: R, request: CaptureRequest, length: ByteLength,
         needle: &'needle StreamingNeedle, options: StreamReadOptions,
         budget: &ResourceBudget, allocation: ResourceAllocationId) -> Result<Self, StreamReadError> {
@@ -484,6 +503,7 @@ impl<'needle, R: Read> ReaderSearch<'needle, R> {
     pub(crate) fn reader(&self) -> &R { &self.reader }
     pub fn cancel(&mut self) {
         self.state = StreamReadState::Canceled;
+        if let Some(work) = &mut self.regex { work.cursor.cancel(); }
         self.expression_qualified = None;
         self.discard_expression_candidates();
     }
@@ -543,7 +563,9 @@ impl<'needle, R: Read> ReaderSearch<'needle, R> {
         if canceled() { self.cancel(); return Ok(()); }
         if self.ready == 0 { self.prepare()?; }
         if self.state != StreamReadState::Pending { return Ok(()); }
-        if self.identifier.is_some() && self.ready > 0 {
+        if self.regex.is_some() {
+            self.advance_regex(step, canceled)?;
+        } else if self.identifier.is_some() && self.ready > 0 {
             self.advance_identifier(step)?;
         } else if self.lowercase.is_some() && self.ready > 0 {
             self.advance_lowercase(step, canceled)?;
@@ -582,7 +604,9 @@ impl<'needle, R: Read> ReaderSearch<'needle, R> {
             && work.window.as_ref().is_none_or(|map| work.position == map.decoded_text().len()));
         let identifier_done = self.identifier.as_ref().is_none_or(|work|
             work.window.as_ref().is_none_or(|map| work.position == map.decoded_text().len()));
-        if self.ready > 0 && self.consumed == self.ready && lower_done && identifier_done {
+        let regex_done = self.regex.as_ref().is_none_or(|work| !work.cursor.has_pending_matches()
+            && work.window.as_ref().is_none_or(|map| work.position == map.decoded_text().len()));
+        if self.ready > 0 && self.consumed == self.ready && lower_done && identifier_done && regex_done {
             if let Some(work) = &mut self.lowercase {
                 if let Some(map) = work.window.take() {
                     work.decoded_base = work.decoded_base.checked_add(map.total_decoded_bytes())
@@ -590,6 +614,12 @@ impl<'needle, R: Read> ReaderSearch<'needle, R> {
                 }
             }
             if let Some(work) = &mut self.identifier {
+                if let Some(map) = work.window.take() {
+                    work.decoded_base = work.decoded_base.checked_add(map.total_decoded_bytes())
+                        .ok_or(StreamReadError::InvalidRange)?;
+                }
+            }
+            if let Some(work) = &mut self.regex {
                 if let Some(map) = work.window.take() {
                     work.decoded_base = work.decoded_base.checked_add(map.total_decoded_bytes())
                         .ok_or(StreamReadError::InvalidRange)?;
@@ -799,7 +829,7 @@ impl<'needle, R: Read> ReaderSearch<'needle, R> {
                 DetectedEncoding::Utf16Be if prefix.starts_with(&[0xfe, 0xff]) => 2,
                 _ => 0,
             };
-            if self.lowercase.is_none() && self.identifier.is_none() {
+            if self.lowercase.is_none() && self.identifier.is_none() && self.regex.is_none() {
                 self.cursor = Some(self.needle.cursor(self.encoding)?);
             }
             self.expression = self.needle.expression(encoding)?;
@@ -813,17 +843,29 @@ impl<'needle, R: Read> ReaderSearch<'needle, R> {
             let map = CaptureEncodingMap::build_with_base_offset(&self.buffer[..self.ready],
                 self.encoding.ok_or(StreamReadError::InvalidRange)?, self.base,
                 self.lowercase.as_ref().map(|work| work.decoded_base)
-                    .or_else(|| self.identifier.as_ref().map(|work| work.decoded_base)).unwrap_or(0), 0, 0)
+                    .or_else(|| self.identifier.as_ref().map(|work| work.decoded_base))
+                    .or_else(|| self.regex.as_ref().map(|work| work.decoded_base)).unwrap_or(0), 0, 0)
                 .map_err(StreamReadError::Decoder)?;
             if let Some(bad) = map.spans().iter().find(|span| matches!(span.kind, SpanKind::ReplacementMalformed | SpanKind::EscapedByte)) {
                 self.unsupported_at = Some(ByteOffset::new(bad.raw_start));
-                self.hits.clear(); self.witnesses.clear(); self.matches_seen = 0;
-                if let Some(context) = &mut self.context { context.clear(); }
+                if let Some(work) = &mut self.regex {
+                    // Earlier Regex batches were proved using only complete,
+                    // valid scalar context. Preserve that exact prefix without
+                    // admitting any scalar from this malformed window or
+                    // interpreting its unprocessed suffix as actual EOF.
+                    work.cursor.cancel();
+                } else {
+                    self.hits.clear(); self.witnesses.clear(); self.matches_seen = 0;
+                    if let Some(context) = &mut self.context { context.clear(); }
+                }
                 self.state = StreamReadState::UnsupportedText;
             } else if let Some(work) = &mut self.lowercase {
                 work.position = 0;
                 work.window = Some(map);
             } else if let Some(work) = &mut self.identifier {
+                work.position = 0;
+                work.window = Some(map);
+            } else if let Some(work) = &mut self.regex {
                 work.position = 0;
                 work.window = Some(map);
             }
@@ -832,6 +874,11 @@ impl<'needle, R: Read> ReaderSearch<'needle, R> {
     }
     fn set_terminal(&mut self) {
         if self.state != StreamReadState::Pending || self.ready > 0 { return; }
+        // Final Regex batches may still contain exact matches or candidate
+        // starts. Exhausted I/O allowances never finalize their suffix as EOF.
+        if self.filled == 0 && (self.eof || self.stats.bytes_read == self.length.get())
+            && self.regex.as_ref().is_some_and(|work|
+                !work.cursor.is_finished() || work.cursor.has_pending_matches()) { return; }
         self.state = if self.filled == 0 && self.stats.bytes_read == self.length.get() { StreamReadState::Complete }
             else if self.eof && self.filled == 0 { StreamReadState::ShortRead }
             else if self.stats.bytes_read >= self.options.max_bytes { StreamReadState::ByteLimit }
@@ -854,11 +901,14 @@ impl<'needle, R: Read> ReaderSearch<'needle, R> {
             self.expression.as_ref().map(ExpressionWork::qualifies)
         } else { None };
         if !matches!(self.expression_qualified, Some(true)) { self.discard_expression_candidates(); }
+        let regex_transitions = self.regex_transitions();
+        let regex_transition_limit = self.regex_transition_limit();
         let report = StreamReadReport { needle: self.needle, expression_enabled: self.expression_enabled,
             request: self.request, length: self.length,
             generation: self.options.generation, encoding: self.encoding, header: self.header,
             count_all_matches: self.count_all_matches, skip_matches: self.skip_matches,
             expression_qualified: self.expression_qualified, content_predicates_qualified,
+            regex_transitions, regex_transition_limit,
             hits: self.hits, witnesses: self.witnesses, context: self.context.map(ContextCapture::finish),
             matches_seen: self.matches_seen, unsupported_at: self.unsupported_at,
             state: self.state, stats: self.stats, _lease: self.lease };
@@ -878,6 +928,8 @@ pub struct StreamReadReport<'needle> {
     skip_matches: u64,
     expression_qualified: Option<bool>,
     content_predicates_qualified: Option<bool>,
+    regex_transitions: Option<u64>,
+    regex_transition_limit: Option<u64>,
     hits: Vec<StreamingHit>,
     witnesses: Vec<RetainedWitness>,
     context: Option<RetainedContexts>,
@@ -895,6 +947,9 @@ impl StreamReadReport<'_> {
     pub const fn header_bytes(&self) -> u64 { self.header }
     pub fn mode(&self) -> StreamingMode { self.needle.mode }
     pub fn text_literal(&self) -> Option<&str> { self.needle.text_value() }
+    pub fn regex_pattern(&self) -> Option<&str> { self.needle.regex_pattern() }
+    pub const fn regex_transitions(&self) -> Option<u64> { self.regex_transitions }
+    pub const fn regex_transition_limit(&self) -> Option<u64> { self.regex_transition_limit }
     pub const fn is_expression(&self) -> bool { self.expression_enabled }
     /// Content eligibility over this observation, including the primary term.
     /// None means a literal pattern or unresolved/incomplete expression. Use
@@ -948,12 +1003,12 @@ impl StreamReadReport<'_> {
     /// Complete over the supplied sequence/length, independent of retained-hit
     /// truncation. This does NOT promise native snapshot stability.
     pub fn input_complete(&self) -> bool { self.state == StreamReadState::Complete }
-    /// KMP equality plus validated exact encoding establishes these exact source
-    /// bytes. Exact matches share the compiled literal; lowercase matches retain
-    /// each contributing source spelling. No surrounding bytes are claimed.
+    /// Matcher evidence plus validated exact encoding establishes these source
+    /// bytes. Exact literals share their compiled witness; Regex and lowercase
+    /// matches retain each contributing source spelling. No context is claimed.
     pub fn witness_bytes(&self, ordinal: usize) -> Result<&[u8], StreamReadError> {
         let hit = self.hits.get(ordinal).ok_or(StreamReadError::InvalidRange)?;
-        let bytes = if matches!(self.needle.mode, StreamingMode::LowercaseText | StreamingMode::LowercaseIdentifier) {
+        let bytes = if self.needle.retains_spellings() {
             self.witnesses.get(ordinal).ok_or(StreamReadError::InvalidRange)?.bytes.as_slice()
         } else { self.needle.encoded(self.encoding) };
         if hit.range.len().get() != bytes.len() as u64 { return Err(StreamReadError::InvalidRange); }
@@ -963,12 +1018,12 @@ impl StreamReadReport<'_> {
     /// lowercase expansion still retains its complete original source scalar.
     pub fn matched_text(&self, ordinal: usize) -> Result<&str, StreamReadError> {
         self.hits.get(ordinal).ok_or(StreamReadError::InvalidRange)?;
-        if matches!(self.needle.mode, StreamingMode::LowercaseText | StreamingMode::LowercaseIdentifier) {
+        if self.needle.retains_spellings() {
             Ok(&self.witnesses.get(ordinal).ok_or(StreamReadError::InvalidRange)?.text)
         } else { self.needle.text_value().ok_or(StreamReadError::InvalidRange) }
     }
     pub fn retained_witness_bytes(&self) -> usize {
-        if matches!(self.needle.mode, StreamingMode::LowercaseText | StreamingMode::LowercaseIdentifier) {
+        if self.needle.retains_spellings() {
             self.witnesses.iter().map(|witness| witness.bytes.len()).sum()
         } else if self.hits.is_empty() { 0 } else { self.needle.encoded(self.encoding).len() }
     }

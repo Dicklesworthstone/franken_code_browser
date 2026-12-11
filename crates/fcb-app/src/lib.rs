@@ -102,6 +102,7 @@ impl AppError {
             Self::SourceChanged => "The source identity changed during admission.",
             Self::Output(_) => "The complete response did not fit its output admission budget.",
             Self::View(_) => "The requested text could not be decoded with the available exact source context.",
+            Self::Regex(RegexError::UnboundedMatch) => "Continuous regex search requires a finite maximum match width.",
             Self::Regex(_) => "The regular expression is invalid or exceeds its declared syntax or resource limits.",
             Self::Query(_) | Self::Index(_) | Self::Path(_) | Self::Stream(_) | Self::FileSearch(_) =>
                 "The exact query could not complete under its declared source semantics.",
@@ -117,6 +118,7 @@ impl AppError {
             Self::View(_) | Self::Query(_) => "Check the declared encoding or select original bytes with search --raw-hex.",
             Self::Directory => "Use fcb inspect ROOT --workspace or fcb search ROOT --workspace --text TEXT.",
             Self::Argument(_) => "Run fcb --help for supported commands and limits.",
+            Self::Regex(RegexError::UnboundedMatch) => "Use finite upper bounds such as {1,80} with --whole-file, or omit --whole-file to search an admitted retained window.",
             Self::Regex(_) => "Use the bounded --regex syntax described by fcb --help; lookaround, backreferences, flags other than m/s and empty matches are unsupported.",
             _ => "Check the selected source and limits, then retry explicitly.",
         }
@@ -241,7 +243,7 @@ pub fn run(arguments: &[OsString], stdin: &mut impl Read, stdout: &mut impl Writ
 fn execute(args: &Arguments, stdin: &mut impl Read, output: &mut Output,
     budget: &ResourceBudget, canceled: &mut impl FnMut() -> bool) -> Result<u8, AppError> {
     if canceled() { return Err(AppError::Canceled); }
-    if matches!(args.needle.as_ref(), Some(args::Needle::Regex(_))) {
+    if !args.whole_file && matches!(args.needle.as_ref(), Some(args::Needle::Regex(_))) {
         return regex_search::execute(args, stdin, output, budget, canceled);
     }
     if args.workspace { return workspace::execute(args, output, budget, canceled); }
