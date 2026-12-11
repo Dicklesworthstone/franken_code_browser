@@ -7,12 +7,14 @@
 //! `*`, `+`, `?`, bounded counts `{m}`/`{m,n}`/`{m,}`, and
 //! ASCII `\d`, `\w`, `\s` classes (including their uppercase complements).
 //! By default `^`/`$` denote complete-input boundaries and dot excludes LF.
-//! Leading global `(?m)` makes `^`/`$` also recognize LF line boundaries;
-//! `(?s)` lets dot include LF. Flags combine as `(?ms)` and may repeat.
+//! `(?m)` makes `^`/`$` also recognize LF line boundaries; `(?s)` lets dot
+//! include LF. Flags combine as `(?ms)` and may repeat idempotently. They apply
+//! to following syntax in the enclosing group; `(?-s)` disables a flag and
+//! `(?m-s:...)` scopes changes. Group ends restore their parent's settings.
 //! `\A`/`\z` always denote complete-input boundaries. `\b`/`\B` assert ASCII
 //! word/nonword boundaries, using the same word repertoire as `\w`.
 //! Escapes include `\n`, `\r`, `\t`, `\f`, `\v`, `\0` and literal punctuation.
-//! Other or scoped flags, lookaround, backreferences, lazy repetitions and unknown escapes
+//! Other flags, lookaround, backreferences, lazy repetitions and unknown escapes
 //! are rejected rather than interpreted as a different expression.
 //!
 //! Matches are leftmost-longest and nonoverlapping. Nullable whole patterns and

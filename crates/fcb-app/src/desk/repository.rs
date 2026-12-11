@@ -63,8 +63,10 @@ Regex always counts all complete member matches; LIMIT is 0..4096 retained rows.
 TRANSITIONS is a cumulative verifier allowance, 0..1073741824 for the query.\n\
 Patterns admit 1..1024 UTF-8 bytes, with explicit fcb-bounded-regex/1 syntax.\n\
 Each step considers one complete member, at most 1 MiB original and decoded text.\n\
-Matches are leftmost-longest and nonoverlapping; anchors name the whole capture.\n\
-Lookaround, backreferences, flags and nullable patterns are specific errors.\n\
+Matches are leftmost-longest and nonoverlapping. Counted repetition, (?:...)\n\
+groups, ASCII \\b/\\B boundaries and prefix/scoped m/s flags are supported.\n\
+^/$ name the whole capture unless m is active; \\A/\\z always remain absolute.\n\
+Lookaround, backreferences, other flags and nullable patterns are specific errors.\n\
 Malformed text and exhausted work are incomplete coverage, never proven absence.\n\
 Retained match witnesses must fit 16 KiB original and decoded bytes; larger\n\
 witnesses refuse the candidate and preserve accepted results. No literal index\n\

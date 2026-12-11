@@ -52,10 +52,13 @@ quotas stay unavailable, not false no-match results. No atomic-repository claim.
 Bounded regular expressions over retained text:\n\
   fcb search --stdin --regex 'fn[ \\t]+[A-Za-z_][A-Za-z_0-9]*' --json\n\
 --regex is separate from literal --text and --query expressions. It supports\n\
-case-sensitive literals, ., classes/ranges, grouping, alternation and *, +, ?.\n\
-^ and $ anchor the whole supplied text domain, not lines or individual chunks.\n\
+case-sensitive literals, ., classes/ranges, (?:...) groups, alternation,\n\
+*, +, ?, {m}, {m,n}, {m,}, and ASCII \\b/\\B word boundary assertions.\n\
+^/$ anchor the supplied text domain; (?m) also admits LF line boundaries.\n\
+(?s) lets dot match LF. Flags can be disabled or scoped: (?-s), (?m-s:...).\n\
+\\A/\\z always anchor the complete domain; chunks never create boundaries.\n\
 Matches are leftmost-longest and nonoverlapping; empty matches, backreferences,\n\
-lookaround, flags and unsupported syntax are refused before source I/O.\n\
+lookaround, other flags and unsupported syntax are refused before source I/O.\n\
 Regex always counts the admitted input, including with --limit 0; --count-all\n\
 is accepted for consistency. Source coverage and omitted rows stay separate.\n\
 File/stdin uses the bounded decoded window; workspace uses complete captures\n\

@@ -117,7 +117,7 @@ impl AppError {
             Self::View(_) | Self::Query(_) => "Check the declared encoding or select original bytes with search --raw-hex.",
             Self::Directory => "Use fcb inspect ROOT --workspace or fcb search ROOT --workspace --text TEXT.",
             Self::Argument(_) => "Run fcb --help for supported commands and limits.",
-            Self::Regex(_) => "Use the bounded --regex syntax described by fcb --help; lookaround, backreferences, flags and empty matches are unsupported.",
+            Self::Regex(_) => "Use the bounded --regex syntax described by fcb --help; lookaround, backreferences, flags other than m/s and empty matches are unsupported.",
             _ => "Check the selected source and limits, then retry explicitly.",
         }
     }

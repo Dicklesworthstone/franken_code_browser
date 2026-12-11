@@ -1182,6 +1182,8 @@ printf 'foo12\nbar7\n' | fcb search --stdin --regex '(foo|bar)[0-9]+' --json
 fcb search repo --workspace --regex '(?:issue|ticket)-[0-9]{2,6}' --json
 fcb search repo --workspace --regex '(?m)^fn\b[^\r\n]*\r?$' --json
 fcb search source.rs --regex '(?s)BEGIN\b.*\bEND' --json
+fcb search source.rs --regex '(?m:^BEGIN$)\n(?s:.+)\n(?m:^END$)' --json
+fcb search source.rs --regex '(?s)BEGIN.+(?-s:END[^\n]*)' --json
 fcb search repo --workspace --respect-ignores --regex 'TODO[^\n]*' --limit 50 --json
 fcb search repo --workspace --regex '(foo|bar)[0-9]+' --count-all --limit 0 --json
 fcb search huge.rs --offset 1048576 --bytes 32768 --encoding utf16le \
@@ -1193,13 +1195,16 @@ normalization. It supports literals, dot, positive and negated character
 classes, character ranges, grouping (including `(?:...)`), alternation, and
 `*`, `+`, `?`, `{m}`, `{m,n}`, `{m,}` repetition. Counted repetitions compile
 within the same 256-state limit; large counts and nested expansion that exceed
-that limit are refused before source reads. Groups do not expose submatches.
+that limit are refused before repeated instructions or predicates are copied,
+and before source reads. The admission accounts for splits, assertions and the
+final accepting state; zero-count subtrees consume no compiled states.
+Groups do not expose submatches.
 The `\d`, `\w`, `\s` classes and their uppercase complements use ASCII
 semantics. `\b` and `\B` assert a boundary or its absence using the same ASCII
 word repertoire as `\w`; non-ASCII scalars are nonword characters. Dot excludes
-LF by default; leading `(?s)` includes it. `\s` includes LF in either mode.
+LF by default; `(?s)` includes it. `\s` includes LF in either mode.
 Escaped punctuation and `\n`, `\r`, `\t`, `\f`, `\v`, `\0` are supported.
-Lookaround, backreferences, unknown or scoped flags, lazy repetitions, unknown
+Lookaround, backreferences, flags other than `m`/`s`, lazy repetitions, unknown
 escapes, nullable whole patterns and repetitions of nullable operands are
 refused before stdin consumption or source discovery. This prevents an
 unsupported expression from silently becoming a different query.
@@ -1207,16 +1212,22 @@ unsupported expression from silently becoming a different query.
 Matches use **leftmost-longest, nonoverlapping** semantics: `(a|aa)+` over
 `aaa aa` yields `aaa` and `aa`, regardless of alternative order. By default,
 `^`/`$` anchor the entire supplied text domain, including a strict final
-boundary after all content. Leading `(?m)` additionally recognizes the position
+boundary after all content. `(?m)` additionally recognizes the position
 after an LF for `^` and before an LF for `$`. This is an LF policy: a CR in CRLF
 remains source content, so use `(?m)^name\r?$` to accept either LF or CRLF lines.
 A bare CR does not create a line boundary. `\A`/`\z` always anchor the complete
 supplied domain, even with `(?m)`. Anchors never restart at decoder chunks.
 
-The global flags `(?m)` and `(?s)` may combine as `(?ms)` or `(?sm)` and may
-repeat, but must precede the expression. Scoped flags such as `(?m:...)`, flag
-removal and case-insensitive `(?i)` are refused. Flags affect matching within
-the admitted domain; they do not enlarge a source window or its coverage claim.
+The flags `(?m)` and `(?s)` may combine as `(?ms)` or `(?sm)` and may repeat
+idempotently. Disable flags with `(?-m)`, `(?-s)` or `(?-ms)`. Flag-only groups
+apply to following syntax through the end of the enclosing group, including
+later alternatives; earlier atoms keep their settings. Scoped forms such as
+`(?m:^pub fn)` and `(?s-m:BEGIN.+END)` restore the enclosing settings on exit,
+as do ordinary and noncapturing groups. Leading flag-only groups retain their
+existing zero AST/instruction cost. Repeated letters on the same side of `-`
+are idempotent; enabling and disabling the same flag in one selector is refused,
+as are an empty selector and a dangling `-`. Case-insensitive `(?i)` is still
+unsupported. Flags do not enlarge a source window or its coverage claim.
 
 For a file window, the supplied domain is exactly its admitted decoded text.
 `anchor_scope: "retained-text-window"` and `regex_input_range` name this domain.

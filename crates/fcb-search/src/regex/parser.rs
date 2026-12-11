@@ -41,25 +41,18 @@ pub(super) fn compile(pattern: &str) -> Result<RegexPattern, RegexError> {
 }
 
 impl Parser<'_> {
-    /// Only leading global groups qualify. Repeated groups and duplicate m/s
-    /// letters are idempotent; neither nesting nor instruction space grows.
+    /// Preserve the existing zero-AST-cost admission for leading flag groups.
+    /// A scoped group belongs to the ordinary parser and restores its parent.
     fn leading_flags(&mut self) -> Result<(), RegexError> {
         loop {
             let mut look = self.chars.clone();
-            if look.next() != Some('(') || look.next() != Some('?') || look.peek() == Some(&':') {
+            if look.next() != Some('(') || look.next() != Some('?') {
                 return Ok(());
             }
+            while look.peek().is_some_and(|ch| matches!(ch, 'm' | 's' | '-')) { look.next(); }
+            if look.next() != Some(')') { return Ok(()); }
             self.chars.next(); self.chars.next();
-            let mut present = false;
-            loop {
-                match self.chars.next() {
-                    Some('m') => { self.multiline = true; present = true; }
-                    Some('s') => { self.dot_all = true; present = true; }
-                    Some(')') if present => break,
-                    Some(_) => return Err(RegexError::UnsupportedSyntax),
-                    None => return Err(RegexError::Syntax),
-                }
-            }
+            self.flag_group()?;
         }
     }
     fn node(&mut self, kind: NodeKind, nullable: bool) -> Result<usize, RegexError> {
@@ -137,15 +130,24 @@ impl Parser<'_> {
     fn atom(&mut self) -> Result<usize, RegexError> {
         let kind = match self.chars.next().ok_or(RegexError::Syntax)? {
             '(' => {
+                if self.depth == MAX_NESTING { return Err(RegexError::NestingLimit); }
+                let enclosing_flags = (self.multiline, self.dot_all);
                 if self.chars.peek() == Some(&'?') {
                     self.chars.next();
-                    if self.chars.next() != Some(':') { return Err(RegexError::UnsupportedSyntax); }
+                    if self.chars.peek() == Some(&':') {
+                        self.chars.next();
+                    } else if !self.flag_group()? {
+                        // A flag-only group affects later syntax in this scope,
+                        // including later alternatives, without an instruction.
+                        return self.node(NodeKind::Empty, true);
+                    }
                 }
-                if self.depth == MAX_NESTING { return Err(RegexError::NestingLimit); }
                 self.depth += 1;
                 let child = self.alternative()?;
                 self.depth -= 1;
                 if self.chars.next() != Some(')') { return Err(RegexError::Syntax); }
+                self.multiline = enclosing_flags.0;
+                self.dot_all = enclosing_flags.1;
                 return Ok(child);
             }
             '[' => NodeKind::Atom(self.class()?),
@@ -163,6 +165,38 @@ impl Parser<'_> {
         };
         let nullable = matches!(kind, NodeKind::Anchor(_));
         self.node(kind, nullable)
+    }
+    /// Consume the selector after `(?`; true denotes a scoped `:` body.
+    fn flag_group(&mut self) -> Result<bool, RegexError> {
+        let (mut multiline, mut dot_all) = (self.multiline, self.dot_all);
+        let mut enabled = 0u8;
+        let mut disabled = 0u8;
+        let mut disabling = false;
+        loop {
+            match self.chars.next().ok_or(RegexError::Syntax)? {
+                '-' => {
+                    if disabling { return Err(RegexError::Syntax); }
+                    disabling = true;
+                }
+                flag @ ('m' | 's') => {
+                    let bit = if flag == 'm' { 1 } else { 2 };
+                    if disabling {
+                        if enabled & bit != 0 { return Err(RegexError::Syntax); }
+                        disabled |= bit;
+                    } else { enabled |= bit; }
+                    if flag == 'm' { multiline = !disabling; }
+                    else { dot_all = !disabling; }
+                }
+                end @ (':' | ')') => {
+                    if enabled | disabled == 0 { return Err(RegexError::UnsupportedSyntax); }
+                    if disabling && disabled == 0 { return Err(RegexError::Syntax); }
+                    self.multiline = multiline;
+                    self.dot_all = dot_all;
+                    return Ok(end == ':');
+                }
+                _ => return Err(RegexError::UnsupportedSyntax),
+            }
+        }
     }
     fn escape(&mut self, in_class: bool) -> Result<Escape, RegexError> {
         let ch = self.chars.next().ok_or(RegexError::Syntax)?;

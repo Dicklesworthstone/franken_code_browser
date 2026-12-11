@@ -1384,7 +1384,8 @@ private struct AtlasPreparedProjectRefresh: Sendable {
             if searchMode == .regex {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(searchMode.explanation)
-                    Text("\\d \\w \\s use ASCII classes; ^ and $ anchor the whole input. Dot excludes line feed. Empty matches, flags, lookaround, backreferences and counted or lazy repeats are unavailable.")
+                    Text("Use {m}, {m,n} or {m,} for counted repetition and (?:...) for grouping. \\d \\w \\s use ASCII classes; \\b/\\B mark ASCII word boundaries.")
+                    Text("(?m) enables LF line anchors; (?s) lets dot span lines. Scope flags with (?m-s:...). \\A and \\z always anchor the whole input. Empty matches, other flags, lookaround, backreferences and lazy repeats are unavailable.")
                     Text("Results retain the original pattern and each match’s exact captured text and bytes. Up to 16 KiB per match; 64 results per window.")
                 }
                 .font(.caption2).foregroundStyle(.secondary)

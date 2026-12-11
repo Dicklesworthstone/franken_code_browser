@@ -94,10 +94,8 @@ fn word_assertions_use_ascii_classes_at_unicode_and_domain_edges() {
 
 #[test]
 fn unqualified_flags_and_nullable_assertions_remain_explicit_errors() {
-    for pattern in ["(?i)a", "(?x)a", "(?M)a", "(?msi)a", "(?m-s)a", "(?-m)a",
-        "(?m:a)", "(?s:a)", "(?ms:a)", "(?m)(?-s)a", "(?m)(?i)a", "a(?m)b",
-        "a(?s)", "(?:a(?m))", "((?m)a)", "a|(?m)b", "(?m)a|(?s)b",
-        "(?m)(?:a)(?s)", "(?=a)a", "(?m)(?=a)a", "(?)a", r"[\b]", r"[\B]"] {
+    for pattern in ["(?i)a", "(?x)a", "(?M)a", "(?msi)a", "(?m)(?i)a",
+        "(?=a)a", "(?m)(?=a)a", "(?)a", r"[\b]", r"[\B]"] {
         assert_eq!(RegexPattern::compile(pattern).unwrap_err(), RegexError::UnsupportedSyntax, "{pattern}");
     }
     for pattern in ["(?", "(?m", "(?ms", "(?m)(?", "(?m)a("] {

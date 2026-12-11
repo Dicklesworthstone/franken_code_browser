@@ -137,3 +137,58 @@ fn exported_counted_pattern_failures_keep_the_last_accepted_selection() {
     assert!(recovered.contains("\"matched_text\":\"idid\""), "{recovered}");
     assert_eq!(fcb_reader_close(handle), 1);
 }
+
+#[test]
+fn exported_ascii_boundaries_keep_exact_utf16_selections_after_refused_patterns() {
+    let _guard = FFI_TEST_LOCK.lock().unwrap();
+    let bytes: Vec<u8> = "\u{feff}écat😀 xcaty cat_ _cat cat".encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let handle = supplied(&bytes);
+    let first = find(handle, 1, r"\bcat\b", 0, 1, 1024, 0);
+    assert!(first.contains("\"status\":\"ok\""), "{first}");
+    assert!(first.contains("\"matches_seen\":\"2\""));
+    assert!(first.contains("\"original_range\":{\"start\":\"4\",\"end\":\"10\"}"));
+    assert!(first.contains("\"matched_text\":\"cat\""));
+    let inside = find(handle, 2, r"\Bcat\B", 0, 8, 1024, 0);
+    assert!(inside.contains("\"matches_seen\":\"1\""), "{inside}");
+    assert!(inside.contains("\"original_range\":{\"start\":\"18\",\"end\":\"24\"}"));
+    let last = find(handle, 3, r"\bcat\b", 1, 1, 1024, 0);
+    assert!(last.contains("\"occurrence_id\":\"2\""));
+    assert!(last.contains("\"original_range\":{\"start\":\"48\",\"end\":\"54\"}"));
+    assert!(last.contains("\"has_more_matches\":false"));
+    for (generation, pattern, code) in [(4, r"\b", "REGEX_NULLABLE_PATTERN"),
+        (5, r"(?i:cat)", "REGEX_UNSUPPORTED_SYNTAX"), (6, r"(?m-m:cat)", "REGEX_SYNTAX")] {
+        let refused = find(handle, generation, pattern, 0, 8, 1024, 0);
+        assert!(refused.contains(code), "{refused}");
+        let copy = take(fcb_reader_copy_hit(handle, 3, 0));
+        assert!(copy.contains("\"original_range\":{\"start\":\"48\",\"end\":\"54\"}"));
+        assert!(copy.contains("\"original_hex\":\"630061007400\""), "{copy}");
+    }
+    let selected = take(fcb_reader_hit(handle, 3, 0, 32));
+    assert!(selected.contains("\"additional_source_bytes_read\":\"0\""));
+    assert_eq!(fcb_reader_close(handle), 1);
+}
+
+#[test]
+fn exported_multiline_and_dot_all_flags_copy_the_literal_crlf_bytes() {
+    let _guard = FFI_TEST_LOCK.lock().unwrap();
+    let handle = supplied("heading\r\nBEGIN\r\nα\r\nEND\r\ntail".as_bytes());
+    for (generation, pattern) in [(1, r"(?ms)^BEGIN\r?\n.*^END\r?$"),
+        (2, r"(?m:^BEGIN\r?\n(?s:.*)^END\r?$)")] {
+        let found = find(handle, generation, pattern, 0, 8, 1024, 0);
+        assert!(found.contains("\"status\":\"ok\""), "{found}");
+        assert!(found.contains("\"matches_seen\":\"1\""));
+        assert!(found.contains("\"original_range\":{\"start\":\"9\",\"end\":\"24\"}"));
+        assert!(found.contains("\"matched_text\":\"BEGIN\\r\\nα\\r\\nEND\\r\""));
+        let copy = take(fcb_reader_copy_hit(handle, generation, 0));
+        assert!(copy.contains("\"original_hex\":\"424547494e0d0aceb10d0a454e440d\""), "{copy}");
+    }
+    // A valid changed flag scope publishes a complete empty result, while the
+    // refused patterns above preserve their preceding accepted selection.
+    let disabled = find(handle, 3, r"(?m-s)^BEGIN\r?\n.*^END\r?$", 0, 8, 1024, 0);
+    assert!(disabled.contains("\"status\":\"ok\""), "{disabled}");
+    assert!(disabled.contains("\"matches_seen\":\"0\""));
+    assert!(disabled.contains("\"match_count_complete\":true"));
+    assert!(disabled.contains("\"retained_hits\":\"0\""));
+    assert!(take(fcb_reader_copy_hit(handle, 2, 0)).contains("READER_SESSION_STALE_QUERY"));
+    assert_eq!(fcb_reader_close(handle), 1);
+}

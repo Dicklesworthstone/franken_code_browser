@@ -48,7 +48,7 @@ enum AtlasReaderError: Error, Sendable {
             case "REGEX_SYNTAX":
                 return "Check the regular expression's groups, character classes, escapes and repetition operators."
             case "REGEX_UNSUPPORTED_SYNTAX", "REGEX_INVALID_OPTIONS":
-                return "Regex Find supports groups, (?:...), alternatives, classes, repetition counts, leading (?m) and (?s), and ASCII \\b / \\B word boundaries. Other or scoped flags, lookaround, backreferences and lazy matching are unavailable."
+                return "Regex Find supports groups, (?:...), alternatives, classes, repetition counts, and ASCII \\b / \\B word boundaries. Enable or disable m/s flags for following syntax with (?m) / (?-s), or within a group with (?m-s:...). Other flags, lookaround, backreferences and lazy matching are unavailable."
             case "REGEX_NULLABLE_PATTERN", "REGEX_NULLABLE_REPETITION":
                 return "The regular expression can match empty text, or repeats an expression that can. Require at least one character in every alternative and repeated group."
             case "REGEX_STATE_LIMIT", "REGEX_NESTING_LIMIT":

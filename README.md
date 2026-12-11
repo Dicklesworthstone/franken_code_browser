@@ -596,6 +596,19 @@ the same discovery service through
 or `--stream`. See [progressive project Regex](native/macos/README.md#progressive-project-regex)
 for scope, limits and pending executable/native qualification.
 
+**Regex supports counted patterns, word boundaries and multiline matching.** Use
+`[0-9]{4}` for four digits, `(?:ERROR|WARN)[ ]+[0-9]{3,5}` for grouped alternatives
+with a bounded count, or `item[0-9]{2,}` for an open upper count. `\bTODO\b`
+matches an ASCII-delimited word; `(?m)^pub[ \t]+fn\b` finds line-start function
+declarations, and `(?s:BEGIN.+END)` can span line feeds. Prefix/scoped `m` and `s`
+flags can be enabled or disabled without changing absolute `\A`/`\z` anchors.
+Retained readers,
+captured and progressive workspaces, saved repositories and open Desk sources
+use the same first-party compiler. Nested counts are admitted against the
+existing 256-state limit before expansion; exact captured ranges, counts and
+later result pages retain their existing semantics. Regression sources are
+included; executable and physical-Mac qualification remain pending.
+
 **Project relationships keep your reading place.** Documentation links and
 backlinks open exact captured sources. Their Markdown preview can follow local
 links through the retained inventory, with Back/Forward across three retained

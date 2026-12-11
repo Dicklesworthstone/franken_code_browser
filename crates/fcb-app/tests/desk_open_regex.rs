@@ -198,7 +198,7 @@ fn counted_line_and_word_assertions_replay_exact_frozen_sources_without_personal
             .get("original_hex").text(), hex(&encoded(block, encoding)));
 
         assert_eq!(s.search_open_captures_regex(s.model().revision(), 2,
-            r"(?m:ref\d{2,3})", 2, 1000, true, 0, || false).err(),
+            r"(?i:ref\d{2,3})", 2, 1000, true, 0, || false).err(),
             Some(DeskSessionError::Regex(RegexError::UnsupportedSyntax)));
         assert_eq!(s.accepted_open_query(), Some(1));
         apply(&mut s, DeskCommand::Close(first));
@@ -226,6 +226,21 @@ fn counted_line_and_word_assertions_replay_exact_frozen_sources_without_personal
         assert_eq!(json(&s.copy_selection(s.model().revision(), second, || false).unwrap())
             .get("original_hex").text(), hex(&encoded("id77", encoding)));
         counters(&later);
+
+        // A new scoped query freezes the current captures, including the old
+        // source revision still owned by its alias after the first pane closed.
+        let scoped = begin(&mut s, 4, r"(?m:^ref\d{3}$)", 2, 1000, true, 0);
+        assert!(scoped.get("search_complete").flag());
+        assert_eq!(scoped.get("scope_generation").number(), 4);
+        assert_eq!(scoped.get("source_count").number(), 3);
+        assert_eq!(scoped.get("matches_seen").number(), 1);
+        assert_eq!(scoped.get("hits").array()[0].get("source_revision").number(), 1);
+        witness(&scoped.get("hits").array()[0], "ref333",
+            "\u{feff}😀 header\nid1\nid22\nxid33\nid4444\n", encoding);
+        assert_eq!(activate(&mut s, 4, 0), alias);
+        assert_eq!(json(&s.copy_selection(s.model().revision(), alias, || false).unwrap())
+            .get("original_hex").text(), hex(&encoded("ref333", encoding)));
+        counters(&scoped);
     }
 }
 

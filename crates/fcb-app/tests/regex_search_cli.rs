@@ -167,7 +167,7 @@ fn leading_multiline_and_dotall_flags_preserve_encoded_input_domains() {
 
 #[test]
 fn unsupported_patterns_fail_before_io_and_query_grammar_stays_separate() {
-    for pattern in ["a*", "(?=a)a", "(", r"(a)\1", "(?i)a", "a{2,1}", "a+?", "(?m:a)", "a(?s)"] {
+    for pattern in ["a*", "(?=a)a", "(", r"(a)\1", "(?i)a", "a{2,1}", "a+?", "(?i:a)", "a(?i)"] {
         let (exit, result) = invoke_args(&args(&["search", "--stdin", "--regex", pattern, "--json"]), &mut NeverRead);
         assert_eq!(exit, EXIT_ERROR, "{pattern}");
         assert!(result.get("error").get("code").text().starts_with("REGEX_"), "{pattern}");
