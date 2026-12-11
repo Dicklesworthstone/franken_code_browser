@@ -389,6 +389,15 @@ pub extern "C" fn fcb_desk_forget_observed_passage(handle: u64, expected: u64, a
     reply(|| answer(handle, |desks| desks.execute(handle,
         Command::ForgetObservedPassage { expected, attempt, passage, sequence }, || false)))
 }
+/// Find exact copies of a saved observed passage in a retained destination.
+/// The bounded page is read-only and never reopens either source pathname.
+#[unsafe(no_mangle)]
+pub extern "C" fn fcb_desk_observed_passage_copies(handle: u64, expected: u64, passage: u64,
+    sequence: u64, pane: u64, start: u64, max_work: u64) -> *mut c_char {
+    reply(|| answer(handle, |desks| desks.execute(handle, Command::ObservedPassageCopies {
+        expected, passage, sequence, pane, start, max_work,
+    }, || false)))
+}
 /// Open an exact retained pane into an admitted empty reader. No path argument
 /// exists: the desk's label cannot authorize a live source read. A non-null
 /// response is always desk JSON; successful receipts contain ordinary reader

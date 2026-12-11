@@ -1,5 +1,113 @@
 use super::*;
 
+fn recovery_target(desk: &mut ReadingDesk, bytes: &[u8]) -> (DeskPaneId, FileId, SourceRevision) {
+    let identity = desk.next_source_identity().unwrap();
+    let file = FileId::new(desk.owner(), identity).unwrap();
+    let revision = SourceRevision::new(desk.owner(), identity).unwrap();
+    let capture = SourceCapture::from_bytes(desk.owner(), file, revision, "retained-target.rs", bytes.to_vec()).unwrap();
+    let pane = desk.open(desk.revision(), desk.last_attempt() + 1, capture, 0, None,
+        alloc(2000), || false).unwrap().active.unwrap();
+    (pane, file, revision)
+}
+
+#[test]
+fn observed_recovery_validation_uses_full_width_old_offsets_without_mutating_the_desk() {
+    let (mut desk, budget) = setup(DeskLimits::default());
+    let base = (1u64 << 40) + 29;
+    let old = extent(base, 42, b"prefix__needle__suffix");
+    let saved = import(&mut desk, &old, range(base + 8, base + 14));
+    let (pane, file, revision) = recovery_target(&mut desk, b"new needle location");
+    desk.edit_observed_passage(2, 3, saved.passage, 1, "Reason", "Keep\nthis\0note", || false).unwrap();
+    let location = desk.location(pane, 3).unwrap();
+    let history = desk.history().to_vec();
+    let next_source = desk.next_source_identity().unwrap();
+    let bytes = desk.retained_source_bytes();
+    let reserved = budget.accounting().reserved();
+    let mut polls = 0;
+    desk.validate_observed_passage_destination(3, saved.passage, 2, pane, file, revision,
+        range(4, 10), [alloc(3000), alloc(3001)], || { polls += 1; false }).unwrap();
+    for stop in 1..=polls {
+        let mut seen = 0;
+        assert_eq!(desk.validate_observed_passage_destination(3, saved.passage, 2, pane, file, revision,
+            range(4, 10), [alloc(3000), alloc(3001)], || { seen += 1; seen == stop }), Err(DeskError::Canceled));
+        assert_eq!(budget.accounting().reserved(), reserved);
+    }
+    for (expected, sequence, selected, error) in [
+        (2, 2, range(4, 10), DeskError::StaleRevision),
+        (3, 1, range(4, 10), DeskError::StalePassage),
+        (3, 2, range(0, 6), DeskError::SelectionMismatch),
+        (3, 2, range(4, 9), DeskError::SelectionMismatch),
+    ] {
+        assert_eq!(desk.validate_observed_passage_destination(expected, saved.passage, sequence, pane, file, revision,
+            selected, [alloc(3000), alloc(3001)], || false), Err(error));
+    }
+    assert_eq!(desk.validate_observed_passage_destination(3, saved.passage, 2, pane,
+        FileId::new(owner(77), file.get()).unwrap(), revision, range(4, 10),
+        [alloc(3000), alloc(3001)], || false), Err(DeskError::OwnerMismatch));
+    assert_eq!(desk.validate_observed_passage_destination(3, saved.passage, 2, pane,
+        file, SourceRevision::new(desk.owner(), revision.get() + 1).unwrap(), range(4, 10),
+        [alloc(3000), alloc(3001)], || false), Err(DeskError::StaleRevision));
+    let passage = desk.observed_passage(3, saved.passage).unwrap();
+    assert_eq!(passage.selection(), range(base + 8, base + 14));
+    assert_eq!(passage.label(), "Reason"); assert_eq!(passage.body(), "Keep\nthis\0note");
+    assert_eq!(passage.update_sequence(), 2); assert_eq!(passage.observation(), saved.observation);
+    assert_eq!(desk.revision(), 3); assert_eq!(desk.last_attempt(), 3);
+    assert_eq!(desk.location(pane, 3).unwrap(), location); assert_eq!(desk.history(), history.as_slice());
+    assert_eq!(desk.next_source_identity().unwrap(), next_source);
+    assert_eq!(desk.retained_source_bytes(), bytes); assert_eq!(budget.accounting().reserved(), reserved);
+}
+
+#[test]
+fn observed_recovery_preserves_text_encoding_scalar_and_crlf_semantics_without_rounding() {
+    for (encoding, original, selected, target, destination, compatible) in [
+        (DetectedEncoding::Utf8 { has_bom: false }, b"\n".as_slice(), range(0, 1), b"\r\n".as_slice(), range(1, 2), false),
+        (DetectedEncoding::Utf8 { has_bom: false }, b"\r".as_slice(), range(0, 1), b"\r\n".as_slice(), range(0, 1), false),
+        (DetectedEncoding::Utf8 { has_bom: false }, b"\xa9".as_slice(), range(0, 1), b"\xc3\xa9".as_slice(), range(1, 2), false),
+        (DetectedEncoding::Utf16Le, b"\xff\xfeA\0".as_slice(), range(2, 4), b"\xfe\xffA\0".as_slice(), range(2, 4), false),
+        (DetectedEncoding::Utf16Le, b"\xff\xfeA\0".as_slice(), range(2, 4), b"\xff\xfe\0A\0\0".as_slice(), range(3, 5), false),
+        (DetectedEncoding::Utf8 { has_bom: false }, b"x\xef\xbb\xbf".as_slice(), range(1, 4), b"\xef\xbb\xbf".as_slice(), range(0, 3), false),
+        (DetectedEncoding::Utf8 { has_bom: false }, b"a".as_slice(), range(0, 1), b"\xef\xbb\xbfa".as_slice(), range(3, 4), true),
+        (DetectedEncoding::Utf16Be, b"\xfe\xff\xd8\x3e\xdd\x80".as_slice(), range(2, 6),
+            b"\xfe\xff\0A\xd8\x3e\xdd\x80\0B".as_slice(), range(4, 8), true),
+    ] {
+        for raw in [false, true] {
+            let (mut desk, budget) = setup(DeskLimits::default());
+            let old = extent(0, 42, original);
+            let saved = if raw {
+                desk.import_observation_bytes(0, 1, &old, b"old", encoding, selected, 500, alloc(1001), || false).unwrap()
+            } else {
+                desk.import_observation(0, 1, &old, b"old", encoding, selected, 500, alloc(1001), || false).unwrap()
+            };
+            let (pane, file, revision) = recovery_target(&mut desk, target);
+            let reserved = budget.accounting().reserved();
+            let result = desk.validate_observed_passage_destination(2, saved.passage, 1, pane, file, revision,
+                destination, [alloc(3000), alloc(3001)], || false);
+            if raw || compatible { assert_eq!(result, Ok(())); }
+            else { assert!(matches!(result, Err(DeskError::SelectionMismatch | DeskError::InvalidLocation))); }
+            assert_eq!(desk.observed_passage(2, saved.passage).unwrap().selection(), selected);
+            assert_eq!(desk.revision(), 2); assert_eq!(desk.last_attempt(), 2);
+            assert_eq!(budget.accounting().reserved(), reserved);
+        }
+    }
+}
+
+#[test]
+fn original_byte_recovery_never_requires_a_decoder_or_decoder_scratch_admission() {
+    let (mut desk, budget) = setup(DeskLimits::default());
+    let old = extent(1u64 << 40, 42, b"\xff\0\xa9");
+    let saved = desk.import_observation_bytes(0, 1, &old, b"arbitrary",
+        DetectedEncoding::Unsupported, old.range(), 500, alloc(1001), || false).unwrap();
+    let (pane, file, revision) = recovery_target(&mut desk, b"p\xff\0\xa9q");
+    let reserved = budget.accounting().reserved();
+    let remaining = budget.accounting().capacity().get() - reserved.get();
+    let _pressure = budget.try_reserve_managed(desk.owner(), alloc(4000), ByteLength::new(remaining)).unwrap();
+    desk.validate_observed_passage_destination(2, saved.passage, 1, pane, file, revision,
+        range(1, 4), [alloc(3000), alloc(3001)], || false).unwrap();
+    assert_eq!(desk.observed_passage(2, saved.passage).unwrap().kind(), DeskObservedPassageKind::OriginalBytes);
+    assert_eq!(desk.revision(), 2); assert_eq!(desk.last_attempt(), 2);
+}
+
+
 fn owner(n: u64) -> ArenaOwnerId { ArenaOwnerId::new(n).unwrap() }
 fn alloc(n: u64) -> ResourceAllocationId { ResourceAllocationId::new(n).unwrap() }
 fn range(a: u64, b: u64) -> ByteRange { ByteRange::new(ByteOffset::new(a), ByteOffset::new(b)).unwrap() }

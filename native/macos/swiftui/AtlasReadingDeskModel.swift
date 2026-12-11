@@ -167,6 +167,7 @@ private final class AtlasDeskCancellation: @unchecked Sendable {
     var readerDomain: UUID? { transport.readerDomain }
     var observedDomain: UUID? { transport.observed?.domain }
     var supportsObservedPassages: Bool { transport.observed != nil }
+    var supportsObservedPassageCopies: Bool { transport.observed?.copies != nil }
     var supportsObservedBytePassages: Bool { transport.observed?.keepBytes != nil }
     var supportsRetainedBytePassages: Bool { transport.observed != nil && transport.retainedPassage?.keepBytes != nil }
     var streamDomain: UUID? { transport.stream?.domain }
@@ -1221,6 +1222,40 @@ private final class AtlasDeskCancellation: @unchecked Sendable {
             throw AtlasReadingDeskError.staleNote
         }
         return page
+    }
+
+    /// Locate exact bytes in one retained capture without changing the note,
+    /// reader location, selection, draft or mutation-attempt sequence.
+    func observedPassageCopies(_ target: AtlasDeskObservedCopiesTarget, start: UInt64 = 0) async throws -> AtlasDeskObservedCopies {
+        guard canOperate, !hasUnverifiedChanges, let copies = transport.observed?.copies else {
+            throw AtlasReadingDeskError.unavailable
+        }
+        guard target.isCurrent(in: state), start <= AtlasDeskObservedCopiesTarget.maximumSourceBytes else {
+            throw AtlasReadingDeskError.staleReattachment
+        }
+        try Task.checkCancellation()
+        let cancellation = AtlasDeskCancellation()
+        operationCancellation = cancellation; busy = true
+        defer {
+            busy = false; operationCancellation = nil
+            if closed { releaseSession() }
+        }
+        let lease = try await ensureStarted(cancellation), transport = transport
+        guard !hasUnverifiedChanges, target.isCurrent(in: state) else { throw AtlasReadingDeskError.staleReattachment }
+        let result = try await withTaskCancellationHandler(operation: {
+            try await io.perform(keepingAlive: [lease], cancellation: cancellation) {
+                let json = copies(lease.handle, target.state.revision, target.saved.id,
+                    target.saved.passage.updateSequence, target.pane.id, start, target.maxWork)
+                try cancellation.check()
+                return try AtlasDeskObservedCopies.decode(json, target: target, start: start)
+            }
+        }, onCancel: { cancellation.cancel(); _ = transport.cancel(lease.handle) })
+        try cancellation.check()
+        try Task.checkCancellation()
+        guard !closed, !hasUnverifiedChanges, target.isCurrent(in: state) else {
+            throw AtlasReadingDeskError.staleReattachment
+        }
+        return result
     }
 
     func saveObservedNote(target: AtlasDeskObservedTarget, label: String, body: String) async throws -> AtlasDeskObservedNoteOutcome {

@@ -2807,7 +2807,42 @@ EXPECTED_REV<TAB>observed-passage<TAB>PASSAGE
 EXPECTED_REV<TAB>edit-observed-passage<TAB>PASSAGE<TAB>UPDATE_SEQUENCE<TAB>LABEL<TAB>BODY
 EXPECTED_REV<TAB>edit-observed-passage-hex<TAB>PASSAGE<TAB>UPDATE_SEQUENCE<TAB>LABEL_UTF8_HEX<TAB>BODY_UTF8_HEX
 EXPECTED_REV<TAB>forget-observed-passage<TAB>PASSAGE<TAB>UPDATE_SEQUENCE
+EXPECTED_REV<TAB>observed-passage-copies<TAB>PASSAGE<TAB>UPDATE_SEQUENCE<TAB>TARGET_PANE<TAB>START_BYTE[<TAB>MAX_WORK]
 ```
+
+### Find copies in another retained capture
+
+`DeskSession::observed_passage_copies` locates a saved text or original-byte
+passage inside a chosen complete capture already retained in a Desk pane.
+The old bounded observation is sufficient, including after its reader or live
+file is gone. Neither source pathname is reopened, and the old observation
+does not become a claim about a complete old file.
+
+The read-only result binds the Desk revision, passage update sequence, original
+observation and target pane/file/revision. It contains at most four exact copies
+in source order, with bounded original-hex previews, optional decoded prefixes
+and `selection_compatible`. The `target_encoding` field reports the destination's
+decoder; the original observation retains its own encoding. Text passages require
+compatible encoding and exact
+scalar/CRLF boundaries; an identical byte sequence at an odd UTF-16 offset is
+still an incompatible text destination. Original-byte passages retain byte
+semantics even for malformed input or selections inside characters. Original
+observation offsets remain full-width, including positions beyond 4 GiB.
+
+Start at byte zero, then continue with `next_start_byte`. A nonnull continuation
+or `work_limited` result is unfinished, including a page with one match. If a
+work cutoff returns the same cursor, increase the budget before continuing.
+The destination uses the normal 4 MiB Desk capture limit, and each request
+admits at most 64 MiB of search work. Preview original bytes are bounded to
+4,096; optional text never silently rounds the selected range. Raw-byte
+passages have hex previews without text decoding. The C equivalent is
+`fcb_desk_observed_passage_copies`.
+
+Discovery leaves the passage, personal note, pane selections, focus and history
+unchanged. Byte equality alone does not prove file continuity or identify which
+of several occurrences belongs to a note. Native passage details expose the
+same bounded search and inspection workflow, including explicit incomplete
+coverage and incompatible-text indicators.
 
 Checkpoints preserve observed bytes, passage kinds and accepted notes with fresh
 local identities on restore. Desks without observed passages emit FCBK 1.1;

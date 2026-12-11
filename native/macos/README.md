@@ -3561,6 +3561,22 @@ extent and passage counts against the existing limits. Selected passages are
 bounded to 256 KiB. Forgetting the last passage releases its observation;
 forgetting one passage preserves any others that share it.
 
+Observed passage details can find exact copies of the saved selection in another
+retained Desk capture. Choose a destination pane, search its retained bytes,
+and inspect the original-byte ranges and bounded text or hex previews. Search
+pages contain at most four copies. A continuation or work cutoff remains
+explicitly incomplete, even if the page contains only one match; further pages
+use the returned cursor and the work budget can be increased when needed.
+
+The read-only operation preserves the saved note, pane selections and navigation.
+Dirty note text remains in its editor. Neither source path is reopened, and a
+bounded old observation is never treated as a complete old file. The destination
+retains the existing 4 MiB capture limit. Text candidates disclose incompatible
+encoding or scalar/CRLF boundaries; binary passages retain their exact original
+bytes without decoding. Old observation offsets can exceed 4 GiB, and the
+preview uses those original coordinates. Finding equal bytes does not itself
+move a note or prove which repeated occurrence is its intended destination.
+
 Explicit checkpoints and **Recovery… → Enable automatic recovery** include
 observed context and accepted notes. A Desk containing original-byte observations
 with no selected decoder writes **FCBK 1.4**. That version preserves the explicit

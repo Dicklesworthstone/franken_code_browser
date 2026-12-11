@@ -208,6 +208,52 @@ private final class ObservedDeskFixture: @unchecked Sendable {
     }
 }
 
+
+/// The read-only recovery fixture supplies retained receipt data. It cannot
+/// reopen a source or perform a mutation; unexpected requests are counted.
+private final class ObservedCopiesFixture: @unchecked Sendable {
+    let owner: UInt64
+    private let lock = NSLock()
+    private var stateJSON: String
+    private var reply: String?
+    private var gate: ObservedReaderGate?
+    private var arguments: [[UInt64]] = []
+    private var mutations = 0
+    init(owner: UInt64, state: String, reply: String?) {
+        self.owner = owner; stateJSON = state; self.reply = reply
+    }
+    private func locked<T>(_ work: () -> T) -> T { lock.lock(); defer { lock.unlock() }; return work() }
+    var requests: [[UInt64]] { locked { arguments } }
+    var mutationCount: Int { locked { mutations } }
+    func respond(_ value: String?) { locked { reply = value } }
+    func replaceState(_ value: String) { locked { stateJSON = value } }
+    func block(_ value: ObservedReaderGate) { locked { gate = value } }
+    private func unexpected() -> String? { locked { mutations += 1; return nil } }
+    var transport: AtlasReadingDeskTransport {
+        .init(create: { [self] in owner }, run: { [self] _, request in
+            switch request {
+            case .start, .state: return locked { stateJSON }
+            case .window: return nil
+            default: return unexpected()
+            }
+        }, cancel: { _ in true }, close: { _ in true }, retirementFailed: {},
+        observed: .init(domain: UUID(), keep: { [self] _, _, _, _, _, _, _ in unexpected() },
+            read: { _, _, _ in nil },
+            edit: { [self] _, _, _, _, _, _, _ in unexpected() },
+            forget: { [self] _, _, _, _, _ in unexpected() },
+            copies: { [self] h, expected, passage, sequence, pane, start, work in
+                let captured = locked { () -> (ObservedReaderGate?, String?) in
+                    arguments.append([h, expected, passage, sequence, pane, start, work])
+                    let current = gate; gate = nil
+                    return (current, reply)
+                }
+                captured.0?.wait()
+                return captured.1
+            }))
+    }
+}
+
+
 @main private enum AtlasDeskObservedPassagesTests {
     @MainActor private static func wait(_ label: String, _ ready: () -> Bool) async {
         for _ in 0..<4000 {
@@ -298,6 +344,8 @@ private final class ObservedDeskFixture: @unchecked Sendable {
         precondition(page.withLocationText.contains(String(passage.selection.start)))
         precondition(passage.kind == .text && page.byteWindow == nil)
         try legacyTextPages(state: state, target: target, fixture: fixture)
+        precondition(fixture.transport.observed?.copies == nil, "Existing transports keep optional recovery compatibility")
+        try await observedCopies(savedJSON: fixture.snapshot(), owner: fixture.owner)
 
         // Saved provenance and labels are counted bytes, not fresh C path or
         // label arguments. Embedded NUL from a valid checkpoint survives read.
@@ -432,6 +480,227 @@ private final class ObservedDeskFixture: @unchecked Sendable {
         try await originalBytePassages()
         print("Observed passage native model, provenance, note, export and lifecycle regressions passed")
     }
+
+
+    @MainActor private static func observedCopies(savedJSON: String, owner: UInt64) async throws {
+        var stateWire = try JSONSerialization.jsonObject(with: Data(savedJSON.utf8)) as! [String: Any]
+        let paneID: UInt64 = 9_007_199_254_740_993
+        stateWire["panes"] = [["pane": String(paneID), "file_id": String(paneID + 1),
+            "source_revision": String(paneID + 2), "label": "retained target.rs", "pinned": true,
+            "offset": "11", "selection": ObservedReaderFixture.range(11, 12)]]
+        stateWire["active_pane"] = String(paneID)
+        stateWire["retained_sources"] = "2"
+        let originalState = try AtlasDeskState.decode(savedJSON, handle: owner)
+        stateWire["retained_source_bytes"] = String(originalState.retainedBytes + 64)
+        let initialJSON = try ObservedReaderFixture.encode(stateWire)
+        let state = try AtlasDeskState.decode(initialJSON, handle: owner)
+        let saved = AtlasDeskObservedTarget(state: state, passage: state.observedPassages[0])!
+        let target = AtlasDeskObservedCopiesTarget(state: state, saved: saved, pane: state.panes[0])!
+        precondition(saved.passage.selection.start > UInt64(UInt32.max))
+        func preview(_ start: UInt64, _ end: UInt64, text: String? = "old", hex: String = "6f6c64") -> [String: Any] {
+            ["original_range": ObservedReaderFixture.range(start, end), "original_hex": hex,
+             "text": text as Any? ?? NSNull(),
+             "text_original_range": text.map { _ in ObservedReaderFixture.range(start, end) } as Any? ?? NSNull(),
+             "selection_window_utf8_range": text.map { ObservedReaderFixture.range(0, UInt64($0.utf8.count)) } as Any? ?? NSNull(),
+             "contains_replacements": text.map { _ in false } as Any? ?? NSNull()]
+        }
+        let selected = saved.passage.selection
+        var wire: [String: Any] = [
+            "schema": "fcb.reading-desk/1", "status": "ok", "command": "observed-passage-copies",
+            "owner": String(owner), "model_revision": String(state.revision), "last_attempt": String(state.lastAttempt),
+            "passage": (stateWire["observed_passages"] as! [[String: Any]])[0],
+            "observation": (stateWire["observations"] as! [[String: Any]])[0],
+            "target_pane": String(paneID),
+            "target_source": ["file_id": String(paneID + 1), "source_revision": String(paneID + 2),
+                              "bytes": "64", "label": "retained target.rs"],
+            "target_encoding": "utf8", "original_range": ObservedReaderFixture.range(selected.start, selected.end),
+            "before_preview": preview(selected.start, selected.end),
+            "start_byte": "0", "next_start_byte": NSNull(), "work_limited": false,
+            "work_units": "128", "max_work": String(target.maxWork),
+            "coordinate_domain": "original-bytes-may-split-text", "match_semantics": "exact-bytes-not-identity-proof",
+            "source_reopened": false, "native_presented": false, "additional_source_bytes_read": "0",
+            "copies": [["range": ObservedReaderFixture.range(4, 7), "selection_compatible": true, "preview": preview(4, 7)],
+                       ["range": ObservedReaderFixture.range(20, 23), "selection_compatible": true, "preview": preview(20, 23)]]
+        ]
+        func decode(_ value: [String: Any]) throws -> AtlasDeskObservedCopies {
+            try AtlasDeskObservedCopies.decode(ObservedReaderFixture.encode(value), target: target, start: 0)
+        }
+        let accepted = try decode(wire)
+        precondition(accepted.copies.count == 2 && accepted.completeFromBeginning)
+        precondition(accepted.beforePreview.originalRange == selected && accepted.copies[1].range.start == 20)
+        precondition(accepted.target.pane.id == paneID && accepted.target.saved.passage.matches(saved.passage))
+
+        let substitutions: [(String, Any)] = [
+            ("owner", String(owner - 1)), ("model_revision", String(state.revision + 1)),
+            ("last_attempt", String(state.lastAttempt + 1)), ("target_pane", NSNumber(value: paneID)),
+            ("target_pane", "09007199254740993"), ("target_encoding", "guessed"),
+            ("original_range", ObservedReaderFixture.range(0, 3)), ("start_byte", "1"),
+            ("max_work", String(target.maxWork + 1)), ("work_units", String(target.maxWork + 1)),
+            ("source_reopened", true), ("native_presented", true), ("additional_source_bytes_read", "1"),
+            ("coordinate_domain", "decoded-text"), ("match_semantics", "identity-proof"),
+            ("next_start_byte", "3"), ("work_limited", true)
+        ]
+        for (key, value) in substitutions {
+            var forged = wire; forged[key] = value
+            rejects { _ = try decode(forged) }
+        }
+        for key in ["target_encoding", "next_start_byte", "source_reopened"] {
+            var forged = wire; forged.removeValue(forKey: key)
+            rejects { _ = try decode(forged) }
+        }
+        var forged = wire
+        var note = wire["passage"] as! [String: Any]
+        note["body"] = "different note"; forged["passage"] = note
+        rejects { _ = try decode(forged) }
+        var source = wire["target_source"] as! [String: Any]
+        source["source_revision"] = String(paneID + 3); forged = wire; forged["target_source"] = source
+        rejects { _ = try decode(forged) }
+        let copies = wire["copies"] as! [[String: Any]]
+        for rows in [Array(copies.reversed()), Array(repeating: copies[0], count: 5), [copies[0], copies[0]]] {
+            forged = wire; forged["copies"] = rows
+            rejects { _ = try decode(forged) }
+        }
+        for (key, value) in [
+            ("original_hex", "6f6c65" as Any), ("text", "different" as Any),
+            ("text_original_range", ObservedReaderFixture.range(5, 7) as Any),
+            ("selection_window_utf8_range", ObservedReaderFixture.range(1, 3) as Any),
+            ("contains_replacements", true as Any)
+        ] {
+            var candidate = copies[0], altered = candidate["preview"] as! [String: Any]
+            altered[key] = value; candidate["preview"] = altered
+            forged = wire; forged["copies"] = [candidate]
+            rejects { _ = try decode(forged) }
+        }
+        var missingTextField = preview(4, 7)
+        missingTextField.removeValue(forKey: "text")
+        forged = wire
+        forged["copies"] = [["range": ObservedReaderFixture.range(4, 7),
+            "selection_compatible": true, "preview": missingTextField]]
+        rejects { _ = try decode(forged) }
+
+        // A byte match can be inspected even when text cannot retain its
+        // original encoding/boundaries. It must not smuggle in decoded text.
+        forged = wire; forged["target_encoding"] = "utf16le"
+        forged["copies"] = [["range": ObservedReaderFixture.range(4, 7), "selection_compatible": false,
+            "preview": preview(4, 7, text: nil)]]
+        let incompatible = try decode(forged)
+        precondition(!incompatible.copies[0].selectionCompatible && incompatible.copies[0].preview.text == nil)
+        forged["copies"] = [["range": ObservedReaderFixture.range(4, 7), "selection_compatible": false,
+            "preview": preview(4, 7)]]
+        rejects { _ = try decode(forged) }
+
+        // One found copy in unfinished coverage is never a uniqueness claim.
+        forged = wire; forged["copies"] = [copies[0]]
+        forged["next_start_byte"] = "5"; forged["work_limited"] = true
+        let partial = try decode(forged)
+        precondition(partial.copies.count == 1 && !partial.completeFromBeginning && partial.next == 5)
+        forged["copies"] = []; forged["next_start_byte"] = "0"; forged["work_units"] = "0"
+        let stalled = try decode(forged)
+        precondition(stalled.next == 0)
+
+        let largerTarget = AtlasDeskObservedCopiesTarget(state: state, saved: saved, pane: state.panes[0],
+            maxWork: 16 * 1024 * 1024)!
+        var later = wire; later["start_byte"] = "5"; later["copies"] = [copies[1]]
+        later["max_work"] = String(largerTarget.maxWork)
+        let laterPage = try AtlasDeskObservedCopies.decode(ObservedReaderFixture.encode(later),
+            target: largerTarget, start: 5)
+        precondition(laterPage.copies.count == 1 && laterPage.next == nil && !laterPage.completeFromBeginning)
+        let zeroTarget = AtlasDeskObservedCopiesTarget(state: state, saved: saved, pane: state.panes[0], maxWork: 0)!
+        forged["max_work"] = "0"
+        let zeroPage = try AtlasDeskObservedCopies.decode(ObservedReaderFixture.encode(forged), target: zeroTarget, start: 0)
+        precondition(zeroPage.limited && zeroPage.next == 0 && zeroPage.copies.isEmpty)
+        var rawStateWire = stateWire
+        var rawPassage = (stateWire["observed_passages"] as! [[String: Any]])[0]
+        rawPassage["passage_kind"] = "original-bytes"; rawStateWire["observed_passages"] = [rawPassage]
+        let rawState = try AtlasDeskState.decode(ObservedReaderFixture.encode(rawStateWire), handle: owner)
+        let rawSaved = AtlasDeskObservedTarget(state: rawState, passage: rawState.observedPassages[0])!
+        let rawTarget = AtlasDeskObservedCopiesTarget(state: rawState, saved: rawSaved, pane: rawState.panes[0])!
+        var rawWire = wire; rawWire["passage"] = rawPassage
+        rawWire["before_preview"] = preview(selected.start, selected.end, text: nil)
+        rawWire["target_encoding"] = "unselected"
+        rawWire["copies"] = [["range": ObservedReaderFixture.range(4, 7), "selection_compatible": true,
+            "preview": preview(4, 7, text: nil)]]
+        let rawPage = try AtlasDeskObservedCopies.decode(ObservedReaderFixture.encode(rawWire), target: rawTarget, start: 0)
+        precondition(rawPage.copies[0].selectionCompatible && rawPage.copies[0].preview.text == nil)
+
+        let firstJSON = try ObservedReaderFixture.encode(wire)
+        let fixture = ObservedCopiesFixture(owner: owner, state: initialJSON, reply: firstJSON)
+        let model = AtlasReadingDeskModel(transport: fixture.transport)
+        model.start(); await wait("start retained-copy lookup") { model.state != nil && !model.busy }
+        precondition(model.supportsObservedPassageCopies)
+        let draft = AtlasDeskObservedNoteDraft(target: saved)
+        draft.label = "Unsubmitted label"; draft.body = "Keep this draft\0😀\r\n"
+        model.registerNoteDraft(draft.id) { [weak draft] in draft?.closeProtectionRevision }
+        let protected = draft.closeProtectionRevision
+        _ = try await model.observedPassageCopies(target)
+        precondition(fixture.requests == [[owner, state.revision, saved.id, saved.passage.updateSequence,
+            paneID, 0, target.maxWork]])
+        precondition(model.state?.revision == state.revision && model.state?.lastAttempt == state.lastAttempt)
+        precondition(model.state?.activePane == state.activePane && model.state?.panes[0].location == state.panes[0].location)
+        precondition(fixture.mutationCount == 0 && draft.hasUnsavedChanges
+            && draft.closeProtectionRevision == protected && draft.body.utf8.elementsEqual("Keep this draft\0😀\r\n".utf8))
+
+        fixture.respond(nil)
+        do { _ = try await model.observedPassageCopies(target); preconditionFailure("Missing receipt accepted") }
+        catch {}
+        precondition(fixture.requests.count == 2 && fixture.mutationCount == 0 && !model.hasUnverifiedChanges)
+        precondition(draft.closeProtectionRevision == protected && draft.target.passage.matches(saved.passage))
+        fixture.respond(firstJSON)
+        let gate = ObservedReaderGate(); fixture.block(gate)
+        let request = Task { try await model.observedPassageCopies(target) }
+        await wait("entered read-only lookup") { gate.entered }
+        request.cancel(); gate.release()
+        do { _ = try await request.value; preconditionFailure("Canceled lookup delivered candidates") }
+        catch {}
+        precondition(fixture.requests.count == 3 && fixture.mutationCount == 0 && !model.busy)
+        precondition(draft.hasUnsavedChanges && draft.closeProtectionRevision == protected)
+
+        var panes = stateWire["panes"] as! [[String: Any]]
+        panes[0]["source_revision"] = String(paneID + 3)
+        stateWire["panes"] = panes
+        let changedJSON = try ObservedReaderFixture.encode(stateWire)
+        let changed = try AtlasDeskState.decode(changedJSON, handle: owner)
+        precondition(!target.isCurrent(in: changed), "Equal pane/file numbers cannot stand in for the chosen capture")
+        fixture.replaceState(changedJSON); model.reload()
+        await wait("replaced destination capture") { !model.busy }
+        do { _ = try await model.observedPassageCopies(target); preconditionFailure("Stale capture lookup entered transport") }
+        catch {}
+        precondition(fixture.requests.count == 3 && draft.closeProtectionRevision == protected)
+        model.unregisterNoteDraft(draft.id); model.close()
+        try observedCopyPreviewBoundaries()
+    }
+
+    private static func observedCopyPreviewBoundaries() throws {
+        let start: UInt64 = 1 << 40
+        func preview(start: UInt64, hex: String, text: String?, textBytes: UInt64?,
+                     selectionBytes: UInt64?, replacements: Bool?) throws -> AtlasDeskObservedCopyPreview {
+            let wire: [String: Any] = [
+                "original_range": ObservedReaderFixture.range(start, start + UInt64(hex.utf8.count / 2)),
+                "original_hex": hex, "text": text as Any? ?? NSNull(),
+                "text_original_range": textBytes.map { ObservedReaderFixture.range(start, start + $0) } as Any? ?? NSNull(),
+                "selection_window_utf8_range": selectionBytes.map { ObservedReaderFixture.range(0, $0) } as Any? ?? NSNull(),
+                "contains_replacements": replacements as Any? ?? NSNull()
+            ]
+            return try JSONDecoder().decode(AtlasDeskObservedCopyPreview.self,
+                from: Data(ObservedReaderFixture.encode(wire).utf8))
+        }
+        let unicode = try preview(start: start, hex: "3dd800de0d000a00", text: "😀\r\n",
+            textBytes: 8, selectionBytes: 6, replacements: false)
+        try unicode.validate(selected: AtlasDeskObservedRange(start: start, end: start + 8), kind: .text, encoding: "utf16le")
+        rejects { try unicode.validate(selected: AtlasDeskObservedRange(start: start, end: start + 8), kind: .text, encoding: "utf16be") }
+        let split = try preview(start: start, hex: String(repeating: "61", count: 4095) + "f0",
+            text: String(repeating: "a", count: 4095), textBytes: 4095, selectionBytes: nil, replacements: false)
+        try split.validate(selected: AtlasDeskObservedRange(start: start, end: start + 4099), kind: .text, encoding: "utf8")
+        precondition(split.selectionWindowUTF8Range == nil && split.textOriginalRange!.end < split.originalRange.end)
+        let raw = try preview(start: UInt64.max - 1, hex: "ff", text: nil, textBytes: nil, selectionBytes: nil, replacements: nil)
+        try raw.validate(selected: AtlasDeskObservedRange(start: UInt64.max - 1, end: UInt64.max), kind: .bytes, encoding: "unselected")
+        let replacement = try preview(start: start, hex: "ff", text: "\u{fffd}", textBytes: 1, selectionBytes: 3, replacements: true)
+        try replacement.validate(selected: AtlasDeskObservedRange(start: start, end: start + 1), kind: .text, encoding: "utf8")
+        rejects { try replacement.validate(selected: AtlasDeskObservedRange(start: start, end: start + 1), kind: .bytes, encoding: "utf8") }
+        let wrongHexLength = try preview(start: start, hex: "6f6c6", text: nil, textBytes: nil, selectionBytes: nil, replacements: nil)
+        rejects { try wrongHexLength.validate(selected: AtlasDeskObservedRange(start: start, end: start + 2), kind: .bytes, encoding: "unselected") }
+    }
+
 
     private static func legacyTextPages(state: AtlasDeskState, target: AtlasDeskObservedTarget,
         fixture: ObservedDeskFixture) throws {

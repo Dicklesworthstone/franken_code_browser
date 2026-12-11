@@ -79,6 +79,11 @@ char *fcb_desk_observed_passage(uint64_t h, uint64_t revision, uint64_t passage)
     const uint64_t values[] = {h, revision, passage};
     record(values, 3); return reply();
 }
+char *fcb_desk_observed_passage_copies(uint64_t h, uint64_t revision, uint64_t passage,
+    uint64_t sequence, uint64_t pane, uint64_t start, uint64_t max_work) {
+    const uint64_t values[] = {h, revision, passage, sequence, pane, start, max_work};
+    record(values, 7); return reply();
+}
 char *fcb_desk_edit_observed_passage(uint64_t h, uint64_t revision, uint64_t attempt,
     uint64_t passage, uint64_t sequence, const char *label, const uint8_t *body, uint64_t bytes) {
     const uint64_t values[] = {h, revision, attempt, passage, sequence, bytes};

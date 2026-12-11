@@ -72,6 +72,7 @@ Commands (arguments separated by literal TABs, not spaces):\n\
   observed-passage PASSAGE | forget-observed-passage PASSAGE UPDATE_SEQUENCE\n\
   edit-observed-passage PASSAGE UPDATE_SEQUENCE LABEL BODY\n\
   edit-observed-passage-hex PASSAGE UPDATE_SEQUENCE LABEL_UTF8_HEX BODY_UTF8_HEX\n\
+  observed-passage-copies PASSAGE UPDATE_SEQUENCE TARGET_PANE START_BYTE [MAX_WORK]\n\
   repo-open ROOT | repo-open-hex ROOT_PATH_HEX\n\
   repo-info TOKEN | repo-close TOKEN | repo-clear TOKEN QUERY_GEN\n\
   repo-find TOKEN QUERY_GEN LIMIT SCAN_BYTES TEXT\n\
@@ -480,6 +481,12 @@ fn execute(session: &mut DeskSession, attempt: u64, frame: &str,
         ("forget-observed-passage", [id, sequence]) => {
             session.forget_observed_passage(expected, attempt, number(id)?, number(sequence)?, &mut *canceled)?;
             None
+        }
+        ("observed-passage-copies", [id, sequence, target, start] | [id, sequence, target, start, _]) => {
+            let work = if let Some(work) = args.get(4) { number(work)? } else { DeskComparisonLimits::default().max_work };
+            let target = pane(session, target)?;
+            return Ok((session.observed_passage_copies(expected, number(id)?, number(sequence)?,
+                target, number(start)?, work, &mut *canceled)?, false));
         }
         ("find" | "find-text-hex", [p, generation, limit, bytes, text]) => {
             let decoded;

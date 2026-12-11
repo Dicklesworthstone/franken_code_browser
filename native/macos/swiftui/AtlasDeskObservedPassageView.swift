@@ -11,6 +11,7 @@ import AppKit
     @State private var notice = ""
     @State private var confirmDiscard = false
     @State private var confirmForget = false
+    @State private var locatingPassage: AtlasDeskObservedTarget?
 
     private var currentPage: AtlasDeskObservedPage? {
         guard let page, page.target.passage.matches(draft.target.passage),
@@ -98,6 +99,15 @@ import AppKit
                     .font(.caption).foregroundStyle(.secondary)
             }
             Divider()
+            if model.supportsObservedPassageCopies {
+                HStack {
+                    Button("Find passage in another capture…") { locatingPassage = draft.target }
+                        .disabled(command != nil || !model.canOperate || model.hasUnverifiedChanges
+                            || !draft.target.isCurrent(in: model.state))
+                    Text("Inspect exact matches in a retained source while keeping your note draft.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
             HStack {
                 Text("Passage label").font(.headline)
                 Spacer()
@@ -141,6 +151,9 @@ import AppKit
         }
         .padding(20).frame(minWidth: 760, idealWidth: 940, minHeight: 700, idealHeight: 850)
         .interactiveDismissDisabled()
+        .sheet(item: $locatingPassage) { target in
+            AtlasDeskObservedCopiesView(model: model, saved: target)
+        }
         .onAppear {
             model.registerNoteDraft(draft.id) { [weak draft] in draft?.closeProtectionRevision }
             load()
@@ -247,5 +260,238 @@ import AppKit
         case .changed: notice = "Another app changed the clipboard before copying. Try Copy again."
         case .failed: notice = "The clipboard did not accept this copy. The original remains in the reading desk."
         }
+    }
+}
+
+
+/// Search is deliberately read-only. A note editor can keep unsaved text while
+/// inspecting these candidates; dismissing this sheet never adopts a new anchor.
+@MainActor private struct AtlasDeskObservedCopiesView: View {
+    @Bindable var model: AtlasReadingDeskModel
+    let saved: AtlasDeskObservedTarget
+    @Environment(\.dismiss) private var dismiss
+    @State private var paneID: UInt64?
+    @State private var workBudget = AtlasDeskObservedCopiesTarget.defaultWork
+    @State private var result: AtlasDeskObservedCopies?
+    @State private var matchesSeen: UInt64 = 0
+    @State private var command: Task<Void, Never>?
+    @State private var notice = ""
+
+    private var currentResult: AtlasDeskObservedCopies? {
+        guard let result, result.target.isCurrent(in: model.state), result.target.pane.id == paneID else { return nil }
+        return result
+    }
+    private var available: Bool {
+        model.canOperate && !model.hasUnverifiedChanges && command == nil && saved.isCurrent(in: model.state)
+    }
+    private var destination: AtlasDeskPane? {
+        model.state?.panes.first(where: { $0.id == paneID })
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Find passage in another capture").font(.title2.weight(.semibold))
+                Spacer()
+                Button("Done") { dismiss() }.keyboardShortcut(.cancelAction).disabled(command != nil)
+            }
+            Text(verbatim: saved.passage.label).font(.headline).textSelection(.enabled)
+            Text("Search exact saved bytes in a source already open in this Reading Desk. Matching bytes alone do not establish that a file or passage is the same.")
+                .font(.callout).foregroundStyle(.secondary)
+            HStack {
+                Picker("Destination", selection: $paneID) {
+                    Text("Choose a retained source").tag(Optional<UInt64>.none)
+                    ForEach(model.state?.panes ?? []) { pane in
+                        Text(verbatim: "\(pane.label) · pane \(pane.id)").tag(Optional(pane.id))
+                    }
+                }.disabled(command != nil)
+                Button("Find exact copies") { search(start: 0, continuing: false) }
+                    .disabled(!available || destination == nil)
+            }
+            HStack {
+                Picker("Search work", selection: $workBudget) {
+                    ForEach([8, 16, 32, 64], id: \.self) { units in
+                        Text("\(units) MiB").tag(UInt64(units) * 1024 * 1024)
+                    }
+                }.frame(maxWidth: 240).disabled(command != nil)
+                Text("Up to four copies per page; overlapping copies are included.")
+                    .font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                if command != nil {
+                    ProgressView().controlSize(.small)
+                    Button("Cancel search") { command?.cancel(); model.cancel() }
+                }
+            }
+            if model.state?.panes.isEmpty == true {
+                Text("Keep or open a complete source in the Reading Desk, then choose it here. Destinations admit up to 4 MiB of retained source.")
+                    .foregroundStyle(.secondary)
+            } else if !saved.isCurrent(in: model.state) {
+                Text("The saved passage changed. Close this search and reopen the current note before choosing a destination.")
+                    .foregroundStyle(.secondary)
+            } else if result != nil && currentResult == nil {
+                Text("The Reading Desk changed. Search again to inspect candidates for its current retained sources.")
+                    .foregroundStyle(.secondary)
+            }
+            if let result = currentResult {
+                coverage(result)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        GroupBox("Saved passage · original bytes \(saved.passage.selection.start)..<\(saved.passage.selection.end)") {
+                            AtlasDeskObservedCopyPreviewView(preview: result.beforePreview,
+                                selection: saved.passage.selection, encoding: saved.observation.encoding)
+                        }
+                        ForEach(result.copies) { candidate in
+                            GroupBox("Exact copy · original bytes \(candidate.range.start)..<\(candidate.range.end)") {
+                                VStack(alignment: .leading, spacing: 8) {
+                                    Text(candidate.selectionCompatible
+                                        ? (saved.passage.kind == .bytes
+                                            ? "Compatible with the saved original-byte selection."
+                                            : "Compatible with the saved text selection and destination encoding.")
+                                        : "The bytes match, but this destination cannot preserve the saved text selection's encoding or character boundaries.")
+                                        .font(.caption).foregroundStyle(candidate.selectionCompatible ? Color.secondary : Color.orange)
+                                    AtlasDeskObservedCopyPreviewView(preview: candidate.preview,
+                                        selection: candidate.range, encoding: result.targetEncoding)
+                                }.frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        }
+                    }.padding(.trailing, 4)
+                }
+                HStack {
+                    Text("Examined from byte \(result.start) · \(result.workUnits) / \(result.target.maxWork) work units")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Spacer()
+                    if let next = result.next {
+                        if result.limited && workBudget < AtlasDeskObservedCopiesTarget.maximumWork {
+                            Button("Increase work and continue") {
+                                workBudget = min(workBudget * 2, AtlasDeskObservedCopiesTarget.maximumWork)
+                                search(start: next, continuing: true)
+                            }.disabled(!available)
+                        }
+                        Button(result.limited && next == result.start ? "Retry with selected work" : "Next copies") {
+                            search(start: next, continuing: true)
+                        }.disabled(!available)
+                    }
+                }
+            } else {
+                Spacer(minLength: 20)
+                Text(command == nil ? "Choose a destination to inspect matching captured passages." : "Searching retained bytes…")
+                    .frame(maxWidth: .infinity).foregroundStyle(.secondary)
+                Spacer(minLength: 20)
+            }
+            if !notice.isEmpty { Text(notice).font(.caption).foregroundStyle(.secondary).textSelection(.enabled) }
+            Text("The saved passage, accepted note and any unsaved draft stay in place. Search reads retained bytes only and never reopens either source path.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+        .padding(20).frame(minWidth: 760, idealWidth: 940, minHeight: 620, idealHeight: 850)
+        .interactiveDismissDisabled()
+        .onChange(of: paneID) { _, _ in result = nil; matchesSeen = 0; notice = "" }
+        .onDisappear { command?.cancel() }
+    }
+
+    @ViewBuilder private func coverage(_ result: AtlasDeskObservedCopies) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(verbatim: result.targetSource.label).font(.headline).textSelection(.enabled)
+            Text("\(result.targetSource.bytes.value) retained bytes · \(result.targetEncoding) · source \(result.targetSource.file_id.value), capture \(result.targetSource.source_revision.value)")
+                .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+            if result.next != nil {
+                Text("\(matchesSeen) exact \(matchesSeen == 1 ? "copy" : "copies") found so far. More candidate positions remain; this search does not establish uniqueness.")
+                    .font(.callout)
+                if result.limited {
+                    Text("The work allowance ended before the remaining positions were checked. Continue from the reported position or increase the work allowance.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            } else if matchesSeen == 0 {
+                Text("No exact copy was found in this complete destination capture. The original saved evidence remains available.")
+                    .font(.callout)
+            } else if matchesSeen == 1 {
+                Text("One exact copy was found after searching this complete destination capture. Its identity still requires your review.")
+                    .font(.callout)
+            } else {
+                Text("\(matchesSeen) exact copies were found in this complete destination capture. These bytes identify several possible locations.")
+                    .font(.callout)
+            }
+            if result.copies.isEmpty && result.next != nil {
+                Text("No copies on this result page.").font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func search(start: UInt64, continuing: Bool) {
+        guard available, let state = model.state, let pane = destination else { return }
+        let base: AtlasDeskState
+        let prior: UInt64
+        if continuing {
+            guard let current = currentResult, current.next == start else { return }
+            base = current.target.state; prior = matchesSeen
+        } else { base = state; prior = 0 }
+        guard let target = AtlasDeskObservedCopiesTarget(state: base, saved: saved, pane: pane, maxWork: workBudget) else {
+            notice = AtlasReadingDeskError.staleReattachment.message; return
+        }
+        command = Task {
+            do {
+                let accepted = try await model.observedPassageCopies(target, start: start)
+                result = accepted
+                matchesSeen = prior + UInt64(accepted.copies.count)
+                notice = ""
+            } catch {
+                notice = (error as? AtlasReadingDeskError)?.message
+                    ?? "The search did not finish. The accepted result page and note draft remain available."
+            }
+            command = nil
+        }
+    }
+}
+
+@MainActor private struct AtlasDeskObservedCopyPreviewView: View {
+    let preview: AtlasDeskObservedCopyPreview
+    let selection: AtlasDeskObservedRange
+    let encoding: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(preview.originalRange.count < selection.count
+                ? "Preview: first \(preview.originalRange.count) of \(selection.count) selected original bytes."
+                : "\(selection.count) selected original bytes.")
+                .font(.caption).foregroundStyle(.secondary)
+            if let text = preview.text, let range = preview.textOriginalRange {
+                Text("Decoded \(encoding) preview · original bytes \(range.start)..<\(range.end)")
+                    .font(.caption).foregroundStyle(.secondary)
+                ScrollView([.horizontal, .vertical]) {
+                    Text(verbatim: text).font(.system(size: 12, design: .monospaced))
+                        .textSelection(.enabled).fixedSize(horizontal: true, vertical: false)
+                        .frame(maxWidth: .infinity, alignment: .leading).padding(8)
+                }.frame(minHeight: 60, idealHeight: 110, maxHeight: 150)
+                    .background(Color(nsColor: .textBackgroundColor))
+                if preview.containsReplacements == true {
+                    Text("Text contains replacement characters; original hex preserves the exact bytes.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                if preview.selectionWindowUTF8Range == nil {
+                    Text("This bounded text preview does not represent the complete selected range.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            } else {
+                Text("Original bytes are available below; this preview has no decoded text.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            DisclosureGroup("Original bytes (hex) · \(preview.originalRange.start)..<\(preview.originalRange.end)") {
+                ScrollView([.horizontal, .vertical]) {
+                    Text(verbatim: hexLines).font(.system(size: 11, design: .monospaced))
+                        .textSelection(.enabled).fixedSize(horizontal: true, vertical: false)
+                        .frame(maxWidth: .infinity, alignment: .leading).padding(8)
+                }.frame(minHeight: 50, idealHeight: 100, maxHeight: 150)
+            }.font(.caption)
+        }.frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var hexLines: String {
+        let bytes = Array(preview.originalHex.utf8)
+        return stride(from: 0, to: bytes.count, by: 32).map { start in
+            let end = min(start + 32, bytes.count)
+            let hex = stride(from: start, to: end, by: 2).map { index in
+                String(decoding: bytes[index..<index + 2], as: UTF8.self)
+            }.joined(separator: " ")
+            return "\(preview.originalRange.start + UInt64(start / 2)): \(hex)"
+        }.joined(separator: "\n")
     }
 }

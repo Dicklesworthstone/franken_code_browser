@@ -257,6 +257,58 @@ fn headless_recovery_can_read_edit_and_forget_observed_notes_without_live_source
 }
 
 #[test]
+fn headless_observed_copy_discovery_keeps_offline_note_and_destination_unchanged() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+
+    let root = fixture(); let path = root.join("source"); fs::write(&path, b"kept evidence").unwrap();
+    let mut source = reader(&path); observe(&mut source, 0, 64, ObservedReaderEncoding::Utf8);
+    let mut kept = desk(); let passage = keep(&mut kept, &mut source, 1, range(0, 4));
+    kept.edit_observed_passage(1, 2, passage, 1, "Reason", "Keep\0this note", || false).unwrap();
+    let checkpoint = root.join("copy-source.fcbk");
+    assert_eq!(kept.save_checkpoint(2, &checkpoint, 1024, || false).error(), None);
+    drop(source); drop(kept);
+    fs::rename(&path, root.join("old-source")).unwrap();
+    fs::write(&path, b"prefix kept middle kept suffix").unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_fcb")).args(["desk", "--stdio"])
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut replies = BufReader::new(child.stdout.take().unwrap());
+    let mut revision = 0;
+    let mut send = |command: &str| -> Json {
+        writeln!(input, "{revision}\t{command}").unwrap(); input.flush().unwrap();
+        let mut line = Vec::new(); assert!(replies.read_until(b'\n', &mut line).unwrap() > 0);
+        let reply = parse(&line).unwrap(); revision = reply.get("accepted_revision").number(); reply
+    };
+    let restored = send(&format!("restore\t{}", checkpoint.display()));
+    let note = &restored.get("result").get("observed_passages").array()[0];
+    let passage = note.get("passage").number(); let sequence = note.get("update_sequence").number();
+    let opened = send(&format!("open\t{}", path.display()));
+    let pane = opened.get("result").get("panes").array()[0].get("pane").number();
+    fs::rename(&path, root.join("moved-target")).unwrap();
+    let review = send(&format!("observed-passage-copies\t{passage}\t{sequence}\t{pane}\t0"));
+    assert_eq!(review.get("accepted_revision"), opened.get("accepted_revision"));
+    let review = review.get("result");
+    assert_eq!(review.get("copies").array().len(), 2);
+    assert_eq!(review.get("next_start_byte"), &Json::Null);
+    assert!(!review.get("source_reopened").flag());
+    assert_eq!(review.get("additional_source_bytes_read").number(), 0);
+    for (copy, start) in review.get("copies").array().iter().zip([7, 19]) {
+        assert!(copy.get("selection_compatible").flag());
+        assert_eq!(copy.get("range").get("start").number(), start);
+        assert_eq!(copy.get("range").get("end").number(), start + 4);
+    }
+    assert_eq!(send("state").get("result"), opened.get("result"));
+    let read = send(&format!("observed-passage\t{passage}"));
+    assert_eq!(read.get("result").get("text").text(), "kept");
+    assert_eq!(read.get("result").get("original_hex").text(), "6b657074");
+    assert_eq!(read.get("result").get("passage"), note);
+    send("quit");
+    assert_eq!(child.wait().unwrap().code(), Some(i32::from(fcb_app::EXIT_OK)));
+}
+
+#[test]
 fn mixed_exports_share_budgets_and_keep_every_duplicate_note_and_observed_identity() {
     let root = fixture();
     let complete_path = root.join("complete"); fs::write(&complete_path, b"captured").unwrap();

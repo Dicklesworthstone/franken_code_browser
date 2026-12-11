@@ -52,6 +52,25 @@ enum AtlasWorkspaceStreamTransport { static let nativeDomain = UUID() }
         precondition(calls() == before, "Rejected inputs never cross the ABI")
 
         let keepBytes = observed.keepBytes!
+        let copies = observed.copies!
+        reset()
+        precondition(copies(h, r, o, h + 5, reader, 7, 8 * 1024 * 1024) == "{}")
+        for (index, value) in [h, r, o, h + 5, reader, 7, 8 * 1024 * 1024].enumerated() {
+            precondition(argument(UInt64(index)) == value)
+        }
+        precondition(calls() == 1 && frees() == 1, "Read-only lookup preserves full-width IDs and releases its reply")
+        precondition(copies(h, r, o, h + 5, reader, 0, 0) == "{}")
+        precondition(calls() == 2 && frees() == 2, "Zero work is an explicit partial-coverage request")
+        precondition(copies(h, r, 0, 1, reader, 0, 1) == nil)
+        precondition(copies(h, r, o, 0, reader, 0, 1) == nil)
+        precondition(copies(h, r, o, 1, 0, 0, 1) == nil)
+        precondition(copies(h, r, o, 1, reader, 4 * 1024 * 1024 + 1, 1) == nil)
+        precondition(copies(h, r, o, 1, reader, 0, 64 * 1024 * 1024 + 1) == nil)
+        precondition(calls() == 2 && frees() == 2)
+        mode(1)
+        precondition(copies(h, r, o, 1, reader, 0, 1) == nil && calls() == 3 && frees() == 2)
+        mode(2)
+        precondition(copies(h, r, o, 1, reader, 0, 1) == nil && frees() == 3)
         reset()
         precondition(keepBytes(h, r, a, reader, o, start, end) == "{}")
         for (index, value) in [h, r, a, reader, o, start, end].enumerated() {

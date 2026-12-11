@@ -119,6 +119,18 @@ char *fcb_desk_suggest_reattachment(uint64_t handle, uint64_t expected,
  * page may return the same cursor if a larger budget is needed. */
 char *fcb_desk_bookmark_copies(uint64_t handle, uint64_t expected, uint64_t bookmark,
     uint64_t sequence, uint64_t pane, uint64_t start, uint64_t max_work);
+/* Find byte-identical copies of a saved observed passage in one retained
+ * destination capture (<=4 MiB). The original complete source is not required.
+ * command=observed-passage-copies returns passage/observation identity, target
+ * capture identity and at most four source-ordered copies with bounded previews.
+ * selection_compatible is false when an exact byte copy cannot retain a text
+ * passage's encoding/scalar/CRLF boundaries. Original-byte passages keep byte
+ * semantics even for malformed/split text. Old offsets remain full-width u64.
+ * Start at zero, then use next_start_byte; a work-limited page is incomplete,
+ * even when it contains one match. max_work is at most 67108864. No source is opened.
+ * This operation does not mutate the desk, passage, note or pane selection. */
+char *fcb_desk_observed_passage_copies(uint64_t handle, uint64_t expected,
+    uint64_t passage, uint64_t sequence, uint64_t pane, uint64_t start, uint64_t max_work);
 /* Explicit confirmation, independent of the proposal receipt: validates current
  * desk revision, bookmark sequence and target pane/file/source_revision, then
  * re-compares the actual retained original bytes. Moves only this note's anchor

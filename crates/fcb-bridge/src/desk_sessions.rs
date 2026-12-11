@@ -100,6 +100,8 @@ pub(super) enum Command<'a> {
     EditObservedPassage { expected: u64, attempt: u64, passage: u64, sequence: u64,
         label: &'a str, body: &'a str },
     ForgetObservedPassage { expected: u64, attempt: u64, passage: u64, sequence: u64 },
+    ObservedPassageCopies { expected: u64, passage: u64, sequence: u64, pane: u64,
+        start: u64, max_work: u64 },
     BookmarkCopies { expected: u64, bookmark: u64, sequence: u64, pane: u64, start: u64, max_work: u64 },
     SuggestReattachment { expected: u64, bookmark: u64, sequence: u64, pane: u64,
         max_work: u64, max_edits: usize },
@@ -248,6 +250,11 @@ impl DeskSessions {
                 }
                 Command::ForgetObservedPassage { expected, attempt, passage, sequence } => {
                     desk.forget_observed_passage(expected, attempt, passage, sequence, &mut *stop)?;
+                }
+                Command::ObservedPassageCopies { expected, passage, sequence, pane, start, max_work } => {
+                    let pane = desk.model().pane_id(pane).map_err(DeskSessionError::from)?;
+                    return Ok(desk.observed_passage_copies(expected, passage, sequence,
+                        pane, start, max_work, &mut *stop)?);
                 }
                 Command::Open { expected, attempt, path } => { desk.open_file(expected, attempt, path, &mut *stop)?; }
                 Command::Restore { expected, attempt, path } => { desk.restore_checkpoint_file(expected, attempt, path, &mut *stop)?; }

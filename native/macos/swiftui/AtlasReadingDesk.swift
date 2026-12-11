@@ -620,6 +620,190 @@ struct AtlasDeskObservedPage: Sendable {
     }
 }
 
+
+/// A read-only lookup freezes the saved note and one already retained capture.
+/// Neither its path label nor an exact byte match authorizes a live-file read.
+struct AtlasDeskObservedCopiesTarget: Sendable {
+    let state: AtlasDeskState
+    let saved: AtlasDeskObservedTarget
+    let pane: AtlasDeskPane
+    let maxWork: UInt64
+    static let defaultWork: UInt64 = 8 * 1024 * 1024
+    static let maximumWork: UInt64 = 64 * 1024 * 1024
+    static let maximumSourceBytes: UInt64 = 4 * 1024 * 1024
+
+    init?(state: AtlasDeskState, saved: AtlasDeskObservedTarget, pane: AtlasDeskPane,
+          maxWork: UInt64 = Self.defaultWork) {
+        guard maxWork <= Self.maximumWork, saved.isCurrent(in: state) else { return nil }
+        self.state = state; self.saved = saved; self.pane = pane; self.maxWork = maxWork
+        guard isCurrent(in: state) else { return nil }
+    }
+    func isCurrent(in current: AtlasDeskState?) -> Bool {
+        guard let current, current.owner == state.owner, current.revision == state.revision,
+              current.lastAttempt == state.lastAttempt, saved.isCurrent(in: current),
+              let destination = current.panes.first(where: { $0.id == pane.id }) else { return false }
+        return destination.location == pane.location && destination.label.utf8.elementsEqual(pane.label.utf8)
+    }
+}
+
+/// Hex is an exact, bounded prefix of the original selection. Optional text
+/// names its own scalar/CRLF-safe prefix; a clipped selection is never invented.
+struct AtlasDeskObservedCopyPreview: Decodable, Sendable {
+    let originalRange: AtlasDeskObservedRange
+    let originalHex: String
+    let text: String?
+    let textOriginalRange: AtlasDeskObservedRange?
+    let selectionWindowUTF8Range: AtlasDeskObservedRange?
+    let containsReplacements: Bool?
+    static let maximumBytes: UInt64 = 4096
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        originalRange = try c.decode(AtlasDeskObservedRange.self, forKey: .original_range)
+        originalHex = try c.decode(String.self, forKey: .original_hex)
+        text = try c.decode(AtlasDeskPresentOptional<String>.self, forKey: .text).value
+        textOriginalRange = try c.decode(AtlasDeskPresentOptional<AtlasDeskObservedRange>.self,
+            forKey: .text_original_range).value
+        selectionWindowUTF8Range = try c.decode(AtlasDeskPresentOptional<AtlasDeskObservedRange>.self,
+            forKey: .selection_window_utf8_range).value
+        containsReplacements = try c.decode(AtlasDeskPresentOptional<Bool>.self,
+            forKey: .contains_replacements).value
+    }
+    enum CodingKeys: CodingKey {
+        case original_range, original_hex, text, text_original_range, selection_window_utf8_range, contains_replacements
+    }
+
+    func validate(selected: AtlasDeskObservedRange, kind: AtlasDeskPassageKind,
+                  encoding: String, selectionCompatible: Bool = true) throws {
+        guard selected.count > 0,
+              originalRange.start == selected.start,
+              originalRange.count == min(selected.count, Self.maximumBytes),
+              originalRange.end <= selected.end,
+              AtlasDeskObservation.validHex(originalHex, bytes: originalRange.count) else {
+            throw AtlasReadingDeskError.invalidResponse
+        }
+        if kind == .bytes || !selectionCompatible || text == nil {
+            guard text == nil, textOriginalRange == nil, selectionWindowUTF8Range == nil,
+                  containsReplacements == nil else { throw AtlasReadingDeskError.invalidResponse }
+            return
+        }
+        guard let text, let textRange = textOriginalRange, let replacements = containsReplacements,
+              textRange.start == originalRange.start, textRange.count > 0,
+              textRange.end <= originalRange.end, text.utf8.count <= Int(Self.maximumBytes * 3),
+              !replacements || text.unicodeScalars.contains(where: { $0.value == 0xfffd }) else {
+            throw AtlasReadingDeskError.invalidResponse
+        }
+        let encoded: Data?, marker: String
+        switch encoding {
+        case "utf8": encoded = Data(text.utf8); marker = "efbbbf"
+        case "utf16le": encoded = text.data(using: .utf16LittleEndian); marker = "fffe"
+        case "utf16be": encoded = text.data(using: .utf16BigEndian); marker = "feff"
+        default: throw AtlasReadingDeskError.invalidResponse
+        }
+        guard let encoded else { throw AtlasReadingDeskError.invalidResponse }
+        let expectedHex = String(originalHex.prefix(Int(textRange.count * 2)))
+        let encodedHex = encoded.map { String(format: "%02x", $0) }.joined()
+        // The decoder may omit an encoding marker only at absolute byte zero.
+        let roundTrips = encodedHex == expectedHex
+            || (textRange.start == 0 && expectedHex.hasPrefix(marker)
+                && encodedHex == String(expectedHex.dropFirst(marker.count)))
+        guard roundTrips == !replacements else { throw AtlasReadingDeskError.invalidResponse }
+        if let selection = selectionWindowUTF8Range {
+            guard textRange == selected, selection.start == 0,
+                  selection.end == UInt64(text.utf8.count) else {
+                throw AtlasReadingDeskError.invalidResponse
+            }
+        }
+    }
+}
+
+struct AtlasDeskObservedCopies: Sendable {
+    struct Copy: Decodable, Sendable, Identifiable {
+        let range: AtlasDeskObservedRange
+        let selectionCompatible: Bool
+        let preview: AtlasDeskObservedCopyPreview
+        var id: UInt64 { range.start }
+        enum CodingKeys: String, CodingKey {
+            case range, preview, selectionCompatible = "selection_compatible"
+        }
+    }
+    let target: AtlasDeskObservedCopiesTarget
+    let targetSource: AtlasDeskComparisonSource
+    let targetEncoding: String
+    let beforePreview: AtlasDeskObservedCopyPreview
+    let start, workUnits: UInt64
+    let next: UInt64?
+    let limited: Bool
+    let copies: [Copy]
+
+    var completeFromBeginning: Bool { start == 0 && next == nil && !limited }
+
+    static func decode(_ json: String?, target: AtlasDeskObservedCopiesTarget, start: UInt64) throws -> Self {
+        guard target.isCurrent(in: target.state), start <= AtlasDeskObservedCopiesTarget.maximumSourceBytes else {
+            throw AtlasReadingDeskError.staleReattachment
+        }
+        let data = try AtlasDeskWire.admit(json, handle: target.state.owner, command: "observed-passage-copies")
+        do {
+            let w = try JSONDecoder().decode(Wire.self, from: data)
+            guard w.model_revision.value == target.state.revision, w.last_attempt.value == target.state.lastAttempt,
+                  w.observation == target.saved.observation, w.passage.matches(target.saved.passage),
+                  w.target_pane.value == target.pane.id, w.original_range == target.saved.passage.selection,
+                  w.target_source.matches(target.pane.location),
+                  w.target_source.label.utf8.elementsEqual(target.pane.label.utf8),
+                  AtlasDeskObservation.encodings.contains(w.target_encoding),
+                  w.start_byte.value == start, start <= w.target_source.bytes.value, w.copies.count <= 4,
+                  w.max_work.value == target.maxWork, w.work_units.value <= target.maxWork,
+                  w.coordinate_domain == "original-bytes-may-split-text",
+                  w.match_semantics == "exact-bytes-not-identity-proof",
+                  !w.source_reopened, !w.native_presented, w.additional_source_bytes_read.value == 0 else {
+                throw AtlasReadingDeskError.invalidResponse
+            }
+            let selection = target.saved.passage.selection, kind = target.saved.passage.kind
+            try w.before_preview.validate(selected: selection, kind: kind, encoding: target.saved.observation.encoding)
+            var floor = start
+            for copy in w.copies {
+                guard copy.range.start >= floor, copy.range.count == selection.count,
+                      copy.range.end <= w.target_source.bytes.value, w.work_units.value >= selection.count,
+                      kind != .bytes || copy.selectionCompatible,
+                      !copy.selectionCompatible || kind == .bytes || w.target_encoding == target.saved.observation.encoding,
+                      copy.preview.originalHex.utf8.elementsEqual(w.before_preview.originalHex.utf8) else {
+                    throw AtlasReadingDeskError.invalidResponse
+                }
+                try copy.preview.validate(selected: copy.range, kind: kind, encoding: w.target_encoding,
+                    selectionCompatible: copy.selectionCompatible)
+                floor = copy.range.start + 1 // Nonempty ranges end within the bounded destination.
+            }
+            let next = w.next_start_byte.value?.value
+            if let next {
+                guard next >= floor, next <= w.target_source.bytes.value,
+                      selection.count <= w.target_source.bytes.value - next,
+                      w.work_limited || (w.copies.count == 4 && next == floor) else {
+                    throw AtlasReadingDeskError.invalidResponse
+                }
+            } else if w.work_limited { throw AtlasReadingDeskError.invalidResponse }
+            return Self(target: target, targetSource: w.target_source, targetEncoding: w.target_encoding,
+                beforePreview: w.before_preview, start: start, workUnits: w.work_units.value,
+                next: next, limited: w.work_limited, copies: w.copies)
+        } catch let error as AtlasReadingDeskError { throw error }
+        catch { throw AtlasReadingDeskError.invalidResponse }
+    }
+
+    private struct Wire: Decodable {
+        let model_revision, last_attempt, target_pane: AtlasDeskNumber
+        let observation: AtlasDeskObservation
+        let passage: AtlasDeskObservedPassage
+        let target_source: AtlasDeskComparisonSource
+        let target_encoding: String
+        let original_range: AtlasDeskObservedRange
+        let before_preview: AtlasDeskObservedCopyPreview
+        let start_byte, work_units, max_work, additional_source_bytes_read: AtlasDeskNumber
+        let next_start_byte: AtlasDeskPresentOptional<AtlasDeskNumber>
+        let work_limited, source_reopened, native_presented: Bool
+        let coordinate_domain, match_semantics: String
+        let copies: [Copy]
+    }
+}
+
 struct AtlasDeskObservedNoteSubmission: Sendable {
     let target: AtlasDeskObservedTarget
     let attempt, baseRevision: UInt64
@@ -655,20 +839,22 @@ enum AtlasDeskObservedNoteOutcome: Sendable {
 /// unrelated embedded transport cannot be used just because its number agrees.
 struct AtlasDeskObservedTransport: Sendable {
     typealias Keep = @Sendable (UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64) -> String?
+    typealias Copies = @Sendable (UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64) -> String?
     let domain: UUID
     let keep: Keep
     let keepBytes: Keep?
     let read: @Sendable (UInt64, UInt64, UInt64) -> String?
     let edit: @Sendable (UInt64, UInt64, UInt64, UInt64, UInt64, String, String) -> String?
     let forget: @Sendable (UInt64, UInt64, UInt64, UInt64, UInt64) -> String?
+    let copies: Copies?
 
     init(domain: UUID, keep: @escaping Keep,
          read: @escaping @Sendable (UInt64, UInt64, UInt64) -> String?,
          edit: @escaping @Sendable (UInt64, UInt64, UInt64, UInt64, UInt64, String, String) -> String?,
          forget: @escaping @Sendable (UInt64, UInt64, UInt64, UInt64, UInt64) -> String?,
-         keepBytes: Keep? = nil) {
+         keepBytes: Keep? = nil, copies: Copies? = nil) {
         self.domain = domain; self.keep = keep; self.read = read
-        self.edit = edit; self.forget = forget; self.keepBytes = keepBytes
+        self.edit = edit; self.forget = forget; self.keepBytes = keepBytes; self.copies = copies
     }
 }
 

@@ -64,6 +64,52 @@ fn c_observed_passage_outlives_source_and_round_trips_length_prefixed_notes() {
 }
 
 #[test]
+fn c_observed_copy_pages_keep_binary_evidence_without_reopening_the_live_target() {
+    let _guard = crate::reader_ffi::FFI_TEST_LOCK.lock().unwrap();
+    let desk = fcb_desk_create(); assert_ne!(desk, 0); ok(fcb_desk_start(desk));
+    let reader = fcb_observed_reader_create(); assert_ne!(reader, 0);
+    let root = std::env::temp_dir().join(format!("fcb-desk-observed-copies-abi-{}-{desk}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let path = root.join("source"); fs::write(&path, b"A\xff\0Z").unwrap();
+    let path_hex: String = path.as_os_str().as_encoded_bytes().iter().map(|byte| format!("{byte:02x}")).collect();
+    let path_hex = CString::new(path_hex).unwrap();
+    ok(unsafe { fcb_observed_reader_open_file(reader, path_hex.as_ptr(), None, std::ptr::null_mut()) });
+    ok(unsafe { fcb_observed_reader_window(reader, 0, 64, 1, None, std::ptr::null_mut()) });
+    let imported = ok(fcb_desk_import_observation_bytes(desk, 0, 1, reader, 1, 1, 3));
+    let passage = field(&imported, "passage");
+    assert_eq!(fcb_observed_reader_close(reader), 1);
+    let label = CString::new("Binary evidence").unwrap(); let body = b"Keep this\0reason";
+    ok(unsafe { fcb_desk_edit_observed_passage(desk, 1, 2, passage, 1,
+        label.as_ptr(), body.as_ptr(), body.len() as u64) });
+    fs::write(&path, b"first \xff\0 then \xff\0").unwrap();
+    let cpath = CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+    let opened = ok(unsafe { fcb_desk_open(desk, 2, 3, cpath.as_ptr()) });
+    let pane = field(&opened, "pane");
+    fs::write(&path, b"changed after capture").unwrap();
+    let copies = ok(fcb_desk_observed_passage_copies(desk, 3, passage, 2, pane, 0, 1024));
+    assert!(copies.contains("\"command\":\"observed-passage-copies\""));
+    assert!(copies.contains("\"range\":{\"start\":\"6\",\"end\":\"8\"}"));
+    assert!(copies.contains("\"range\":{\"start\":\"14\",\"end\":\"16\"}"));
+    assert_eq!(copies.matches("\"selection_compatible\":true").count(), 2);
+    assert!(copies.contains("\"original_hex\":\"ff00\""));
+    assert!(copies.contains("\"text\":null"));
+    assert!(copies.contains("\"next_start_byte\":null"));
+    assert!(copies.contains("Keep this\\u0000reason"));
+    assert_eq!(ok(fcb_desk_state(desk)), opened);
+    assert!(consume(fcb_desk_observed_passage_copies(reader, 3, passage, 2, pane, 0, 1024))
+        .contains("DESK_HANDLE_UNKNOWN"));
+    assert!(consume(fcb_desk_observed_passage_copies(desk, 3, passage, 1, pane, 0, 1024))
+        .contains("\"status\":\"error\""));
+    let pending = fcb_desk_observed_passage_copies(desk, 3, passage, 2, pane, 7, 1024);
+    assert_eq!(fcb_desk_close(desk), 1);
+    let later = ok(pending);
+    assert_eq!(later.matches("\"selection_compatible\":true").count(), 1);
+    assert!(later.contains("\"range\":{\"start\":\"14\",\"end\":\"16\"}"));
+    assert!(later.contains("\"source_reopened\":false"));
+    assert!(later.contains("\"additional_source_bytes_read\":\"0\""));
+}
+
+#[test]
 fn c_byte_passage_keeps_partial_scalar_without_exposing_decoder_context_or_live_replacement() {
     let _guard = crate::reader_ffi::FFI_TEST_LOCK.lock().unwrap();
     let desk = fcb_desk_create(); assert_ne!(desk, 0); ok(fcb_desk_start(desk));

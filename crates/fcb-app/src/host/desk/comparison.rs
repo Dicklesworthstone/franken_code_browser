@@ -9,6 +9,8 @@
 
 use std::mem::size_of;
 use fcb::BrowserSession;
+use fcb::search::{CaptureRequest, DetectedEncoding, ExtentError, ExtentText, ExtentViewError, ObservedExtent};
+use fcb::ui::reading_panes::desk::DeskObservedPassageKind;
 use fcb::analysis::comparison::{CaptureComparison, ComparisonError, ComparisonQuality,
     ComparisonRelation, ComparisonStats, Correspondence, CorrespondenceKind,
     MAX_DIFF_EDITS, MAX_DIFF_SOURCE_BYTES, MAX_DIFF_WORK};
@@ -358,6 +360,76 @@ impl DeskSession {
         Ok(self.finish(out, if page.next.is_some() { EXIT_PARTIAL } else { EXIT_OK }, &mut canceled)?)
     }
 
+    /// Find bounded, source-ordered exact copies of a saved observed passage in
+    /// one complete retained pane. The old observation may be only a small
+    /// extent at a full-width offset. Neither side is reopened by its label.
+    /// A continuation is unfinished coverage, never proof of a unique match.
+    pub fn observed_passage_copies(&mut self, expected: u64, passage: u64, sequence: u64,
+        target: DeskPaneId, start: u64, max_work: u64, mut canceled: impl FnMut() -> bool)
+        -> Result<HostResponse, DeskComparisonError> {
+        if max_work > MAX_DIFF_WORK { return Err(ComparisonError::Limits.into()); }
+        check(&mut canceled)?;
+        let saved = self.model().observed_passage(expected, passage)?;
+        if saved.update_sequence() != sequence { return Err(DeskError::StalePassage.into()); }
+        let selected = saved.selection();
+        let kind = saved.kind();
+        let observation_id = saved.observation();
+        let target_source = self.model().source(target, expected)?;
+        if target_source.bytes().len() > 4 * 1024 * 1024 { return Err(ComparisonError::Limits.into()); }
+        let labels = target_source.logical_path().len();
+        let metadata_id = self.next_id()?;
+        // Only the target's bounded label is cloned; both source payloads keep
+        // their existing immutable backing and leases for this worker call.
+        let _metadata = self.budget.try_reserve_managed(self.model().owner(), metadata_id,
+            ByteLength::new((4 * labels + 4096) as u64)).map_err(|_| ComparisonError::ResourceDenied)?;
+        let observation = self.model().retained_observation(expected, observation_id)?;
+        let target_source = self.model().source(target, expected)?.clone();
+        let needle = observation.extent().range_bytes(selected).map_err(|_| ComparisonError::InvalidRange)?;
+        let page = find_passages(self, needle, target_source.bytes(), start, COPY_WINDOW, max_work, &mut canceled)?;
+        let target_encoding = fcb::source::detect_encoding(target_source.bytes());
+        let generation = QueryGeneration::new(self.model().owner(), expected.max(1)).map_err(|_| ComparisonError::Stale)?;
+        let mut out = self.output("observed-passage-copies")?;
+        out.literal(",\"passage\":")?;
+        super::observations::encode_passage(&mut out, self.model().observed_passage(expected, passage)?)?;
+        out.literal(",\"observation\":")?; super::observations::encode_observation(&mut out, &observation)?;
+        out.literal(",\"target_pane\":")?; out.integer(target.get())?;
+        out.literal(",\"target_source\":{\"file_id\":")?; out.integer(target_source.file().get())?;
+        out.literal(",\"source_revision\":")?; out.integer(target_source.revision().get())?;
+        out.literal(",\"bytes\":")?; out.integer(target_source.bytes().len() as u64)?;
+        out.literal(",\"label\":")?; out.quoted(target_source.logical_path())?; out.literal("}")?;
+        out.literal(",\"target_encoding\":")?; out.quoted(observed_encoding_name(target_encoding))?;
+        out.literal(",\"original_range\":")?; out.range(selected)?;
+        out.literal(",\"before_preview\":")?;
+        let text_encoding = (kind == DeskObservedPassageKind::DecodedText).then_some(observation.encoding());
+        observed_extent_preview(self, &mut out, observation.extent(), selected, text_encoding, generation, &mut canceled)?;
+        out.literal(",\"start_byte\":")?; out.integer(start)?;
+        out.literal(",\"next_start_byte\":")?;
+        if let Some(next) = page.next { out.integer(next)?; } else { out.literal("null")?; }
+        out.literal(",\"work_limited\":")?; out.boolean(page.limited)?;
+        out.literal(",\"work_units\":")?; out.integer(page.work)?;
+        out.literal(",\"max_work\":")?; out.integer(max_work)?;
+        out.literal(",\"coordinate_domain\":\"original-bytes-may-split-text\",\"match_semantics\":\"exact-bytes-not-identity-proof\",\"source_reopened\":false,\"copies\":[")?;
+        for (i, &range) in page.ranges().iter().enumerate() {
+            check(&mut canceled)?;
+            let allocations = self.ids()?;
+            let compatible = match self.model().validate_observed_passage_destination(expected, passage,
+                sequence, target, target_source.file(), target_source.revision(), range, allocations, &mut canceled) {
+                Ok(()) => true,
+                Err(DeskError::SelectionMismatch | DeskError::InvalidLocation) => false,
+                Err(error) => return Err(error.into()),
+            };
+            if i > 0 { out.literal(",")?; }
+            out.literal("{\"range\":")?; out.range(range)?;
+            out.literal(",\"selection_compatible\":")?; out.boolean(compatible)?;
+            out.literal(",\"preview\":")?;
+            let encoding = (compatible && kind == DeskObservedPassageKind::DecodedText).then_some(target_encoding);
+            observed_capture_preview(self, &mut out, &target_source, range, encoding, generation, &mut canceled)?;
+            out.literal("}")?;
+        }
+        out.literal("]}\n")?;
+        Ok(self.finish(out, if page.next.is_some() { EXIT_PARTIAL } else { EXIT_OK }, &mut canceled)?)
+    }
+
     fn bookmark_sources(&mut self, expected: u64, bookmark: u64, expected_update_sequence: u64,
         target: DeskPaneId, max_bytes: usize)
         -> Result<(super::SourceCapture, super::SourceCapture, ByteRange, ResourceLease), DeskComparisonError> {
@@ -381,6 +453,102 @@ impl DeskSession {
         let new = self.model().source(target, expected)?.clone();
         Ok((old, new, selected, metadata))
     }
+}
+
+/// Original bytes always show the exact selected prefix, including a split
+/// scalar at the preview boundary. Optional text is a same-start, nonempty
+/// prefix inside it; trimming never changes the saved or candidate selection.
+fn observed_preview_range(selected: ByteRange) -> Result<ByteRange, DeskComparisonError> {
+    if selected.is_empty() { return Err(ComparisonError::InvalidRange.into()); }
+    ByteRange::new(selected.start(), ByteOffset::new(selected.start().get()
+        .saturating_add(REATTACHMENT_PREVIEW_BYTES as u64).min(selected.end().get())))
+        .map_err(|_| ComparisonError::InvalidRange.into())
+}
+
+fn observed_encoding_name(encoding: DetectedEncoding) -> &'static str {
+    match encoding { DetectedEncoding::Utf8 { .. } => "utf8", DetectedEncoding::Utf16Le => "utf16le",
+        DetectedEncoding::Utf16Be => "utf16be", DetectedEncoding::Unsupported => "unselected" }
+}
+
+fn observed_extent_preview(desk: &mut DeskSession, out: &mut Output, extent: &ObservedExtent,
+    selected: ByteRange, encoding: Option<DetectedEncoding>, generation: QueryGeneration,
+    canceled: &mut impl FnMut() -> bool) -> Result<(), DeskComparisonError> {
+    check(canceled)?;
+    let range = observed_preview_range(selected)?;
+    let bytes = extent.range_bytes(range).map_err(|_| ComparisonError::InvalidRange)?;
+    let text = if let Some(encoding) = encoding {
+        let allocation = desk.next_id()?;
+        let view = BrowserSession::new(desk.model().owner()).open_extent(extent.clone())
+            .map_err(|_| ComparisonError::Stale)?;
+        match view.decode(range, encoding, generation, &desk.budget, allocation, &mut *canceled) {
+            Ok(text) if !text.range().is_empty() && text.range().start() == range.start()
+                && text.range().end() <= range.end() => Some(text),
+            Ok(_) => None,
+            Err(ExtentViewError::Canceled | ExtentViewError::Extent(ExtentError::Canceled)) =>
+                return Err(DeskError::Canceled.into()),
+            Err(ExtentViewError::ResourceDenied | ExtentViewError::Extent(ExtentError::ResourceDenied
+                | ExtentError::AllocationFailed)) => return Err(ComparisonError::ResourceDenied.into()),
+            // Missing decoder context or unsupported projection still leaves
+            // the exact original bytes available for inspection.
+            Err(_) => None,
+        }
+    } else { None };
+    encode_observed_preview(out, range, bytes, selected, text.as_ref())?;
+    check(canceled)?;
+    Ok(())
+}
+
+fn observed_capture_preview(desk: &mut DeskSession, out: &mut Output, source: &super::SourceCapture,
+    selected: ByteRange, encoding: Option<DetectedEncoding>, generation: QueryGeneration,
+    canceled: &mut impl FnMut() -> bool) -> Result<(), DeskComparisonError> {
+    check(canceled)?;
+    let range = observed_preview_range(selected)?;
+    let (start, end) = range.as_usize_bounds().map_err(|_| ComparisonError::InvalidRange)?;
+    let bytes = source.bytes().get(start..end).ok_or(ComparisonError::InvalidRange)?;
+    // Byte passages and incompatible text copies never need a decoder or an
+    // intermediate extent; arbitrary original-byte endpoints remain usable.
+    if encoding.is_none() { return encode_observed_preview(out, range, bytes, selected, None); }
+    let context = ByteRange::new(ByteOffset::new(range.start().get().saturating_sub(8)),
+        ByteOffset::new(range.end().get().saturating_add(8).min(source.bytes().len() as u64)))
+        .map_err(|_| ComparisonError::InvalidRange)?;
+    let (first, last) = context.as_usize_bounds().map_err(|_| ComparisonError::InvalidRange)?;
+    let request = CaptureRequest::new(source.file(), source.revision())
+        .and_then(|request| request.with_range(context)).map_err(|_| ComparisonError::InvalidRange)?;
+    let allocation = desk.next_id()?;
+    let extent = ObservedExtent::from_bytes(request, ByteLength::new(source.bytes().len() as u64),
+        &source.bytes()[first..last], &desk.budget, allocation).map_err(|error| match error {
+            ExtentError::Canceled => DeskComparisonError::from(DeskError::Canceled),
+            ExtentError::ResourceDenied | ExtentError::AllocationFailed =>
+                DeskComparisonError::from(ComparisonError::ResourceDenied),
+            _ => DeskComparisonError::from(ComparisonError::InvalidRange),
+        })?;
+    observed_extent_preview(desk, out, &extent, selected, encoding, generation, canceled)
+}
+
+fn encode_observed_preview(out: &mut Output, range: ByteRange, bytes: &[u8], selected: ByteRange,
+    text: Option<&ExtentText>) -> Result<(), DeskComparisonError> {
+    out.literal("{\"original_range\":")?; out.range(range)?;
+    out.literal(",\"original_hex\":")?; out.hex(bytes)?;
+    out.literal(",\"text\":")?;
+    if let Some(text) = text { out.quoted(text.text())?; } else { out.literal("null")?; }
+    out.literal(",\"text_original_range\":")?;
+    if let Some(text) = text { out.range(text.range())?; } else { out.literal("null")?; }
+    out.literal(",\"selection_window_utf8_range\":")?;
+    // Highlight only the entire exact selection. A clipped preview has no
+    // invented partial highlight or claim to display the whole saved passage.
+    let mapped = text.filter(|text| text.range() == selected).and_then(|text| {
+        let mapped = text.source_to_text(selected).ok()?;
+        let original = text.text_selection(mapped).ok()?;
+        (original.original_range == selected && original.original_bytes == bytes).then_some(mapped)
+    });
+    if let Some(mapped) = mapped {
+        out.literal("{\"start\":")?; out.integer(mapped.start().get())?;
+        out.literal(",\"end\":")?; out.integer(mapped.end().get())?; out.literal("}")?;
+    } else { out.literal("null")?; }
+    out.literal(",\"contains_replacements\":")?;
+    if let Some(text) = text { out.boolean(text.has_replacements())?; } else { out.literal("null")?; }
+    out.literal("}")?;
+    Ok(())
 }
 
 fn bookmark_source_fields(out: &mut Output, old: &super::SourceCapture, new: &super::SourceCapture) -> Result<(), OutputError> {

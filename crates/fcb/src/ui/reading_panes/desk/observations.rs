@@ -217,6 +217,56 @@ impl ReadingDesk {
         Ok(text)
     }
 
+    /// Check one explicitly chosen retained destination without changing personal
+    /// state, pane selection, history, attempts or source identities. Equal bytes
+    /// only establish a candidate; the host still owns any later confirmation.
+    /// Original-byte passages need no decoder and may keep split source units.
+    pub fn validate_observed_passage_destination(&self, expected: u64, id: u64,
+        expected_update_sequence: u64, pane: DeskPaneId, file: FileId, revision: SourceRevision,
+        selection: ByteRange, allocations: [ResourceAllocationId; 2],
+        mut canceled: impl FnMut() -> bool) -> Result<(), DeskError> {
+        let passage = self.observed_passage(expected, id)?;
+        check(&mut canceled)?;
+        if passage.update_sequence != expected_update_sequence { return Err(DeskError::StalePassage); }
+        if file.owner() != self.owner || revision.owner() != self.owner { return Err(DeskError::OwnerMismatch); }
+        let at = self.location(pane, expected)?;
+        if at.file != file || at.revision != revision { return Err(DeskError::StaleRevision); }
+        let target = self.retained_capture(expected, file, revision)?;
+        if selection.is_empty() || selection.len() != passage.selection.len()
+            || selection.len().get() > MAX_EXTENT_TEXT_BYTES as u64 {
+            return Err(DeskError::SelectionMismatch);
+        }
+        let observation = self.observation(expected, passage.observation)?;
+        let before = observation.extent.range_bytes(passage.selection).map_err(extent_error)?;
+        let (start, end) = selection.as_usize_bounds().map_err(|_| DeskError::InvalidLocation)?;
+        let after = target.bytes().get(start..end).ok_or(DeskError::InvalidLocation)?;
+        // Old offsets can exceed usize or 4 GiB; only the extent's checked LOCAL
+        // offsets are converted to slices. Compare every original byte, polling
+        // bounded chunks even when the selected passage exceeds the finder prefix.
+        for (before, after) in before.chunks(4096).zip(after.chunks(4096)) {
+            check(&mut canceled)?;
+            if before != after { return Err(DeskError::SelectionMismatch); }
+        }
+        if passage.kind == DeskObservedPassageKind::OriginalBytes { return check(&mut canceled); }
+        let encoding = fcb_source::detect_encoding(target.bytes());
+        if !compatible_passage_encoding(observation.encoding, encoding) {
+            return Err(DeskError::SelectionMismatch);
+        }
+        // Retain only the selected range and its scalar/CRLF context while
+        // validating text boundaries. Never decode or copy the complete target.
+        let context = ByteRange::new(ByteOffset::new(selection.start().get().saturating_sub(8)),
+            ByteOffset::new(selection.end().get().saturating_add(8).min(target.bytes().len() as u64)))
+            .map_err(|_| DeskError::InvalidLocation)?;
+        let (first, last) = context.as_usize_bounds().map_err(|_| DeskError::InvalidLocation)?;
+        let request = CaptureRequest::new(file, revision).and_then(|request| request.with_range(context))
+            .map_err(|_| DeskError::InvalidLocation)?;
+        check(&mut canceled)?;
+        let extent = ObservedExtent::from_bytes(request, ByteLength::new(target.bytes().len() as u64),
+            &target.bytes()[first..last], &self.budget, allocations[0]).map_err(extent_error)?;
+        let _text = decode_selection(&extent, encoding, selection, &self.budget, allocations[1], &mut canceled)?;
+        check(&mut canceled)
+    }
+
     pub fn edit_observed_passage(&mut self, expected: u64, attempt: u64, id: u64,
         expected_update_sequence: u64, label: &str, body: &str,
         mut canceled: impl FnMut() -> bool) -> Result<DeskChange, DeskError> {
@@ -238,6 +288,12 @@ impl ReadingDesk {
         next.observed_passages.remove(index);
         self.publish(next, attempt, None, &mut canceled)
     }
+}
+
+fn compatible_passage_encoding(before: DetectedEncoding, after: DetectedEncoding) -> bool {
+    matches!((before, after), (DetectedEncoding::Utf8 { .. }, DetectedEncoding::Utf8 { .. })
+        | (DetectedEncoding::Utf16Le, DetectedEncoding::Utf16Le)
+        | (DetectedEncoding::Utf16Be, DetectedEncoding::Utf16Be))
 }
 
 fn compatible_evidence(a: &ObservedExtent, b: &ObservedExtent, canceled: &mut impl FnMut() -> bool)

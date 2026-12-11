@@ -240,7 +240,7 @@ pub(super) fn encode_observation(out: &mut Output, observation: &DeskObservation
     out.literal(",\"requested_capture_filled\":")?; out.boolean(extent.request_filled())?;
     out.literal(",\"capture_kind\":\"observed-extent\",\"whole_file_immutable\":false,\"source_reopened\":false}")
 }
-fn encode_passage(out: &mut Output, passage: &DeskObservedPassage) -> Result<(), OutputError> {
+pub(super) fn encode_passage(out: &mut Output, passage: &DeskObservedPassage) -> Result<(), OutputError> {
     out.literal("{\"passage\":")?; out.integer(passage.id())?;
     out.literal(",\"passage_kind\":")?; out.quoted(passage_kind(passage.kind()))?;
     out.literal(",\"observation\":")?; out.integer(passage.observation())?;

@@ -67,6 +67,39 @@ fn lost_transfer_reply_is_reconciled_without_duplicating_the_accepted_note() {
 }
 
 #[test]
+fn observed_copy_discovery_preserves_note_and_capture_identity_across_cancellation() {
+    let (desks, desk, readers, reader) = populated();
+    let imported = desks.import_observation(desk, &readers, reader, 0, 1, 1, 0, 5, || false).unwrap();
+    let passage = field(imported.as_str(), "passage");
+    readers.close(reader).unwrap();
+    let target_path = std::env::temp_dir().join(format!("fcb-desk-observed-copies-{}-{desk}", std::process::id()));
+    fs::write(&target_path, b"moved exact evidence exact").unwrap();
+    let opened = desks.execute(desk, Command::Open { expected: 1, attempt: 2, path: &target_path }, || false).unwrap();
+    let pane = field(opened.as_str(), "pane");
+    fs::write(&target_path, b"different live file").unwrap();
+    let copies = |expected, sequence, max_work| Command::ObservedPassageCopies {
+        expected, passage, sequence, pane, start: 0, max_work,
+    };
+    assert!(desks.execute(desk, copies(2, 1, 1024), || true).is_err_and(AccessError::canceled));
+    assert!(desks.execute(desk, copies(1, 1, 1024), || false).is_err());
+    assert!(desks.execute(desk, copies(2, 2, 1024), || false).is_err());
+    let limited = desks.execute(desk, copies(2, 1, 0), || false).unwrap();
+    assert!(limited.as_str().contains("\"work_limited\":true"));
+    assert!(limited.as_str().contains("\"next_start_byte\":\"0\""));
+    assert!(limited.as_str().contains("\"copies\":[]"));
+    let reviewed = desks.execute(desk, copies(2, 1, 1024), || false).unwrap();
+    assert!(reviewed.as_str().contains("\"range\":{\"start\":\"6\",\"end\":\"11\"}"));
+    assert!(reviewed.as_str().contains("\"range\":{\"start\":\"21\",\"end\":\"26\"}"));
+    assert_eq!(reviewed.as_str().matches("\"selection_compatible\":true").count(), 2);
+    assert!(reviewed.as_str().contains("\"source_reopened\":false"));
+    assert_eq!(desks.execute(desk, Command::State, || false).unwrap().as_str(), opened.as_str());
+    let read = desks.execute(desk, Command::ObservedPassage { expected: 2, passage }, || false).unwrap();
+    assert!(read.as_str().contains("\"text\":\"exact\""));
+    assert!(read.as_str().contains("\"selection\":{\"start\":\"0\",\"end\":\"5\"}"));
+    assert!(read.as_str().contains("\"update_sequence\":\"1\""));
+}
+
+#[test]
 fn byte_passage_transfer_covers_both_cancel_epochs_and_keeps_accepted_kind_after_close() {
     for cancel_reader in [true, false] {
         let (desks, desk, readers, reader) = populated();
