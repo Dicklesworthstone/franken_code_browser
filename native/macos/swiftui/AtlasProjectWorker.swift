@@ -103,9 +103,7 @@ enum AtlasProjectWorker {
         defer { projectFreeString(pointer) }
         try check(cancellation)
         guard let pointer else { throw AtlasProjectIOError.unavailable }
-        let length = strnlen(pointer, AtlasProjectCatalog.maximumResponseBytes + 1)
-        guard length <= AtlasProjectCatalog.maximumResponseBytes else { throw AtlasProjectIOError.limit }
-        let data = Data(bytes: pointer, count: length)
+        let data = try boundedResponse(pointer, limit: AtlasProjectCatalog.maximumResponseBytes)
         let report: AtlasProjectCatalog
         switch target {
         case .directory(let directory) where directory.isProject:

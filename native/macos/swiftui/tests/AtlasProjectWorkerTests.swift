@@ -52,20 +52,25 @@ import Darwin
             do { _ = try AtlasProjectWorker.decodeCatalog(Data(text.utf8)); preconditionFailure("invalid catalog accepted") }
             catch AtlasProjectIOError.invalidResponse { }
         }
-        // The legacy Rust bridge returns C strings. Reject over-limit replies
-        // before copying them into Data, while admitting the exact boundary.
+        // Every native C-string reply has a strict byte ceiling. The bound is
+        // inclusive, and malformed/overlong data is rejected before a Data copy.
         let boundary = "1234567890abcdef"
         try boundary.withCString { pointer in
             let accepted = try AtlasProjectWorker.boundedResponse(pointer, limit: 16)
             precondition(accepted == Data(boundary.utf8))
-            do {
-                _ = try AtlasProjectWorker.boundedResponse(pointer, limit: 15)
-                preconditionFailure("over-limit native JSON accepted")
-            } catch AtlasProjectIOError.limit { }
-            let empty = try AtlasProjectWorker.boundedResponse(pointer, limit: 0)
-            preconditionFailure("nonempty reply admitted at zero limit: \(empty)")
+            for limit in [15, 0, -1] {
+                do {
+                    _ = try AtlasProjectWorker.boundedResponse(pointer, limit: limit)
+                    preconditionFailure("native reply admitted past its limit")
+                } catch AtlasProjectIOError.limit { }
+            }
         }
-                let emptyCatalog = try AtlasProjectWorker.decodeCatalog(Data("{\"files\":[]}".utf8))
+        let terminated: [CChar] = [65, 0, 66, 0]
+        try terminated.withUnsafeBufferPointer { buffer in
+            let accepted = try AtlasProjectWorker.boundedResponse(buffer.baseAddress!, limit: 3)
+            precondition(accepted == Data([65]))
+        }
+        let emptyCatalog = try AtlasProjectWorker.decodeCatalog(Data("{\\"files\\":[]}".utf8))
         precondition(emptyCatalog.isEmpty)
         print("AtlasProjectWorker: production catalog/source/cache, cancellation and decoding checks passed")
     }
