@@ -47,6 +47,17 @@ struct AtlasProjectSourcePacket: Sendable {
 /// A null source is unavailable, never a fabricated empty capture. A null atlas
 /// is an error, never a successful empty project. No native fonts or tiles here.
 enum AtlasProjectWorker {
+    // Foreign JSON is NUL-terminated, but no legacy bridge reply may trigger
+    // an unbounded strlen or an unbounded Swift Data allocation. A missing
+    // terminator within the admitted prefix is a response-limit failure.
+    static let maximumLegacyResponseBytes = 16 * 1024 * 1024
+
+    static func boundedResponse(_ pointer: UnsafePointer<CChar>, limit: Int) throws -> Data {
+        guard limit >= 0 && limit < Int.max else { throw AtlasProjectIOError.limit }
+        let length = strnlen(pointer, limit + 1)
+        guard length <= limit else { throw AtlasProjectIOError.limit }
+        return Data(bytes: pointer, count: length)
+    }
     private static let poll: ProjectPoll = { context in
         guard let context else { return 1 }
         return Unmanaged<AtlasSearchCancellation>.fromOpaque(context).takeUnretainedValue().isCanceled ? 1 : 0
@@ -118,7 +129,7 @@ enum AtlasProjectWorker {
         defer { projectFreeString(pointer) }
         try check(cancellation)
         guard let pointer else { throw AtlasProjectIOError.unavailable }
-        let data = Data(bytes: pointer, count: strlen(pointer))
+        let data = try boundedResponse(pointer, limit: maximumLegacyResponseBytes)
         let files = try decodeCatalog(data)
         try check(cancellation)
         return files
@@ -137,7 +148,9 @@ enum AtlasProjectWorker {
         defer { projectFreeString(pointer) }
         try check(cancellation)
         guard let pointer else { return nil }
-        return AtlasProjectSourcePacket(json: Data(bytes: pointer, count: strlen(pointer)), key: handle == 0 ? nil : key)
+        let json = try boundedResponse(pointer, limit: maximumLegacyResponseBytes)
+        try check(cancellation)
+        return AtlasProjectSourcePacket(json: json, key: handle == 0 ? nil : key)
     }
     static func artifact(handle: UInt64, key: String, limit: Int, cancellation: AtlasSearchCancellation) throws -> Data? {
         try check(cancellation)

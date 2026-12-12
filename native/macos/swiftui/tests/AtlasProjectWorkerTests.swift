@@ -52,7 +52,20 @@ import Darwin
             do { _ = try AtlasProjectWorker.decodeCatalog(Data(text.utf8)); preconditionFailure("invalid catalog accepted") }
             catch AtlasProjectIOError.invalidResponse { }
         }
-        let emptyCatalog = try AtlasProjectWorker.decodeCatalog(Data("{\"files\":[]}".utf8))
+        // The legacy Rust bridge returns C strings. Reject over-limit replies
+        // before copying them into Data, while admitting the exact boundary.
+        let boundary = "1234567890abcdef"
+        try boundary.withCString { pointer in
+            let accepted = try AtlasProjectWorker.boundedResponse(pointer, limit: 16)
+            precondition(accepted == Data(boundary.utf8))
+            do {
+                _ = try AtlasProjectWorker.boundedResponse(pointer, limit: 15)
+                preconditionFailure("over-limit native JSON accepted")
+            } catch AtlasProjectIOError.limit { }
+            let empty = try AtlasProjectWorker.boundedResponse(pointer, limit: 0)
+            preconditionFailure("nonempty reply admitted at zero limit: \(empty)")
+        }
+                let emptyCatalog = try AtlasProjectWorker.decodeCatalog(Data("{\"files\":[]}".utf8))
         precondition(emptyCatalog.isEmpty)
         print("AtlasProjectWorker: production catalog/source/cache, cancellation and decoding checks passed")
     }
