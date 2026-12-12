@@ -70,7 +70,7 @@ import Darwin
             let accepted = try AtlasProjectWorker.boundedResponse(buffer.baseAddress!, limit: 3)
             precondition(accepted == Data([65]))
         }
-        let emptyCatalog = try AtlasProjectWorker.decodeCatalog(Data("{\\"files\\":[]}".utf8))
+        let emptyCatalog = try AtlasProjectWorker.decodeCatalog(Data("{\"files\":[]}".utf8))
         precondition(emptyCatalog.isEmpty)
         print("AtlasProjectWorker: production catalog/source/cache, cancellation and decoding checks passed")
     }
