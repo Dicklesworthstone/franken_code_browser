@@ -122,12 +122,21 @@ impl DeskSession {
     /// snapshot and not a refresh of an older exact identity. Labels use escaped
     /// native bytes and are never used as path authority by later operations.
     pub fn open_file(&mut self, expected: u64, attempt: u64, path: &Path,
+        canceled: impl FnMut() -> bool) -> Result<DeskChange, DeskSessionError> {
+        self.open_observation(expected, attempt, path,
+            |limit, stop| super::read_bytes(path, limit, stop), canceled)
+    }
+
+    // Source labels are independent of how authority to read the bytes was
+    // obtained. A project member must keep its scoped opener until capture.
+    fn open_observation(&mut self, expected: u64, attempt: u64, path: &Path,
+        read: impl FnOnce(usize, &mut dyn FnMut() -> bool) -> Result<super::HostBytes, super::HostError>,
         mut canceled: impl FnMut() -> bool) -> Result<DeskChange, DeskSessionError> {
         self.validate_mutation(expected, attempt)?;
         check(&mut canceled)?;
         if path.as_os_str().is_empty() || path.as_os_str().len() > 16_384 { return Err(DeskError::InvalidLocation.into()); }
         let id = self.claim_source_identity()?;
-        let raw = super::read_bytes(path, self.desk.limits().source_bytes as usize, &mut canceled)?;
+        let raw = read(self.desk.limits().source_bytes as usize, &mut canceled)?;
         let raw_len = raw.bytes.len() as u64;
         self.initial_source_bytes_read = self.initial_source_bytes_read.checked_add(raw_len).ok_or(DeskError::IdentityExhausted)?;
         // SourceCapture converts the Vec into shared immutable backing. Reserve

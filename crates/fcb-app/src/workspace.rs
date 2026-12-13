@@ -420,8 +420,7 @@ pub(crate) fn read_capture_with_detailed_limits(root: &Path, request: CaptureReq
     budget: &ResourceBudget, read_allocation: fcb::search::ResourceAllocationId,
     canceled: &mut impl FnMut() -> bool) -> Result<CompleteCapture, CaptureReadError> {
     if canceled() { return Err(SourceError::Canceled.into()); }
-    let native = checked_source_path(root, path)?;
-    let (file, metadata) = input::open_regular(&native).map_err(|_| SourceError::CaptureUnavailable)?;
+    let (file, metadata) = open_source(root, path)?;
     if metadata.len() > limit as u64 { return Err(CaptureReadError::FileByteLimit); }
     if metadata.len() > total_limit.saturating_sub(io.bytes) { return Err(CaptureReadError::TotalByteLimit); }
     let mut reader = FileRangeReader::new(request.file(), file).map_err(|_| SourceError::CaptureUnavailable)?;
@@ -451,6 +450,23 @@ pub(crate) fn read_capture_with_detailed_limits(root: &Path, request: CaptureReq
         return Err(SourceError::MetadataMismatch.into());
     }
     Ok(CompleteCapture::new(request, length, Arc::from(extent.bytes()))?)
+}
+
+/// Keep the root and raw member separate through the actual open. In
+/// particular, a catalog can outlive any directory it discovered. A joined
+/// pathname checked before the open cannot authorize a later descent.
+pub(crate) fn open_source(root: &Path, path: &NormalizedPath)
+    -> Result<(fs::File, fs::Metadata), SourceError> {
+    input::open_scoped_regular(root, path).map_err(|error| {
+        // Preserve the explicit refusal for a visible symlink. Walk only on
+        // failure for diagnostics; never retry by opening a joined pathname.
+        if matches!(error, AppError::Symlink)
+            || matches!(checked_source_path(root, path), Err(SourceError::SymlinkForbidden)) {
+            SourceError::SymlinkForbidden
+        } else {
+            SourceError::CaptureUnavailable
+        }
+    })
 }
 
 /// Refuse observed symlinks; final native open applies its own checks.

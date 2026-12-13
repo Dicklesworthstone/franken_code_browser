@@ -386,8 +386,8 @@ fn live_workspace(settings: &Settings, source: &Path, state: &mut RunState, out:
         let path = entry.path().as_bytes();
         let Some(language) = state.admit(settings, request.file(), path, entry.observed_bytes()) else { continue; };
         let loaded = (|| {
-            let native = workspace::checked_source_path(&root, entry.path()).map_err(|_| Failure::new("SYMBOL_SOURCE_UNAVAILABLE"))?;
-            let (file, metadata) = input::open_regular(&native)?;
+            let (file, metadata) = workspace::open_source(&root, entry.path())
+                .map_err(|_| Failure::new("SYMBOL_SOURCE_UNAVAILABLE"))?;
             if metadata.len() != entry.observed_bytes() { return Err(Failure::new("SYMBOL_SOURCE_CHANGED")); }
             read_file(file, metadata.len(), request, state, budget, canceled)
         })();

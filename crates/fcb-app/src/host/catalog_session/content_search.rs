@@ -26,7 +26,7 @@ use fcb::search::{DetectedEncoding, ExtentConsistency, FileSearch, FileSearchErr
 use fcb::source::{CaptureRequest, NormalizedPath, RootGrant, SourceError};
 use fcb::store::{Sha256, Sha256Digest};
 use fcb_core::ResourceLease;
-use crate::{AppError, input, stream_context, workspace};
+use crate::{AppError, stream_context, workspace};
 use crate::output::OutputError;
 use super::{CatalogDiscoveryPolicy, CatalogSession, CatalogSessionError};
 use super::super::{HostResponse, atlas_search::{AtlasSearchError, AtlasSearchScope},
@@ -566,9 +566,7 @@ impl CatalogContentSearchSession {
         let revision = SourceRevision::new(self.owner(), file_id.get()).map_err(|_| CatalogContentSearchError::IdentityExhausted)?;
         let request = CaptureRequest::new(file_id, revision).map_err(|error| CatalogContentSearchError::File(error.into()))?;
         let root = self.grant().root_path().to_path_buf();
-        let opened = workspace::checked_source_path(&root, &path).and_then(|native| {
-            input::open_regular(&native).map(|(file, _)| file).map_err(|_| SourceError::CaptureUnavailable)
-        });
+        let opened = workspace::open_source(&root, &path).map(|(file, _)| file);
         self.validate_active()?; check(canceled)?;
         let file = match opened {
             Ok(file) => file,

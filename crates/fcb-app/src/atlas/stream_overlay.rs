@@ -5,7 +5,6 @@
 use fcb::map::workspace::stream_search::{AtlasStreamError, AtlasStreamFileState,
     AtlasStreamLimits, AtlasStreamReport, AtlasStreamSearch, AtlasStreamState, AtlasStreamStop};
 use fcb::search::{DetectedEncoding, ExtentConsistency, StreamReadState, StreamReadStep, StreamingNeedle};
-use fcb::source::SourceError;
 use super::*;
 
 impl From<AtlasStreamError> for Error { fn from(e: AtlasStreamError) -> Self { Self::Stream(e) } }
@@ -21,8 +20,7 @@ pub(super) fn build<'a, 'c>(atlas: &'a WorkspaceAtlas<'c>, root: &Path, text: &s
         budget, [allocation(81), allocation(82)])?;
     while search.state() == AtlasStreamState::Pending {
         search.step(StreamReadStep::default(), generation(), |_, relative| {
-            let path = workspace::checked_source_path(root, relative)?;
-            input::open_regular(&path).map(|(file, _)| file).map_err(|_| SourceError::CaptureUnavailable)
+            workspace::open_source(root, relative).map(|(file, _)| file)
         }, &mut *canceled)?;
     }
     Ok(search.finish()?)

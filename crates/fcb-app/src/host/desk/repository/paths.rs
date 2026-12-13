@@ -63,7 +63,9 @@ impl DeskRepository {
         let root = catalog.grant().root_path().to_path_buf();
         let path = crate::workspace::checked_source_path(&root, entry.path())
             .map_err(|_| AppError::SourceChanged)?;
-        let change = desk.open_file(expected, attempt, &path,
+        let change = desk.open_observation(expected, attempt, &path,
+            |limit, stop| crate::host::read_regular_bytes(limit, crate::host::MAX_HOST_TEXT_BYTES,
+                || crate::input::open_scoped_regular(&root, entry.path()), stop),
             &mut || canceled() || self.atlas.validate_active().is_err())?;
         // No fallible work after source/pane acceptance. A response/transport
         // failure cannot turn a committed navigation into an unaccepted attempt.

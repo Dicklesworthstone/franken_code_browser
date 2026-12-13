@@ -253,9 +253,10 @@ impl RetainedAtlasPaths {
         let mut out = self.output(atlas, "open-reader", true)?;
         let entry = atlas.atlas().catalog().entry(file).ok_or(AtlasPathError::MissingHit)?;
         let root = self.grant.root_path().to_path_buf();
-        let path = workspace::checked_source_path(&root, entry.path()).map_err(|_| AppError::SourceChanged)?;
+        workspace::checked_source_path(&root, entry.path()).map_err(|_| AppError::SourceChanged)?;
         let mut stop = || canceled() || atlas.validate_active().is_err();
-        let mut reader = ReaderSession::open(reader_owner, &path, max_bytes, &mut stop)?;
+        let mut reader = ReaderSession::open_project_file(reader_owner, &root, entry.path().as_bytes(),
+            max_bytes, &mut stop)?;
         let info = reader.info(&mut stop)?;
         out.literal(",\"query_generation\":")?; out.integer(generation)?;
         out.literal(",\"target\":")?; encode_hit(&mut out, atlas, hit)?;

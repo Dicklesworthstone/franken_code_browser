@@ -150,7 +150,9 @@ import AppKit
         self.searchScopeName = searchScopeName
         self.preferredPreviewRequest = preferredPreviewRequest
         self.returnedToSource = returnedToSource
-        _model = State(initialValue: AtlasPagedReaderModel(transport: .native, search: .native,
+        let transport = AtlasReaderTransport.scopedProjectFile(root: root,
+            relativePath: captured == nil ? path : captured?.livePath)
+        _model = State(initialValue: AtlasPagedReaderModel(transport: transport, search: .native,
             outline: .native, document: .native, captured: captured, supplied: supplied))
     }
 

@@ -19,7 +19,7 @@ use fcb::source::{CaptureRequest, DirectoryId, NormalizedPath, RawPath, RootGran
 use fcb::store::Sha256Digest;
 use fcb_core::{ResourceLease, RootId};
 use crate::{input, workspace, AppError};
-use crate::host::{HostBytes, HostError, HostResponse, read_bytes_with_limit};
+use crate::host::{HostBytes, HostError, HostResponse, read_regular_bytes};
 use super::{check, source_sha256, Output, ReaderSession, ReaderSessionError, EXIT_OK};
 
 pub const MAX_DOCUMENT_IMAGE_BYTES: usize = 4 * 1024 * 1024;
@@ -208,12 +208,14 @@ impl ReaderSession {
                 requested_root, root: canonical_root, root_identity, grant }),
             source_relative: relative, images, bytes: 0, _lease: lease };
         candidate.validate_active()?; check(&mut canceled)?;
-        let source = workspace::checked_source_path(&candidate.current()?.root, &candidate.source_relative)?;
+        workspace::checked_source_path(&candidate.current()?.root, &candidate.source_relative)?;
         let (bytes_read, read_calls) = {
             let result = {
                 let mut stop = || canceled() || candidate.validate_active().is_err();
-                read_bytes_with_limit(&source, self.capture.bytes().len().max(1),
-                    fcb::document::native_display::MAX_DISPLAY_SOURCE_BYTES, &mut stop)
+                let root = &candidate.current()?.root;
+                read_regular_bytes(self.capture.bytes().len().max(1),
+                    fcb::document::native_display::MAX_DISPLAY_SOURCE_BYTES,
+                    || input::open_scoped_regular(root, &candidate.source_relative), &mut stop)
             };
             candidate.validate_active()?; check(&mut canceled)?;
             let raw = result.map_err(|error| match error {
@@ -401,11 +403,13 @@ impl ReaderSession {
         let relative = NormalizedPath::new(RawPath::from_bytes(path.as_bytes()))?;
         if relative.as_bytes() != path.as_bytes() { return Err(SourceError::PathEscape.into()); }
         assets.validate_active()?; check(&mut canceled)?;
-        let native = workspace::checked_source_path(&assets.current()?.root, &relative)?;
+        let root = &assets.current()?.root;
+        workspace::checked_source_path(root, &relative)?;
         let limit = MAX_DOCUMENT_IMAGE_BYTES.min(MAX_DOCUMENT_IMAGE_CACHE_BYTES - assets.bytes);
         let result = {
             let mut stop = || canceled() || assets.validate_active().is_err();
-            read_bytes_with_limit(&native, limit, MAX_DOCUMENT_IMAGE_BYTES, &mut stop)
+            read_regular_bytes(limit, MAX_DOCUMENT_IMAGE_BYTES,
+                || input::open_scoped_regular(root, &relative), &mut stop)
         };
         assets.validate_active()?; check(&mut canceled)?;
         let data = result?;

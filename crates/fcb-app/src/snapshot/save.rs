@@ -129,8 +129,7 @@ fn capture(root: &Path, request: CaptureRequest, path: &NormalizedPath, observed
     let charge = observed.checked_add(128 * 1024).ok_or(SourceError::PayloadTooLarge)?;
     let lease = budget.try_reserve_managed(owner(), allocation(104), ByteLength::new(charge))
         .map_err(|_| SourceError::CaptureUnavailable)?;
-    let native = workspace::checked_source_path(root, path)?;
-    let (file, before) = input::open_regular(&native).map_err(|_| SourceError::CaptureUnavailable)?;
+    let (file, before) = workspace::open_source(root, path)?;
     if before.len() != observed { return Err(SourceError::MetadataMismatch); }
     let modified = before.modified().map_err(|_| SourceError::CaptureUnavailable)?;
     let observer = file.try_clone().map_err(|_| SourceError::CaptureUnavailable)?;

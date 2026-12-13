@@ -154,6 +154,13 @@ import Foundation
         precondition(scoped.open(handle, "/project2/" + member, 4096) == nil)
         precondition(suppliedCalls() == before + 1 && suppliedLive() == 0)
         precondition(scoped.comparison?.domain == comparison.domain)
+        let folder = AtlasReaderTransport.scopedProjectFile(root: "/project/", relativePath: member)
+        let refreshed = await Task.detached { folder.open(handle, "/project/" + member, 4096) }.value
+        precondition(refreshed == receipt)
+        let opaque = AtlasReaderTransport.scopedProjectFile(root: "/project", relativePath: nil)
+        precondition(opaque.open(handle, "/project/" + member, 4096) == nil)
+        precondition(opaque.openBytes != nil && opaque.comparison?.domain == comparison.domain)
+        precondition(suppliedCalls() == before + 2 && suppliedLive() == 0)
         precondition(AtlasReaderTransport.native.close(handle))
         print("AtlasSuppliedReaderBridgeTests: scoped project handoff, exact raw buffer, SHA, empty capture, limits, pair/position/occurrence/bracket arguments and allocation checks passed")
     }

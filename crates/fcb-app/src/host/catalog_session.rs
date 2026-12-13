@@ -456,14 +456,15 @@ impl CatalogSession {
         if max_source_bytes == 0 || max_source_bytes > MAX_READER_SOURCE_BYTES { return Err(CatalogSessionError::InvalidLimits); }
         check(canceled)?; self.validate_active()?;
         let root = self.grant.root_path().to_path_buf();
-        let path = workspace::checked_source_path(&root, relative)?;
+        workspace::checked_source_path(&root, relative)?;
         let label = relative.raw().to_path_buf();
         let (reader, info, window, source_bytes, source_calls) = {
             let mut stop = || canceled() || self.validate_active().is_err();
             // Retain a relative raw label for the native supplied-source reader;
             // actual filesystem observation and counters stay in this receipt.
-            let raw = super::read_bytes_with_limit(&path, max_source_bytes, MAX_READER_SOURCE_BYTES,
-                &mut stop).map_err(ReaderSessionError::from)?;
+            let raw = super::read_regular_bytes(max_source_bytes, MAX_READER_SOURCE_BYTES,
+                || crate::input::open_scoped_regular(&root, relative), &mut stop)
+                .map_err(ReaderSessionError::from)?;
             let mut reader = ReaderSession::from_bytes(reader_owner, &label, &raw.bytes, &mut stop)?;
             let info = reader.info(&mut stop)?;
             let window = reader.read_window(0, FIRST_WINDOW_BYTES, &mut stop)?;

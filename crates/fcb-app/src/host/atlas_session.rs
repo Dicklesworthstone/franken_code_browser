@@ -5,7 +5,9 @@
 //! Explicit host acknowledgment selects the immutable plan used for picking.
 //! All methods are worker operations; this module creates no thread or runtime.
 
-use std::{fs, mem::size_of, path::{Path, PathBuf}, sync::Arc};
+use std::{fs, mem::size_of, path::Path, sync::Arc};
+#[cfg(test)]
+use std::path::PathBuf;
 use fcb::{ArenaOwnerId, ByteLength, CameraGeneration, DisplayGeneration, DisplayMetrics,
     FileId, Point2D, Rect2D, Size2D};
 use fcb::map::{AtlasDetail, AtlasError, AtlasHit, AtlasNodeId, Camera2D, CameraError,
@@ -146,12 +148,8 @@ struct AtlasReadTarget {
     file: FileId,
     frame: u64,
     display: u64,
-    path: PathBuf,
     atlas: Arc<RetainedWorkspaceAtlas>,
     scope: AtlasScope,
-}
-impl AtlasReadTarget {
-    fn path(&self) -> &Path { &self.path }
 }
 pub struct AtlasSession {
     atlas: Arc<RetainedWorkspaceAtlas>,
@@ -588,10 +586,10 @@ impl AtlasSession {
         let retained = self.presented.as_ref().ok_or(AtlasSessionError::NoPresentedPlan)?;
         let entry = retained.atlas.entry(hit.node())?;
         let root = retained.atlas.catalog().grant().root_path().to_path_buf();
-        let path = workspace::checked_source_path(&root, entry.path()).map_err(|_| AppError::SourceChanged)?;
+        workspace::checked_source_path(&root, entry.path()).map_err(|_| AppError::SourceChanged)?;
         self.validate_active()?;
         Ok(AtlasReadTarget {
-            node: hit.node(), file: retained.atlas.file(hit.node())?, frame, display: actual_display, path,
+            node: hit.node(), file: retained.atlas.file(hit.node())?, frame, display: actual_display,
             atlas: Arc::clone(&retained.atlas), scope: retained.scope,
         })
     }
@@ -605,7 +603,10 @@ impl AtlasSession {
         if reader_owner == self.owner() { return Err(AtlasError::OwnerMismatch.into()); }
         let target = self.reader_target(frame, actual_display, point)?;
         let mut stop = || canceled() || self.validate_active().is_err();
-        let mut reader = ReaderSession::open(reader_owner, target.path(), max_source_bytes, &mut stop)?;
+        let root = target.atlas.catalog().grant().root_path().to_path_buf();
+        let member = target.atlas.entry(target.node)?.path();
+        let mut reader = ReaderSession::open_project_file(reader_owner, &root, member.as_bytes(),
+            max_source_bytes, &mut stop)?;
         let info = reader.info(&mut stop)?;
         let response = self.reader_link(&target, reader_owner.get(), &info, &mut canceled)?;
         Ok((reader, response))

@@ -16,11 +16,10 @@ use fcb::map::workspace::stream_search::{AtlasStreamError, AtlasStreamFile,
 use fcb::search::{CaptureRequest, DetectedEncoding, ExtentConsistency, IndexError, ParsedQuery, ReferenceScanOracle,
     ResourceAllocationId, ResourceBudget, SearchManifestId, StreamContextOptions, StreamReadState, StreamReadStep, StreamingNeedle};
 use fcb::search::workspace::RootGrant;
-use fcb::source::SourceError;
 use fcb::source::path::NormalizedPath;
 use fcb::store::{Sha256, Sha256Digest};
 use fcb_core::ResourceLease;
-use crate::{AppError, EXIT_OK, EXIT_PARTIAL, MANAGED_BYTES, input, stream_context, workspace};
+use crate::{AppError, EXIT_OK, EXIT_PARTIAL, MANAGED_BYTES, stream_context, workspace};
 use crate::output::{Output, OutputError, MAX_RESPONSE_BYTES};
 use super::{HostResponse, atlas_session::{AtlasSession, AtlasSessionError}};
 use super::atlas_search::{AtlasSearchError, AtlasSearchScope, RegionCoverage};
@@ -833,8 +832,7 @@ fn scan<'a, C: FnMut() -> bool>(atlas: &'a RetainedWorkspaceAtlas, root: &Path, 
             continue;
         }
         let result = job.step(StreamReadStep::default(), generation, |_, relative| {
-            let native = workspace::checked_source_path(root, relative)?;
-            input::open_regular(&native).map(|(file, _)| file).map_err(|_| SourceError::CaptureUnavailable)
+            workspace::open_source(root, relative).map(|(file, _)| file)
         }, &mut *canceled);
         steps_since_progress += 1;
         if let Err(error) = result {

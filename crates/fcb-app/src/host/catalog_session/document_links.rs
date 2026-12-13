@@ -244,15 +244,16 @@ impl CatalogSession {
             .ok_or(CatalogSessionError::UnsupportedDocumentLink)?;
         if destination_path.len() > MAX_CATALOG_PATH_BYTES { return Err(CatalogSessionError::InvalidLimits); }
         self.validate_active()?; check(&mut canceled)?;
-        let source = crate::workspace::checked_source_path(&root, &path)?;
+        crate::workspace::checked_source_path(&root, &path)?;
         let (bytes_read, read_calls) = {
             let raw = {
                 let mut stop = || canceled() || self.validate_active().is_err();
                 // A larger current file cannot equal the retained capture. Limit
                 // acquisition to that original length; never create a second
                 // ReaderSession or keep verification bytes during target capture.
-                let result = super::super::read_bytes_with_limit(&source,
-                    origin.capture().bytes().len().max(1), MAX_READER_SOURCE_BYTES, &mut stop);
+                let result = super::super::read_regular_bytes(
+                    origin.capture().bytes().len().max(1), MAX_READER_SOURCE_BYTES,
+                    || crate::input::open_scoped_regular(&root, &path), &mut stop);
                 self.validate_active()?; check(&mut canceled)?;
                 result.map_err(|error| match error {
                     HostError::App(AppError::InputLimit | AppError::SourceChanged) => CatalogSessionError::OriginCaptureChanged,

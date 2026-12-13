@@ -308,8 +308,9 @@ pub(crate) fn workspace(args: &Arguments, catalog: &WorkspaceCatalog, root: &Pat
 }
 
 fn open_workspace_source(root: &Path, relative: &NormalizedPath) -> Result<File, AppError> {
-    let path = workspace::checked_source_path(root, relative).map_err(|_| AppError::SourceChanged)?;
-    Ok(input::open_regular(&path)?.0)
+    input::open_scoped_regular(root, relative).map(|(file, _)| file).map_err(|error| {
+        if workspace::checked_source_path(root, relative).is_err() { AppError::SourceChanged } else { error }
+    })
 }
 fn exit(report: &FileSearchReport<'_>) -> u8 {
     if !report.is_complete() || report.search().hits_truncated() { EXIT_PARTIAL }

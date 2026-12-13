@@ -2721,8 +2721,10 @@ private struct AtlasPreparedProjectRefresh: Sendable {
             selectedPath = captured == nil ? path : captured?.livePath
         }
         if captured == nil { selectedHit = nil }
-        let readerTransport: AtlasReaderTransport = startup != nil
-            ? .scopedProjectFile(root: root, relativePath: path) : .native
+        // Captures still import their retained bytes. Explicit refresh, disk
+        // comparison and pinned forks keep the same scoped live-file route.
+        let readerTransport = AtlasReaderTransport.scopedProjectFile(root: root,
+            relativePath: captured == nil ? path : captured?.livePath)
         readerHistory.open(root: root, path: path, accessLease: accessLease, initialLine: initialLine,
             initialColumn: initialColumn, captured: captured) {
             AtlasPagedReaderModel(transport: readerTransport, search: .native, outline: .native,

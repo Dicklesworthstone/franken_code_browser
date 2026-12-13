@@ -43,6 +43,49 @@ fn finish(search: &mut RetainedAtlasSearch, atlas: &AtlasSession, generation: u6
 }
 
 #[test]
+fn capture_and_stream_reject_replaced_root_without_losing_accepted_bytes() {
+    use std::{ffi::OsStr, os::unix::{ffi::OsStrExt, fs::symlink}};
+    use fcb_app::host::atlas_stream_search::{AtlasStreamSearchOptions, RetainedAtlasStreamSearch};
+
+    let fixture = Fixture::new(&[]);
+    let root = fixture.0.join("project");
+    let outside = fixture.0.join("other");
+    let member = OsStr::from_bytes(b"src/raw-\xff.rs");
+    for dir in [&root, &outside] { fs::create_dir_all(dir.join("src")).unwrap(); }
+    fs::write(root.join(member), b"inside").unwrap();
+    fs::write(outside.join(member), b"decoy!").unwrap();
+    let atlas = AtlasSession::open(owner(8461), &root, AtlasSessionOptions::default(), || false).unwrap();
+    let mut captures = RetainedAtlasSearch::new(&atlas).unwrap();
+    let mut streams = RetainedAtlasStreamSearch::new(&atlas).unwrap();
+    captures.begin(&atlas, 1, "inside", options(), || false).unwrap();
+    finish(&mut captures, &atlas, 1);
+    let first = captures.progress(&atlas, 1).unwrap();
+    assert!(first.complete);
+    assert_eq!(first.retained_hits, 1);
+    let (reader, _) = captures.open_reader(&atlas, owner(8462), 1, 1, || false).unwrap();
+    let stream = streams.search(&atlas, "inside", AtlasStreamSearchOptions::default(), || false).unwrap();
+    assert_eq!(stream.exit_code(), EXIT_OK);
+    assert!(stream.as_str().contains("\"matches_seen\":\"1\""));
+    let bytes = streams.source_bytes_read();
+    let calls = streams.read_calls();
+
+    // The original scope itself changes between admission and the first
+    // read. Checking only the relative components would accept the decoy.
+    captures.begin(&atlas, 2, "decoy!", options(), || false).unwrap();
+    fs::rename(&root, fixture.0.join("moved")).unwrap();
+    symlink(&outside, &root).unwrap();
+    finish(&mut captures, &atlas, 2);
+    let second = captures.progress(&atlas, 2).unwrap();
+    assert!(!second.complete);
+    assert_eq!((second.unavailable_files, second.source_bytes_read, second.retained_hits), (1, 0, 0));
+    let refused = streams.search(&atlas, "decoy!", AtlasStreamSearchOptions::default(), || false).unwrap();
+    assert_eq!(refused.exit_code(), EXIT_PARTIAL);
+    assert!(refused.as_str().contains("\"matches_seen\":\"0\""));
+    assert_eq!((streams.source_bytes_read(), streams.read_calls()), (bytes, calls));
+    assert_eq!(reader.capture().bytes(), b"inside");
+}
+
+#[test]
 fn begin_does_not_capture_source_and_each_step_examines_at_most_one_file() {
     let f = fixture(); let atlas = f.open(); let mut search = RetainedAtlasSearch::new(&atlas).unwrap();
     let begin = search.begin(&atlas, 1, "needle", options(), || false).unwrap();

@@ -76,14 +76,17 @@ extension AtlasReaderTransport {
         }), references: .native, textSelection: .native,
         matchingDelimiter: { take(fcb_reader_matching_delimiter($0, $1, $2)) })
 
-    /// Bind this worker route to the exact startup operands. Every operation
-    /// after opening uses the same retained native reader and capabilities.
-    static func scopedProjectFile(root: String, relativePath: String) -> Self {
+    /// Bind live reads to the project and original member spelling. An opaque
+    /// capture can still transfer bytes but its label never grants a live open.
+    static func scopedProjectFile(root: String, relativePath: String?) -> Self {
         var transport = native
         transport.open = { handle, requested, bytes in
-            guard let input = try? AtlasReaderInput(root: root, path: relativePath),
+            guard let relativePath, let input = try? AtlasReaderInput(root: root, path: relativePath),
                   input.fullPath.utf8.elementsEqual(requested.utf8) else { return nil }
-            return root.withCString { rootPointer in
+            // The optional final separator is already supplied by the join
+            // in the project reader. Keep "/" itself and all member bytes.
+            let base = root != "/" && root.hasSuffix("/") ? String(root.dropLast()) : root
+            return base.withCString { rootPointer in
                 relativePath.withCString { member in
                     take(fcb_reader_open_project_file(handle, rootPointer, member, bytes))
                 }
