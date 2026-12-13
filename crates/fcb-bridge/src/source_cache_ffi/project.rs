@@ -72,6 +72,58 @@ pub unsafe extern "C" fn fcb_source_document_cached_cancelable(handle: u64,
     })
 }
 
+/// Plain-text fallback for digest-checked navigation, with the same scoped
+/// open as the viewport and no dependency on successful highlighting.
+/// # Safety
+/// root and relative are null or stable UTF-8 C strings through return.
+/// poll/context obey the call-scoped contract above. Release a non-null
+/// result with fcb_free_string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fcb_project_read_file_cancelable(root: *const c_char,
+    relative: *const c_char, poll: Option<SearchCancellationCallback>,
+    context: *mut c_void) -> *mut c_char {
+    reply(|| {
+        let canceled = || poll.is_some_and(|p| unsafe { p(context) != 0 });
+        if canceled() { return None; }
+        let root = Path::new(unsafe { cstr(root) }?);
+        let relative = unsafe { cstr(relative) }?;
+        let source = host::read_project_text(root, relative, canceled).ok()?;
+        if canceled() { return None; }
+        string_out(source.as_str())
+    })
+}
+
+/// Highlight a UTF-8 catalog member using the original project grant. Handle
+/// zero selects an uncached read. A failed cached read never widens access.
+/// # Safety
+/// root and relative are null or stable UTF-8 C strings through return. For
+/// nonzero handle, out_key must be null or writable for 32 disjoint bytes.
+/// poll/context obey the call-scoped contract above. Free each non-null reply
+/// once with fcb_free_string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fcb_project_source_document_cancelable(handle: u64,
+    root: *const c_char, relative: *const c_char, out_key: *mut u8,
+    poll: Option<SearchCancellationCallback>, context: *mut c_void) -> *mut c_char {
+    reply(|| {
+        let canceled = || poll.is_some_and(|p| unsafe { p(context) != 0 });
+        if (handle != 0 && out_key.is_null()) || canceled() { return None; }
+        let root = Path::new(unsafe { cstr(root) }?);
+        let relative = unsafe { cstr(relative) }?;
+        if handle == 0 {
+            let response = host::source_document::read_project(root, relative, canceled).ok()?;
+            if canceled() { return None; }
+            return string_out(response.as_str());
+        }
+        let cache = super::cache(handle)?;
+        let (response, key) = cache.lock().ok()?.project_source(root, relative, canceled).ok()?;
+        if canceled() { return None; }
+        let answer = string_out(response.as_str())?;
+        // No fallible work after publishing the paired output.
+        unsafe { std::ptr::copy_nonoverlapping(key.as_bytes().as_ptr(), out_key, 32); }
+        Some(answer)
+    })
+}
+
 #[cfg(all(test, unix))]
 mod tests;
 

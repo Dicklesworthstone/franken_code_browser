@@ -7,8 +7,6 @@ import ImageIO
 
 @_silgen_name("fcb_source_cache_open") private func cacheOpen(_ root: UnsafePointer<CChar>) -> UInt64
 @_silgen_name("fcb_source_cache_close") private func cacheClose(_ handle: UInt64) -> Bool
-@_silgen_name("fcb_source_document_cached") private func cachedSource(_ handle: UInt64,
-    _ path: UnsafePointer<CChar>, _ key: UnsafeMutablePointer<UInt8>) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("fcb_source_cache_get") private func cacheGet(_ handle: UInt64,
     _ key: UnsafePointer<CChar>, _ length: UnsafeMutablePointer<UInt64>) -> UnsafeMutablePointer<UInt8>?
 @_silgen_name("fcb_source_cache_put") private func cachePut(_ handle: UInt64,
@@ -222,18 +220,9 @@ final class AtlasProjectCache {
                 glyphLimit: remainingGlyphs, runLimit: remainingRuns), admit(document) else { return nil }
             rebuilt += 1; return document
         }
-        var sourceKey = [UInt8](repeating: 0, count: 32)
-        let full = (root as NSString).appendingPathComponent(path)
-        guard let response = full.withCString({ name in
-            sourceKey.withUnsafeMutableBufferPointer { cachedSource(handle, name, $0.baseAddress!) }
-        }) else { return nil }
-        defer { sourceFree(response) }
-        var hash = SHA256()
-        hash.update(data: Data(sourceKey))
-        hash.update(data: Data((Self.layoutVersion + "\u{0}" + environment + "\u{0}" + path + "\u{0}"
-            + ProcessInfo.processInfo.operatingSystemVersionString + "\u{0}"
-            + (CTFontCopyPostScriptName(NSFont.monospacedSystemFont(ofSize: 13, weight: .regular) as CTFont) as String)).utf8))
-        let key = hash.finalize().map { String(format: "%02x", $0) }.joined()
+        guard let packet = try? AtlasProjectWorker.source(root: root, path: path, handle: handle,
+            cancellation: AtlasSearchCancellation()),
+              let key = preparedKey(path: path, sourceKey: packet.key) else { return nil }
         if keys[path] == key, let document = hot[path] {
             guard admit(document) else { return nil }
             ramHits += 1; return document
@@ -265,8 +254,7 @@ final class AtlasProjectCache {
                 }
         }
         // JSON conversion, lexed runs, and native shaping are cold-path work.
-        let data = Data(bytes: response, count: strlen(response))
-        guard let capture = try? JSONDecoder().decode(AtlasHighlightCapture.self, from: data),
+        guard let capture = try? JSONDecoder().decode(AtlasHighlightCapture.self, from: packet.json),
               let document = AtlasDocument(path: path, capture: capture,
                 glyphLimit: remainingGlyphs, runLimit: remainingRuns), admit(document) else { return nil }
         rebuilt += 1

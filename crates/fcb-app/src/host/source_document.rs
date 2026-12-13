@@ -12,6 +12,14 @@ pub fn read(path: &Path, mut canceled: impl FnMut() -> bool) -> Result<HostRespo
     render(path, &source, canceled)
 }
 
+/// Highlight a project member under the original root grant. Only the
+/// extension is used after capture. Rendering never reopens the file.
+pub fn read_project(root: &Path, relative: &str, mut canceled: impl FnMut() -> bool)
+    -> Result<HostResponse, HostError> {
+    let source = super::read_project_text(root, relative, &mut canceled)?;
+    render(Path::new(relative), &source, canceled)
+}
+
 pub(super) fn render(path: &Path, source: &super::HostText, mut canceled: impl FnMut() -> bool) -> Result<HostResponse, HostError> {
     let budget = crate::managed_budget(owner(), ByteLength::new(MANAGED_BYTES)).map_err(|_| AppError::Admission)?;
     let syntax = source_highlight_with_cancel(source.as_str(), path.extension().and_then(|s| s.to_str()).unwrap_or(""),

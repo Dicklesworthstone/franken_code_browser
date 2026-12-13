@@ -294,7 +294,7 @@ import CoreText
         var cache: AtlasProjectCache? = AtlasProjectCache(root: base.path, cacheDirectory: disk)
         precondition(cache!.sourceHandle != 0)
         cache!.beginRefresh()
-        let packet = try AtlasProjectWorker.source(path: source.path,
+        let packet = try AtlasProjectWorker.source(root: base.path, path: "file.rs",
             handle: cache!.sourceHandle, cancellation: token)!
         let key = cache!.preparedKey(path: "file.rs", sourceKey: packet.key)!
         let missing = try AtlasProjectWorker.artifact(handle: cache!.sourceHandle,
@@ -311,7 +311,7 @@ import CoreText
         cache = nil
         let reopened = AtlasProjectCache(root: base.path, cacheDirectory: disk)
         reopened.beginRefresh()
-        let coldPacket = try AtlasProjectWorker.source(path: source.path,
+        let coldPacket = try AtlasProjectWorker.source(root: base.path, path: "file.rs",
             handle: reopened.sourceHandle, cancellation: token)!
         let coldKey = reopened.preparedKey(path: "file.rs", sourceKey: coldPacket.key)!
         let artifact = try AtlasProjectWorker.artifact(handle: reopened.sourceHandle,

@@ -18,12 +18,6 @@ import CoreText
 func fcb_search_workspace(_ root: UnsafePointer<CChar>?, _ query: UnsafePointer<CChar>?)
     -> UnsafeMutablePointer<CChar>?
 
-@_silgen_name("fcb_read_file")
-func fcb_read_file(_ path: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
-
-@_silgen_name("fcb_source_document")
-func fcb_source_document(_ path: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
-
 @_silgen_name("fcb_text_tile_positions")
 func fcb_text_tile_positions(_ heights: UnsafePointer<Double>?, _ count: UInt64,
     _ columns: UInt64, _ width: Double, _ gap: Double) -> UnsafeMutablePointer<CChar>?
@@ -164,14 +158,6 @@ enum Engine {
         }
     }
 
-    static func sourceCapture(root: String, path: String) -> AtlasHighlightCapture? {
-        let full = (root as NSString).appendingPathComponent(path)
-        guard let pointer = fcb_source_document(full) else { return nil }
-        defer { fcb_free_string(pointer) }
-        guard let data = String(cString: pointer).data(using: .utf8) else { return nil }
-        return try? JSONDecoder().decode(AtlasHighlightCapture.self, from: data)
-    }
-
     static func placeTextTiles(_ tiles: [AtlasTextTile]) -> CGRect? {
         guard !tiles.isEmpty, tiles.count <= 65536 else { return nil }
         guard let bounds = AtlasParcelLayout.place(tiles) else { return nil }
@@ -193,12 +179,6 @@ enum Engine {
         return try AtlasSearchReport.decode(String(cString: pointer))
     }
 
-    static func read(root: String, path: String) -> String? {
-        let full = root.hasSuffix("/") ? root + path : root + "/" + path
-        guard let pointer = fcb_read_file(full) else { return nil }
-        defer { fcb_free_string(pointer) }
-        return String(cString: pointer)
-    }
 }
 
 // The camera is shared with the standalone production regression tests.
@@ -4210,7 +4190,7 @@ private struct AtlasPreparedProjectRefresh: Sendable {
             }
             do {
                 let text = try await sourceIO.perform(cancellation: cancellation, keepingAlive: leases) {
-                    Engine.read(root: requestedRoot, path: path)
+                    try AtlasProjectWorker.read(root: requestedRoot, path: path, cancellation: cancellation)
                 }
                 guard !Task.isCancelled, !cancellation.isCanceled,
                       sourceCancellation === cancellation, loadGeneration == generation,

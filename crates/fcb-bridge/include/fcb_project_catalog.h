@@ -21,6 +21,24 @@ extern "C" {
 char *fcb_project_catalog_cancelable(const char *root, uint64_t max_files,
     int32_t (*poll)(void *), void *context);
 
+/* Read and highlight one UTF-8 atlas member on a worker. Pass the original
+ * absolute project root and the exact UTF-8 relative path as NUL-terminated
+ * strings. Symlinks at or below the root are refused, including on cache hits.
+ * Handle 0 disables caching and ignores out_key. A live cache handle requires
+ * 32 writable non-aliasing bytes, updated only on successful return. Inputs
+ * and callback storage must remain valid until return. Poll must not reenter.
+ * Null means failure or cancellation. Free each non-null fcb.source-document/1
+ * JSON response once with fcb_free_string. */
+char *fcb_project_source_document_cancelable(uint64_t cache_handle,
+    const char *root, const char *relative_path, uint8_t *out_key,
+    int32_t (*poll)(void *), void *context);
+
+/* Same scoped input, cancellation and ownership contract, returning complete
+ * original UTF-8 text including any initial BOM. NUL and invalid UTF-8 refuse.
+ * No JSON, highlighting or cache access. */
+char *fcb_project_read_file_cancelable(const char *root, const char *relative_path,
+    int32_t (*poll)(void *), void *context);
+
 /* Same worker/cancellation/result ownership contract, with an explicit
  * discovery policy shared with fcb_catalog_open_with_policy: 0 applies
  * repository-rules-v1; 1 includes ignored/generated regular files under

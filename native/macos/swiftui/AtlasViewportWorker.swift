@@ -67,10 +67,10 @@ enum AtlasViewportPreviewState: String, Sendable {
 /// Source capture remains authoritative even when native artifacts are present.
 /// Injected transports opt into the additional immutable-artifact capability.
 struct AtlasViewportSourceTransport: Sendable {
-    let load: @Sendable (String, UInt64, AtlasSearchCancellation) throws -> AtlasProjectSourcePacket?
+    let load: @Sendable (String, String, UInt64, AtlasSearchCancellation) throws -> AtlasProjectSourcePacket?
     var artifacts: AtlasViewportArtifactTransport? = nil
-    static let live = Self(load: { path, handle, cancellation in
-        try AtlasProjectWorker.source(path: path, handle: handle, cancellation: cancellation)
+    static let live = Self(load: { root, path, handle, cancellation in
+        try AtlasProjectWorker.source(root: root, path: path, handle: handle, cancellation: cancellation)
     }, artifacts: .live)
 }
 
@@ -362,10 +362,9 @@ final class AtlasViewportWorker: Sendable {
             guard work.entry.observedBytes <= UInt64(AtlasViewportLimits.sourceFileBytes) else {
                 return .refused(.readerOnly)
             }
-            let full = work.root + (work.root.hasSuffix("/") ? "" : "/") + path
             let packet: AtlasProjectSourcePacket
             do {
-                guard let value = try transport.load(full, work.sourceCacheHandle, work.cancellation) else {
+                guard let value = try transport.load(work.root, path, work.sourceCacheHandle, work.cancellation) else {
                     return work.cancellation.isCanceled ? .canceled : .refused(.unavailable)
                 }
                 packet = value

@@ -17,8 +17,10 @@ private final class ViewportFixture: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }; return (paths, maximum)
     }
     var transport: AtlasViewportSourceTransport {
-        AtlasViewportSourceTransport(load: { [self] path, _, _ in
+        AtlasViewportSourceTransport(load: { [self] root, member, _, _ in
             precondition(!Thread.isMainThread, "capture must never run on the interaction actor")
+            precondition(root.hasPrefix("/") && !member.hasPrefix("/"))
+            let path = root + (root.hasSuffix("/") ? "" : "/") + member
             lock.lock(); paths.append(path); let ordinal = paths.count
             active += 1; maximum = max(maximum, active); lock.unlock()
             defer { lock.lock(); active -= 1; lock.unlock() }

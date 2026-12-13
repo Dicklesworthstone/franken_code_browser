@@ -70,11 +70,12 @@ char *fcb_project_catalog_cancelable(const char *r, uint64_t n, int32_t (*p)(voi
 char *fcb_atlas_layout_cancelable(const char *r, int32_t (*p)(void *), void *c) {
     (void)r; (void)p; (void)c; assert(0 && "legacy catalog unexpectedly used"); return NULL;
 }
-char *fcb_source_document_cancelable(const char *r, int32_t (*p)(void *), void *c) {
-    (void)r; (void)p; (void)c; assert(0 && "source read during metadata open"); return NULL;
+char *fcb_project_read_file_cancelable(const char *r, const char *path, int32_t (*p)(void *), void *c) {
+    (void)r; (void)path; (void)p; (void)c; assert(0 && "source read during metadata open"); return NULL;
 }
-char *fcb_source_document_cached_cancelable(uint64_t h, const char *r, uint8_t *k, int32_t (*p)(void *), void *c) {
-    (void)h; (void)r; (void)k; (void)p; (void)c; assert(0 && "source cache used during metadata open"); return NULL;
+char *fcb_project_source_document_cancelable(uint64_t h, const char *r, const char *path,
+        uint8_t *k, int32_t (*p)(void *), void *c) {
+    (void)h; (void)r; (void)path; (void)k; (void)p; (void)c; assert(0 && "source cache used during metadata open"); return NULL;
 }
 uint8_t *fcb_source_cache_get(uint64_t h, const char *k, uint64_t *n) {
     (void)h; (void)k; (void)n; assert(0 && "artifact read during metadata open"); return NULL;

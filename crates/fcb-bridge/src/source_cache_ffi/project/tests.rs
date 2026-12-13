@@ -25,6 +25,84 @@ fn text(pointer: *mut c_char) -> Option<String> {
 fn native(path: &Path) -> CString { CString::new(path.to_str().unwrap()).unwrap() }
 
 #[test]
+fn project_previews_and_plain_text_share_the_scoped_open_even_on_a_warm_hit() {
+    use std::os::unix::fs::symlink;
+    let root = fixture();
+    let member = Path::new("src/a.rs");
+    let original = "\u{feff}fn main() { /* 😀 */ }\r\n";
+    fs::create_dir(root.join("src")).unwrap();
+    fs::write(root.join(member), original).unwrap();
+    let cache = native(&root.join("cache"));
+    let handle = unsafe { cache_api::fcb_source_cache_open(cache.as_ptr()) };
+    assert_ne!(handle, 0);
+    let project = native(&root);
+    let relative = native(member);
+    let load = |id, key| text(unsafe {
+        fcb_project_source_document_cancelable(id, project.as_ptr(), relative.as_ptr(), key,
+            None, std::ptr::null_mut())
+    });
+    let plain = || text(unsafe {
+        fcb_project_read_file_cancelable(project.as_ptr(), relative.as_ptr(), None, std::ptr::null_mut())
+    });
+    let expected = text(unsafe { crate::fcb_source_document(native(&root.join(member)).as_ptr()) }).unwrap();
+    assert_eq!(plain().as_deref(), Some(original));
+    assert_eq!(load(0, std::ptr::null_mut()).as_ref(), Some(&expected));
+    let mut key = [0xa5; 32];
+    assert_eq!(load(handle, key.as_mut_ptr()).as_ref(), Some(&expected));
+    assert_ne!(key, [0xa5; 32]);
+    let mut warm = [0; 32];
+    assert_eq!(load(handle, warm.as_mut_ptr()).as_ref(), Some(&expected));
+    assert_eq!(key, warm);
+    assert!(load(handle, std::ptr::null_mut()).is_none());
+
+    // Identical source outside the root must not pass by content identity.
+    let other = fixture();
+    fs::rename(root.join("src"), root.join("moved")).unwrap();
+    symlink(&other, root.join("src")).unwrap();
+    assert!(plain().is_none());
+    assert!(load(0, std::ptr::null_mut()).is_none());
+    let mut sentinel = [0xa5; 32];
+    assert!(load(handle, sentinel.as_mut_ptr()).is_none());
+    assert_eq!(sentinel, [0xa5; 32]);
+    assert!(cache_api::fcb_source_cache_close(handle));
+}
+
+#[test]
+fn project_source_rejects_nonmembers_and_stops_before_handoff() {
+    let project = native(&fixture());
+    let handle = unsafe { cache_api::fcb_source_cache_open(native(&fixture().join("cache")).as_ptr()) };
+    assert_ne!(handle, 0);
+    let mut key = [0xa5; 32];
+    for invalid in ["", ".", "./a.rs", "../a.rs", "/a.rs", "src//a.rs", "a.rs/"] {
+        let name = CString::new(invalid).unwrap();
+        unsafe {
+            assert!(fcb_project_read_file_cancelable(project.as_ptr(), name.as_ptr(),
+                None, std::ptr::null_mut()).is_null());
+            assert!(fcb_project_source_document_cancelable(handle, project.as_ptr(), name.as_ptr(),
+                key.as_mut_ptr(), None, std::ptr::null_mut()).is_null());
+        }
+    }
+    assert_eq!(key, [0xa5; 32]);
+    for id in [0, handle] {
+        let invoke = |stop: &Stop, out| text(unsafe {
+            fcb_project_source_document_cancelable(id, project.as_ptr(), c"a.rs".as_ptr(),
+                out, Some(poll), context(stop))
+        });
+        // Warm first so both the probe and final-poll test exercise a cache hit.
+        let probe = Stop { polls: AtomicUsize::new(0), at: usize::MAX };
+        assert!(invoke(&probe, key.as_mut_ptr()).is_some());
+        probe.polls.store(0, Ordering::Relaxed);
+        assert!(invoke(&probe, key.as_mut_ptr()).is_some());
+        for at in [1, probe.polls.load(Ordering::Relaxed)] {
+            key = [0xa5; 32];
+            assert!(invoke(&Stop { polls: AtomicUsize::new(0), at }, key.as_mut_ptr()).is_none());
+            assert_eq!(key, [0xa5; 32]);
+        }
+    }
+    assert!(cache_api::fcb_source_cache_close(handle));
+}
+
+#[test]
 fn discovery_uses_the_same_geometry_and_never_enables_source_profiles() {
     let root = fixture(); let path = native(&root);
     let stop = Stop { polls: AtomicUsize::new(0), at: usize::MAX };

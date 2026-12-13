@@ -56,7 +56,7 @@ private final class ViewportArtifactFixture: @unchecked Sendable {
         return Array(hash.finalize())
     }
     var transport: AtlasViewportSourceTransport {
-        AtlasViewportSourceTransport(load: { [self] _, handle, _ in
+        AtlasViewportSourceTransport(load: { [self] _, _, handle, _ in
             precondition(!Thread.isMainThread && handle == 17)
             lock.lock(); captures += 1
             let currentText = text, currentRole = role

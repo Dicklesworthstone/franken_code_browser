@@ -99,6 +99,17 @@ impl SourceCache {
     pub fn source(&mut self, path: &Path, mut canceled: impl FnMut() -> bool)
         -> Result<(HostResponse, Sha256Digest), HostError> {
         let source = super::read_text(path, MAX_HOST_TEXT_BYTES, &mut canceled)?;
+        self.source_from_observation(path, &source, canceled)
+    }
+    /// Authorize and read the current project member before consulting any
+    /// derived artifact. A prior cache hit cannot authorize a new file open.
+    pub fn project_source(&mut self, root: &Path, relative: &str, mut canceled: impl FnMut() -> bool)
+        -> Result<(HostResponse, Sha256Digest), HostError> {
+        let source = super::read_project_text(root, relative, &mut canceled)?;
+        self.source_from_observation(Path::new(relative), &source, canceled)
+    }
+    fn source_from_observation(&mut self, path: &Path, source: &super::HostText,
+        mut canceled: impl FnMut() -> bool) -> Result<(HostResponse, Sha256Digest), HostError> {
         self.stats.source_bytes_read = self.stats.source_bytes_read.saturating_add(source.source_bytes_read() as u64);
         let language = canonical_language(path.extension().and_then(|s| s.to_str()).unwrap_or(""));
         let mut hash = Sha256::new();
@@ -116,7 +127,7 @@ impl SourceCache {
             }
         }
         self.stats.lexer_calls = self.stats.lexer_calls.saturating_add(1);
-        let response = source_document::render(path, &source, &mut canceled)?;
+        let response = source_document::render(path, source, &mut canceled)?;
         if canceled() { return Err(AppError::Canceled.into()); }
         if self.put("source", key, response.as_str().as_bytes(), MAX_RESPONSE_BYTES, false).is_err() {
             self.stats.write_refusals = self.stats.write_refusals.saturating_add(1);

@@ -14,10 +14,11 @@ private typealias ProjectPoll = @convention(c) (UnsafeMutableRawPointer?) -> Int
     _ poll: ProjectPoll?, _ context: UnsafeMutableRawPointer?) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("fcb_atlas_layout_cancelable") private func projectCatalog(
     _ root: UnsafePointer<CChar>, _ poll: ProjectPoll?, _ context: UnsafeMutableRawPointer?) -> UnsafeMutablePointer<CChar>?
-@_silgen_name("fcb_source_document_cancelable") private func projectSource(
-    _ path: UnsafePointer<CChar>, _ poll: ProjectPoll?, _ context: UnsafeMutableRawPointer?) -> UnsafeMutablePointer<CChar>?
-@_silgen_name("fcb_source_document_cached_cancelable") private func projectCachedSource(
-    _ handle: UInt64, _ path: UnsafePointer<CChar>, _ key: UnsafeMutablePointer<UInt8>,
+@_silgen_name("fcb_project_source_document_cancelable") private func projectSource(
+    _ handle: UInt64, _ root: UnsafePointer<CChar>, _ path: UnsafePointer<CChar>, _ key: UnsafeMutablePointer<UInt8>?,
+    _ poll: ProjectPoll?, _ context: UnsafeMutableRawPointer?) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("fcb_project_read_file_cancelable") private func projectReadFile(
+    _ root: UnsafePointer<CChar>, _ path: UnsafePointer<CChar>,
     _ poll: ProjectPoll?, _ context: UnsafeMutableRawPointer?) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("fcb_source_cache_get") private func projectArtifact(
     _ handle: UInt64, _ key: UnsafePointer<CChar>, _ length: UnsafeMutablePointer<UInt64>) -> UnsafeMutablePointer<UInt8>?
@@ -132,23 +133,43 @@ enum AtlasProjectWorker {
         try check(cancellation)
         return files
     }
-    static func source(path: String, handle: UInt64 = 0, cancellation: AtlasSearchCancellation) throws -> AtlasProjectSourcePacket? {
-        try validate(path); try check(cancellation)
-        var key = [UInt8](repeating: 0, count: 32)
+    // Keep the grant and the exact catalog spelling separate through the
+    // foreign call. Rust validates and opens each member under the root.
+    // A refusal must never fall back to opening a joined absolute path.
+    private static func member(root: String, path: String, cancellation: AtlasSearchCancellation,
+        open: (UnsafePointer<CChar>, UnsafePointer<CChar>, UnsafeMutableRawPointer) -> UnsafeMutablePointer<CChar>?) throws -> Data? {
+        try validate(root); try validate(path); try check(cancellation)
         let pointer = withExtendedLifetime(cancellation) {
-            path.withCString { path in
-                if handle == 0 { return projectSource(path, poll, Unmanaged.passUnretained(cancellation).toOpaque()) }
-                return key.withUnsafeMutableBufferPointer {
-                    projectCachedSource(handle, path, $0.baseAddress!, poll, Unmanaged.passUnretained(cancellation).toOpaque())
-                }
+            root.withCString { base in
+                path.withCString { open(base, $0, Unmanaged.passUnretained(cancellation).toOpaque()) }
             }
         }
         defer { projectFreeString(pointer) }
         try check(cancellation)
         guard let pointer else { return nil }
-        let json = try boundedResponse(pointer, limit: maximumLegacyResponseBytes)
+        let data = try boundedResponse(pointer, limit: maximumLegacyResponseBytes)
         try check(cancellation)
+        return data
+    }
+    static func source(root: String, path: String, handle: UInt64 = 0,
+        cancellation: AtlasSearchCancellation) throws -> AtlasProjectSourcePacket? {
+        var key = [UInt8](repeating: 0, count: 32)
+        let data = try member(root: root, path: path, cancellation: cancellation) { base, name, context in
+            key.withUnsafeMutableBufferPointer {
+                projectSource(handle, base, name, handle == 0 ? nil : $0.baseAddress, poll, context)
+            }
+        }
+        guard let json = data else { return nil }
         return AtlasProjectSourcePacket(json: json, key: handle == 0 ? nil : key)
+    }
+    static func read(root: String, path: String, cancellation: AtlasSearchCancellation) throws -> String? {
+        let data = try member(root: root, path: path, cancellation: cancellation) { base, name, context in
+            projectReadFile(base, name, poll, context)
+        }
+        guard let data else { return nil }
+        // Keep the original UTF-8 BOM and reject any replacement decoding.
+        let text = String(decoding: data, as: UTF8.self)
+        return text.utf8.elementsEqual(data) ? text : nil
     }
     static func artifact(handle: UInt64, key: String, limit: Int, cancellation: AtlasSearchCancellation) throws -> Data? {
         try check(cancellation)

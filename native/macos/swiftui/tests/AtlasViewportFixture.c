@@ -30,11 +30,13 @@ char *fcb_project_file_catalog_cancelable(const char *root, const uint8_t *file,
 char *fcb_atlas_layout_cancelable(const char *root, poll_fn poll, void *context) {
     (void)root; (void)poll; (void)context; return NULL;
 }
-char *fcb_source_document_cancelable(const char *path, poll_fn poll, void *context) {
-    (void)path; (void)poll; (void)context; return NULL;
+char *fcb_project_read_file_cancelable(const char *root, const char *path, poll_fn poll, void *context) {
+    (void)root; (void)path; (void)poll; (void)context; assert(0 && "unexpected plain text read"); return NULL;
 }
-char *fcb_source_document_cached_cancelable(uint64_t handle, const char *path, uint8_t *key, poll_fn poll, void *context) {
-    (void)handle; (void)path; (void)key; (void)poll; (void)context; return NULL;
+char *fcb_project_source_document_cancelable(uint64_t handle, const char *root, const char *path,
+        uint8_t *key, poll_fn poll, void *context) {
+    (void)handle; (void)root; (void)path; (void)key; (void)poll; (void)context;
+    assert(0 && "unexpected live source read"); return NULL;
 }
 uint8_t *fcb_source_cache_get(uint64_t handle, const char *key, uint64_t *length) {
     (void)handle; (void)key; *length = 0; return NULL;
@@ -43,9 +45,6 @@ uint64_t fcb_source_cache_open(const char *root) {
     (void)root; assert(0 && "live cache opened during viewport artifact fixture"); return 0;
 }
 bool fcb_source_cache_close(uint64_t handle) { (void)handle; return false; }
-char *fcb_source_document_cached(uint64_t handle, const char *path, uint8_t *key) {
-    (void)handle; (void)path; (void)key; assert(0 && "legacy source capture used during viewport fixture"); return NULL;
-}
 bool fcb_source_cache_put(uint64_t handle, const char *key, const uint8_t *bytes, uint64_t length) {
     (void)handle; (void)key; (void)bytes; (void)length;
     assert(0 && "live artifact write used during viewport fixture"); return false;

@@ -69,7 +69,21 @@ impl HostText {
 /// with retained sessions; only this legacy C-text route refuses embedded NUL.
 pub fn read_text(path: &Path, max_bytes: usize, canceled: impl FnMut() -> bool)
     -> Result<HostText, HostError> {
-    let raw = read_bytes(path, max_bytes, canceled)?;
+    exact_text(read_bytes(path, max_bytes, canceled)?)
+}
+
+/// A catalog row is a relative name, never authority to open a joined path.
+/// Keep this check on the source read, including before a warm cache lookup.
+pub fn read_project_text(root: &Path, relative: &str, mut canceled: impl FnMut() -> bool)
+    -> Result<HostText, HostError> {
+    if canceled() { return Err(AppError::Canceled.into()); }
+    let member = atlas_session::file_path(relative.as_bytes()).map_err(|_| AppError::InvalidRange)?;
+    let raw = read_regular_bytes(MAX_HOST_TEXT_BYTES, MAX_HOST_TEXT_BYTES,
+        || input::open_scoped_regular(root, &member), &mut canceled)?;
+    exact_text(raw)
+}
+
+fn exact_text(raw: HostBytes) -> Result<HostText, HostError> {
     let text = String::from_utf8(raw.bytes).map_err(|_| HostError::InvalidUtf8)?;
     if text.as_bytes().contains(&0) { return Err(HostError::EmbeddedNul); }
     Ok(HostText { text, read_calls: raw.read_calls, _lease: raw._lease })
