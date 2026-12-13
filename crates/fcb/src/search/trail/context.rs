@@ -215,8 +215,7 @@ impl TrailContext {
         budget: &ResourceBudget, allocations: [ResourceAllocationId; 5], canceled: &mut impl FnMut() -> bool)
         -> Result<(), TrailContextError> {
         use std::sync::Arc;
-        use fcb_core::{DocumentGeneration, DocumentId};
-        use fcb_document::reader::{DocumentReadOptions, DocumentReader, MAX_HEADING_SEARCH_SOURCE_BYTES};
+        use fcb_document::reader::{HeadingCatalog, MAX_HEADING_SEARCH_SOURCE_BYTES};
         use crate::search::CompleteCapture;
         if capture.bytes().len() > MAX_HEADING_SEARCH_SOURCE_BYTES { self.status = TrailContextStatus::SourceLimit; return Ok(()); }
         let request = CaptureRequest::new(self.file, self.revision).map_err(|_| TrailContextError::OwnerMismatch)?;
@@ -226,18 +225,11 @@ impl TrailContext {
         };
         let source = CompleteCapture::new(request, ByteLength::new(self.source_bytes), Arc::from(capture.bytes()))
             .map_err(|_| TrailContextError::InvalidRange)?;
-        let prepared = DocumentReader::prepare(&source,
-            DocumentId::new(self.file.owner(), self.file.get()).map_err(|_| TrailContextError::InvalidLimits)?,
-            DocumentGeneration::new(self.file.owner(), self.generation.get()).map_err(|_| TrailContextError::InvalidLimits)?,
-            DocumentReadOptions { max_source_bytes: MAX_HEADING_SEARCH_SOURCE_BYTES, ..DocumentReadOptions::default() },
-            budget, allocations[3], &mut *canceled);
+        let prepared = HeadingCatalog::prepare(&source, budget, allocations[3], &mut *canceled);
         let document = match prepared {
             Ok(document) => document,
             Err(error) => { self.status = document_status(error)?; return Ok(()); }
         };
-        if let Err(error) = document.qualify_heading_source_ranges(budget, allocations[4], &mut *canceled) {
-            self.status = document_status(error)?; return Ok(());
-        }
         let Some((mut inputs, _scratch)) = self.scratch(document.headings().len(), budget, allocations[1])? else { return Ok(()); };
         for heading in document.headings() {
             check(canceled)?;

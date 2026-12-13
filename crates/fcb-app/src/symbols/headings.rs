@@ -2,9 +2,8 @@
 
 use std::sync::Arc;
 use super::*;
-use fcb::document::reader::{DocumentReadError, DocumentReadOptions, DocumentReader};
+use fcb::document::reader::{DocumentReadError, HeadingCatalog};
 use fcb::search::CompleteCapture;
-use fcb_core::{DocumentGeneration, DocumentId};
 
 /// The caller retains the verified live extent or archive member. Charge the
 /// overlapping immutable source copy before giving it to the document engine.
@@ -19,15 +18,8 @@ pub(super) fn analyze(settings: &Settings, request: CaptureRequest, path: &[u8],
         .map_err(|_| Failure::new("SYMBOL_RESOURCE_DENIED"))?;
     let capture = CompleteCapture::new(request, ByteLength::new(bytes.len() as u64), Arc::from(bytes))
         .map_err(|_| Failure::new("SYMBOL_INVALID_RANGE"))?;
-    let document = DocumentReader::prepare(&capture,
-        DocumentId::new(owner, request.file().get()).map_err(|_| Failure::new("SYMBOL_IDENTITY_EXHAUSTED"))?,
-        DocumentGeneration::new(owner, generation().get()).map_err(|_| Failure::new("SYMBOL_IDENTITY_EXHAUSTED"))?,
-        DocumentReadOptions { max_source_bytes: MAX_HEADING_SEARCH_SOURCE_BYTES, ..Default::default() },
-        budget, allocation(205), &mut *canceled)
-        .and_then(|document| {
-            document.qualify_heading_source_ranges(budget, allocation(206), &mut *canceled)?;
-            Ok(document)
-        });
+    let scratch = crate::budget::heading_budget(owner).map_err(|_| Failure::new("SYMBOL_RESOURCE_DENIED"))?;
+    let document = HeadingCatalog::prepare(&capture, &scratch, allocation(205), &mut *canceled);
     // Qualify the complete heading inventory before emitting even the first
     // result. Render-only or nested headings cannot support exact navigation.
     let document = match document {

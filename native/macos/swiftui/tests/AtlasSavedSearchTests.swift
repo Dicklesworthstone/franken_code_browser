@@ -1844,8 +1844,8 @@ import Dispatch
             _ = try decode(oversizedOccurrence, mode: .occurrences, name: .exact, needle: f.occurrenceNeedle)
         }
         var oversizedHeading = f.structurePage(40, generation: 1, mode: .headings, needle: "Café")
-        oversizedHeading["peak_source_bytes"] = "262145"
-        oversizedHeading["loaded_bytes"] = "262145"; oversizedHeading["member_bytes_read"] = "262145"
+        oversizedHeading["peak_source_bytes"] = "524289"
+        oversizedHeading["loaded_bytes"] = "524289"; oversizedHeading["member_bytes_read"] = "524289"
         rejected("larger occurrence allowance leaked into heading extraction") {
             _ = try decode(oversizedHeading, mode: .headings, needle: "Café")
         }

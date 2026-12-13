@@ -53,7 +53,7 @@ Structure options: --name-mode exact|prefix|contains --limit N --max-source-byte
 Search/structure scope: whole archive by default, or --directory PATH | --directory-hex HEX | --member NAME | --member-hex HEX.\n\
 Occurrences require whole-token names (--name-mode exact); comments and string literals participate.\n\
 Declarations are heuristic candidates; headings have qualified original-byte ranges.\n\
-Structure limits: 4096 hits; 64 MiB aggregate source; symbols 1 MiB, headings 256 KiB, occurrences 32 MiB per file.\n\
+Structure limits: 4096 hits; 64 MiB aggregate source; symbols 1 MiB, headings 512 KiB, occurrences 32 MiB per file.\n\
 Zero source allowance stops before a nonempty eligible member; zero hits probes existence.\n\
 Expressions: quoted phrases, whitespace conjunctions, -excluded terms, path: and lang:/type: filters.\n\
 Regex scans each complete UTF-8 or BOM-marked UTF-16 member separately (1 MiB input and decoded caps).\n\

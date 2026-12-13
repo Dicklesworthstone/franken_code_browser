@@ -6,7 +6,7 @@ enum AtlasWorkspaceStructureMode: String, CaseIterable, Identifiable, Sendable {
     var label: String { switch self { case .symbols: "Symbols"; case .headings: "Headings"; case .regex: "Regex" } }
     var code: UInt64 { self == .symbols ? 0 : 1 }
     var evidence: String { switch self { case .symbols: "heuristic-outline-candidate"; case .headings: "fmd-heading"; case .regex: "decoded-text-regex" } }
-    var maximumFileBytes: UInt64 { self == .headings ? 262_144 : 1024 * 1024 }
+    var maximumFileBytes: UInt64 { self == .headings ? 524_288 : 1024 * 1024 }
     var schema: String { self == .regex ? "fcb.catalog-regex/1" : "fcb.catalog-structure/1" }
 }
 

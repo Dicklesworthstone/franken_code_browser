@@ -226,7 +226,7 @@ private final class OccurrenceReports: @unchecked Sendable {
     @MainActor static func main() throws {
         check(AtlasSearchMode.occurrences.structureFileByteLimit == 33_554_432
             && AtlasSearchMode.symbols.structureFileByteLimit == 1_048_576
-            && AtlasSearchMode.headings.structureFileByteLimit == 262_144,
+            && AtlasSearchMode.headings.structureFileByteLimit == 524_288,
             "occurrence coverage must expand without enlarging declaration or heading extraction")
         try largerCapturesKeepRetainedReaders()
         try lowercaseOccurrencesKeepSubmittedPolicyAndOriginalNames()

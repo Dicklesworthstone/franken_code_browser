@@ -219,7 +219,7 @@ pub struct StructureQuery<'archive, R: Read + Seek> {
 }
 impl<'archive, R: Read + Seek> StructureQuery<'archive, R> {
     /// allocations = [result metadata, verified member, heading source copy,
-    /// extractor, heading provenance]. All leases are distinct; callers must
+    /// extractor including provenance, reserved for ABI compatibility]. All leases are distinct; callers must
     /// also keep them disjoint from the archive's retained directory lease.
     pub fn new(archive: &'archive mut PagedSnapshot<R>, needle: &str, options: StructureOptions,
         budget: &ResourceBudget, allocations: [ResourceAllocationId; 5]) -> Result<Self, StructureError> {
@@ -428,8 +428,7 @@ impl<'archive, R: Read + Seek> StructureQuery<'archive, R> {
     fn headings(&mut self, identity: MemberIdentity, request: CaptureRequest, bytes: &[u8],
         budget: &ResourceBudget, canceled: &mut impl FnMut() -> bool) -> Result<(), StructureError> {
         use std::sync::Arc;
-        use fcb_core::{DocumentGeneration, DocumentId};
-        use fcb_document::reader::{DocumentReadOptions, DocumentReader};
+        use fcb_document::reader::HeadingCatalog;
         use super::CompleteCapture;
         let owner = request.file().owner();
         let _source_lease = budget.try_reserve_managed(owner, self.allocations[2],
@@ -437,20 +436,11 @@ impl<'archive, R: Read + Seek> StructureQuery<'archive, R> {
             .map_err(|_| StructureError::ResourceDenied)?;
         let capture = CompleteCapture::new(request, ByteLength::new(bytes.len() as u64), Arc::from(bytes))
             .map_err(|_| StructureError::InvalidHit)?;
-        let options = DocumentReadOptions { max_source_bytes: self.options.mode.source_limit(), ..DocumentReadOptions::default() };
-        let prepared = DocumentReader::prepare(&capture,
-            DocumentId::new(owner, request.file().get()).map_err(|_| StructureError::IdentityExhausted)?,
-            DocumentGeneration::new(owner, self.options.generation.get()).map_err(|_| StructureError::IdentityExhausted)?,
-            options, budget, self.allocations[3], &mut *canceled);
+        let prepared = HeadingCatalog::prepare(&capture, budget, self.allocations[3], &mut *canceled);
         let document = match prepared {
             Ok(document) => document,
             Err(error) => return self.document_failure(error),
         };
-        // A bounded parsed heading is not sufficient source-coordinate proof.
-        // Qualification rejects upstream spans shifted by earlier blocks.
-        if let Err(error) = document.qualify_heading_source_ranges(budget, self.allocations[4], &mut *canceled) {
-            return self.document_failure(error);
-        }
         self.stats.files_searched += 1;
         for (ordinal, heading) in document.headings().iter().enumerate() {
             check(canceled)?;

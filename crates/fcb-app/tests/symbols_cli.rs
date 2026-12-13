@@ -538,6 +538,38 @@ fn qualified_heading_search_counts_only_documents_and_preserves_source_ranges() 
 }
 
 #[test]
+fn large_utf16_heading_search_matches_the_same_late_bytes_in_the_workspace_and_offline_archive() {
+    let fixture = Fixture::new();
+    let paragraph = format!("{}\r\n\r\n", "a".repeat(124));
+    let prefix = format!("# First 😀\r\n\r\n{}", paragraph.repeat(1100));
+    let start = utf16(&prefix, false).len();
+    assert!(start > 256 * 1024);
+    let source = utf16(&format!("{prefix}## Late title\r\n"), false);
+    fixture.file("guide.md", &source);
+    fixture.save();
+    let search = |mut args: Vec<OsString>| {
+        values(&mut args, &["--headings", "--name", "Late title", "--match", "exact"]);
+        invoke(&args, || false)
+    };
+    let live = search(fixture.workspace_args());
+    fixture.file("guide.md", b"# Changed\n");
+    let saved = search(fixture.saved_args());
+    for (exit, output) in [live, saved] {
+        assert_eq!(exit, EXIT_OK);
+        assert!(output.get("heading_count_complete").flag());
+        assert_eq!(output.get("stats").get("member_payload_bytes_read").number(), source.len() as u64);
+        let rows = output.get("candidates").array();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get("candidate_id").number(), 2);
+        assert_eq!(rows[0].get("heading_slug").text(), "late-title");
+        let range = rows[0].get("original_range");
+        assert_eq!(range.get("start").number(), start as u64);
+        let end = range.get("end").number() as usize;
+        assert!(source[start..end].starts_with(&utf16("## Late title", false)[2..]));
+    }
+}
+
+#[test]
 fn explicit_markdown_input_and_zero_row_counts_are_independent_of_suffix_and_visibility() {
     let fixture = Fixture::new();
     fixture.file("NOTES", b"# Install once\n\n# Install twice\n");

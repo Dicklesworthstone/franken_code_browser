@@ -62,8 +62,10 @@ impl AcceptedStructure {
             generation: qgen, first_file, first_revision, mode, name_mode,
             max_matches: max_hits, max_source_bytes,
         }, scope, skip_matches, case_sensitive, count_all_matches, &saved.budget, allocations)?;
+        let scratch = (mode == StructureMode::Headings)
+            .then(|| crate::budget::heading_budget(owner)).transpose()?;
         while work.state() == StructureState::Pending {
-            work.step(qgen, &saved.budget, &mut *canceled)?;
+            work.step(qgen, scratch.as_ref().unwrap_or(&saved.budget), &mut *canceled)?;
         }
         let report = work.finish()?;
         let after = saved.archive.load_stats();

@@ -76,8 +76,13 @@ or archive member explicitly treats it as Markdown regardless of its filename.
 
 Rows include the display title, canonical slug, level, path and original heading
 block byte range. UTF-8 and BOM-marked UTF-16 preserve original coordinates.
-Each document has a 256 KiB source and decoded-input ceiling. Unavailable input,
-unqualified heading provenance and budget exhaustion leave coverage partial.
+Heading search admits up to 512 KiB each of original bytes and decoded UTF-8.
+It uses FrankenMarkdown's source map without laying out a preview, so a long
+code block can exceed the preview's line limit and still allow navigation to
+a later heading. The worker checks all block ranges before publishing any rows.
+Documents with more than 8,192 top-level blocks, 4,096 headings or 32,768 map
+elements leave coverage partial, as do unavailable input, unqualified source
+ranges or an exhausted parser budget.
 The `--limit` option controls displayed rows. A lower row limit still permits
 a complete count when every eligible document was qualified, including when
 `--limit 0` suppresses all rows. Check `heading_count_complete`,
@@ -2733,7 +2738,7 @@ and byte offset to inspect source.
 `--limit` accepts 0–4096 (default 100); zero probes existence without retaining
 a row. `--max-source-bytes` accepts 0–67,108,864 bytes (default 64 MiB) across
 all loaded members. Per-member extraction limits are 1 MiB for symbols,
-256 KiB for headings, and 32 MiB for occurrences. Occurrence extraction uses
+512 KiB for headings, and 32 MiB for occurrences. Occurrence extraction uses
 bounded decoder windows across each complete captured member, including bytes
 after the displayed result window. Source, extraction and
 metadata limits, unavailable members, unsupported inputs, incomplete archive

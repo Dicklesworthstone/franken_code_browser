@@ -42,7 +42,7 @@ import SwiftUI
             queryControls
             Text(model.regexOnly
                 ? "Discovery continues beyond the atlas file-count limit. Regex examines complete files with original and decoded text up to 1 MiB each. Oversized, unsupported and work-limited files remain explicit incomplete coverage. Matches are case-sensitive and do not overlap."
-                : "Discovery continues beyond the atlas file-count limit. Turn off Match case to compare names using Unicode lowercase. Symbols use complete files up to 1 MiB, with up to 65,536 physical lines; Markdown headings use complete files up to 256 KiB. Larger or unsupported files remain explicit incomplete coverage.")
+                : "Discovery continues beyond the atlas file-count limit. Turn off Match case to compare names using Unicode lowercase. Symbols use complete files up to 1 MiB with up to 65,536 physical lines. Markdown headings admit up to 512 KiB of original and decoded text. Coverage shows larger or unsupported files.")
                 .font(.caption).foregroundStyle(.secondary)
             if model.regexOnly {
                 Text("Supported: groups, alternation, character classes, . * + ? and ASCII \\d \\w \\s. ^ and $ anchor the complete input; dot excludes line feed. Empty matches, flags, lookaround, backreferences and counted or lazy repeats are refused.")

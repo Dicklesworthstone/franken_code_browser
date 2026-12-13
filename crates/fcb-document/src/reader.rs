@@ -15,15 +15,17 @@ use crate::{DocumentBudgets, DocumentError, DocumentFlowLine, DocumentSession,
     SourceSpan, TextSelectionRange};
 
 mod heading_provenance;
+mod heading_catalog;
+pub use heading_catalog::HeadingCatalog;
 mod source_encoding;
 pub(crate) use source_encoding::DocumentSourceEncoding;
 
 /// Opt-in ceiling for both captured bytes and decoded parser input. The
 /// ordinary read options retain their smaller 64 KiB default.
 pub const MAX_DOCUMENT_SOURCE_BYTES: usize = 512 * 1024;
-/// Automatic workspace heading extraction retains its separate source bound;
-/// admitting a larger retained preview does not expand background search work.
-pub const MAX_HEADING_SEARCH_SOURCE_BYTES: usize = 256 * 1024;
+/// Independent limit on original and decoded bytes for heading search. The
+/// catalog does not need a rendered preview or its flow-line allowance.
+pub const MAX_HEADING_SEARCH_SOURCE_BYTES: usize = 512 * 1024;
 pub const MAX_DOCUMENT_WINDOW_LINES: usize = 1024;
 const MAX_DOCUMENT_PARSE_WORKSPACE_BYTES: usize = 256 * 1024 * 1024;
 

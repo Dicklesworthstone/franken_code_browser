@@ -6,15 +6,13 @@
 //! at most one admitted file. Legacy extraction is bounded synchronous worker
 //! work, bracketed by cancellation, rather than a fixed-duration UI callback.
 
-use fcb::document::reader::{DocumentReadError, DocumentReadOptions, DocumentReader,
-    MAX_HEADING_SEARCH_SOURCE_BYTES};
+use fcb::document::reader::{DocumentReadError, HeadingCatalog, MAX_HEADING_SEARCH_SOURCE_BYTES};
 use fcb::search::index::export::LiteralCandidate;
 use fcb::search::{CaptureRequest, CapturedSymbols, QueryGeneration, QueryOptions, SearchMode, UnicodeNormalization, SymbolError,
     SymbolLanguage, SymbolNameMode, MAX_SYMBOL_ITEMS, MAX_SYMBOL_SOURCE_BYTES};
 use fcb::search::symbols::{CapturedReferences, ReferenceError, MAX_REFERENCE_ITEMS,
     OwnedQualifiedSymbolName, QualifiedSymbolName, symbol_name_matches, symbol_name_match_scratch_bytes,
     MAX_REFERENCE_SOURCE_BYTES, validate_reference_name};
-use fcb_core::{DocumentGeneration, DocumentId};
 use crate::workspace;
 use super::*;
 use super::progressive::SearchExecution;
@@ -184,7 +182,6 @@ impl StructureRow {
 pub(super) struct StructureWork {
     options: AtlasStructureOptions,
     extract_id: ResourceAllocationId,
-    qualification_id: ResourceAllocationId,
     io: workspace::IoCounts,
     indexed: Option<IndexedStructureWork>,
 }
@@ -318,7 +315,6 @@ impl RetainedAtlasSearch {
         self.pending = None;
         let state_id = self.next_id()?;
         let extract_id = self.next_id()?;
-        let qualification_id = self.next_id()?;
         let lease = self.budget.try_reserve_managed(self.manifest.owner(), state_id, ByteLength::new(charge as u64))
             .map_err(|_| AppError::Admission)?;
         let scope_files = scope.freeze(atlas, eligible_files, &mut canceled)?;
@@ -348,7 +344,7 @@ impl RetainedAtlasSearch {
             last_step_files: 0, last_step_bytes: 0, last_step_calls: 0, index_usage, live_window: None, _lease: lease };
         let command = if indexed.is_some() { "begin-indexed-structure" } else { "begin-structure" };
         let work = SearchWork { snapshot, execution: SearchExecution::Structure(StructureWork {
-            options, extract_id, qualification_id, io: workspace::IoCounts::default(), indexed }) };
+            options, extract_id, io: workspace::IoCounts::default(), indexed }) };
         let response = self.work_response(atlas, &work, command, &mut canceled)?;
         self.validate(atlas)?; check(&mut canceled)?;
         self.pending = Some(work);
@@ -544,34 +540,25 @@ impl RetainedAtlasSearch {
                 if references.output_limited() { candidate.truncated = true; }
             }
             AtlasStructureMode::Headings => {
-                let document = match DocumentReader::prepare(&capture,
-                    DocumentId::new(owner, file.get()).map_err(|_| AtlasSearchError::IdentityExhausted)?,
-                    DocumentGeneration::new(owner, candidate.generation).map_err(|_| AtlasSearchError::IdentityExhausted)?,
-                    DocumentReadOptions { max_source_bytes: work.options.limits.max_file_bytes,
-                        ..DocumentReadOptions::default() }, &self.budget, work.extract_id,
-                    || canceled() || atlas.validate_active().is_err()) {
-                    Ok(document) => document,
-                    Err(DocumentReadError::Canceled) => return Err(AtlasSearchError::Canceled),
-                    Err(error) => { candidate.unavailable(file, error.code()); return Ok(()); }
-                };
-                // A rendered heading is not yet source-coordinate evidence.
-                // Qualify the whole target before retaining any result row;
-                // otherwise a shifted earlier block can point a later heading
-                // at unrelated bytes even when its range is within the capture.
-                let qualified = document.qualify_heading_source_ranges(&self.budget, work.qualification_id,
+                let scratch = crate::budget::heading_budget(owner)?;
+                let prepared = HeadingCatalog::prepare_with_limit(&capture, work.options.limits.max_file_bytes,
+                    &scratch, work.extract_id,
                     || canceled() || atlas.validate_active().is_err());
                 self.validate(atlas)?; check(canceled)?;
-                if let Err(error) = qualified {
-                    if error == DocumentReadError::Canceled { return Err(AtlasSearchError::Canceled); }
-                    let query = candidate.structure.as_mut().ok_or(AtlasSearchError::WrongAtlas)?;
-                    match error {
-                        DocumentReadError::EngineBudget | DocumentReadError::ResourceDenied
-                            | DocumentReadError::SourceLimit => query.extraction_limited_files += 1,
-                        _ => query.unsupported_files += 1,
+                let document = match prepared {
+                    Ok(document) => document,
+                    Err(DocumentReadError::Canceled) => return Err(AtlasSearchError::Canceled),
+                    Err(error) => {
+                        let query = candidate.structure.as_mut().ok_or(AtlasSearchError::WrongAtlas)?;
+                        match error {
+                            DocumentReadError::EngineBudget | DocumentReadError::ResourceDenied
+                                | DocumentReadError::SourceLimit => query.extraction_limited_files += 1,
+                            _ => query.unsupported_files += 1,
+                        }
+                        candidate.unavailable(file, error.code());
+                        return Ok(());
                     }
-                    candidate.unavailable(file, error.code());
-                    return Ok(());
-                }
+                };
                 candidate.scanned += 1;
                 for (ordinal, heading) in document.headings().iter().enumerate() {
                     check(canceled)?;

@@ -15,14 +15,14 @@ mod tests;
 
 use std::{mem::size_of, path::Path, sync::Arc};
 use fcb::{ArenaOwnerId, ByteLength, ByteRange, FileId, QueryGeneration, SourceRevision};
-use fcb::document::reader::{DocumentReadError, DocumentReadOptions, DocumentReader, MAX_HEADING_SEARCH_SOURCE_BYTES};
+use fcb::document::reader::{DocumentReadError, HeadingCatalog, MAX_HEADING_SEARCH_SOURCE_BYTES};
 use fcb::search::{CapturedSymbols, CompleteCapture, SymbolError, SymbolLanguage,
     SymbolNameMode, MAX_SYMBOL_ITEMS, MAX_SYMBOL_SOURCE_BYTES};
 use fcb::search::symbols::{OwnedQualifiedSymbolName, QualifiedSymbolName,
     symbol_name_matches, symbol_name_match_scratch_bytes};
 use fcb::source::{CaptureRequest, NormalizedPath, RootGrant, SourceError};
 use fcb::store::{Sha256, Sha256Digest};
-use fcb_core::{DocumentGeneration, DocumentId, ResourceLease};
+use fcb_core::ResourceLease;
 use crate::{AppError, workspace};
 use crate::output::OutputError;
 use super::{CatalogDiscoveryPolicy, CatalogSession, CatalogSessionError};
@@ -365,7 +365,6 @@ impl CatalogStructureSearchSession {
         let mut extracted = Extracted { rows: reserve(remaining)?, matches: 0, window_matches: 0,
             metadata_bytes: 0, metadata_omitted: 0, limited: None };
         let extract_id = self.catalog.next_id()?;
-        let qualification_id = self.catalog.next_id()?;
         let catalog = &self.catalog;
         let extraction = match self.options.mode {
             CatalogStructureSearchMode::Symbols => {
@@ -395,29 +394,20 @@ impl CatalogStructureSearchSession {
                 }
             }
             CatalogStructureSearchMode::Headings => {
-                let document_id = DocumentId::new(owner, candidate.file.get()).map_err(|_| CatalogStructureSearchError::IdentityExhausted)?;
-                let document_generation = DocumentGeneration::new(owner, self.generation.get()).map_err(|_| CatalogStructureSearchError::IdentityExhausted)?;
-                match DocumentReader::prepare(&capture, document_id, document_generation,
-                    DocumentReadOptions { max_source_bytes: source_limit, ..DocumentReadOptions::default() },
-                    &catalog.budget, extract_id, || canceled() || catalog.validate_active().is_err()) {
+                let scratch = crate::budget::heading_budget(owner)?;
+                match HeadingCatalog::prepare(&capture, &scratch, extract_id,
+                    || canceled() || catalog.validate_active().is_err()) {
                     Ok(document) => {
-                        match document.qualify_heading_source_ranges(&catalog.budget, qualification_id,
-                            || canceled() || catalog.validate_active().is_err()) {
-                            Ok(()) => {
-                                for (ordinal, heading) in document.headings().iter().enumerate() {
-                                    check(canceled)?;
-                                    if !matches_name(&heading.title, &self.needle, self.options.name_mode,
-                                        self.options.scope.case_sensitive(), canceled)? { continue; }
-                                    let range = document.original_span(heading.source_span)
-                                        .map_err(|_| CatalogStructureSearchError::InvalidLimits)?;
-                                    self.stage_row(&mut extracted, remaining, capture.bytes().len(), ordinal as u64 + 1,
-                                        range, range, &heading.title, "heading", "markdown", Some(&heading.slug), None, false)?;
-                                }
-                                Ok(())
-                            }
-                            Err(DocumentReadError::Canceled) => return Err(CatalogStructureSearchError::Canceled),
-                            Err(error) => Err((document_problem(error), error.code())),
+                        for (ordinal, heading) in document.headings().iter().enumerate() {
+                            check(canceled)?;
+                            if !matches_name(&heading.title, &self.needle, self.options.name_mode,
+                                self.options.scope.case_sensitive(), canceled)? { continue; }
+                            let range = document.original_span(heading.source_span)
+                                .map_err(|_| CatalogStructureSearchError::InvalidLimits)?;
+                            self.stage_row(&mut extracted, remaining, capture.bytes().len(), ordinal as u64 + 1,
+                                range, range, &heading.title, "heading", "markdown", Some(&heading.slug), None, false)?;
                         }
+                        Ok(())
                     }
                     Err(DocumentReadError::Canceled) => return Err(CatalogStructureSearchError::Canceled),
                     Err(error) => Err((document_problem(error), error.code())),

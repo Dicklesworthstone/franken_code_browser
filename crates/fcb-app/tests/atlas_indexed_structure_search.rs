@@ -378,6 +378,39 @@ fn capture_caps_bad_encoding_and_work_budget_produce_truthful_partial_symbol_cov
 }
 
 #[test]
+fn large_heading_search_opens_the_exact_late_capture_after_the_index_and_live_path_change() {
+    let mode = AtlasStructureMode::Headings;
+    assert_eq!(mode.source_limit(), 512 * 1024);
+    let paragraph = format!("{}\r\n\r\n", "a".repeat(124));
+    let mut source = format!("\u{feff}# Launch\r\n\r\n{}", paragraph.repeat(2176));
+    let tail = source.len();
+    assert!(tail > 256 * 1024);
+    source.push_str("## Launch\r\n");
+    let fixture = Fixture::new(&[("manual.md", source.as_bytes())]);
+    let atlas = fixture.open();
+    let mut search = RetainedAtlasSearch::new(&atlas).unwrap();
+    search.prepare_index(&atlas, 1, index_options(), || false).unwrap();
+    fs::write(fixture.0.join("manual.md"), b"# Different\n").unwrap();
+    search.begin_indexed_structure(&atlas, 2, 1, "Launch", AtlasSearchScope::all(),
+        options(mode), || false).unwrap();
+    let page = finish(&mut search, &atlas, 2);
+    count(&page, "structure_file_byte_limit", 512 * 1024);
+    count(&page, "verification_source_bytes", source.len() as u64);
+    count(&page, "retained_hits", 2);
+    assert!(page.contains("\"search_complete\":true"));
+    assert!(page.contains("\"heading_slug\":\"launch-2\""));
+    let hit = search.hit(&atlas, 2, 2).unwrap();
+    assert_eq!(hit.original_range.start().get(), tail as u64);
+    search.clear_index(&atlas, 3, || false).unwrap();
+    let (reader, receipt) = search.open_reader(&atlas, ArenaOwnerId::new(31627).unwrap(),
+        2, 2, || false).unwrap();
+    assert_eq!(reader.capture().bytes(), source.as_bytes());
+    assert!(receipt.as_str().contains("\"source_reopened\":false"));
+    let (start, end) = hit.original_range.as_usize_bounds().unwrap();
+    assert!(reader.capture().bytes()[start..end].starts_with(b"## Launch"));
+}
+
+#[test]
 fn a_captured_markdown_file_beyond_the_heading_limit_costs_no_verification_bytes() {
     let mode = AtlasStructureMode::Headings;
     let oversized = vec![b' '; mode.source_limit() + 1];

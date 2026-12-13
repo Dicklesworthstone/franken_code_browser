@@ -43,56 +43,9 @@ impl DocumentReader<'_> {
         let parsed = parse(source, &mut canceled)?;
         if parsed.blocks.len() > self.options.max_blocks { return Err(DocumentReadError::EngineBudget); }
         if parsed.blocks.len() != self.output.consumed_blocks { return Err(DocumentReadError::InvalidOutput); }
-        let mut previous_end = 0;
-        let mut headings = 0;
-        let mut nodes = 0;
-        for (index, block) in parsed.blocks.iter().enumerate() {
-            check(&mut canceled)?;
-            let span = block.span;
-            if span.start < previous_end || span.start >= span.end { return Err(DocumentReadError::InvalidOutput); }
-            let gap = source.get(previous_end..span.start).ok_or(DocumentReadError::InvalidOutput)?;
-            empty_gap(gap, &lease, charge, &mut canceled)?;
-            let slice = source.get(span.start..span.end).ok_or(DocumentReadError::InvalidOutput)?;
-            // The current upstream catalog omits nested headings entirely.
-            // Refuse incomplete catalogs rather than report those slugs missing.
-            // Bound structural depth before invoking recursive AST equality.
-            if nested_heading(&block.node, 0, &mut nodes)? { return Err(DocumentReadError::InvalidOutput); }
-            let isolated = reparse(slice, &lease, charge, &mut canceled)?;
-            if isolated.blocks.len() != 1 { return Err(DocumentReadError::InvalidOutput); }
-            let mut slice_nodes = 0;
-            if nested_heading(&isolated.blocks[0].node, 0, &mut slice_nodes)?
-                || isolated.blocks[0].node != block.node { return Err(DocumentReadError::InvalidOutput); }
-            if let Block::Heading { level, .. } = &block.node {
-                let heading = self.headings().get(headings).ok_or(DocumentReadError::InvalidOutput)?;
-                if heading.block_index != index || heading.level != *level || heading.source_span != span
-                    || !heading.origin.is_primary() { return Err(DocumentReadError::InvalidOutput); }
-                headings += 1;
-            }
-            previous_end = span.end;
-        }
-        empty_gap(source.get(previous_end..).ok_or(DocumentReadError::InvalidOutput)?,
-            &lease, charge, &mut canceled)?;
-        // No isolated AST survives the loop or empty_gap. Only the original
-        // full AST and bounded metadata remain live during the map audit.
-        lease.reconcile(ByteLength::new(charge as u64)).map_err(|_| DocumentReadError::ResourceDenied)?;
-        if headings != self.headings().len() { return Err(DocumentReadError::InvalidOutput); }
-        // Enclosing-block consumers must never fall back to an element outside
-        // the verified block catalog. This does not certify glyph provenance.
+        audit_blocks(source, &parsed, &lease, charge, &mut canceled)?;
+        audit_map(source, &parsed, &self.output.source_map, &mut canceled)?;
         let elements = self.output.source_map.elements();
-        let mut rendered_end = 0;
-        for element in elements {
-            check(&mut canceled)?;
-            let block = parsed.blocks.get(element.block_index).ok_or(DocumentReadError::InvalidOutput)?;
-            if !element.source_ranges.origin().is_primary() || element.rendered_range.start < rendered_end
-                || self.rendered_text().get(element.rendered_range.start..element.rendered_range.end).is_none() {
-                return Err(DocumentReadError::InvalidOutput);
-            }
-            rendered_end = element.rendered_range.end;
-            for span in element.source_ranges.spans() {
-                if span.start < block.span.start || span.end > block.span.end
-                    || source.get(span.start..span.end).is_none() { return Err(DocumentReadError::InvalidOutput); }
-            }
-        }
         // Qualify the existing upstream flow association without claiming
         // inline/glyph accuracy: each row must name exactly its overlapping
         // rendered elements and their original enclosing range. This is a
@@ -121,7 +74,75 @@ impl DocumentReader<'_> {
     }
 }
 
-fn parse(source: &str, canceled: &mut impl FnMut() -> bool) -> Result<SpannedDocument, DocumentReadError> {
+/// The catalog and renderer use the same whole-source audit. Neither may
+/// publish an isolated heading while an earlier block has an invalid span.
+pub(super) fn audit_blocks(source: &str, parsed: &SpannedDocument, lease: &ResourceLease,
+    charge: usize, canceled: &mut impl FnMut() -> bool) -> Result<(), DocumentReadError> {
+    let mut previous_end = 0;
+    let mut nodes = 0;
+    for block in &parsed.blocks {
+        check(canceled)?;
+        let span = block.span;
+        if span.start < previous_end || span.start >= span.end { return Err(DocumentReadError::InvalidOutput); }
+        let gap = source.get(previous_end..span.start).ok_or(DocumentReadError::InvalidOutput)?;
+        empty_gap(gap, lease, charge, canceled)?;
+        let slice = source.get(span.start..span.end).ok_or(DocumentReadError::InvalidOutput)?;
+        // The current upstream catalog omits nested headings entirely.
+        // Refuse incomplete catalogs rather than report those slugs missing.
+        // Bound structural depth before invoking recursive AST equality.
+        if nested_heading(&block.node, 0, &mut nodes)? { return Err(DocumentReadError::InvalidOutput); }
+        let isolated = reparse(slice, lease, charge, canceled)?;
+        if isolated.blocks.len() != 1 { return Err(DocumentReadError::InvalidOutput); }
+        let mut slice_nodes = 0;
+        if nested_heading(&isolated.blocks[0].node, 0, &mut slice_nodes)?
+            || isolated.blocks[0].node != block.node { return Err(DocumentReadError::InvalidOutput); }
+        previous_end = span.end;
+    }
+    empty_gap(source.get(previous_end..).ok_or(DocumentReadError::InvalidOutput)?,
+        lease, charge, canceled)?;
+    // No isolated AST survives the loop or empty_gap. Only the original
+    // full AST and bounded metadata remain live during the map audit.
+    lease.reconcile(ByteLength::new(charge as u64)).map_err(|_| DocumentReadError::ResourceDenied)?;
+    check(canceled)
+}
+
+pub(super) fn audit_map(source: &str, parsed: &SpannedDocument, map: &crate::DocumentSourceMap,
+    canceled: &mut impl FnMut() -> bool) -> Result<(), DocumentReadError> {
+    if map.source_len() != source.len() { return Err(DocumentReadError::InvalidOutput); }
+    let mut headings = 0;
+    for (index, block) in parsed.blocks.iter().enumerate() {
+        check(canceled)?;
+        if let Block::Heading { level, .. } = &block.node {
+            let heading = map.headings().get(headings).ok_or(DocumentReadError::InvalidOutput)?;
+            if heading.block_index != index || heading.level != *level || heading.source_span != block.span
+                || !heading.origin.is_primary() || !map.rendered_text().is_char_boundary(heading.rendered_offset) {
+                return Err(DocumentReadError::InvalidOutput);
+            }
+            headings += 1;
+        }
+    }
+    if headings != map.headings().len() { return Err(DocumentReadError::InvalidOutput); }
+    // Enclosing-block consumers must never fall back to an element outside
+    // the verified block catalog. This does not certify glyph provenance.
+    let elements = map.elements();
+    let mut rendered_end = 0;
+    for element in elements {
+        check(canceled)?;
+        let block = parsed.blocks.get(element.block_index).ok_or(DocumentReadError::InvalidOutput)?;
+        if !element.source_ranges.origin().is_primary() || element.rendered_range.start < rendered_end
+            || map.rendered_text().get(element.rendered_range.start..element.rendered_range.end).is_none() {
+            return Err(DocumentReadError::InvalidOutput);
+        }
+        rendered_end = element.rendered_range.end;
+        for span in element.source_ranges.spans() {
+            if span.start < block.span.start || span.end > block.span.end
+                || source.get(span.start..span.end).is_none() { return Err(DocumentReadError::InvalidOutput); }
+        }
+    }
+    check(canceled)
+}
+
+pub(super) fn parse(source: &str, canceled: &mut impl FnMut() -> bool) -> Result<SpannedDocument, DocumentReadError> {
     check(canceled)?;
     // Upstream strips frontmatter from its AST but not its span collector.
     // This also refuses a gap/slice whose standalone parse would reinterpret

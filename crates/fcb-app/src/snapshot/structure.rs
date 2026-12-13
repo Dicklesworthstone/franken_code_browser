@@ -31,8 +31,11 @@ pub(super) fn execute(settings: &Settings, out: &mut Output, budget: &ResourceBu
     let mut query = StructureQuery::new_scoped_page(&mut archive, name, options, scope, settings.skip_matches,
         !settings.ignore_case, settings.count_all_matches, budget,
         [allocation(160), allocation(161), allocation(162), allocation(163), allocation(164)])?;
+    let scratch = (mode == StructureMode::Headings)
+        .then(|| crate::budget::heading_budget(generation().owner())).transpose()
+        .map_err(|_| Failure::new("STRUCTURE_RESOURCE_DENIED"))?;
     while query.state() == StructureState::Pending {
-        query.step(generation(), budget, &mut *canceled)?;
+        query.step(generation(), scratch.as_ref().unwrap_or(budget), &mut *canceled)?;
     }
     let report = query.finish()?;
     if canceled() { return Err(Failure::canceled()); }

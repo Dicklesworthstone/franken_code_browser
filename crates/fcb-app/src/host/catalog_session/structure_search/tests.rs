@@ -3,6 +3,8 @@
 use super::*;
 use std::{fs, path::PathBuf, sync::atomic::{AtomicU64, Ordering}};
 use fcb::ByteOffset;
+use fcb::document::reader::{DocumentReadOptions, DocumentReader};
+use fcb_core::{DocumentGeneration, DocumentId};
 use super::super::super::atlas_search::AtlasSearchPathKind;
 
 fn fixture(label: &str) -> PathBuf {
@@ -144,6 +146,30 @@ fn heading_agrees_with_public_oracle(session: &CatalogStructureSearchSession, hi
     let heading = &document.headings()[hit.row.candidate_id as usize - 1];
     hit.row.selected == document.original_span(heading.source_span).unwrap()
         && hit.row.name == heading.title && hit.row.heading_slug.as_deref() == Some(heading.slug.as_str())
+}
+
+#[test]
+fn late_headings_in_large_documents_survive_replacement_and_over_limit_is_partial() {
+    let root = fixture("late-heading");
+    let prefix = format!("```text\n{}\n```\n\n", "a".repeat(300 * 1024));
+    let text = format!("{prefix}# Late marker\n");
+    fs::write(root.join("long.md"), &text).unwrap();
+    let options = CatalogStructureSearchOptions::new(CatalogStructureSearchMode::Headings);
+    let mut session = CatalogStructureSearchSession::open(owner(78529), &root, 1, "Late", options.clone(), || false).unwrap();
+    drain(&mut session);
+    assert!(session.complete());
+    assert_eq!(session.matches_seen, 1);
+    fs::write(root.join("long.md"), "replaced").unwrap();
+    let hit = &session.hits[0];
+    assert_eq!(hit.row.selected.start().get(), prefix.len() as u64);
+    assert_eq!(hit.row.heading_slug.as_deref(), Some("late-marker"));
+    assert!(selected_bytes(hit).starts_with(b"# Late marker"));
+    fs::write(root.join("long.md"), vec![b'x'; MAX_HEADING_SEARCH_SOURCE_BYTES + 1]).unwrap();
+    let mut next = CatalogStructureSearchSession::open(owner(78530), &root, 2, "Late", options, || false).unwrap();
+    drain(&mut next);
+    assert!(!next.complete());
+    assert_eq!(next.matches_seen, 0);
+    assert_eq!(next.io.bytes, 0);
 }
 
 #[test]

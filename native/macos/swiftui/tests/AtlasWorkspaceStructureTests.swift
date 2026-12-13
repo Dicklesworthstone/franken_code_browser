@@ -413,7 +413,7 @@ import Foundation
         }
         var excessiveHeading = WorkspaceStructureFixture.page(owner: owner, request: headings)
         var headingRows = excessiveHeading["hits"] as! [[String: Any]]
-        headingRows[0]["source_length"] = "262145"; excessiveHeading["hits"] = headingRows
+        headingRows[0]["source_length"] = "524289"; excessiveHeading["hits"] = headingRows
         refuse(excessiveHeading, request: headings)
 
         let readerOwner = owner + 100

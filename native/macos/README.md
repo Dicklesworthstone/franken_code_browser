@@ -906,7 +906,7 @@ working-tree paths.
 | Mode | Matching and evidence | Per-member source limit |
 | --- | --- | --- |
 | Symbols | Exact, prefix, or contains matching against shared outline names, including qualified names. Rust, Python, JavaScript, TypeScript, Go, C/C++, Swift, Java and C# declarations are heuristic candidates. | 1 MiB |
-| Headings | Exact, prefix, or contains matching against FrankenMarkdown heading titles. Results retain duplicate-aware slugs and qualified original source ranges. | 256 KiB |
+| Headings | Exact, prefix, or contains matching against FrankenMarkdown heading titles. Results retain duplicate-aware slugs and qualified original source ranges. | 512 KiB of original and decoded UTF-8 source |
 | Occurrences | One exact identifier token, including spelling matches in declarations, comments and string literals. Supported UTF-8 and BOM-marked UTF-16 keep their original byte coordinates. | 32 MiB |
 
 Symbols and retained-reader **Outline** independently admit up to **1 MiB** of
@@ -2025,7 +2025,8 @@ copy already accepted by the Reading Desk remains independently owned there.
 The default total source-read allowance is **256 MiB**, with **1 GiB** and
 **4 GiB** choices. Per-file extraction currently admits complete symbol sources
 up to **1 MiB** of original and decoded text and **65,536 physical lines**, while
-Markdown sources remain limited to **256 KiB**. Symbol output remains bounded
+Markdown heading search admits **512 KiB** each of original and decoded text.
+It uses the upstream source map independently of preview layout. Symbol output remains bounded
 at **4,096 candidates** per file. At most **256 result rows** and **32 MiB of matching source** are retained independently of the scan
 allowance. Counts continue after row storage fills. Unsupported, oversized,
 unavailable and extraction-limited files, missing visible-scope members,
