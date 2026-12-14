@@ -1244,7 +1244,8 @@ a leading U+FEFF inside a far window remains content. Stdin requires EOF within
 its admitted byte cap.
 
 Workspace regex uses **direct exact scans of complete captures**. It does not
-reuse a substring index or infer a required literal from the pattern.
+reuse a substring index. The compiled necessary-literal checks described below
+can prove a captured member has no match before running the full verifier.
 `strategy: "exact-captured-regex-scan"` and `index_skipped_files: "0"` make that
 choice explicit. `anchor_scope: "whole-captured-member"` applies separately to
 each admitted member. Workspace discovery and repository-ignore permissions
@@ -1299,6 +1300,16 @@ when their worst-case comparison cost fits a quarter of the normal instruction
 count. Each comparison consumes one work unit. A possible match still requires
 the full verifier with the remaining budget. A cutoff during either stage
 leaves the count incomplete.
+
+These necessary conditions use short-circuit Boolean evaluation: a missing
+required term stops its conjunction, and a possible alternative stops its
+disjunction. For `load.*config|save.*result`, a missing `load` skips the `config`
+probe, but the `save` alternative must still be considered. A possible
+alternative always proceeds to exact matching. Skipped probes consume no scan
+work, so an already-proven absence can complete within the remaining allowance.
+The bounded plan is linked once during compilation and allocates no memory
+during evaluation. Complete-capture, continuous and captured-index routes use
+the same plan; uncertain decoding and optional terms cannot certify absence.
 
 Use `--skip-matches N` with `--limit N` to retain a later page from the
 same search. In a workspace the offset spans completely scanned captures in

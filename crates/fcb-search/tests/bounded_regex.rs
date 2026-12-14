@@ -17,13 +17,13 @@ fn utf16(text: &str, little: bool) -> Vec<u8> {
 }
 
 #[test]
-fn large_absent_unbounded_expression_finishes_under_one_probe_pass_per_term() {
+fn large_absent_unbounded_expression_finishes_after_one_missing_required_term() {
     let pattern = RegexPattern::compile(r"start.{96,}finish").unwrap();
     assert_eq!(pattern.max_match_scalars(), None);
     let bytes = vec![b'x'; MAX_REGEX_SOURCE_BYTES];
     // Full reverse analysis alone would exceed the normal per-source limit.
     assert!(pattern.state_count() * bytes.len() > RegexOptions::default().max_transitions as usize);
-    let probes = 2 * (bytes.len() - 2) as u64;
+    let probes = (bytes.len() - 2) as u64;
     for limit in [0, 1, 1024, probes - 1, probes] {
         let options = RegexOptions { max_transitions: limit, ..RegexOptions::default() };
         let result = scan_regex_capture(&bytes, &pattern, options, || false).unwrap();

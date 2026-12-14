@@ -9,12 +9,14 @@ const MAX_PROBES: usize = 16;
 #[derive(Debug)]
 enum Op {
     Contains(usize, usize),
-    Both,
-    Either,
+    Both(usize, usize),
+    Either(usize, usize),
 }
 
-/// Postfix program over ranges of a single string. A missing condition means
-/// "unknown". It may be dropped from a conjunction, never from a disjunction.
+/// Bounded Boolean tree over ranges of a single string. A missing condition
+/// means "unknown". It may be dropped from a conjunction, never a disjunction.
+/// Postfix extraction is linked once, so evaluating a decisive branch skips
+/// all unnecessary probes without allocating or traversing their subtrees.
 #[derive(Debug)]
 pub(in crate::regex) struct LiteralPlan {
     text: String,
@@ -28,31 +30,45 @@ impl LiteralPlan {
         plan.text.try_reserve_exact(bytes).map_err(|_| RegexError::AllocationFailed)?;
         reserve(&mut plan.program, MAX_PROBES * 2 - 1)?;
         plan.expression(nodes, root);
+        plan.link();
         Ok(plan)
     }
 
     pub(in crate::regex) fn count(&self) -> usize { self.probes }
 
     pub(in crate::regex) fn evaluate(&self, mut present: impl FnMut(&str) -> bool) -> Option<bool> {
-        if self.program.is_empty() { return None; }
-        let mut stack = [false; MAX_PROBES];
+        let root = self.program.len().checked_sub(1)?;
+        Some(self.evaluate_at(root, &mut present))
+    }
+
+    fn evaluate_at(&self, root: usize, present: &mut impl FnMut(&str) -> bool) -> bool {
+        // At most sixteen probes and fifteen binary nodes, all linked backward.
+        match self.program[root] {
+            Op::Contains(start, end) => present(&self.text[start..end]),
+            Op::Both(left, right) => self.evaluate_at(left, present) && self.evaluate_at(right, present),
+            Op::Either(left, right) => self.evaluate_at(left, present) || self.evaluate_at(right, present),
+        }
+    }
+
+    fn link(&mut self) {
+        let mut roots = [0; MAX_PROBES];
         let mut depth = 0;
-        for op in &self.program {
-            match *op {
-                Op::Contains(start, end) => {
-                    stack[depth] = present(&self.text[start..end]);
+        for (index, op) in self.program.iter_mut().enumerate() {
+            match op {
+                Op::Contains(..) => {
+                    roots[depth] = index;
                     depth += 1;
                 }
-                Op::Both | Op::Either => {
+                Op::Both(left, right) | Op::Either(left, right) => {
+                    debug_assert!(depth >= 2);
                     depth -= 1;
-                    let right = stack[depth];
-                    if matches!(op, Op::Both) { stack[depth - 1] &= right; }
-                    else { stack[depth - 1] |= right; }
+                    *left = roots[depth - 1];
+                    *right = roots[depth];
+                    roots[depth - 1] = index;
                 }
             }
         }
-        debug_assert_eq!(depth, 1);
-        Some(stack[0])
+        debug_assert_eq!(depth, usize::from(!self.program.is_empty()));
     }
 
     fn expression(&mut self, nodes: &[Node], root: usize) -> bool {
@@ -68,7 +84,7 @@ impl LiteralPlan {
         if self.text.len() - run < 3 || self.probes == MAX_PROBES { return; }
         self.program.push(Op::Contains(run, self.text.len()));
         self.probes += 1;
-        if *have_term { self.program.push(Op::Both); }
+        if *have_term { self.program.push(Op::Both(0, 0)); }
         *have_term = true;
     }
 
@@ -89,7 +105,7 @@ impl LiteralPlan {
                     NodeKind::Alt(left, right) => {
                         let mark = (self.program.len(), self.probes);
                         if self.expression(nodes, left) && self.expression(nodes, right) {
-                            self.program.push(Op::Either);
+                            self.program.push(Op::Either(0, 0));
                             true
                         } else {
                             // An unconstrained branch or exhausted probe cap
@@ -104,7 +120,7 @@ impl LiteralPlan {
                     _ => false,
                 };
                 if emitted {
-                    if *have_term { self.program.push(Op::Both); }
+                    if *have_term { self.program.push(Op::Both(0, 0)); }
                     *have_term = true;
                 }
                 // Never join literals across an optional or variable-width
