@@ -138,6 +138,35 @@ impl OwnedEphemeralIndex {
             Ok(LiteralCandidate::Absent)
         }
     }
+    /// Check only necessary conditions derived from a compiled regex. A
+    /// negative decision also certifies the original and decoded input fit
+    /// the verifier. Invalid or potentially over-limit text must reach it
+    /// even if none of the required trigrams occur in the raw segment.
+    pub fn regex_candidate(&self, file: FileId, generation: fcb_core::QueryGeneration,
+        pattern: &crate::regex::RegexPattern) -> Result<LiteralCandidate, IndexError> {
+        use crate::regex::MAX_REGEX_SOURCE_BYTES;
+        if file.owner() != self.id.owner() || generation.owner() != self.id.owner() {
+            return Err(IndexError::OwnerMismatch);
+        }
+        let ordinal = self.documents.binary_search_by_key(&file, |doc| doc.file)
+            .map_err(|_| IndexError::InvalidManifest)?;
+        let segment = &self.segments[ordinal];
+        let bytes = self.documents[ordinal].capture.bytes().len();
+        // UTF-16 can expand to three UTF-8 bytes per two-byte code unit.
+        // A scalar represented by a surrogate pair stays within this bound.
+        if bytes > MAX_REGEX_SOURCE_BYTES || !segment.utf8 &&
+            (segment.valid_utf16.is_none() || bytes / 2 * 3 > MAX_REGEX_SOURCE_BYTES) {
+            return Ok(LiteralCandidate::Fallback);
+        }
+        let options = QueryOptions::new(generation);
+        let possible = pattern.literal_filter(|needle|
+            segment_may_contain_literal(segment, &self.grams, needle, &options));
+        Ok(match possible {
+            Some(false) => LiteralCandidate::Absent,
+            Some(true) => LiteralCandidate::Verify,
+            None => LiteralCandidate::Fallback,
+        })
+    }
     pub(crate) fn query_identity(&self) -> &Arc<()> { &self.query_identity }
 
     /// Use the existing indexed-query, segment-export and exact-verification

@@ -419,3 +419,70 @@ fn empty_explicit_scope_and_empty_sources_finish_without_invented_zero_width_hit
     assert_eq!(empty_source.get("matches_seen").number(), 0);
     assert!(empty_source.get("search_complete").flag());
 }
+
+#[test]
+fn indexed_regex_eliminates_only_impossible_branches_before_scan_admission() {
+    let pattern = r"(?m)^(?:load.*config|save.*result)[0-9]+$";
+    for encoding in 0..3 {
+        let early = encoded("\u{feff}load something result55", encoding);
+        let positive = encoded("\u{feff}save😀result42\nload_config11", encoding);
+        // Both conditions pass the index, but their order precludes a match.
+        let decoy = encoded("\u{feff}config_before_load", encoding);
+        let fixture = Fixture::new(&[("a.rs", &early), ("b.rs", &positive),
+            ("c.rs", &decoy), ("d.rs", b"absent")]);
+        let atlas = fixture.open();
+        let mut search = RetainedAtlasSearch::new(&atlas).unwrap();
+        search.prepare_index(&atlas, 1, options(4096), || false).unwrap();
+        fs::write(fixture.0.join("b.rs"), b"changed").unwrap();
+        let budget = (positive.len() + decoy.len()) as u64;
+        search.begin_indexed_regex_scoped(&atlas, 2, 1, pattern, AtlasSearchScope::all(),
+            1, 1, budget, MAX_ATLAS_REGEX_TRANSITIONS, || false).unwrap();
+        let result = json(&finish(&mut search, &atlas, 2));
+        assert!(result.get("search_complete").flag());
+        assert_eq!(result.get("regex_literal_probes").number(), 4);
+        assert_eq!(result.get("skipped_by_index").number(), 2);
+        assert_eq!(result.get("verified_files").number(), 2);
+        assert_eq!(result.get("fallback_files").number(), 0);
+        assert_eq!(result.get("verification_source_bytes").number(), budget);
+        assert_eq!(result.get("matches_seen").number(), 2);
+        let hit = &result.get("hits").array()[0];
+        assert_eq!(hit.get("source_occurrence_id").number(), 2);
+        assert_eq!(hit.get("matched_text").text(), "load_config11");
+        let (reader, _) = search.open_reader(&atlas, owner(9917), 2, 1, || false).unwrap();
+        assert_eq!(reader.capture().bytes(), positive);
+        search.begin_indexed_regex_scoped(&atlas, 3, 1, r"missing.*term", AtlasSearchScope::all(),
+            0, 0, 0, MAX_ATLAS_REGEX_TRANSITIONS, || false).unwrap();
+        let absent = json(&finish(&mut search, &atlas, 3));
+        assert!(absent.get("match_count_complete").flag());
+        assert_eq!(absent.get("skipped_by_index").number(), 4);
+        assert_eq!(absent.get("transitions").number(), 0);
+        assert_eq!(absent.get("verification_source_bytes").number(), 0);
+    }
+}
+
+#[test]
+fn indexed_regex_never_hides_invalid_text_oversized_decoding_or_gram_quota_fallback() {
+    let expanded = encoded(&format!("\u{feff}{}", "界".repeat(350_000)), 2);
+    let fixture = Fixture::new(&[("a", &[0xff, 0xfe, 0xff]), ("b", &expanded),
+        ("c", b"unrelated"), ("d", b"needle42")]);
+    for grams in [0, 1_000_000] {
+        let atlas = fixture.open();
+        let mut search = RetainedAtlasSearch::new(&atlas).unwrap();
+        search.prepare_index(&atlas, 1, options(grams), || false).unwrap();
+        begin(&mut search, &atlas, 2, r"needle\d+", 0, 4);
+        let page = json(&finish(&mut search, &atlas, 2));
+        assert!(!page.get("search_complete").flag());
+        assert_eq!(page.get("matches_seen").number(), 1);
+        assert_eq!(page.get("unavailable_files").number(), 2);
+        assert_eq!(page.get("skipped_by_index").number(), u64::from(grams != 0));
+        assert_eq!(page.get("fallback_files").number(), if grams == 0 { 4 } else { 2 });
+        let reasons: Vec<_> = page.get("diagnostics").array().iter().map(|row| row.get("reason").text()).collect();
+        assert!(reasons.contains(&"unsupported-text") && reasons.contains(&"decoded-limit"));
+        // A branch with no necessary trigram disables the entire alternative.
+        begin(&mut search, &atlas, 3, r"missing|un", 0, 4);
+        let weak = json(&finish(&mut search, &atlas, 3));
+        assert_eq!(weak.get("skipped_by_index").number(), 0);
+        assert_eq!(weak.get("matches_seen").number(), 1);
+        assert_eq!(weak.get("fallback_files").number(), 4);
+    }
+}

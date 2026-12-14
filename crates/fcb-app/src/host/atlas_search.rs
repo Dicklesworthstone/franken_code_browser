@@ -541,6 +541,10 @@ fn summary(out: &mut Output, atlas: &AtlasSession, snapshot: &Snapshot) -> Resul
         else if snapshot.index_usage.is_some() { "retained-ephemeral-index" } else { "live-capture-scan" })?;
     if let Some(usage) = &snapshot.index_usage {
         usage.encode(out)?;
+        if let Some(regex) = &snapshot.regex {
+            out.literal(",\"regex_literal_probes\":")?;
+            out.integer(regex.literal_probes() as u64)?;
+        }
         if let Some(structure) = &snapshot.structure { structure.encode_window(out, snapshot.matches_seen)?; }
         else { usage.encode_window(out, snapshot.matches_seen, snapshot.hits.len())?; }
     }

@@ -1558,9 +1558,12 @@ consumers advance using the returned page range.
 
 The direct route captures granted sources. An accepted captured index also
 supports Regex through `RetainedAtlasSearch::begin_indexed_regex_scoped` and
-`fcb_atlas_search_indexed_begin_regex`, verifying every eligible retained
-capture without source-path reads. It does not use literal grams to exclude
-Regex candidates. The native project sheet uses this captured route; the CLI
+`fcb_atlas_search_indexed_begin_regex` without source-path reads. The compiler
+extracts up to 16 necessary literal probes. For `load.*config|save.*result`
+the index can skip a file only when it rules out both alternatives. Optional
+terms cannot exclude files. Possible matches, uncovered segments and uncertain
+decoding always go to the full matcher. Only those scans consume verification
+bytes. The native project sheet uses this captured route. The CLI
 also offers the continuous finite-width `--whole-file --regex` route above.
 Selecting Regex does not reinterpret it as a literal query.
 The shared `RegexAccumulator` provides cumulative limits and occurrence windows;

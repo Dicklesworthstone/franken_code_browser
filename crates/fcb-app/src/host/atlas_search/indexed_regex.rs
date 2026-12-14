@@ -1,11 +1,12 @@
 #![forbid(unsafe_code)]
 
-//! Bounded Regex verification of an accepted immutable capture index. Arbitrary
-//! patterns cannot use its literal trigram exclusions: every selected capture,
-//! including gram-quota fallback captures, enters the shared Regex verifier.
+//! Bounded Regex verification of an accepted immutable capture index. Probe
+//! only necessary conditions from the compiled pattern. Every positive or
+//! uncertified segment still enters the exact shared Regex verifier.
 //! No pathname is reopened, even when later result windows are requested.
 
 use super::*;
+use fcb::search::index::export::LiteralCandidate;
 
 impl RetainedAtlasSearch {
     /// Admit a case-sensitive Regex result window over the explicitly named
@@ -111,6 +112,20 @@ impl RetainedAtlasSearch {
             work.captures.cursor += 1; snapshot.examined += 1;
             snapshot.unavailable(file, "FILE_BYTE_LIMIT"); return Ok(());
         }
+        // Resolve negatives before charging a complete verification. This also
+        // permits a zero-byte scan to finish when every member is excluded.
+        let regex = snapshot.regex.as_ref().ok_or(AtlasSearchError::WrongAtlas)?;
+        let generation = fcb::QueryGeneration::new(file.owner(), snapshot.generation)
+            .map_err(|_| AtlasSearchError::IdentityExhausted)?;
+        let probe = index.regex_candidate(file, generation, &regex.compiled.pattern)?;
+        if probe == LiteralCandidate::Absent {
+            self.validate(atlas)?;
+            check(canceled)?;
+            work.captures.cursor += 1;
+            snapshot.examined += 1;
+            snapshot.index_usage.as_mut().ok_or(AtlasSearchError::WrongAtlas)?.record_structure_skip();
+            return Ok(());
+        }
         let next_bytes = work.captures.scanned_bytes.checked_add(capture.bytes().len() as u64)
             .ok_or(AppError::Admission)?;
         if next_bytes > work.captures.max_scan_bytes {
@@ -123,7 +138,6 @@ impl RetainedAtlasSearch {
             .checked_add(WITNESS_SCRATCH_BYTES).ok_or(AppError::Admission)?;
         let _lease = self.budget.try_reserve_managed(self.manifest.owner(), work.scan_id,
             ByteLength::new(scratch as u64)).map_err(|_| AppError::Admission)?;
-        let regex = snapshot.regex.as_ref().ok_or(AtlasSearchError::WrongAtlas)?;
         let member = work.accumulator.scan_capture_with_transition_limit(capture.bytes(), &regex.compiled.pattern,
             DEFAULT_REGEX_TRANSITIONS, &mut || canceled() || atlas.validate_active().is_err())?;
         self.validate(atlas)?; check(canceled)?;
@@ -132,7 +146,9 @@ impl RetainedAtlasSearch {
         work.captures.cursor += 1;
         work.captures.scanned_bytes = next_bytes;
         snapshot.examined += 1; snapshot.scanned += 1;
-        snapshot.index_usage.as_mut().ok_or(AtlasSearchError::WrongAtlas)?.record_structure_fallback();
+        if probe == LiteralCandidate::Fallback {
+            snapshot.index_usage.as_mut().ok_or(AtlasSearchError::WrongAtlas)?.record_structure_fallback();
+        }
         snapshot.regex.as_mut().ok_or(AtlasSearchError::WrongAtlas)?.record_work(&work.accumulator);
         if report.coverage != RegexCoverage::Complete {
             snapshot.unavailable(file, report.coverage.code());

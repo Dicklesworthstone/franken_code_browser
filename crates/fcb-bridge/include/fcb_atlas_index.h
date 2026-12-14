@@ -209,8 +209,9 @@ char *fcb_atlas_search_indexed_begin_window(uint64_t handle, uint64_t generation
 
 /* Regex over the SAME accepted immutable index, with no source I/O during
  * query admission, verification or later result windows. Uses the bounded,
- * case-sensitive fcb-bounded-regex/1 profile documented in fcb_atlas_regex.h;
- * no literal-gram prefilter is valid for arbitrary patterns. Each search_step
+ * case-sensitive fcb-bounded-regex/1 profile documented in fcb_atlas_regex.h.
+ * The compiled pattern can rule out a compatible indexed capture using
+ * necessary literals. Arbitrary pattern text is never a probe. Each search_step
  * verifies at most one complete capture, with the same 1 MiB original/decoded
  * member bounds and 64 Mi-transition member allowance as live Regex. The
  * independent aggregate max_transitions is 0..FCB_ATLAS_REGEX_MAX_TRANSITIONS.
@@ -223,8 +224,10 @@ char *fcb_atlas_search_indexed_begin_window(uint64_t handle, uint64_t generation
  * window. Responses use command begin-indexed-regex and strategy
  * retained-capture-regex, retain index_generation/capture_manifest and the
  * indexed result_offset/skipped_matches/has_more_matches/next_match_offset
- * fields. source_bytes_read/read_calls/skipped_by_index stay zero; fallback_files
- * counts captures submitted to regex verification. Count completeness is
+ * fields. source_bytes_read and read_calls stay zero. regex_literal_probes
+ * reports 0..16 conditions. skipped_by_index counts proved negatives.
+ * verified_files counts exact scans, including fallback_files which lack
+ * applicable negative evidence. Count completeness is
  * separate from omitted rows, byte/work limits and capture completeness.
  *
  * Use ordinary search_step/page/overlay/focus/open_reader after begin. Each

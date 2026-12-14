@@ -36,6 +36,33 @@ import Foundation
     @MainActor static func main() throws {
         do {
             let fixture = IndexedFixture()
+            fixture.configure { $0.regexText = "needle"; $0.regexOriginalHex = "6e6565646c65"; $0.hitCount = 1 }
+            fixture.patch { phase, original in
+                var value = original
+                if original["search_strategy"] as? String == "retained-capture-regex" {
+                    value["regex_literal_probes"] = "1"
+                    value["fallback_files"] = "0"
+                    if original["examined_files"] as? String == "2" {
+                        value["skipped_by_index"] = "1"
+                        value["verified_files"] = "1"; value["scanned_files"] = "1"
+                        value["transitions"] = "20"
+                        value["scanned_input_bytes"] = "4096"; value["verification_source_bytes"] = "4096"
+                    }
+                }
+                return value
+            }
+            let report = try run(AtlasIndexedSearch(transport: fixture.regexTransport), query: "needle.*")
+            check(report.complete && report.matchesSeen == 1 && report.indexStatus?.skippedFiles == 1
+                && report.indexStatus?.verifiedFiles == 1 && report.regex?.transitions == 20,
+                "A negative segment consumes no verification budget and preserves previous exact hits")
+        }
+        try reject { phase, original in
+            var value = original
+            if phase == "query-step" { value["regex_literal_probes"] = "1" }
+            return value
+        }
+        do {
+            let fixture = IndexedFixture()
             for transport in [fixture.transport, fixture.windowTransport] {
                 do {
                     _ = try run(AtlasIndexedSearch(transport: transport))

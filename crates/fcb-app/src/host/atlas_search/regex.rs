@@ -3,8 +3,8 @@
 //! Explicit Regex search over complete, granted source captures. Each worker
 //! step visits at most one member of the frozen scope; unlike literal search,
 //! its verifier consumes one whole capture, capped at 1 MiB of original and
-//! decoded text and by a cumulative transition allowance. No gram prefilter is
-//! compatible with arbitrary patterns, so every eligible capture is considered.
+//! decoded text and by a cumulative transition allowance. Retained indexes may
+//! exclude files only using the compiled pattern's necessary literal conditions.
 
 use super::*;
 use super::progressive::SearchExecution;
@@ -39,6 +39,7 @@ pub(super) struct RegexSummary {
     source_occurrences: Vec<u64>,
 }
 impl RegexSummary {
+    pub(super) fn literal_probes(&self) -> usize { self.compiled.pattern.literal_probe_count() }
     pub(super) fn encode(&self, out: &mut Output) -> Result<(), AtlasSearchError> {
         out.literal(",\"mode\":\"decoded-text-regex\",\"requested_mode\":\"regex\",\"realized_mode\":\"decoded-text-regex\"")?;
         out.literal(",\"query_syntax\":\"fcb-bounded-regex/1\",\"match_policy\":\"leftmost-longest-nonoverlapping\"")?;

@@ -2112,8 +2112,10 @@ Enable **Captured index** to capture the selected scope once and reuse its
 immutable bytes across new Regex patterns and result windows. These queries
 perform no source reads. **Refresh** builds a replacement index from the current
 scope and file contents; already opened readers keep their accepted captures.
-Every eligible capture is checked, including captures without literal-index
-postings. Arbitrary Regex patterns never use literal trigram exclusions. If a
+The captured index can skip a file when its trigrams rule out every possible
+match. For example, `load.*config|save.*result` requires both words from at
+least one branch. The full matcher still verifies every candidate and scans
+files lacking compatible postings. Skips consume no verification bytes. If a
 later scope includes files outside the original capture, or the capture omitted
 files, those gaps remain explicit partial coverage until a suitable refresh.
 

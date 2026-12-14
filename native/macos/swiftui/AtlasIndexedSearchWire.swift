@@ -385,6 +385,7 @@ struct AtlasIndexedQueryState: Equatable {
     let stop: String?
     let expression: AtlasSearchExpression?
     let regex: AtlasSearchRegex?
+    let regexLiteralProbes: UInt64
     let structureCoverage: AtlasSearchStructureCoverage?
     let resultWindow: AtlasIndexedResultWindow?
 }
@@ -423,6 +424,10 @@ struct AtlasIndexedQueryPage {
             query: needle, needle: primaryNeedle, eligibleFiles: eligible)
         let regex = try AtlasSearchRegex.Wire(index: w).admit(mode: mode, query: needle,
             caseSensitive: w.optionalFlag("case_sensitive"), countAllMatches: w.optionalFlag("count_all_matches"))
+        let probes = try w.optionalNumber("regex_literal_probes") ?? 0
+        guard probes <= 16, probes == 0 || (regex != nil && probes <= UInt64(needle.utf8.count / 3)) else {
+            throw AtlasIndexWire.invalid()
+        }
         let expressionExcluded = expression?.excludedFiles ?? 0
         if expression != nil {
             guard let explicitCase = try w.optionalFlag("case_sensitive"), explicitCase == caseSensitive else {
@@ -502,7 +507,11 @@ struct AtlasIndexedQueryPage {
             guard examined == expressionExcluded + scanned + skipped + captureUnavailable,
                   unavailable <= captureUnavailable + scanned else { throw AtlasIndexWire.invalid() }
             if let regex {
-                guard countAllMatches, resultWindow != nil, skipped == 0, fallback == scanned,
+                // Older engines and patterns without a necessary literal
+                // must still account for every capture as a fallback scan.
+                guard countAllMatches, resultWindow != nil,
+                      probes > 0 || (skipped == 0 && fallback == scanned),
+                      scanned > 0 || (matches == 0 && verification == 0 && regex.transitions == 0),
                       regex.scannedInputBytes <= verification, !regex.workLimited || !complete else {
                     throw AtlasIndexWire.invalid()
                 }
@@ -591,7 +600,8 @@ struct AtlasIndexedQueryPage {
             pending: pending, retained: retained, step: step, skipped: skipped, fallback: fallback,
             matches: matches, verificationBytes: verification, running: running, complete: complete,
             truncated: truncated, countAllMatches: countAllMatches, matchCountComplete: matchCountComplete,
-            stop: stop, expression: expression, regex: regex, structureCoverage: structureCoverage, resultWindow: resultWindow)
+            stop: stop, expression: expression, regex: regex, regexLiteralProbes: probes,
+            structureCoverage: structureCoverage, resultWindow: resultWindow)
     }
 }
 
@@ -623,7 +633,13 @@ struct AtlasIndexedAccumulator {
                 guard expression.advances(previous) else { throw AtlasIndexWire.invalid() }
             } else if n.expression != nil || p.expression != nil { throw AtlasIndexWire.invalid() }
             if let regex = n.regex, let previous = p.regex {
-                guard regex.advances(previous) else { throw AtlasIndexWire.invalid() }
+                guard n.regexLiteralProbes == p.regexLiteralProbes, regex.advances(previous),
+                      n.fallback - p.fallback <= n.scanned - p.scanned else { throw AtlasIndexWire.invalid() }
+                if n.skipped != p.skipped {
+                    guard n.matches == p.matches, n.verificationBytes == p.verificationBytes,
+                          n.unavailable == p.unavailable, regex.transitions == previous.transitions,
+                          regex.scannedInputBytes == previous.scannedInputBytes else { throw AtlasIndexWire.invalid() }
+                }
             } else if n.regex != nil || p.regex != nil { throw AtlasIndexWire.invalid() }
             if let coverage = n.structureCoverage, let previous = p.structureCoverage {
                 guard coverage.advances(previous) else { throw AtlasIndexWire.invalid() }
