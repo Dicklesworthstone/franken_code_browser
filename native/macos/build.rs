@@ -34,6 +34,8 @@ fn main() {
         "swiftui/AtlasDocumentPreviewView.swift",
         "swiftui/AtlasPagedReaderModel.swift",
         "swiftui/AtlasPagedSourceView.swift",
+        "swiftui/AtlasProjectSearchInput.swift",
+        "swiftui/AtlasProjectSearchField.swift",
         "swiftui/AtlasSearch.swift",
         "swiftui/AtlasWorkspaceStructure.swift",
         "swiftui/AtlasWorkspaceStructureBridge.swift",

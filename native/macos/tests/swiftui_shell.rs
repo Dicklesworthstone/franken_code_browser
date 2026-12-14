@@ -345,6 +345,16 @@ fn observed_range_reader_contracts_and_bridge() {
 }
 
 #[test]
+fn project_search_composition_and_admission() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    checked(
+        Command::new("/bin/sh")
+            .current_dir(&root)
+            .arg("swiftui/tests/test-project-search-input.sh"),
+    );
+}
+
+#[test]
 fn workspace_stream_search_contracts_and_bridge() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     checked(

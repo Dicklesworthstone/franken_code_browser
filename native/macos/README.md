@@ -2135,6 +2135,29 @@ stale identities, cancellation and retained-reader handoff. The native entry
 point is `swiftui/tests/test-workspace-structure.sh`. The implementation remains
 code-first; independent executable and physical-Mac qualification are pending.
 
+## Composing a project search query
+
+The **Search project** field keeps an input method's marked draft separate from
+the committed query. Intermediate Japanese, Chinese or other composed text does
+not start a workspace scan or replace the accepted query's results. Committing
+the candidate starts the existing debounced search; Return submits committed
+text immediately. Escape during composition stays with the native input method.
+
+Search results displayed during composition still belong to the previous
+committed query. A scope, case, mode or index-refresh change waits for composition
+to finish, then searches with the current controls. Canceling a candidate back
+to the same spelling also resumes such a deferred request. Clear and searching
+a source selection supersede the draft, including late callbacks from its old
+editor. Hiding the sidebar discards its unfinished draft and keeps the committed
+query; replacing the project or closing the window retires that editor's input.
+
+The production admission and AppKit field regressions are registered through
+[swiftui/tests/test-project-search-input.sh](swiftui/tests/test-project-search-input.sh).
+They cover exact UTF-8 query spelling, multi-stage composition, same-byte
+unmarking, deferred requests and retired editors. This integration is code-first;
+independent executable tests and installed-IME/physical-Mac qualification remain
+pending.
+
 ## Workspace text search
 
 Text search starts with **Match case** enabled. Turn it off to compare Unicode

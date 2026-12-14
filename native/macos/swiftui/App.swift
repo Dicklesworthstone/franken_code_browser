@@ -306,8 +306,8 @@ private struct AtlasPreparedProjectRefresh: Sendable {
         }
     }
     @Environment(\.openWindow) private var openWindow
-    @State private var query = ""
-    @FocusState private var searchFocused: Bool
+    @State private var searchInput = AtlasProjectSearchInput()
+    @State private var searchFocused = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var searchReport: AtlasSearchReport?
     @State private var searchPresentation: AtlasSearchPresentation?
@@ -570,7 +570,8 @@ private struct AtlasPreparedProjectRefresh: Sendable {
     }
 
     private func openWorkspaceStreamSearch(continuousRegex: Bool) {
-        guard let authority = snapshotExportSource else { return }
+        guard projectViewActive, !searchInput.isComposing,
+              let authority = snapshotExportSource else { return }
         let pathScope: AtlasSearchPathScope
         let streamTransport: AtlasWorkspaceStreamTransport
         let types: AtlasSearchFileScope
@@ -672,6 +673,8 @@ private struct AtlasPreparedProjectRefresh: Sendable {
         projectLinks?.close()
         projectLinks = nil
     }
+
+    private var query: String { searchInput.query }
 
     private var searchContext: AtlasSearchContext {
         AtlasSearchContext(root: root, query: query, loadGeneration: loadGeneration,
@@ -878,7 +881,7 @@ private struct AtlasPreparedProjectRefresh: Sendable {
                 Label("Previous Match", systemImage: "arrow.up")
             }
             .keyboardShortcut("g", modifiers: [.command, .shift])
-            .disabled(!searchIsCurrent || (hits.isEmpty && searchReport?.resultWindow?.previous == nil))
+            .disabled(searchInput.isComposing || !searchIsCurrent || (hits.isEmpty && searchReport?.resultWindow?.previous == nil))
             .help("Previous search match (⇧⌘G)")
             Button {
                 guard !AtlasReaderCommands.perform(.next) else { return }
@@ -887,7 +890,7 @@ private struct AtlasPreparedProjectRefresh: Sendable {
                 Label("Next Match", systemImage: "arrow.down")
             }
             .keyboardShortcut("g", modifiers: .command)
-            .disabled(!searchIsCurrent || (hits.isEmpty && searchReport?.resultWindow?.next == nil))
+            .disabled(searchInput.isComposing || !searchIsCurrent || (hits.isEmpty && searchReport?.resultWindow?.next == nil))
             .help("Next search match (⌘G)")
         }
         .alert("Name this atlas landmark", isPresented: $showsAtlasLandmarkName) {
@@ -989,6 +992,8 @@ private struct AtlasPreparedProjectRefresh: Sendable {
             AtlasNativeOpenRouting.shared.flush(createWindow: false)
         }
         .onDisappear {
+            searchInput.retireEditor()
+            searchFocused = false
             persistAtlasFolderNavigation()
             readerArrangement.close()
             atlasFolderPersistence.close()
@@ -1164,11 +1169,6 @@ private struct AtlasPreparedProjectRefresh: Sendable {
         }
         .onChange(of: projectRefresh.isRefreshing) { _, refreshing in
             if !refreshing { automaticRefreshProject = nil }
-        }
-        .onChange(of: Array(query.utf8)) { _, _ in
-            // Revoke old rows immediately, including empty or invalid edits.
-            clearSearch()
-            runSearch(debounce: true)
         }
         .onChange(of: Array(customExtensions.utf8)) { _, _ in
             guard !isRestoredAtlasScope else { return }
@@ -1392,7 +1392,7 @@ private struct AtlasPreparedProjectRefresh: Sendable {
             HStack {
                 Text("Search project").font(.headline)
                 Spacer()
-                Button { showsSidebar = false; searchFocused = false } label: {
+                Button(action: hideProjectSearch) {
                     Image(systemName: "sidebar.right")
                 }
                 .buttonStyle(.plain)
@@ -1406,21 +1406,30 @@ private struct AtlasPreparedProjectRefresh: Sendable {
             .accessibilityLabel("Search mode")
             .help("Search literal text, expressions, bounded Regex patterns, declaration candidates, Markdown headings, or whole-token identifier occurrences across the selected scope")
             HStack {
-                TextField(searchMode.placeholder, text: $query)
-                    .textFieldStyle(.roundedBorder)
-                    .focused($searchFocused)
-                    .onSubmit(runSearch)
-                    .onExitCommand { query = ""; clearSearch() }
+                AtlasProjectSearchField(text: query, revision: searchInput.revision,
+                    placeholder: searchMode.placeholder, focused: searchFocused,
+                    edit: updateProjectSearchInput,
+                    focusChanged: { [revision = searchInput.revision] focused in
+                        guard projectViewActive, showsSidebar, searchInput.revision == revision else { return }
+                        searchFocused = focused
+                    },
+                    submit: runSearch, cancel: clearProjectSearchInput)
+                    .frame(minWidth: 60)
                 Button("Search") { runSearch() }
-                    .disabled(loadingProject || root.isEmpty || query.isEmpty)
-                if !query.isEmpty {
-                    Button { query = ""; clearSearch() } label: { Image(systemName: "xmark.circle.fill") }
+                    .disabled(loadingProject || root.isEmpty || query.isEmpty || searchInput.isComposing)
+                if !query.isEmpty || searchInput.isComposing {
+                    Button(action: clearProjectSearchInput) { Image(systemName: "xmark.circle.fill") }
                         .buttonStyle(.plain)
                         .accessibilityLabel("Clear search")
                 }
             }
             .padding(.horizontal, 10)
             .padding(.top, 10)
+            if searchInput.isComposing {
+                Text("Finish composing text to search. Existing results use the previous query.")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .padding(.horizontal, 10).padding(.top, 4)
+            }
             if searchMode.supportsCaseMatching || searchMode == .regex {
                 Toggle("Match case", isOn: Binding(get: { effectiveSearchCaseSensitive }, set: { searchCaseSensitive = $0 }))
                     .toggleStyle(.checkbox)
@@ -1494,7 +1503,7 @@ private struct AtlasPreparedProjectRefresh: Sendable {
                 Label(searchMode == .regex ? "Search project Regex…" : searchMode == .symbols || searchMode == .headings
                     ? "Search project structure…" : "Search large project files…", systemImage: "doc.text.magnifyingglass")
             }
-            .disabled(snapshotExportSource == nil)
+            .disabled(snapshotExportSource == nil || searchInput.isComposing)
             .help(searchMode == .regex ? "Discover Regex matches beyond the atlas file-count limit within the selected scope. The sheet scans complete original and decoded captures up to 1 MiB each, reports skipped files, and opens exact retained match ranges."
                 : searchMode == .symbols || searchMode == .headings
                 ? "Discover symbols or Markdown headings beyond the atlas file-count limit. The sheet keeps the selected location, file types and discovery policy fixed and reports sources it cannot analyze."
@@ -1504,7 +1513,7 @@ private struct AtlasPreparedProjectRefresh: Sendable {
                 Button { openWorkspaceStreamSearch(continuousRegex: true) } label: {
                     Label("Search Regex in large files…", systemImage: "doc.text.magnifyingglass")
                 }
-                .disabled(snapshotExportSource == nil)
+                .disabled(snapshotExportSource == nil || searchInput.isComposing)
                 .help("Stream finite-length Regex through the selected project, folder, file or frozen visible scope beyond complete-capture limits. Choose separate source-I/O and matcher-work budgets; retain exact matches and excerpts with pause and continuation.")
                 .padding(.horizontal, 10).padding(.top, 4)
             }
@@ -1571,13 +1580,13 @@ private struct AtlasPreparedProjectRefresh: Sendable {
                         Button("Previous results") {
                             if let request = window.previous { runSearch(debounce: false, window: request) }
                         }
-                        .disabled(searchPending || window.previous == nil)
+                        .disabled(searchPending || searchInput.isComposing || window.previous == nil)
                         .accessibilityLabel("Previous search result window")
                         Spacer()
                         Button("Next results") {
                             if let request = window.next { runSearch(debounce: false, window: request) }
                         }
-                        .disabled(searchPending || window.next == nil)
+                        .disabled(searchPending || searchInput.isComposing || window.next == nil)
                         .accessibilityLabel("Next search result window")
                     }
                     .controlSize(.small)
@@ -3313,6 +3322,7 @@ private struct AtlasPreparedProjectRefresh: Sendable {
     /// Initial project opening performs only the bounded metadata operation.
     /// Text capture/highlighting/raster preparation is a subsequent action.
     private func replaceProject() {
+        searchInput.retireEditor()
         persistAtlasFolderNavigation()
         readerArrangement.close()
         restoredReaderVisibility = nil
@@ -4013,6 +4023,33 @@ private struct AtlasPreparedProjectRefresh: Sendable {
         if !loadingProject && !query.isEmpty { runSearch(debounce: true) }
     }
 
+    private func updateProjectSearchInput(_ text: String, _ composing: Bool, _ revision: UUID) {
+        guard projectViewActive, showsSidebar else { return }
+        switch searchInput.edit(text: text, composing: composing, revision: revision) {
+        case .committed:
+            // Native commit publishes directly, before a Return action. A
+            // later SwiftUI observer must not cancel its immediate submission.
+            clearSearch()
+            runSearch(debounce: true)
+        case .resume:
+            runSearch(debounce: true)
+        case .ignored, .draft, .unchanged:
+            break
+        }
+    }
+
+    private func clearProjectSearchInput() {
+        searchInput.replace(text: "")
+        clearSearch()
+    }
+
+    private func hideProjectSearch() {
+        let resume = searchInput.retireEditor()
+        showsSidebar = false
+        searchFocused = false
+        if resume { runSearch(debounce: true) }
+    }
+
     private func clearSearch() {
         if sourceSearchRow != nil {
             cancelSourceLoad()
@@ -4130,18 +4167,24 @@ private struct AtlasPreparedProjectRefresh: Sendable {
         searchMode = mode
         if mode.supportsNameMatching { searchNameMode = .exact }
         if mode.supportsCaseMatching { searchCaseSensitive = true }
-        query = text
+        searchInput.replace(text: text)
         showsSidebar = true
         searchFocused = false
-        // Changed controls enter the existing bounded/debounced generation
-        // path. Repeating an unchanged action still starts a fresh query.
-        if !changesInput { runSearch() }
+        // Native/programmatic commits enter the coordinator directly. Changed
+        // controls coalesce through its existing debounce; repeating an action
+        // with identical input still starts a fresh query.
+        runSearch(debounce: changesInput)
     }
 
     private func runSearch() { runSearch(debounce: false) }
 
     private func runSearch(debounce: Bool, window: AtlasSearchResultWindowRequest? = nil,
                            landingBackwards: Bool? = nil) {
+        guard projectViewActive else { return }
+        // Result-window requests belong to their accepted query and cannot be
+        // replayed as a first-page request after a different IME candidate.
+        if window != nil && searchInput.isComposing { return }
+        guard searchInput.admitSearch() else { return }
         let originRow = selectedHit
         let originReport = searchPresentation?.id
         if let window {
@@ -4304,6 +4347,7 @@ private struct AtlasPreparedProjectRefresh: Sendable {
     }
 
     private func cancelSearch() {
+        searchInput.cancelDeferredSearch()
         searchCoordinator?.cancel()
         let preservedWindow = searchWindowPending
         searchPending = false; searchWindowPending = false
@@ -4314,7 +4358,8 @@ private struct AtlasPreparedProjectRefresh: Sendable {
     }
 
     private func moveSearchResult(backwards: Bool) {
-        guard searchIsCurrent, !searchWindowPending, let presentation = searchPresentation else { return }
+        guard !searchInput.isComposing, searchIsCurrent, !searchWindowPending,
+              let presentation = searchPresentation else { return }
         let window = searchReport?.isInProgress == false ? searchReport?.resultWindow : nil
         let row: AtlasSearchRowID
         switch presentation.matchStep(in: hits.map(\.id), after: selectedHit, backwards: backwards,
