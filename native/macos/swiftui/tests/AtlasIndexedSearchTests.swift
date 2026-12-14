@@ -299,6 +299,7 @@ import Dispatch
                         var row = originalRow, structure = row["structure"] as! [String: Any]
                         let range = ["start": String(start), "end": "1048576"]
                         row["original_range"] = range; structure["evidence_range"] = range
+                        structure["candidate_id"] = "4097"
                         row["structure"] = structure; return row
                     }
                 }
@@ -307,8 +308,9 @@ import Dispatch
             let worker = AtlasIndexedSearch(transport: f.structuralTransport)
             let report = try search(worker, .symbols)
             check(report.complete && report.structureCoverage?.fileByteLimit == 1_048_576
-                && report.hits[0].start == start && report.hits[0].end == 1_048_576,
-                "Large captured symbol range or source allowance was rejected")
+                && report.hits[0].start == start && report.hits[0].end == 1_048_576
+                && report.hits[0].structure?.candidate == 4097,
+                "Large captured symbol range or source-global declaration ID was rejected")
             let target = report.capture!.target(report.hits[0])!
             _ = try run(worker, query: "replacement")
             let imported = try AtlasIndexWire.decode(target.openReader(100))
@@ -424,7 +426,7 @@ import Dispatch
                     "Declaration language lost captured activation authority")
             }
         }
-        for defect in ["strategy", "io", "mode", "semantic", "name-policy", "range", "candidate", "missing-evidence", "repeated-evidence"] {
+        for defect in ["strategy", "io", "mode", "semantic", "name-policy", "range", "candidate", "candidate-beyond-source", "missing-evidence", "repeated-evidence"] {
             let f = IndexedFixture()
             f.patch { phase, original in
                 var value = original
@@ -440,6 +442,9 @@ import Dispatch
                     var structure = rows[0]["structure"] as! [String: Any]
                     if defect == "range" { structure["evidence_range"] = ["start": "1", "end": "1"] }
                     if defect == "candidate" { structure["candidate_id"] = "0" }
+                    if defect == "candidate-beyond-source" {
+                        structure["candidate_id"] = String(UInt64(rows[0]["capture_byte_length"] as! String)! + 1)
+                    }
                     if defect == "repeated-evidence", value["step_count"] as? String == "2" { structure["name"] = "changed" }
                     rows[0]["structure"] = defect == "missing-evidence" ? NSNull() : structure
                     value["hits"] = rows
@@ -1194,7 +1199,43 @@ import Dispatch
         }
     }
 
+    @MainActor private static func symbolCountsUseVerifiedOriginalBytes() throws {
+        for laterWindow in [false, true] {
+            var object: [String: Any] = [
+                "requested_mode": "symbols", "realized_mode": AtlasSearchMode.symbols.evidence,
+                "name_mode": "contains", "name_case": "sensitive", "evidence_level": AtlasSearchMode.symbols.evidence,
+                "semantic_complete": false, "completeness_basis": "admitted-extraction-processing",
+                "structure_file_byte_limit": "1048576", "unsupported_structure_files": "0",
+                "extraction_limited_files": "0", "structure_metadata_bytes": "64",
+                "structure_metadata_omitted": laterWindow ? "903" : "4999"
+            ]
+            if laterWindow {
+                object.merge(["result_offset": "4096", "skipped_matches": "4096", "window_matches": "904",
+                    "has_more_matches": false, "next_match_offset": NSNull()] as [String: Any],
+                    uniquingKeysWith: { _, next in next })
+            }
+            let data = try JSONSerialization.data(withJSONObject: object)
+            let wire = try AtlasIndexWire.decode(String(decoding: data, as: UTF8.self))
+            let window: AtlasIndexedResultWindow?
+            if laterWindow {
+                window = try AtlasIndexedResultWindow(wire, expected: 4096, matches: 5000, retained: 1, structural: true)
+            } else { window = nil }
+            let coverage = try AtlasIndexedStructure.coverage(wire, mode: .symbols, nameMode: .contains,
+                scanned: 1, examined: 1, unavailable: 1, retained: 1, matches: 5000,
+                sourceBytes: 65_536, window: window)
+            check(coverage?.metadataOmitted == (laterWindow ? 903 : 4999),
+                "Symbol counts above the retained-row limit lost their bounded source coverage")
+            do {
+                _ = try AtlasIndexedStructure.coverage(wire, mode: .symbols, nameMode: .contains,
+                    scanned: 1, examined: 1, unavailable: 1, retained: 1, matches: 5000,
+                    sourceBytes: 4999, window: window)
+                preconditionFailure("A symbol count exceeded the verified original capture bytes")
+            } catch AtlasSearchError.invalidResponse { checks += 1 }
+        }
+    }
+
     @MainActor static func main() throws {
+        try symbolCountsUseVerifiedOriginalBytes()
         try exactPreparationScopes()
         try slicedVerificationReceipts()
         try directoryCatalogs()

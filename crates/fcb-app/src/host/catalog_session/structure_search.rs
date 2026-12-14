@@ -369,28 +369,48 @@ impl CatalogStructureSearchSession {
         let extraction = match self.options.mode {
             CatalogStructureSearchMode::Symbols => {
                 let language = language.ok_or(CatalogStructureSearchError::InvalidLimits)?;
-                match CapturedSymbols::build(capture.bytes(), *capture.request(), self.generation, language,
-                    None, MAX_SYMBOL_ITEMS, &catalog.budget, extract_id,
-                    || canceled() || catalog.validate_active().is_err()) {
-                    Ok(symbols) => {
-                        if symbols.output_limited() { extracted.limited = Some("STRUCTURE_EXTRACTION_ITEM_LIMIT"); }
-                        for symbol in symbols.candidates() {
-                            check(canceled)?;
-                            if !symbols.matches_qualified_name(symbol.id(), &self.needle, self.options.name_mode,
-                                self.options.scope.case_sensitive(), &mut *canceled).map_err(symbol_query_error)? { continue; }
-                            let qualification_required = !symbol_name_matches(symbol.name(), &self.needle,
-                                self.options.name_mode, self.options.scope.case_sensitive(), &mut *canceled)
-                                .map_err(symbol_query_error)?;
-                            let qualified = symbols.qualified_name(symbol.id(), &mut *canceled).map_err(symbol_query_error)?;
-                            self.stage_row(&mut extracted, remaining, capture.bytes().len(), symbol.id(),
-                                symbol.name_range().unwrap_or(symbol.original_range()), symbol.original_range(),
-                                symbol.name(), symbol.kind().label(), language.name(), None, qualified.as_ref(), qualification_required)?;
+                let initial_skip = self.options.start_after.saturating_sub(self.matches_seen);
+                let mut skip = initial_skip;
+                loop {
+                    let capacity = if extracted.rows.len() < remaining { MAX_SYMBOL_ITEMS } else { 0 };
+                    match CapturedSymbols::build_matching_window(capture.bytes(), *capture.request(), self.generation,
+                        language, None, &self.needle, self.options.name_mode, self.options.scope.case_sensitive(),
+                        capacity, skip, &catalog.budget, extract_id,
+                        || canceled() || catalog.validate_active().is_err()) {
+                        Ok(symbols) => {
+                            if !symbols.scan_complete() { extracted.limited = Some("STRUCTURE_EXTRACTION_ITEM_LIMIT"); }
+                            let counted = symbols.total_matches_counted();
+                            extracted.matches = skip.min(counted);
+                            for symbol in symbols.candidates() {
+                                check(canceled)?;
+                                let qualification_required = !symbol_name_matches(symbol.name(), &self.needle,
+                                    self.options.name_mode, self.options.scope.case_sensitive(), &mut *canceled)
+                                    .map_err(symbol_query_error)?;
+                                let qualified = symbols.qualified_name(symbol.id(), &mut *canceled).map_err(symbol_query_error)?;
+                                self.stage_row(&mut extracted, remaining, capture.bytes().len(), symbol.id(),
+                                    symbol.name_range().unwrap_or(symbol.original_range()), symbol.original_range(),
+                                    symbol.name(), symbol.kind().label(), language.name(), None, qualified.as_ref(), qualification_required)?;
+                                if extracted.rows.len() == remaining { break; }
+                            }
+                            if extracted.rows.len() < remaining && extracted.matches < counted
+                                && !symbols.candidates().is_empty() {
+                                // Continue past metadata-only omissions without
+                                // retaining an unbounded declaration inventory
+                                // or reopening the live source between batches.
+                                skip = extracted.matches;
+                                continue;
+                            }
+                            // A display window is not an extraction limit. Full
+                            // totals include matches before and after this page,
+                            // including a count-only source-retention fallback.
+                            extracted.matches = counted;
+                            extracted.window_matches = counted.saturating_sub(initial_skip);
+                            break Ok(());
                         }
-                        Ok(())
+                        Err(SymbolError::Canceled) => return Err(CatalogStructureSearchError::Canceled),
+                        Err(error) => break Err((if matches!(error, SymbolError::SourceLimit | SymbolError::ComplexityLimit
+                            | SymbolError::ResourceDenied) { Problem::AnalysisLimited } else { Problem::Unsupported }, error.code())),
                     }
-                    Err(SymbolError::Canceled) => return Err(CatalogStructureSearchError::Canceled),
-                    Err(error) => Err((if matches!(error, SymbolError::SourceLimit | SymbolError::ComplexityLimit
-                        | SymbolError::ResourceDenied) { Problem::AnalysisLimited } else { Problem::Unsupported }, error.code())),
                 }
             }
             CatalogStructureSearchMode::Headings => {
@@ -466,7 +486,9 @@ impl CatalogStructureSearchSession {
             result.metadata_omitted = add(result.metadata_omitted, 1)?; return Ok(());
         }
         if selected.end().get() > source_bytes as u64 || evidence.end().get() > source_bytes as u64
-            || selected.start().get() < evidence.start().get() || selected.end().get() > evidence.end().get() {
+            || selected.start().get() < evidence.start().get() || selected.end().get() > evidence.end().get()
+            || candidate_id == 0
+            || (self.options.mode == CatalogStructureSearchMode::Symbols && candidate_id > source_bytes as u64) {
             return Err(CatalogStructureSearchError::InvalidLimits);
         }
         result.metadata_bytes += bytes;

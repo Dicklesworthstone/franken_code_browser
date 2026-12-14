@@ -361,28 +361,59 @@ impl<'archive, R: Read + Seek> StructureQuery<'archive, R> {
         match self.options.mode {
             StructureMode::Symbols => {
                 let language = language.ok_or(StructureError::InvalidHit)?;
-                let symbols = match CapturedSymbols::build(source.bytes(), request, self.options.generation,
-                    language, None, MAX_SYMBOL_ITEMS, budget, self.allocations[3], &mut *canceled) {
-                    Ok(symbols) => symbols,
-                    Err(SymbolError::Canceled) => return Err(StructureError::Canceled),
-                    Err(SymbolError::ResourceDenied) => return Err(StructureError::ResourceDenied),
-                    Err(SymbolError::SourceLimit | SymbolError::ComplexityLimit) => {
-                        self.stats.extraction_limited_files += 1; return Ok(());
+                let before = self.seen;
+                let mut skip = self.skip_matches.saturating_sub(before);
+                let mut first_batch = true;
+                loop {
+                    // Filtering and matching skip belong to the extractor, so
+                    // unrelated declarations never consume this bounded batch.
+                    // Extra rows let metadata omissions retain a later useful
+                    // label. Only those omissions can require another batch;
+                    // every batch borrows the same already verified capture.
+                    let capacity = if self.hits.len() < self.options.max_matches { MAX_SYMBOL_ITEMS } else { 0 };
+                    let symbols = match CapturedSymbols::build_matching_window(source.bytes(), request,
+                        self.options.generation, language, None, &self.needle, self.options.name_mode,
+                        self.case_sensitive, capacity, skip, budget, self.allocations[3], &mut *canceled) {
+                        Ok(symbols) => symbols,
+                        Err(SymbolError::Canceled) => return Err(StructureError::Canceled),
+                        Err(SymbolError::ResourceDenied) => return Err(StructureError::ResourceDenied),
+                        Err(SymbolError::SourceLimit | SymbolError::ComplexityLimit) => {
+                            self.stats.extraction_limited_files += 1; return Ok(());
+                        }
+                        Err(_) => { self.stats.unsupported_files += 1; return Ok(()); }
+                    };
+                    if first_batch {
+                        self.stats.files_searched += 1;
+                        if !symbols.scan_complete() { self.stats.extraction_limited_files += 1; }
+                        first_batch = false;
                     }
-                    Err(_) => { self.stats.unsupported_files += 1; return Ok(()); }
-                };
-                self.stats.files_searched += 1;
-                if symbols.output_limited() { self.stats.extraction_limited_files += 1; }
-                for symbol in symbols.candidates() {
-                    check(canceled)?;
-                    if !symbols.matches_qualified_name(symbol.id(), &self.needle, self.options.name_mode,
-                        self.case_sensitive, &mut *canceled).map_err(symbol_query_error)? { continue; }
-                    let qualification_required = !symbol_name_matches(symbol.name(), &self.needle,
-                        self.options.name_mode, self.case_sensitive, &mut *canceled).map_err(symbol_query_error)?;
-                    let qualified = symbols.qualified_name(symbol.id(), &mut *canceled).map_err(symbol_query_error)?;
-                    if !self.append(identity, symbol.name_range().unwrap_or(symbol.original_range()),
-                        symbol.original_range(), symbol.name(), symbol.kind().label(), language.name(),
-                        symbol.id(), None, qualified.as_ref(), qualification_required)? { break; }
+                    let counted = symbols.total_matches_counted();
+                    self.seen = before.checked_add(skip.min(counted)).ok_or(StructureError::IdentityExhausted)?;
+                    for symbol in symbols.candidates() {
+                        check(canceled)?;
+                        let qualification_required = !symbol_name_matches(symbol.name(), &self.needle,
+                            self.options.name_mode, self.case_sensitive, &mut *canceled).map_err(symbol_query_error)?;
+                        let qualified = symbols.qualified_name(symbol.id(), &mut *canceled).map_err(symbol_query_error)?;
+                        if !self.append(identity, symbol.name_range().unwrap_or(symbol.original_range()),
+                            symbol.original_range(), symbol.name(), symbol.kind().label(), language.name(),
+                            symbol.id(), None, qualified.as_ref(), qualification_required)? { return Ok(()); }
+                        if self.first_unretained.is_some() { break; }
+                    }
+                    let consumed = self.seen.checked_sub(before).ok_or(StructureError::InvalidHit)?;
+                    let later = counted.checked_sub(consumed).ok_or(StructureError::InvalidHit)?;
+                    if later == 0 { break; }
+                    if self.hits.len() < self.options.max_matches && !symbols.candidates().is_empty()
+                        && self.first_unretained.is_none() {
+                        // A metadata-only omission is not a reason to strand
+                        // the following matching declaration behind a row cap.
+                        skip = consumed;
+                        continue;
+                    }
+                    self.first_unretained.get_or_insert(self.seen);
+                    self.seen = self.seen.checked_add(if self.count_all_matches { later } else { 1 })
+                        .ok_or(StructureError::IdentityExhausted)?;
+                    if !self.count_all_matches { self.state = StructureState::Truncated; }
+                    break;
                 }
             }
             StructureMode::Occurrences => {
@@ -475,7 +506,8 @@ impl<'archive, R: Read + Seek> StructureQuery<'archive, R> {
         qualified: Option<&QualifiedSymbolName<'_>>, qualification_required: bool)
         -> Result<bool, StructureError> {
         if selected.is_empty() || evidence.is_empty() || evidence.start() > selected.start()
-            || evidence.end() < selected.end() || evidence.end().get() > identity.bytes as u64 || candidate == 0 {
+            || evidence.end() < selected.end() || evidence.end().get() > identity.bytes as u64 || candidate == 0
+            || (self.options.mode == StructureMode::Symbols && candidate > identity.bytes as u64) {
             return Err(StructureError::InvalidHit);
         }
         self.seen = self.seen.checked_add(1).ok_or(StructureError::IdentityExhausted)?;

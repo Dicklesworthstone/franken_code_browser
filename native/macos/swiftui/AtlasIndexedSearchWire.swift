@@ -277,8 +277,9 @@ enum AtlasIndexedStructure {
               !value.name.isEmpty, value.name.utf8.count <= 4096,
               !value.kind.isEmpty, value.kind.utf8.count <= 64, !value.kind.utf8.contains(0),
               !value.language.isEmpty, value.language.utf8.count <= 64,
-              value.candidate > 0, value.candidate <= 4096,
+              value.candidate > 0,
               let bytes = hit.captureByteLength, bytes <= mode.atlasStructureFileByteLimit,
+              value.candidate <= (mode == .symbols ? bytes : 4096),
               value.evidenceStart <= hit.start, value.evidenceEnd >= hit.end,
               value.evidenceEnd <= bytes else { return false }
         if let slug = value.headingSlug, slug.utf8.count > 4096 || slug.utf8.contains(0) { return false }
@@ -302,7 +303,7 @@ enum AtlasIndexedStructure {
 
     static func coverage(_ w: AtlasIndexWire, mode: AtlasSearchMode, nameMode: AtlasSearchNameMode,
                          scanned: Int, examined: Int, unavailable: Int, retained: Int,
-                         matches: UInt64, window: AtlasIndexedResultWindow?,
+                         matches: UInt64, sourceBytes: UInt64, window: AtlasIndexedResultWindow?,
                          caseSensitive: Bool = true) throws -> AtlasSearchStructureCoverage? {
         if mode == .occurrences {
             guard nameMode == .exact, try w.flag("includes_comments_and_literals"),
@@ -329,21 +330,24 @@ enum AtlasIndexedStructure {
               try w.text("name_case") == (caseSensitive ? "sensitive" : "unicode-lowercase"),
               try w.text("evidence_level") == mode.evidence, try !w.flag("semantic_complete"),
               try w.text("completeness_basis") == "admitted-extraction-processing" else { throw AtlasIndexWire.invalid() }
+        let maximumCandidates = mode == .symbols
+            ? Int(min(sourceBytes, UInt64(scanned) * mode.atlasStructureFileByteLimit)) : 4096 * 4096
         let coverage = try AtlasSearchStructureCoverage(fileByteLimit: w.number("structure_file_byte_limit"),
             unsupportedFiles: w.count("unsupported_structure_files", upTo: unavailable),
             // Heading source qualification can exhaust its reservation before
             // any extraction is accepted into scanned_files.
             extractionLimitedFiles: w.count("extraction_limited_files", upTo: unavailable),
-            metadataOmitted: w.count("structure_metadata_omitted", upTo: 4096 * 4096),
+            metadataOmitted: w.count("structure_metadata_omitted", upTo: maximumCandidates),
             metadataBytes: w.count("structure_metadata_bytes", upTo: 8 * 1024 * 1024))
         guard coverage.fileByteLimit == mode.atlasStructureFileByteLimit,
               coverage.unsupportedFiles + coverage.extractionLimitedFiles <= unavailable,
               coverage.unsupportedFiles + scanned <= examined,
-              coverage.metadataOmitted == 0 || unavailable > 0 else { throw AtlasIndexWire.invalid() }
+              coverage.metadataOmitted == 0 || unavailable > 0,
+              mode != .symbols || matches <= UInt64(maximumCandidates) else { throw AtlasIndexWire.invalid() }
         if let window {
             guard window.covered == UInt64(retained + coverage.metadataOmitted) else { throw AtlasIndexWire.invalid() }
         } else {
-            guard matches <= 4096 * 4096,
+            guard matches <= UInt64(maximumCandidates),
                   matches <= UInt64(retained + coverage.metadataOmitted + 1) else { throw AtlasIndexWire.invalid() }
         }
         return coverage
@@ -529,7 +533,8 @@ struct AtlasIndexedQueryPage {
         }
         let structureCoverage = try AtlasIndexedStructure.coverage(w, mode: mode,
             nameMode: nameMode, scanned: scanned, examined: examined - captureUnavailable - skipped,
-            unavailable: unavailable - captureUnavailable, retained: retained, matches: matches, window: resultWindow,
+            unavailable: unavailable - captureUnavailable, retained: retained, matches: matches,
+            sourceBytes: verification, window: resultWindow,
             caseSensitive: caseSensitive)
         if let stop, !["all-files-examined", "file-limit", "source-byte-limit", "capture-scope", "match-limit", "verification-byte-limit"].contains(stop)
             && !(mode == .regex && stop == "verification-work-limit") {

@@ -674,7 +674,9 @@ struct AtlasSavedStructureWitness: Decodable, Sendable {
         guard !name.isEmpty, name.utf8.count <= 4096, !name.utf8.contains(0),
               !kind.isEmpty, kind.utf8.count <= 64, !kind.utf8.contains(0),
               !language.isEmpty, language.utf8.count <= 64, !language.utf8.contains(0),
-              (1...4096).contains(candidate), range.start < range.end, range.end <= AtlasSavedWire.memberBytes,
+              candidate > 0,
+              candidate <= (evidence == AtlasSearchMode.symbols.evidence ? AtlasSearchMode.symbols.structureFileByteLimit : 4096),
+              range.start < range.end, range.end <= AtlasSavedWire.memberBytes,
               slug == nil || (!slug!.isEmpty && slug!.utf8.count <= 4096 && !slug!.utf8.contains(0)) else {
             throw AtlasSavedError.invalidResponse
         }
@@ -826,7 +828,8 @@ struct AtlasSavedStructurePage: Sendable {
             guard ["complete", "truncated", "work-limit"].contains(w.state),
                   w.max_hits.value <= AtlasSavedSearchWire.maximumHits, retained <= w.max_hits.value,
                   w.max_source_bytes.value <= AtlasSavedSearchWire.maximumSourceBytes, bytes <= w.max_source_bytes.value,
-                  omitted <= identity.members * 4096,
+                  omitted <= (mode == .symbols ? bytes : identity.members * 4096),
+                  mode != .symbols || w.matches_seen.value <= bytes,
                   w.truncated == (w.matches_seen.value - window.skipped > retained + omitted),
                   !w.truncated || retained == w.max_hits.value,
                   (w.state == "truncated") == (w.truncated && !policy.countAllMatches),
@@ -849,7 +852,8 @@ struct AtlasSavedStructurePage: Sendable {
             var pageMetadata: UInt64 = 0
             for (position, item) in w.hits.values.enumerated() {
                 let hit = item.hit
-                guard hit.id == start + UInt64(position) + 1, hit.member < identity.members, policy.scope.includes(hit.path.bytes) else {
+                guard hit.id == start + UInt64(position) + 1, hit.member < identity.members, policy.scope.includes(hit.path.bytes),
+                      mode != .symbols || item.structure.candidate <= w.peak_source_bytes.value else {
                     throw AtlasSavedError.invalidResponse
                 }
                 try item.validate(mode: mode, needle: w.needle, caseSensitive: policy.caseSensitive)

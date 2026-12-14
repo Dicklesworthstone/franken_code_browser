@@ -667,7 +667,74 @@ private final class Reports: @unchecked Sendable {
         }
     }
 
+    @MainActor private static func sourceGlobalSymbolIdsKeepExactActivation() throws {
+        // These fixed foreign receipts qualify native admission and retained
+        // handoff, independently of the Rust declaration extractor.
+        for encoding in ["utf8", "utf16le", "utf16be"] {
+            try setupStructure(.symbols)
+            let start: UInt64 = 90_000, end = start + (encoding == "utf8" ? 1 : 2)
+            var value = structurePage("step", step: 1, total: 1, running: false, complete: true)
+            var row = (value["hits"] as! [[String: Any]])[0], witness = row["structure"] as! [String: Any]
+            let range = ["start": String(start), "end": String(end)]
+            row["capture_byte_length"] = "131072"; row["original_range"] = range
+            witness["candidate_id"] = "4097"; witness["evidence_range"] = range
+            witness["qualified_name"] = "crate::x"; witness["qualification_basis"] = AtlasSearchQualification.basis
+            row["structure"] = witness; value["hits"] = [row]; value["source_bytes_read"] = "131072"
+            try install(2, value)
+            var imported = importReply(), reader = imported["reader"] as! [String: Any]
+            imported["capture_byte_length"] = "131072"; imported["original_range"] = range
+            reader["captured_bytes"] = "131072"; reader["encoding"] = encoding; imported["reader"] = reader
+            try install(4, imported)
+            var report: AtlasSearchReport? = try runStructure(.symbols)
+            var target = report!.capture!.target(report!.hits[0])
+            check(report!.complete && report!.hits[0].structure?.candidate == 4097
+                && report!.hits[0].structure?.displayName == "crate::x"
+                && target!.start == start && target!.end == end,
+                "A declaration after the retained-outline ceiling lost its original source ID or leaf range")
+            var forged = report!.hits[0], forgedStructure = forged.structure!
+            forgedStructure = AtlasSearchStructure(name: forgedStructure.name, kind: forgedStructure.kind,
+                language: forgedStructure.language, evidence: forgedStructure.evidence, candidate: 4098,
+                headingSlug: forgedStructure.headingSlug, evidenceStart: forgedStructure.evidenceStart,
+                evidenceEnd: forgedStructure.evidenceEnd, qualifiedName: forgedStructure.qualifiedName)
+            forged.structure = forgedStructure
+            check(report!.capture!.target(forged) == nil, "Changing only a global symbol ID forged capture authority")
+            report = nil
+            let json = try target!.openReader(100)
+            let opened = try JSONSerialization.jsonObject(with: Data(json.utf8)) as! [String: Any]
+            check(opened["captured_bytes"] as? String == "131072" && opened["encoding"] as? String == encoding
+                && fixtureCount(8) == 1,
+                "Late symbol activation failed to transfer the retained original capture")
+            target = nil; retired()
+        }
+        for candidate in ["0", "131073", UInt64.max.description] {
+            try rejectedStructure("impossible source-global symbol ID", mode: .symbols) {
+                var value = structurePage("step", step: 1, total: 1, running: false, complete: true)
+                var row = (value["hits"] as! [[String: Any]])[0], witness = row["structure"] as! [String: Any]
+                row["capture_byte_length"] = "131072"; witness["candidate_id"] = candidate
+                row["structure"] = witness; value["hits"] = [row]; try install(2, value)
+            }
+        }
+        // Metadata omissions do not impose the old per-file output cap on
+        // observed matches, but every count still fits the source envelope.
+        try setupStructure(.symbols)
+        var counted = structurePage("step", step: 1, total: 1, running: false, complete: false)
+        counted["source_bytes_read"] = "80000"; counted["unavailable_files"] = "1"
+        counted["matches_seen"] = "5000"; counted["structure_metadata_omitted"] = "4999"
+        try install(2, counted)
+        var partial: AtlasSearchReport? = try runStructure(.symbols)
+        check(partial!.matchesSeen == 5000 && partial!.hits.count == 1
+            && partial!.structureCoverage?.metadataOmitted == 4999 && !partial!.complete,
+            "A bounded row table hid later counted declarations")
+        partial = nil; retired()
+        for sourceBytes in ["4999", "33554433"] {
+            try rejectedStructure("symbol count exceeds admitted original bytes", mode: .symbols) {
+                var bad = counted; bad["source_bytes_read"] = sourceBytes; try install(2, bad)
+            }
+        }
+    }
+
     @MainActor static func main() throws {
+        try sourceGlobalSymbolIdsKeepExactActivation()
         try qualifiedLiveSymbolsAndLowercaseModes()
         try slicedLiveMemberReceipts()
         resetFixture()

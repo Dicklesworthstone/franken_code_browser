@@ -462,29 +462,73 @@ impl RetainedAtlasSearch {
                 let language = language.ok_or(AtlasSearchError::WrongAtlas)?;
                 let generation = QueryGeneration::new(owner, candidate.generation)
                     .map_err(|_| AtlasSearchError::IdentityExhausted)?;
-                let symbols = match CapturedSymbols::build(capture.bytes(), *capture.request(), generation,
-                    language, None, MAX_SYMBOL_ITEMS, &self.budget, work.extract_id,
-                    || canceled() || atlas.validate_active().is_err()) {
-                    Ok(symbols) => symbols,
-                    Err(SymbolError::Canceled) => return Err(AtlasSearchError::Canceled),
-                    Err(error) => { candidate.unavailable(file, error.code()); return Ok(()); }
-                };
-                candidate.scanned += 1;
-                if symbols.output_limited() {
-                    candidate.structure.as_mut().ok_or(AtlasSearchError::WrongAtlas)?.extraction_limited_files += 1;
-                    candidate.unavailable(file, "STRUCTURE_EXTRACTION_ITEM_LIMIT");
-                }
-                for symbol in symbols.candidates() {
-                    check(canceled)?;
-                    if !symbols.matches_qualified_name(symbol.id(), &candidate.needle, work.options.name_mode,
-                        candidate.scope.case_sensitive(), &mut *canceled).map_err(symbol_query_error)? { continue; }
-                    let qualification_required = !symbol_name_matches(symbol.name(), &candidate.needle,
-                        work.options.name_mode, candidate.scope.case_sensitive(), &mut *canceled).map_err(symbol_query_error)?;
-                    let qualified = symbols.qualified_name(symbol.id(), &mut *canceled).map_err(symbol_query_error)?;
-                    let selection = symbol.name_range().unwrap_or(symbol.original_range());
-                    if !append_row(candidate, work, file, revision, node, capture.bytes().len(), selection,
-                        symbol.original_range(), symbol.name(), symbol.kind().label(), language.name(),
-                        symbol.id(), None, qualified.as_ref(), qualification_required)? { break; }
+                let before = candidate.matches_seen;
+                let window = candidate.structure.as_ref().ok_or(AtlasSearchError::WrongAtlas)?.window;
+                let mut skip = window.map_or(0, |window| window.result_offset.saturating_sub(before));
+                let mut first_batch = true;
+                loop {
+                    let capacity = if let Some(window) = window {
+                        let used = before.saturating_sub(window.result_offset)
+                            .min(work.options.limits.max_matches as u64) as usize;
+                        work.options.limits.max_matches - used
+                    } else if candidate.hits.len() < work.options.limits.max_matches { MAX_SYMBOL_ITEMS } else { 0 };
+                    let symbols = match CapturedSymbols::build_matching_window(capture.bytes(), *capture.request(),
+                        generation, language, None, &candidate.needle, work.options.name_mode,
+                        candidate.scope.case_sensitive(), capacity, skip, &self.budget, work.extract_id,
+                        || canceled() || atlas.validate_active().is_err()) {
+                        Ok(symbols) => symbols,
+                        Err(SymbolError::Canceled) => return Err(AtlasSearchError::Canceled),
+                        // Preserve the accepted query when its replacement
+                        // cannot overlap the retained capture/result leases.
+                        Err(SymbolError::ResourceDenied) => return Err(AppError::Admission.into()),
+                        Err(error) => { candidate.unavailable(file, error.code()); return Ok(()); }
+                    };
+                    if first_batch {
+                        candidate.scanned += 1;
+                        if !symbols.scan_complete() {
+                            candidate.structure.as_mut().ok_or(AtlasSearchError::WrongAtlas)?.extraction_limited_files += 1;
+                            candidate.unavailable(file, "STRUCTURE_EXTRACTION_ITEM_LIMIT");
+                        }
+                        first_batch = false;
+                    }
+                    let counted = symbols.total_matches_counted();
+                    let skipped = skip.min(counted);
+                    candidate.matches_seen = before.checked_add(skipped).ok_or(AtlasSearchError::IdentityExhausted)?;
+                    for symbol in symbols.candidates() {
+                        check(canceled)?;
+                        let qualification_required = !symbol_name_matches(symbol.name(), &candidate.needle,
+                            work.options.name_mode, candidate.scope.case_sensitive(), &mut *canceled).map_err(symbol_query_error)?;
+                        let qualified = symbols.qualified_name(symbol.id(), &mut *canceled).map_err(symbol_query_error)?;
+                        let selection = symbol.name_range().unwrap_or(symbol.original_range());
+                        if !append_row(candidate, work, file, revision, node, capture.bytes().len(), selection,
+                            symbol.original_range(), symbol.name(), symbol.kind().label(), language.name(),
+                            symbol.id(), None, qualified.as_ref(), qualification_required)? { break; }
+                    }
+                    if window.is_some() {
+                        // Source-global declaration IDs and matching-window
+                        // ordinals are different. append_row assigned the latter
+                        // only to returned matches; count the discarded tail
+                        // without materializing it or changing source identity.
+                        let observed = if candidate.count_all_matches { counted }
+                            else { counted.min(skip.saturating_add(capacity as u64).saturating_add(1)) };
+                        candidate.matches_seen = before.checked_add(observed).ok_or(AtlasSearchError::IdentityExhausted)?;
+                        if counted.saturating_sub(skipped) > capacity as u64 { candidate.truncated = true; }
+                        break;
+                    }
+                    if candidate.truncated { break; }
+                    let consumed = candidate.matches_seen.checked_sub(before).ok_or(AtlasSearchError::WrongAtlas)?;
+                    let later = counted.checked_sub(consumed).ok_or(AtlasSearchError::WrongAtlas)?;
+                    if later == 0 { break; }
+                    if candidate.hits.len() < work.options.limits.max_matches && !symbols.candidates().is_empty() {
+                        // Rare metadata omissions may exhaust this batch before
+                        // the retained row cap. Refill from matching ordinals in
+                        // the same immutable capture, with no additional I/O.
+                        skip = consumed;
+                        continue;
+                    }
+                    candidate.matches_seen = candidate.matches_seen.checked_add(1).ok_or(AtlasSearchError::IdentityExhausted)?;
+                    candidate.truncated = true;
+                    break;
                 }
             }
             AtlasStructureMode::Occurrences => {
@@ -631,9 +675,13 @@ fn retain_row(candidate: &mut Snapshot, work: &StructureWork, file: FileId,
     let bytes = name.len().checked_add(slug.map_or(0, str::len))
         .and_then(|bytes| bytes.checked_add(qualified.map_or(0, QualifiedSymbolName::byte_len)))
         .ok_or(AppError::Admission)?;
-    let candidate_limit = if work.options.mode == AtlasStructureMode::Occurrences {
-        MAX_REFERENCE_ITEMS
-    } else { MAX_SYMBOL_ITEMS };
+    let candidate_limit = match work.options.mode {
+        // Query-aware symbols retain a bounded matching window, while IDs
+        // remain declaration ordinals in the complete captured source.
+        AtlasStructureMode::Symbols => source_bytes,
+        AtlasStructureMode::Occurrences => MAX_REFERENCE_ITEMS,
+        AtlasStructureMode::Headings => MAX_SYMBOL_ITEMS,
+    };
     if name.len() > MAX_ATLAS_STRUCTURE_NAME_BYTES || slug.is_some_and(|slug| slug.len() > MAX_ATLAS_STRUCTURE_NAME_BYTES)
         || query.metadata_bytes.checked_add(bytes).is_none_or(|n| n > query.metadata_limit)
         || selected.is_empty() || selected.end().get() > source_bytes as u64

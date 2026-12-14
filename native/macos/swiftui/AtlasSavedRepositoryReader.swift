@@ -306,6 +306,7 @@ struct AtlasSavedReaderReceipt: Sendable {
                       member.path.bytes == hit.path.bytes, member.digest == hit.digest,
                       hit.start < hit.end, hit.end <= member.observedBytes,
                       item.structure.evidenceEnd <= member.observedBytes,
+                      mode != .symbols || item.structure.candidate <= member.observedBytes,
                       (object["reader_owner"] as? String).flatMap(AtlasReaderWire.integer) == destination,
                       let witness = object["structure"] as? [String: Any],
                       let selected = object["selection"] as? [String: Any],

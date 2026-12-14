@@ -1,6 +1,14 @@
 import Foundation
 import Dispatch
 
+/// Shares one raw handoff receipt between the worker fixture and assertions.
+private final class SavedSymbolReceiptFixture: @unchecked Sendable {
+    private let lock = NSLock()
+    private var raw: String?
+    func set(_ value: String) { lock.lock(); raw = value; lock.unlock() }
+    func get() -> String? { lock.lock(); defer { lock.unlock() }; return raw }
+}
+
 /// Uses the shared foreign boundary fixture and the production saved-search
 /// decoders, observable model, receipt validator and retained-reader worker.
 /// Original ranges and digests are independent fixed UTF-8/UTF-16 vectors.
@@ -73,6 +81,7 @@ import Dispatch
         try structureCoverageAndEvidenceContracts()
         try qualifiedSavedMetadataContracts()
         try await qualifiedSavedReadersKeepLeafBytes()
+        try await sourceGlobalSavedSymbolsRetainOriginalReaders()
         try await jsxAndTsxSavedDeclarationsKeepRetainedReaderWitnesses()
         try await structuralModesKeepExactReadersAndIndependentState()
         try await lowercaseOccurrencesKeepOriginalReadersAndFrozenPolicy()
@@ -1723,6 +1732,122 @@ import Dispatch
             f.calls.contains("saved-close:40") && f.calls.contains("reader-close:100")
         }
         precondition(model.expressionGeneration == nil && model.expressionPage == nil && !f.calls.contains("LIVE-OPEN"))
+    }
+
+    private static func globalSavedSymbolWitness(candidate: UInt64, start: UInt64, end: UInt64) -> [String: Any] {
+        ["name": "banana", "qualified_name": "scope::banana", "qualification_basis": AtlasSearchQualification.basis,
+         "kind": "function", "language": "rust", "candidate_id": String(candidate), "heading_slug": NSNull(),
+         "evidence_level": AtlasSearchMode.symbols.evidence,
+         "evidence_range": ["start": String(start), "end": String(end)]]
+    }
+
+    @MainActor private static func sourceGlobalSavedSymbolsRetainOriginalReaders() async throws {
+        // A module, 4095 earlier declarations, then the selected 4097th
+        // declaration. Digests and original ranges are independent fixed
+        // UTF-8/UTF-16 vectors; Rust tests own extraction of the actual source.
+        let vectors: [(String, String, UInt64, UInt64, UInt64, UInt64, String)] = [
+            ("utf8", "eb04de459a6d880d3873304cca0239eb3488ebda4b9c8db303d08242d1ecd113",
+             65535, 65541, 65532, 65546, "62616e616e61"),
+            ("utf16le", "725b0faef8ab236d15dfceae6a6d1ce6ebbd5d4559298982a796835cd066a918",
+             131072, 131084, 131066, 131094, "620061006e0061006e006100"),
+            ("utf16be", "dbe7dfddc31b87319e3095d45eccd3daecad45b129cdae1df2c70d9b69972e98",
+             131072, 131084, 131066, 131094, "00620061006e0061006e0061")
+        ]
+        for (encoding, digest, start, end, evidenceStart, evidenceEnd, hex) in vectors {
+            let rawPath = Array("src/".utf8) + [UInt8(255)] + Array(".rs".utf8)
+            let source = "mod scope {\n" + String(repeating: "fn earlier() {}\n", count: 4095) + "fn banana() {}\n}\n"
+            let payload: [UInt8]
+            if encoding == "utf8" { payload = Array(source.utf8) }
+            else {
+                let bom: [UInt8] = encoding == "utf16le" ? [255, 254] : [254, 255]
+                payload = bom + source.utf16.flatMap { unit -> [UInt8] in
+                    encoding == "utf16le" ? [UInt8(unit & 255), UInt8(unit >> 8)]
+                        : [UInt8(unit >> 8), UInt8(unit & 255)]
+                }
+            }
+            let fixture = SavedRepositoryFixture(searchVectors: true,
+                sourceMemberOverride: .init(path: rawPath, display: "src/raw.rs", bytes: payload,
+                    digest: digest, encoding: encoding))
+            let base = fixture.savedTransport, receipts = SavedSymbolReceiptFixture()
+            let transport = AtlasSavedTransport(create: base.create, run: { owner, request in
+                guard let json = base.run(owner, request) else { return nil }
+                switch request {
+                case .structureSearch, .structureResults, .openStructureHit:
+                    guard var object = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any] else { return nil }
+                    let witness = globalSavedSymbolWitness(candidate: 4097, start: evidenceStart, end: evidenceEnd)
+                    let range = ["start": String(start), "end": String(end)]
+                    if var rows = object["hits"] as? [[String: Any]] {
+                        for index in rows.indices { rows[index]["structure"] = witness; rows[index]["original_range"] = range }
+                        object["hits"] = rows; object["metadata_bytes"] = String(rows.count * 19)
+                    }
+                    if case .openStructureHit(let destination, _, _) = request {
+                        object["structure"] = witness
+                        var selection = object["selection"] as! [String: Any]
+                        selection["original_range"] = range; selection["original_hex"] = hex
+                        object["selection"] = selection
+                        let first = start - 132, limit = min(UInt64(payload.count), end + 132) - first
+                        guard let page = fixture.readerTransport().window(destination, first, limit),
+                              let window = try? JSONSerialization.jsonObject(with: Data(page.utf8)) as? [String: Any] else { return nil }
+                        object["window"] = window
+                        let response = fixture.encode(object); receipts.set(response); return response
+                    }
+                    return fixture.encode(object)
+                default: return json
+                }
+            }, cancel: base.cancel, close: base.close, retirementFailed: base.retirementFailed, readerDomain: base.readerDomain)
+            let model = AtlasSavedRepositoryModel(transport: transport)
+            model.open(path: "/saved/symbols.fcbs", accessLease: nil)
+            await wait("late symbol archive did not open") { !model.busy }
+            model.searchMode = .symbols; model.searchNameMode = .exact; model.searchInput = "banana"
+            model.search(); await wait("late saved symbol did not finish") { !model.busy }
+            guard let accepted = model.structurePage else { preconditionFailure(model.notice) }
+            let item = accepted.hits[0]
+            precondition(item.structure.candidate == 4097 && item.structure.displayName == "scope::banana"
+                && item.hit.start == start && item.hit.end == end && item.hit.path.bytes == rawPath)
+            let reader = try await model.openStructureHit(item, from: accepted, readerTransport: fixture.readerTransport())
+            precondition(reader.canUseMatch && reader.match?.start == start && reader.match?.end == end
+                && reader.match?.originalHex == hex && reader.reader.retainedCaptureSHA256 == digest
+                && reader.reader.page?.identity.encoding == encoding && !reader.reader.canRefresh,
+                "A late global symbol ID changed the verified source range or retained reader")
+
+            func decode(_ value: [String: Any]) throws -> AtlasSavedStructurePage {
+                try AtlasSavedStructurePage.decode(fixture.encode(value), identity: accepted.identity,
+                    generation: accepted.generation, mode: .symbols, nameMode: .exact, needle: "banana",
+                    start: 0, limit: 64)
+            }
+            var counted = fixture.structurePage(40, generation: accepted.generation, nameMode: .exact)
+            var row = (counted["hits"] as! [[String: Any]])[0]
+            row["original_range"] = ["start": String(start), "end": String(end)]
+            row["structure"] = globalSavedSymbolWitness(candidate: 4097, start: evidenceStart, end: evidenceEnd)
+            counted["hits"] = [row]; counted["metadata_bytes"] = "19"
+            counted["max_hits"] = "1"; counted["matches_seen"] = "5000"; counted["metadata_omitted"] = "4999"
+            let completeCount = try decode(counted)
+            precondition(completeCount.seen == 5000 && completeCount.hits.count == 1
+                && completeCount.metadataOmitted == 4999 && completeCount.extractionLimited == 0)
+            var impossibleCount = counted
+            impossibleCount["matches_seen"] = String(payload.count + 1)
+            impossibleCount["metadata_omitted"] = String(payload.count)
+            rejected("symbol count exceeded loaded original bytes") { _ = try decode(impossibleCount) }
+
+            var forged = row
+            forged["structure"] = globalSavedSymbolWitness(candidate: UInt64(payload.count) + 1,
+                start: evidenceStart, end: evidenceEnd)
+            var impossiblePage = counted; impossiblePage["hits"] = [forged]
+            rejected("symbol ID exceeded the page's largest captured member") { _ = try decode(impossiblePage) }
+            let forgedItem = try JSONDecoder().decode(AtlasSavedStructureHit.self, from: Data(fixture.encode(forged).utf8))
+            var receipt = try JSONSerialization.jsonObject(with: Data(receipts.get()!.utf8)) as! [String: Any]
+            receipt["structure"] = forged["structure"]
+            rejected("symbol ID exceeded its verified member during reader activation") {
+                _ = try AtlasSavedReaderReceipt.decode(fixture.encode(receipt), saved: accepted.identity,
+                    member: reader.member, origin: .structureHit(generation: accepted.generation, mode: .symbols,
+                        nameMode: .exact, needle: "banana", hit: forgedItem, policy: accepted.policy), destination: reader.owner)
+            }
+            model.clearSearch(); await wait("late symbol results did not clear") { !model.busy }
+            model.closeArchive()
+            precondition(reader.canUseMatch && reader.match?.originalHex == hex && !fixture.calls.contains("LIVE-OPEN"),
+                "Clearing the query or archive retired a separately retained late symbol")
+            reader.reader.close(); model.close()
+        }
     }
 
     private static func qualifiedSavedWitness(_ original: [String: Any]) -> [String: Any] {

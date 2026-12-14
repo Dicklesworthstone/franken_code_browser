@@ -3401,9 +3401,11 @@ verification remains pending.
 retained-reader Outline share the same declaration recognizers. Each complete
 source can now contain up to **1 MiB of original bytes and 1 MiB of decoded
 UTF-8**, with up to **65,536 physical lines**. UTF-8 BOMs and both UTF-16 byte
-orders retain exact original name and declaration ranges. The 4,096-candidate,
-128-level nesting, query, output and aggregate work budgets still apply; these
-are heuristic candidates, not exhaustive compiler definitions.
+orders retain exact original name and declaration ranges. A query retains at
+most **4,096 matching candidates per window** while scanning the admitted source
+to count later matches. The retained-reader Outline remains a bounded inventory.
+The 128-level nesting, query, output and aggregate work budgets still apply;
+these are heuristic candidates, not exhaustive compiler definitions.
 
 The extractor decodes through bounded shared-source windows and retains sparse
 mapping checkpoints. Temporary decoding and lexer allocations are released
@@ -3415,6 +3417,37 @@ Regression source covers late declarations beyond the former byte and line
 limits, original-byte copying after live replacement, index and query closure,
 UTF-16 and BOM coordinates, cancellation and the new source ceiling. Executable
 verification remains pending the independent strict-RCH lane.
+
+### Finding declarations beyond the first outline window
+
+Name queries now filter during extraction, so an unrelated prefix of 4,096
+declarations cannot hide a later match. Qualified queries keep the lexical
+parent evidence needed by retained rows even when those parents are outside the
+result window. Candidate and parent IDs remain declaration ordinals within the
+same original capture; paging does not renumber them.
+
+```sh
+fcb symbols generated.rs --name 'api::Client::connect' --json
+fcb symbols generated.rs --skip-matches 4096 --limit 50 --json
+fcb symbols src --workspace --name connect --match prefix --skip-matches 50 --limit 50 --json
+fcb symbols repository.fcbs --snapshot --name connect --limit 0 --json
+```
+
+Offsets skip matching candidates across the selected files. A zero-row request
+counts without retaining declaration rows. `candidate_count_complete` describes
+completion of the bounded recognizer over all admitted sources, independently
+of `listing_truncated`; it never claims a complete compiler symbol inventory.
+Source, decoding, lexical-context and complexity refusals keep coverage partial.
+Unchanged source identities, scope, query and budgets are required when following
+`next_match_offset`.
+
+The same extraction path supplies live and saved structural search. Opening a
+later result validates its accepted identity and original range against the
+retained capture, without depending on the first Outline page. UTF-8 and both
+UTF-16 byte orders preserve their exact original name bytes. Regression sources
+cover late qualified declarations, filtered and unfiltered pages across file
+boundaries, zero-row counts, source activation and late analysis refusals.
+Independent executable verification remains pending.
 
 ## C and C++ declaration candidates
 
@@ -3443,7 +3476,7 @@ These are `heuristic-outline-candidate` results. Preprocessor directives are not
 expanded, conditional branches are not evaluated and names are not compiler
 resolved. Complex function pointer declarators, overloaded operators, advanced
 constraint forms and complete C/C++ inventories are not claimed. The existing
-1 MiB original/decoded-source, 65,536-physical-line, 4,096-item and bounded-nesting
+1 MiB original/decoded-source, 65,536-physical-line, 4,096-row window and bounded-nesting
 limits remain in force. Line splices, trigraph/digraph spellings, universal-character escapes
 outside literals and raw/directive forms the pinned lexer cannot safely delimit
 are refused. These cases and malformed delimiters return an explicit symbol
@@ -3478,7 +3511,7 @@ Bodies and initializers are opaque, and every candidate keeps the existing
 declarations, conditional compilation evaluation and complete language
 inventories are not claimed.
 
-The shared 1 MiB source/decoded-text, 65,536-physical-line, 4,096-item and
+The shared 1 MiB source/decoded-text, 65,536-physical-line, 4,096-row window and
 128 nesting limits apply. Unsupported pre-token Java Unicode escapes and unsupported C#
 escaped-identifier contexts return `SYMBOL_UNSUPPORTED_LEXICAL_CONTEXT`.
 Workspace/offline responses retain their partial coverage when a source cannot

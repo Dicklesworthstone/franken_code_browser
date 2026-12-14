@@ -919,10 +919,12 @@ working-tree paths.
 
 Symbols and retained-reader **Outline** independently admit up to **1 MiB** of
 original bytes and **1 MiB** of decoded UTF-8, with at most **65,536 physical
-lines**. UTF-16 source keeps original byte coordinates. The **4,096-candidate**
-and language-specific complexity limits still apply; refused files remain
-readable and search coverage identifies the omission. This expansion requires
-independent executable and physical-Mac verification.
+lines**. UTF-16 source keeps original byte coordinates. Symbol queries retain
+up to **4,096 matching candidates per window**, applying the name filter during
+extraction so later declarations remain reachable. Outline keeps its bounded
+inventory. Language-specific complexity limits still apply; refused files
+remain readable and search coverage identifies the omission. This expansion
+requires independent executable and physical-Mac verification.
 
 These evidence levels remain visible in each result. Symbols and occurrences do
 not claim compiler binding or a call graph. Search preserves Unicode spelling
@@ -954,6 +956,13 @@ include Markdown syntax. Ranges up to 2,048 bytes expose an exact original-byte
 selection witness; larger targets open a bounded 16 KiB context window and
 retain their full target range for navigation. Opened readers keep their own
 capture after the archive closes, and can be pinned or kept in the Reading Desk.
+
+Symbol and parent IDs identify declaration ordinals within the original source,
+including declarations after the first 4,096 entries. A result carries its own
+bounded lexical ancestry evidence when its parents are outside the retained
+window. Opening it verifies the accepted result identity and original name or
+declaration range against the retained capture; it does not depend on rebuilding
+the first Outline page. Later windows keep these IDs and source coordinates.
 
 Editing the query, mode, matching options or count policy disables actions on earlier
 rows. **Use accepted query** restores their exact accepted inputs. Pagination
@@ -1119,7 +1128,7 @@ constraint syntax are outside the recognized subset. Conditional branches are
 not evaluated; a lexical declaration is not proof that a compiler enables it.
 
 The shared limits are 1 MiB each of original and decoded source, 65,536
-physical lines and 4,096 candidates, with bounded scope depth. Unsupported lexical transformations and malformed delimiters fail
+physical lines and 4,096 retained rows, with bounded scope depth. Unsupported lexical transformations and malformed delimiters fail
 explicitly while ordinary source reading remains available. Authored regressions
 cover comment/raw-string decoys, nested methods, header declarations, exact
 UTF-16 names, saved archives and opening a retained search result after a live
@@ -1182,7 +1191,7 @@ repository search and retained outlines use the same adapter.
 
 These remain **heuristic outline candidates**, not compiler definitions or a
 complete package inventory. The shared 1 MiB original/decoded-source,
-65,536 physical-line and 4,096-candidate limits apply. Unsupported or malformed lexical context is
+65,536 physical-line and 4,096-row window limits apply. Unsupported or malformed lexical context is
 reported explicitly, with the ordinary source reader still available. Focused
 unit and live/saved-to-retained-reader regressions are included; executable and
 physical-Mac qualification remain pending.
@@ -1213,7 +1222,7 @@ comma-separated bindings, macro expansion and compiler name resolution are
 outside its scope. It does not evaluate conditional compilation or claim a
 complete Swift grammar or symbol inventory.
 
-The shared 1 MiB original/decoded-source, 65,536-line and 4,096-candidate limits
+The shared 1 MiB original/decoded-source, 65,536-line and 4,096-row window limits
 apply. Swift additionally caps delimiter nesting at 128 and a retained name at
 4,096 UTF-8 bytes. Mismatched or unclosed delimiters produce an explicit
 extraction refusal while the source remains readable; reaching the item limit
@@ -1256,7 +1265,7 @@ C# conditional compilation is not evaluated. Every result remains a
 symbol-inventory claim.
 
 The shared limits are 1 MiB each of original and decoded source, 65,536 physical
-lines, 4,096 candidates, 128 delimiter/scope levels and 4,096 UTF-8 bytes per
+lines, 4,096 retained rows, 128 delimiter/scope levels and 4,096 UTF-8 bytes per
 retained name.
 Unbalanced delimiters fail closed. Java pre-token Unicode escapes and
 unsupported line terminators, and C# identifier escapes outside opaque
@@ -2073,8 +2082,10 @@ The default total source-read allowance is **256 MiB**, with **1 GiB** and
 **4 GiB** choices. Per-file extraction currently admits complete symbol sources
 up to **1 MiB** of original and decoded text and **65,536 physical lines**, while
 Markdown heading search admits **512 KiB** each of original and decoded text.
-It uses the upstream source map independently of preview layout. Symbol output remains bounded
-at **4,096 candidates** per file. At most **256 result rows** and **32 MiB of matching source** are retained independently of the scan
+It uses the upstream source map independently of preview layout. Symbol queries
+continue through the complete admitted source while retaining only the matching
+window, including declarations after the former 4,096-entry inventory prefix.
+At most **256 result rows** and **32 MiB of matching source** are retained independently of the scan
 allowance. Counts continue after row storage fills. Unsupported, oversized,
 unavailable and extraction-limited files, missing visible-scope members,
 discovery limits and stopped work keep coverage explicitly incomplete.

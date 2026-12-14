@@ -367,7 +367,7 @@ import Foundation
             let hitStart: UInt64 = 1_048_576 - width
             var large = WorkspaceStructureFixture.page(owner: owner, request: request)
             var row = (large["hits"] as! [[String: Any]])[0]
-            row["source_length"] = "1048576"; row["encoding"] = encoding
+            row["source_length"] = "1048576"; row["encoding"] = encoding; row["candidate_id"] = "4097"
             row["original_range"] = ["start": String(hitStart), "end": "1048576"]
             row["evidence_range"] = row["original_range"]
             large["retained_hits"] = "1"; large["matches_seen"] = "1"
@@ -376,7 +376,8 @@ import Foundation
             large["truncated"] = false; large["page_has_more_matches"] = false
             large["page_count"] = "1"; large["next_offset"] = NSNull(); large["hits"] = [row]
             let largePage = try decode(large, request: request), target = largePage.target(largePage.rows[0])!
-            precondition(target.hit.sourceBytes == 1_048_576 && target.hit.range.start == hitStart)
+            precondition(target.hit.sourceBytes == 1_048_576 && target.hit.range.start == hitStart
+                && target.hit.candidate == 4097)
 
             let destination = owner + 100
             var info = WorkspaceStructureFixture.readerInfo(owner: destination, request: request,
@@ -405,6 +406,9 @@ import Foundation
                 && imported.info.identity.encoding == encoding,
                 "large symbol lost its retained source identity or exact activation offset")
 
+            var impossible = large, impossibleRow = row
+            impossibleRow["candidate_id"] = "1048577"; impossible["hits"] = [impossibleRow]
+            refuse(impossible, request: request)
             var oversized = large; row["source_length"] = "1048577"; oversized["hits"] = [row]
             refuse(oversized, request: request)
             var oldLimit = large, limits = large["limits"] as! [String: String]

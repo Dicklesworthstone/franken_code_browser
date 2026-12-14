@@ -185,8 +185,8 @@ fn omitted_metadata_advances_the_structural_window_without_repeating_later_rows(
 }
 
 #[test]
-fn counting_a_later_window_keeps_extractor_item_limits_explicitly_partial() {
-    // Stay inside the independent source-line guard to reach the item guard.
+fn counting_a_later_window_treats_inventory_capacity_as_retention_only() {
+    // One line keeps source/line admission separate from the old inventory cap.
     let source = "fn a() {} ".repeat(4100);
     let fixture = Fixture::new(&[("source.rs", source.as_bytes())]);
     let atlas = fixture.open(); let mut search = RetainedAtlasSearch::new(&atlas).unwrap();
@@ -195,13 +195,14 @@ fn counting_a_later_window_keeps_extractor_item_limits_explicitly_partial() {
     search.begin_indexed_structure_window(&atlas, 2, 1, "a", AtlasSearchScope::all(), settings,
         AtlasResultWindow { result_offset: 4095, count_all_matches: true }, || false).unwrap();
     let page = finish(&mut search, &atlas, 2);
-    count(&page, "matches_seen", 4096); count(&page, "retained_hits", 1);
-    count(&page, "occurrence_id", 4096); count(&page, "extraction_limited_files", 1);
-    count(&page, "unavailable_files", 1); count(&page, "pending_files", 0);
-    assert!(page.contains("STRUCTURE_EXTRACTION_ITEM_LIMIT"));
+    count(&page, "matches_seen", 4100); count(&page, "retained_hits", 2);
+    count(&page, "occurrence_id", 4096); count(&page, "occurrence_id", 4097);
+    count(&page, "candidate_id", 4097); count(&page, "next_match_offset", 4097);
+    count(&page, "extraction_limited_files", 0); count(&page, "unavailable_files", 0); count(&page, "pending_files", 0);
+    assert!(!page.contains("STRUCTURE_EXTRACTION_ITEM_LIMIT"));
     assert!(page.contains("\"count_all_matches\":true"));
-    assert!(page.contains("\"search_complete\":false"));
-    assert!(page.contains("\"match_count_complete\":false"));
+    assert!(page.contains("\"search_complete\":true"));
+    assert!(page.contains("\"match_count_complete\":true"));
 }
 
 #[test]
@@ -732,4 +733,63 @@ fn captured_go_receiver_lookup_distinguishes_methods_after_live_source_replaceme
     assert!(page.contains("\"qualified_name\":\"Server.Serve\""));
     let hit = search.hit(&atlas, 2, 1).unwrap();
     assert_eq!(&source[hit.original_range.start().get() as usize..hit.original_range.end().get() as usize], b"Serve");
+}
+
+
+#[test]
+fn indexed_symbol_windows_count_beyond_inventory_limits_and_keep_utf16_capture_identity() {
+    for little in [true, false] {
+        let mut text = String::from("\u{feff}// 😀\n");
+        for ordinal in 0..4500 { text.push_str(&format!("fn unrelated_{ordinal}() {{}}\n")); }
+        text.push_str(&"fn target() {}\n".repeat(5003));
+        let source: Vec<_> = text.encode_utf16()
+            .flat_map(|unit| if little { unit.to_le_bytes() } else { unit.to_be_bytes() }).collect();
+        let fixture = Fixture::new(&[("source.rs", &source)]);
+        let atlas = fixture.open(); let mut search = RetainedAtlasSearch::new(&atlas).unwrap();
+        search.prepare_index(&atlas, 1, index_options(), || false).unwrap();
+        fs::write(fixture.0.join("source.rs"), b"fn live_replacement() {}\n").unwrap();
+        let mut settings = options(AtlasStructureMode::Symbols); settings.max_matches = 2;
+        search.begin_indexed_structure_window(&atlas, 2, 1, "target", AtlasSearchScope::all(), settings,
+            AtlasResultWindow { result_offset: 5000, count_all_matches: true }, || false).unwrap();
+        let first = finish(&mut search, &atlas, 2);
+        count(&first, "matches_seen", 5003); count(&first, "retained_hits", 2);
+        count(&first, "candidate_id", 9501); count(&first, "candidate_id", 9502);
+        count(&first, "occurrence_id", 5001); count(&first, "occurrence_id", 5002);
+        count(&first, "next_match_offset", 5002); count(&first, "extraction_limited_files", 0);
+        count(&first, "structure_metadata_omitted", 0); count(&first, "source_bytes_read", 0);
+        count(&first, "verification_source_bytes", source.len() as u64);
+        assert!(first.contains("\"search_complete\":true"));
+        assert!(first.contains("\"match_count_complete\":true"));
+        let hit = search.hit(&atlas, 2, 1).unwrap();
+        let expected_start = source.len() as u64 - 3 * 30 + 6;
+        assert_eq!((hit.original_range.start().get(), hit.original_range.end().get()),
+            (expected_start, expected_start + 12));
+        assert_eq!(hit.revision.get(), 1);
+        let (reader, receipt) = search.open_reader(&atlas, ArenaOwnerId::new(31629).unwrap(), 2, 1, || false).unwrap();
+        assert_eq!(reader.capture().bytes(), source);
+        assert!(receipt.as_str().contains("\"source_reopened\":false"));
+
+        search.begin_indexed_structure_window(&atlas, 3, 1, "target", AtlasSearchScope::all(), settings,
+            AtlasResultWindow { result_offset: 5002, count_all_matches: true }, || false).unwrap();
+        assert_eq!(search.step(&atlas, 3, || true).err(), Some(AtlasSearchError::Canceled));
+        assert_eq!(search.hit(&atlas, 2, 1).unwrap(), hit);
+        search.begin_indexed_structure_window(&atlas, 4, 1, "target", AtlasSearchScope::all(), settings,
+            AtlasResultWindow { result_offset: 5002, count_all_matches: true }, || false).unwrap();
+        let tail = finish(&mut search, &atlas, 4);
+        count(&tail, "matches_seen", 5003); count(&tail, "retained_hits", 1);
+        count(&tail, "candidate_id", 9503); count(&tail, "occurrence_id", 5003);
+        assert!(tail.contains("\"has_more_matches\":false"));
+        let last = search.hit(&atlas, 4, 1).unwrap();
+        assert_eq!(last.original_range.start().get(), source.len() as u64 - 30 + 6);
+
+        settings.max_matches = 0;
+        search.begin_indexed_structure_window(&atlas, 5, 1, "target", AtlasSearchScope::all(), settings,
+            AtlasResultWindow { result_offset: 0, count_all_matches: true }, || false).unwrap();
+        let counted = finish(&mut search, &atlas, 5);
+        count(&counted, "matches_seen", 5003); count(&counted, "retained_hits", 0);
+        assert!(counted.contains("\"match_count_complete\":true"));
+        assert!(counted.contains("\"next_match_offset\":null"));
+        search.clear_index(&atlas, 6, || false).unwrap();
+        assert_eq!(reader.capture().bytes(), source);
+    }
 }

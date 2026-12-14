@@ -529,3 +529,85 @@ fn progressive_qualified_symbol_windows_preserve_scope_case_and_exact_leaf_captu
     assert_eq!(reader.capture().bytes(), source);
     assert!(receipt.as_str().contains("\"additional_source_bytes_read\":\"0\""));
 }
+
+
+#[test]
+fn project_symbol_windows_reach_late_qualified_names_and_keep_exact_captures() {
+    let root = fixture("late-matching-symbol-window");
+    let mut text = String::from("// 😀\n");
+    for ordinal in 0..4500 { text.push_str(&format!("fn unrelated_{ordinal}() {{}}\n")); }
+    text.push_str("mod late {\n");
+    text.push_str(&"fn Target() {}\n".repeat(5003));
+    text.push_str("}\n");
+    for (index, little) in [None, Some(true), Some(false)].into_iter().enumerate() {
+        let source = little.map_or_else(|| text.as_bytes().to_vec(), |little| utf16(&text, little));
+        fs::write(root.join("source.rs"), &source).unwrap();
+        let mut options = symbols(); options.name_mode = SymbolNameMode::Exact;
+        options.scope = AtlasSearchScope::all().with_case_sensitive(false)
+            .with_path(AtlasSearchPathKind::File, "source.rs").unwrap();
+        options.start_after = 5000; options.max_matches = 2; options.max_scan_bytes = source.len() as u64;
+        let mut session = CatalogStructureSearchSession::open(owner(78900 + index as u64),
+            &root, 7, "LATE::target", options, || false).unwrap();
+        drain(&mut session);
+        assert!(session.complete()); assert_eq!(session.matches_seen, 5003);
+        assert_eq!(session.analysis_limited, 0); assert_eq!(session.metadata_omitted, 0);
+        assert_eq!(session.hits.len(), 2); assert_eq!(session.io.bytes, source.len() as u64);
+        assert_eq!(session.hits[0].row.occurrence, 5001); assert_eq!(session.hits[0].row.candidate_id, 9502);
+        assert_eq!(session.hits[1].row.occurrence, 5002); assert_eq!(session.hits[1].row.candidate_id, 9503);
+        assert_eq!(session.hits[0].row.qualified_name.as_ref().unwrap().text(), "late::Target");
+        let expected = little.map_or_else(|| b"Target".to_vec(), |little| utf16("Target", little)[2..].to_vec());
+        assert_eq!(selected_bytes(&session.hits[0]), expected);
+        let info = session.info(|| false).unwrap();
+        assert!(info.as_str().contains("\"match_count_complete\":true"));
+        assert!(info.as_str().contains("\"page_has_more_matches\":true"));
+        fs::write(root.join("source.rs"), b"fn changed() {}\n").unwrap();
+        let (reader, receipt) = session.open_hit_reader(owner(78910 + index as u64),
+            7, session.revision, 0, || false).unwrap();
+        assert_eq!(reader.capture().bytes(), source);
+        assert!(receipt.as_str().contains("\"additional_source_bytes_read\":\"0\""));
+    }
+}
+
+#[test]
+fn project_symbol_counts_continue_after_row_capacity_and_skip_across_files() {
+    let root = fixture("dense-symbol-counts");
+    let source = "fn target() {}\n".repeat(5003);
+    fs::write(root.join("a.rs"), &source).unwrap();
+    fs::write(root.join("b.rs"), &source).unwrap();
+    for (index, start, capacity, expected) in [
+        (0, 5002, 2, vec![(5003, 5003), (5004, 1)]),
+        (1, 0, 1, vec![(1, 1)]),
+        (2, 10006, 2, vec![]),
+    ] {
+        let mut options = symbols(); options.name_mode = SymbolNameMode::Exact;
+        options.start_after = start; options.max_matches = capacity;
+        let mut session = CatalogStructureSearchSession::open(owner(78920 + index),
+            &root, 1, "target", options, || false).unwrap();
+        drain(&mut session);
+        assert!(session.complete()); assert_eq!(session.matches_seen, 10006);
+        assert_eq!(session.matching_files, 2); assert_eq!(session.scanned, 2);
+        assert_eq!(session.analysis_limited, 0); assert_eq!(session.io.bytes, 2 * source.len() as u64);
+        assert_eq!(session.hits.iter().map(|hit| (hit.row.occurrence, hit.row.candidate_id)).collect::<Vec<_>>(), expected);
+        assert!(session.hits.len() <= capacity);
+        assert!(session.info(|| false).unwrap().as_str().contains("\"match_count_complete\":true"));
+    }
+}
+
+#[test]
+fn project_symbol_metadata_refills_keep_later_labels_reachable_without_more_source_io() {
+    let root = fixture("symbol-metadata-refill");
+    let mut source = format!("mod {} {{ mod mid {{\n", "x".repeat(4096));
+    source.push_str(&"fn wanted() {}\n".repeat(4097));
+    source.push_str("} }\nmod mid { fn wanted() {} }\n");
+    fs::write(root.join("source.rs"), &source).unwrap();
+    let mut options = symbols(); options.name_mode = SymbolNameMode::Exact; options.max_matches = 1;
+    let mut session = CatalogStructureSearchSession::open(owner(78930), &root, 1,
+        "mid::wanted", options, || false).unwrap();
+    drain(&mut session);
+    assert!(session.complete()); assert_eq!(session.matches_seen, 4098);
+    assert_eq!(session.metadata_omitted, 4097); assert_eq!(session.analysis_limited, 0);
+    assert_eq!(session.io.bytes, source.len() as u64); assert_eq!(session.scanned, 1);
+    assert_eq!(session.hits.len(), 1); assert_eq!(session.hits[0].row.candidate_id, 4101);
+    assert_eq!(session.hits[0].row.occurrence, 4098);
+    assert_eq!(session.hits[0].row.qualified_name.as_ref().unwrap().text(), "mid::wanted");
+}

@@ -729,3 +729,82 @@ fn empty_scope_after_last_file_requires_no_file_or_revision_ids() {
     let report = query.finish().unwrap();
     assert!(report.is_complete()); assert_eq!(report.selected_members(), 0);
 }
+
+
+#[test]
+fn qualified_symbol_windows_reach_late_declarations_in_original_utf8_and_utf16_bytes() {
+    let mut text = String::from("// 😀\n");
+    for ordinal in 0..5000 { text.push_str(&format!("fn unrelated_{ordinal}() {{}}\n")); }
+    text.push_str("mod outer { fn Landed() {} fn Landing() {} }\n");
+    for little in [None, Some(true), Some(false)] {
+        let budget = budget();
+        let bytes = little.map_or_else(|| text.as_bytes().to_vec(), |little| encoded(&text, little));
+        let mut saved = archive(&[entry(b"source.rs", &bytes)], true, &budget);
+        let mut opts = options(StructureMode::Symbols, 1); opts.name_mode = SymbolNameMode::Prefix;
+        let report = run_matching(&mut saved, "OUTER::land", opts, 1, false, true, &budget);
+        assert!(report.is_complete()); assert!(report.matches_seen_exact());
+        assert_eq!(report.matches_seen(), 2); assert_eq!(report.skipped_matches(), 1);
+        assert_eq!(report.stats().extraction_limited_files, 0); assert_eq!(report.stats().files_searched, 1);
+        assert_eq!(report.stats().loaded_bytes, bytes.len() as u64);
+        assert_eq!(report.hits().len(), 1); assert!(!report.has_more_matches());
+        let hit = &report.hits()[0];
+        assert_eq!(hit.candidate_id(), 5003); assert_eq!(hit.name(), "Landing");
+        assert_eq!(hit.qualified_name(), Some("outer::Landing"));
+        let range = hit.original_range();
+        let selected = little.map_or_else(|| b"Landing".to_vec(), |little| encoded("Landing", little)[2..].to_vec());
+        assert_eq!(&bytes[range.start().get() as usize..range.end().get() as usize], selected);
+        let capture = hit.open(&mut saved, opts.generation, &budget,
+            [allocation(30), allocation(31)], || false).unwrap();
+        assert_eq!(capture.bytes(), bytes);
+    }
+}
+
+#[test]
+fn dense_symbol_counts_and_matching_offsets_cross_the_old_inventory_cap_and_member_boundary() {
+    let budget = budget();
+    let first = "fn target() {}\n".repeat(5001);
+    let last = "fn target() {}\n".repeat(3);
+    let mut saved = archive(&[entry(b"a.rs", first.as_bytes()), entry(b"b.rs", last.as_bytes())], true, &budget);
+    let report = run_matching(&mut saved, "target", options(StructureMode::Symbols, 2), 5000, true, true, &budget);
+    assert!(report.is_complete()); assert!(report.matches_seen_exact()); assert_eq!(report.matches_seen(), 5004);
+    assert_eq!(report.stats().files_searched, 2); assert_eq!(report.stats().extraction_limited_files, 0);
+    assert_eq!(report.stats().loaded_bytes, (first.len() + last.len()) as u64);
+    assert_eq!(report.hits().iter().map(|hit| (hit.ordinal(), hit.candidate_id())).collect::<Vec<_>>(),
+        vec![(0, 5001), (1, 1)]);
+    assert_eq!(report.next_match_offset(), Some(5002));
+    drop(report);
+    let tail = run_matching(&mut saved, "target", options(StructureMode::Symbols, 2), 5002, true, true, &budget);
+    assert_eq!(tail.matches_seen(), 5004); assert!(tail.is_complete()); assert!(!tail.has_more_matches());
+    assert_eq!(tail.hits().iter().map(|hit| (hit.ordinal(), hit.candidate_id())).collect::<Vec<_>>(),
+        vec![(1, 2), (1, 3)]);
+    drop(tail);
+    let count_only = run_matching(&mut saved, "target", options(StructureMode::Symbols, 0), 0, true, true, &budget);
+    assert_eq!(count_only.matches_seen(), 5004); assert!(count_only.is_complete());
+    assert!(count_only.hits().is_empty()); assert_eq!(count_only.next_match_offset(), None);
+    drop(count_only);
+    let probe = run_matching(&mut saved, "target", options(StructureMode::Symbols, 2), 5000, true, false, &budget);
+    assert_eq!(probe.matches_seen(), 5003); assert_eq!(probe.state(), StructureState::Truncated);
+    assert!(!probe.matches_seen_exact()); assert_eq!(probe.next_match_offset(), Some(5002));
+    drop(probe);
+    let absent = run_matching(&mut saved, "missing", options(StructureMode::Symbols, 0), 0, true, true, &budget);
+    assert_eq!(absent.matches_seen(), 0); assert!(absent.is_complete());
+    assert_eq!(absent.stats().extraction_limited_files, 0);
+}
+
+#[test]
+fn metadata_only_batches_do_not_strand_later_qualified_symbols_or_repeat_payload_reads() {
+    let budget = budget();
+    let mut text = format!("mod {} {{ mod mid {{\n", "x".repeat(4096));
+    text.push_str(&"fn wanted() {}\n".repeat(4097));
+    text.push_str("} }\nmod mid { fn wanted() {} }\n");
+    let mut saved = archive(&[entry(b"source.rs", text.as_bytes())], true, &budget);
+    let report = run_matching(&mut saved, "mid::wanted", options(StructureMode::Symbols, 1), 0, true, true, &budget);
+    assert!(report.matches_seen_exact()); assert!(!report.is_complete());
+    assert_eq!(report.matches_seen(), 4098); assert_eq!(report.stats().metadata_omitted, 4097);
+    assert_eq!(report.stats().files_searched, 1); assert_eq!(report.stats().members_loaded, 1);
+    assert_eq!(report.stats().loaded_bytes, text.len() as u64);
+    assert_eq!(report.stats().extraction_limited_files, 0);
+    assert_eq!(report.hits().len(), 1); assert_eq!(report.hits()[0].candidate_id(), 4101);
+    assert_eq!(report.hits()[0].qualified_name(), Some("mid::wanted"));
+    assert_eq!(report.next_match_offset(), None);
+}

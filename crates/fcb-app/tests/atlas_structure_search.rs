@@ -361,3 +361,33 @@ fn live_lowercase_occurrences_keep_original_names_and_retained_reader_evidence()
     assert!(pending.as_str().contains("\"case_sensitive\":false"));
     assert_eq!(search.hit(&atlas, 1, 3).unwrap(), hit);
 }
+
+
+#[test]
+fn live_symbol_queries_reach_qualified_declarations_beyond_the_outline_inventory() {
+    let mut source = String::from("// unrelated declarations are not query rows\n");
+    for ordinal in 0..5000 { source.push_str(&format!("fn unrelated_{ordinal}() {{}}\n")); }
+    source.push_str("mod late { fn wanted() {} }\n");
+    let fixture = Fixture::new(&[("source.rs", source.as_bytes())]);
+    let atlas = fixture.open(); let mut search = RetainedAtlasSearch::new(&atlas).unwrap();
+    let mut settings = options(AtlasStructureMode::Symbols);
+    settings.name_mode = SymbolNameMode::Exact; settings.limits.max_matches = 1;
+    search.begin_structure(&atlas, 1, "late::wanted", AtlasSearchScope::all(), settings, || false).unwrap();
+    let page = finish(&mut search, &atlas, 1);
+    count(&page, "matches_seen", 1); count(&page, "retained_hits", 1);
+    count(&page, "candidate_id", 5002); count(&page, "extraction_limited_files", 0);
+    count(&page, "structure_metadata_omitted", 0); count(&page, "source_bytes_read", source.len() as u64);
+    assert!(page.contains("\"search_complete\":true"));
+    assert!(page.contains("\"qualified_name\":\"late::wanted\""));
+    let hit = search.hit(&atlas, 1, 1).unwrap();
+    let start = source.rfind("wanted").unwrap() as u64;
+    assert_eq!((hit.original_range.start().get(), hit.original_range.end().get()), (start, start + 6));
+    fs::write(fixture.0.join("source.rs"), b"fn replacement() {}\n").unwrap();
+    let (reader, receipt) = search.open_reader(&atlas, ArenaOwnerId::new(31609).unwrap(), 1, 1, || false).unwrap();
+    assert_eq!(reader.capture().bytes(), source.as_bytes());
+    assert!(receipt.as_str().contains("\"source_reopened\":false"));
+    search.begin_structure(&atlas, 2, "missing", AtlasSearchScope::all(), settings, || false).unwrap();
+    let absent = finish(&mut search, &atlas, 2);
+    count(&absent, "matches_seen", 0); assert!(absent.contains("\"search_complete\":true"));
+    assert_eq!(reader.capture().bytes(), source.as_bytes());
+}

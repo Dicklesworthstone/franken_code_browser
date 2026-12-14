@@ -777,16 +777,26 @@ private struct SearchStream {
                   let extraction = page.extraction_limited_files,
                   let omitted = page.structure_metadata_omitted,
                   let bytes = page.structure_metadata_bytes else { throw invalid() }
+            // Symbol IDs and counts describe declarations in the admitted
+            // source, independently of the bounded retained result table.
+            let maximumCandidates: Int
+            if mode == .symbols {
+                // Older receipts omitted I/O counters; the submitted source
+                // envelope still bounds their possible declaration count.
+                let sourceBytes = try page.source_bytes_read.map(number) ?? UInt64(32 * 1024 * 1024)
+                guard sourceBytes <= 32 * 1024 * 1024 else { throw invalid() }
+                maximumCandidates = Int(min(sourceBytes, UInt64(scanned) * mode.atlasStructureFileByteLimit))
+            } else { maximumCandidates = 4096 * 4096 }
             let coverage = try AtlasSearchStructureCoverage(fileByteLimit: number(cap),
                 unsupportedFiles: count(unsupported, max: unavailable),
                 extractionLimitedFiles: count(extraction, max: min(scanned, unavailable)),
-                metadataOmitted: count(omitted, max: 4096 * 4096),
+                metadataOmitted: count(omitted, max: maximumCandidates),
                 metadataBytes: count(bytes, max: 8 * 1024 * 1024))
             guard coverage.fileByteLimit == mode.atlasStructureFileByteLimit,
                   coverage.unsupportedFiles + coverage.extractionLimitedFiles <= unavailable,
                   coverage.unsupportedFiles + scanned <= examined,
                   coverage.metadataOmitted == 0 || unavailable > 0,
-                  matches <= 4096 * 4096,
+                  matches <= UInt64(maximumCandidates),
                   matches <= UInt64(retained + coverage.metadataOmitted + 1) else { throw invalid() }
             structureCoverage = coverage
         }
@@ -936,7 +946,7 @@ private struct SearchStream {
             let candidate = try number(value.candidate_id)
             let evidenceStart = try number(value.evidence_range.start)
             let evidenceEnd = try number(value.evidence_range.end)
-            guard candidate > 0, candidate <= 4096, evidenceStart <= start,
+            guard candidate > 0, candidate <= (mode == .symbols ? length : 4096), evidenceStart <= start,
                   evidenceEnd >= end, evidenceEnd <= length else { throw invalid() }
             if mode == .headings {
                 guard let slug = value.heading_slug, !slug.isEmpty,

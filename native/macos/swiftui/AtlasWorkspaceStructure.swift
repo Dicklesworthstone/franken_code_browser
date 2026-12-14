@@ -185,7 +185,8 @@ struct AtlasWorkspaceStructureHit: Equatable, Sendable, Identifiable {
                 throw AtlasWorkspaceStructureError.invalidResponse
             }
             evidenceRange = try .init(wire.object("evidence_range"), sourceBytes: sourceBytes)
-            guard candidate > 0, evidenceRange.start <= range.start, range.end <= evidenceRange.end else {
+            guard candidate > 0, summary.request.mode != .symbols || candidate <= sourceBytes,
+                  evidenceRange.start <= range.start, range.end <= evidenceRange.end else {
                 throw AtlasWorkspaceStructureError.invalidResponse
             }
         }
