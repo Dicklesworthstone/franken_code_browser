@@ -17,6 +17,7 @@ import Foundation
     var renderedBytes: UInt64 = 16384
     var totalHeadings: UInt64 = 130
     var exactSourceRows = false
+    var sourceMatchesTarget = false
     var externalDestination = "https://example.invalid/docs?q=a%20b#section"
     var failure: AtlasReaderError?
     var pending: [(CheckedContinuation<AtlasReaderDocumentResult, Error>, AtlasReaderDocumentResult)] = []
@@ -88,8 +89,9 @@ import Foundation
             }
             return .page(page(first: offset == identity.capturedBytes ? totalLines : (offset == 3 ? 0 : 128)))
         case .source(let target):
-            return .source(.init(target: target, visible: .init(start: 3, end: 8), text: "# hi\n",
-                originalHex: "232068690a", enclosingOriginal: .init(start: 3, end: 7),
+            let original = sourceMatchesTarget ? target.line.enclosingOriginal! : .init(start: 3, end: 7)
+            return .source(.init(target: target, visible: .init(start: original.start, end: original.end + 1), text: "# hi\n",
+                originalHex: "232068690a", enclosingOriginal: original,
                 selectionUTF8: .init(start: 0, end: 4), selectedHex: "23206869"))
         case .copy(let target, let mode):
             let value: String = switch mode {
@@ -483,6 +485,7 @@ import Foundation
         await styledNavigationTransactions()
         await logicalNavigationAuthority()
         await styledSourceAuthority()
+        await returnToCurrentSource()
         await styledLocationHistory()
         await documentFind()
         await documentFindHighlights()
@@ -1113,6 +1116,194 @@ import Foundation
                           "Styled source navigation publishes exactly one fresh qualified callback")
                 }
             }
+        }
+    }
+
+    @MainActor private static func returnToCurrentSource() async {
+        for destination in ["heading", "find", "logical-page", "styled-page", "styled-selection"] {
+            let styled = destination.hasPrefix("styled")
+            let f = Fixture(), m = f.model(richSupported: styled)
+            f.exactSourceRows = true; f.sourceMatchesTarget = true
+            await ready(f, m)
+            let expected: UInt64
+            switch destination {
+            case "heading":
+                m.openHeading(m.headings!.target(slug: "section-12")!)
+                await wait { !m.busy }
+                expected = 3 + 12 * 8
+            case "find":
+                f.findStartLine = 37; m.findInput = "Row"; m.find()
+                await wait { !m.busy }
+                expected = 3 + 37 * 8
+            case "logical-page":
+                f.unmappedRows = [64]; m.next()
+                await wait { !m.busy }
+                expected = 3 + 65 * 8
+            case "styled-page":
+                // The previous display page's source context must not steal
+                // the destination after shaped pagination.
+                m.showSource(m.page!.target(at: 0)!)
+                await wait { !m.busy }
+                m.nextDisplay(); await wait { !m.busy }
+                expected = 3 + 128 * 16
+                check(m.page?.first == 0 && m.source?.enclosingOriginal.start == 3,
+                      "Logical position and old source context differ from the current styled page")
+            default:
+                let display = m.displayPage!, selected = display.items[10]
+                m.showDisplaySource(selected, pageID: display.id)
+                await wait { !m.busy }
+                expected = selected.original!.start
+                check(m.source?.enclosingOriginal == selected.original && m.displayPage?.first == 0,
+                      "An explicit source block remains selected within this styled page")
+            }
+            let previous = m.page!, display = m.displayPage?.id
+            let calls = f.requests.count, generation = f.generation
+            var received: [AtlasReaderDocumentTarget] = []
+            check(m.returnToSource { target in
+                check(!m.busy && m.authorized && m.page?.target(at: target.line.id) == target,
+                      "Return waits for both worker stages and preview publication to drain")
+                check(m.sourceOffset(for: target, reader: f.identity) == expected,
+                      "Return preserves the captured original-byte block, not a rendered offset")
+                check(m.sourceOffset(for: target, reader: Fixture.identity(owner: 99)) == nil,
+                      "A return target cannot navigate another source owner")
+                received.append(target)
+            }, "A mapped preview admits source return")
+            await wait { !m.busy }
+            check(received.count == 1 && m.source?.target == received.first && m.page?.id != previous.id,
+                  "Heading, Find and page navigation return through one fresh source receipt")
+            check(f.requests.count == calls + 2 && f.generation == generation && m.displayPage?.id == display,
+                  "Return remaps source and reads context without reflow or replacing styled pixels")
+            if case .fromSource(let offset) = f.requests[calls] {
+                check(offset == expected, "Return chooses the current or explicitly selected preview block")
+            } else { preconditionFailure("Source return did not resolve its original-byte anchor") }
+        }
+
+        for atSourceStage in [false, true] {
+            for interruption in ["cancel", "replace"] {
+                let f = Fixture(), m = f.model(richSupported: true)
+                f.exactSourceRows = true; f.sourceMatchesTarget = true
+                await ready(f, m)
+                m.nextDisplay(); await wait { !m.busy }
+                let accepted = m.page!, display = m.displayPage!.id
+                f.held = true
+                var navigations = 0
+                check(m.returnToSource { _ in navigations += 1 }, "Return admits both worker boundaries")
+                await wait { f.pending.count == 1 }
+                if atSourceStage {
+                    f.release(); await wait { f.pending.count == 1 }
+                    guard case .source = f.requests.last! else {
+                        preconditionFailure("Return did not reach source context")
+                    }
+                }
+                check(m.page?.id == accepted.id && m.displayPage?.id == display && m.source == nil && !m.authorized,
+                      "Neither return stage publishes a partially resolved location")
+                let calls = f.requests.count
+                if interruption == "cancel" { m.cancel() }
+                else { m.bind(identity: Fixture.identity(revision: 2), sourceOffset: 0) }
+                f.release(); await settle()
+                check(navigations == 0 && !m.busy && f.requests.count == calls,
+                      "Canceled or replaced returns cannot navigate, dismiss or start another stage")
+                if interruption == "cancel" {
+                    check(m.page?.id == accepted.id && m.displayPage?.id == display && m.source == nil
+                          && !m.authorized && m.canLocateSource,
+                          "Canceled return preserves preview pixels with retired source actions")
+                    check(!m.returnToSource { _ in preconditionFailure("Canceled return navigated") },
+                          "Source can exit unchanged after cancellation instead of trapping the reader")
+                    f.held = false
+                    m.fromSource(); await wait { !m.busy }
+                    check(m.returnToSource { _ in navigations += 1 }, "Restoring source permits a new return")
+                    await wait { !m.busy }
+                    check(navigations == 1, "A recovered page returns exactly once")
+                } else {
+                    check(m.page == nil && m.displayPage == nil && m.source == nil && !m.authorized,
+                          "A late return cannot revive a replaced capture")
+                }
+            }
+        }
+
+        for failure in ["wrong-page", "foreign-page", "wrong-region", "context-error"] {
+            let f = Fixture(), m = f.model()
+            f.exactSourceRows = true; f.sourceMatchesTarget = true
+            await ready(f, m)
+            m.next(); await wait { !m.busy }
+            let accepted = m.page!
+            f.held = true
+            var navigations = 0
+            check(m.returnToSource { _ in navigations += 1 }, "Receipt validation uses the production return action")
+            await wait { f.pending.count == 1 }
+            if failure == "wrong-page" {
+                f.release(replacement: .page(f.page(first: 0)))
+            } else if failure == "foreign-page" {
+                let foreign = Fixture()
+                foreign.identity = Fixture.identity(owner: 99)
+                _ = try! foreign.response(.prepare(width: 96))
+                f.release(replacement: .page(foreign.page(first: 64)))
+            } else {
+                f.release(); await wait { f.pending.count == 1 }
+                if failure == "context-error" { f.reject(.unavailable) }
+                else {
+                    guard case .source(let source) = f.pending[0].1 else {
+                        preconditionFailure("Return did not request source context")
+                    }
+                    let wrong = AtlasReaderDocumentSource(target: source.target, visible: source.visible,
+                        text: source.text, originalHex: source.originalHex,
+                        enclosingOriginal: .init(start: source.enclosingOriginal.start + 1, end: source.enclosingOriginal.end),
+                        selectionUTF8: source.selectionUTF8, selectedHex: source.selectedHex)
+                    f.release(replacement: .source(wrong))
+                }
+            }
+            await wait { !m.busy }
+            check(navigations == 0 && m.page?.id == accepted.id && m.source == nil && !m.authorized
+                  && !m.notice.isEmpty,
+                  "Foreign, wrong-block and failed receipts preserve the old page and cannot navigate")
+            if failure.hasSuffix("page") {
+                guard case .fromSource = f.requests.last! else {
+                    preconditionFailure("An invalid remap started source context acquisition")
+                }
+            }
+        }
+
+        do {
+            let f = Fixture(), m = f.model()
+            f.exactSourceRows = true; f.sourceMatchesTarget = true
+            check(!m.returnToSource { _ in preconditionFailure("Unprepared preview navigated") },
+                  "An unprepared preview can return to its unchanged source reader")
+            await ready(f, m)
+            f.held = true
+            var navigations = 0
+            check(m.returnToSource { _ in navigations += 1 }, "Return admits one bounded transaction")
+            await wait { f.pending.count == 1 }
+            check(!m.returnToSource { _ in navigations += 1 }, "A second exit does not replace pending return")
+            m.cancel(silent: true); f.release(); await settle()
+            check(navigations == 0, "Explicit exit can cancel return without delayed navigation")
+        }
+        do {
+            let f = Fixture(), m = f.model()
+            f.unmappedRows = Set(0..<64)
+            await ready(f, m)
+            let calls = f.requests.count, page = m.page!.id
+            check(!m.returnToSource { _ in preconditionFailure("Unmapped preview navigated") }
+                  && f.requests.count == calls && m.page?.id == page && m.authorized,
+                  "Unmapped preview exits unchanged without inventing an anchor")
+        }
+        do {
+            let f = Fixture(), m = f.model(richSupported: true)
+            f.qualifiedDisplaySources = false
+            await ready(f, m)
+            let calls = f.requests.count
+            check(!m.returnToSource { _ in preconditionFailure("Unqualified styled source navigated") }
+                  && f.requests.count == calls,
+                  "Unqualified styled geometry cannot supply a source-return anchor")
+        }
+        do {
+            let f = Fixture(), m = f.model()
+            f.exactSourceRows = true; f.sourceMatchesTarget = true
+            await ready(f, m)
+            var navigations = 0
+            check(m.returnToSource { _ in navigations += 1; m.close() }, "Return admits reentrant source handoff")
+            await wait { !m.busy }; await settle()
+            check(navigations == 1 && m.page == nil && m.source == nil && m.notice.isEmpty,
+                  "Closing during handoff cannot cause a second publication or revive state")
         }
     }
 

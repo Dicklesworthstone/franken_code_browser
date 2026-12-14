@@ -4261,9 +4261,20 @@ complete native drawing and bounded raster/detail coverage.
 While preview is enabled, an active visible retained reader can open its document
 sheet, and newly opened Markdown captures prefer that preview. **Source**,
 **Command-R** inside the preview, or **Done** returns to the same captured source
-and turns off this window's preview preference. A verified Markdown region
-restores its original-byte anchor; otherwise the source page and native selection
-stay in place. Hidden history readers and pins do not open previews.
+and turns off this window's preview preference. Returning resolves the selected
+enclosing source block when it still belongs to the displayed page, or the first
+mapped block in that page. This also follows heading navigation, rendered Find
+and Text/Styled pagination, even without choosing **Show source** first. It uses
+the original bytes of the retained capture; it does not reopen the live file or
+claim the exact scrolled line, caret or glyph.
+
+The preview stays visible while that return verifies its block and source
+context. A failed, canceled or stale response cannot move the source reader.
+After a failure, **Source** or **Done** can exit to the unchanged reader; the
+same unchanged-source exit is available before a mapped preview is ready or
+while another operation is running. Hidden history readers and pins do not
+open previews. These return-navigation regressions await independent executable
+and physical-Mac verification.
 
 Reopening a prepared reader preview reuses its captured document and last preview
 position. **Split preview** enables **Follow source** by default. Source paging,

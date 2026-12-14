@@ -714,6 +714,77 @@ struct AtlasDocumentWheelPaging {
             }
     }
 
+    /// Return from the current preview page through its exact captured block.
+    /// A selected source region takes precedence while it still belongs to that
+    /// page; otherwise use the first mapped block in the displayed window.
+    /// Returns false when no mapping can be admitted, so the host can dismiss
+    /// back to its unchanged source reader (including during unfinished work).
+    /// Once admitted, failure/cancellation keeps the preview visible and never
+    /// calls the host. Both worker steps must validate before publication.
+    @discardableResult
+    func returnToSource(navigate: @escaping SourceNavigation) -> Bool {
+        guard canNavigate, let previous = page, let identity,
+              previous.inventory.identity.matches(identity) else { return false }
+        let selected = source.flatMap { context -> AtlasDocumentByteRange? in
+            guard previous.target(at: context.target.line.id) == context.target,
+                  context.enclosingOriginal == context.target.line.enclosingOriginal else { return nil }
+            return context.enclosingOriginal
+        }
+        let original: AtlasDocumentByteRange?
+        if showsStyled {
+            guard let display = displayPage, display.inventory.qualifiedSources,
+                  display.inventory.document.matches(previous.inventory) else { return false }
+            if let selected, display.items.contains(where: { $0.original == selected }) {
+                original = selected
+            } else {
+                original = display.items.lazy.compactMap(\.original).first
+            }
+        } else {
+            original = selected ?? previous.lines.first(where: { !$0.text.isEmpty && $0.enclosingOriginal != nil })?.enclosingOriginal
+        }
+        guard let original, previous.inventory.admitsOriginal(original),
+              original.valid(upTo: identity.capturedBytes, nonempty: true) else { return false }
+
+        let move = history.visit(previous.first)
+        var restored: AtlasReaderDocumentPage?
+        // The coordinator may replace its logical token before either reply
+        // reaches this model. Keep accepted pixels but retire their actions.
+        authorized = false; canRestoreNavigation = true; source = nil
+        perform(.fromSource(offset: original.start), notice: "Returning to the captured Markdown block…",
+            resolve: { result, execute in
+                guard case .page(let page) = result, page.inventory.matches(previous.inventory),
+                      let target = page.target(at: page.first),
+                      target.line.enclosingOriginal == original else {
+                    throw AtlasReaderError.invalidResponse
+                }
+                restored = page
+                return try await execute(.source(target))
+            }, then: { model in
+                guard let target = model.source?.target,
+                      model.sourceOffset(for: target, reader: identity) == original.start else { return }
+                // The source owner shares this worker. Handoff only after its
+                // terminal response is accepted and preview busy state drains.
+                model.sourceNavigationEcho = original.start
+                navigate(target)
+            }) { model, result in
+                guard let restored, case .source(let context) = result,
+                      restored.target(at: restored.first) == context.target,
+                      context.enclosingOriginal == original,
+                      context.enclosingOriginal == context.target.line.enclosingOriginal,
+                      model.page?.id == previous.id,
+                      model.history.commit(move, resolved: restored.first) else {
+                    throw AtlasReaderError.invalidResponse
+                }
+                model.page = restored; model.lineInput = String(restored.first + 1)
+                if let display = model.displayPage {
+                    model.styledLocations.replaceCurrent(StyledLocation(row: restored.first, element: display.first))
+                }
+                model.source = context
+                model.authorized = true; model.canRestoreNavigation = false
+            }
+        return true
+    }
+
     func next() { if let next = page?.next { navigate(first: next) } }
     func back() {
         guard canBack, let move = history.back() else { return }

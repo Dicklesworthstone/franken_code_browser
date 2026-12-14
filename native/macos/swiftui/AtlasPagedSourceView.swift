@@ -980,9 +980,12 @@ import AppKit
     }
 
     private func returnFromPreview() {
-        // A chosen preview region can restore its verified original-byte
-        // anchor. Otherwise keep the source page and native selection intact.
-        if let target = model.documentPreview.source?.target { openPreviewSource(target) }
+        // Keep the preview visible until its current mapped block has a verified
+        // source receipt. The callback uses the same retained reader and closes
+        // the sheet only after the preview worker has drained.
+        if model.documentPreview.returnToSource(navigate: openPreviewSource) { return }
+        // No prepared/mapped page, or work is still running: preserve the source
+        // reader's existing page and selection while honoring the explicit exit.
         model.documentPreview.cancel(silent: true)
         showsDocument = false
         finishPreferredPreview()
