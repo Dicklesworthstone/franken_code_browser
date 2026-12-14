@@ -124,6 +124,7 @@ struct AtlasObservedReaderByteSelection: Equatable, Identifiable, Sendable {
     private let initialLocation: (line: UInt64, column: UInt64)?
     private var started = false
     private var retired = false
+    private(set) var isWorkspacePinned = false
     init(source: AtlasObservedReaderSource, transport: AtlasObservedReaderTransport,
          initialLocation: (line: UInt64, column: UInt64)? = nil, initialOffset: UInt64? = nil) {
         self.initialOffset = initialOffset
@@ -142,6 +143,24 @@ struct AtlasObservedReaderByteSelection: Equatable, Identifiable, Sendable {
         do { try await model.openSelectedFile(source) }
         catch { close(); throw error }
     }
+    var canPinToWorkspace: Bool {
+        started && !retired && !isWorkspacePinned && source.input.route == .project
+            && model.canTransferPresentation
+    }
+
+    /// The workspace admits this exact owner before the sheet relinquishes it.
+    /// No descriptor, payload, observation ID or grant is replaced. Rejected
+    /// admission leaves the sheet responsible for the same usable reader.
+    @discardableResult
+    func pinToWorkspace(admit: @MainActor (AtlasObservedReaderPresentation) -> Bool) -> Bool {
+        guard canPinToWorkspace, admit(self) else { return false }
+        isWorkspacePinned = true
+        return true
+    }
+
+    /// A tab switch or the old sheet's delayed disappearance must not retire
+    /// a workspace-owned reader. Explicit close/revocation always can.
+    func dismiss() { if !isWorkspacePinned { close() } }
     func close() { retired = true; model.close() }
 }
 
@@ -381,6 +400,10 @@ private final class AtlasObservedReaderSession: @unchecked Sendable {
         return (authority.input, authority.access, authority.identity, info.identity)
     }
     var canCopy: Bool { !busy && !exporting && page != nil && session != nil && !closed }
+    var canTransferPresentation: Bool {
+        canCopy && !textSelectionWorkerActive && !resolvingTextSelection && pendingTextSelection == nil
+            && (!hasTextSelectionIntent || canCopySelection)
+    }
 
     func freshExportTarget() -> AtlasObservedReaderExportTarget? {
         guard !busy, !exporting, !closed, !resolvingTextSelection,

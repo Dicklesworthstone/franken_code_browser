@@ -32,6 +32,11 @@ swiftc "$@" -swift-version 6 -warnings-as-errors \
     "$src/AtlasSource.swift" "$src/AtlasByteWindow.swift" "$src/AtlasObservedReader.swift" "$src/AtlasObservedReaderSearch.swift" "$src/AtlasObservedReaderModel.swift" \
     "$src/tests/AtlasObservedReaderFixture.swift" "$src/tests/AtlasObservedReaderSelectionTests.swift" -o "$out/selection"
 "$out/selection"
+swiftc "$@" -swift-version 6 -warnings-as-errors \
+    "$src/AtlasSearch.swift" "$src/AtlasSearchExpression.swift" "$src/AtlasSearchCoordinator.swift" "$src/AtlasProjectIO.swift" \
+    "$src/AtlasSource.swift" "$src/AtlasByteWindow.swift" "$src/AtlasObservedReader.swift" "$src/AtlasObservedReaderSearch.swift" "$src/AtlasObservedReaderModel.swift" \
+    "$src/AtlasPinnedReaders.swift" "$src/tests/AtlasObservedReaderFixture.swift" "$src/tests/AtlasObservedReaderPinTests.swift" -o "$out/pins"
+"$out/pins"
 clang -std=gnu11 -Wall -Wextra -Werror -c "$src/tests/AtlasObservedReaderBridgeFixtures.c" -o "$out/fixture.o"
 swiftc "$@" -swift-version 6 -warnings-as-errors \
     "$src/AtlasSearch.swift" "$src/AtlasSearchExpression.swift" "$src/AtlasSearchCoordinator.swift" \

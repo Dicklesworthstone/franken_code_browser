@@ -252,6 +252,15 @@ opened file and keeps the point's surrounding bytes from that same pass, with
 explicit scan and selection limits, cancellation, and retained history. See [line navigation in large files](native/macos/README.md#line-navigation-in-large-files).
 This source addition likewise awaits executable and physical-Mac qualification.
 
+**Large observed files can stay beside other source readers.** In the main
+project's Observed Range Reader, choose **Pin in workspace** to transfer the
+already-open reader into a pane. Two observed files can be read side by side,
+or one can sit beside the current complete capture. Pinning preserves the
+accepted observations, selections, Find state and Back/Forward history without
+reopening the file. Same-folder refresh keeps the pins; changing the project or
+its access grant closes them. See [pinning observed files](native/macos/README.md#pinning-observed-files-in-the-workspace).
+Native lifecycle tests are included; physical-Mac qualification remains pending.
+
 The Observed Range Reader also offers **Export byte range…** for ranges spanning
 many windows. Choose original-byte offsets and a new destination to stream up to
 **4 GiB** from the already opened file with a fixed **64 KiB** buffer. This makes

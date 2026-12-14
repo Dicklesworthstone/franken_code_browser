@@ -210,6 +210,37 @@ import Foundation
             await wait { f.children.first?.closes == 1 }
             check(source.closes == 0, "Owner teardown retires the late child without closing its source")
         }
+        do {
+            let f = PinFixture(), store = f.makeStore(), first = PinnedTestReader([1]), second = PinnedTestReader([2])
+            let grant = NSObject(), replacementGrant = NSObject()
+            store.bind(root: "/repo", accessIdentity: ObjectIdentifier(grant))
+            first.ready = false
+            check(!store.adopt(first, root: "/repo", label: "unready") && first.closes == 0,
+                "An unready transfer remains owned by its caller")
+            first.ready = true
+            check(!store.adopt(first, root: "/other", label: "stale") && store.entries.isEmpty,
+                "A stale transfer cannot enter another root's pin store")
+            check(store.adopt(first, root: "/repo", label: "first") && store.selected?.reader === first,
+                "Adoption publishes the already-owned reader without copying or forking it")
+            check(!store.adopt(first, root: "/repo", label: "duplicate") && first.closes == 0,
+                "A duplicate transfer cannot introduce two retirement owners")
+            check(store.adopt(second, root: "/repo", label: "second"), "A second transfer occupies the last pin slot")
+            let excess = PinnedTestReader([3])
+            check(!store.adopt(excess, root: "/repo", label: "full") && excess.closes == 0 && f.calls == 0,
+                "Full-store refusal preserves caller ownership and never runs a fork")
+            store.bind(root: "/repo", accessIdentity: ObjectIdentifier(grant))
+            check(store.entries.count == 2 && first.closes == 0 && second.closes == 0,
+                "Same-root same-grant refresh preserves transferred readers")
+            store.bind(root: "/repo", accessIdentity: ObjectIdentifier(replacementGrant))
+            check(store.entries.isEmpty && first.closes == 1 && second.closes == 1 && excess.closes == 0,
+                "Grant replacement retires only the admitted readers at the same root")
+            store.pin(excess, root: "/repo", label: "fork pending")
+            await wait { f.waiting.count == 1 }
+            check(!store.adopt(excess, root: "/repo", label: "transfer during fork") && excess.closes == 0,
+                "An in-flight fork retains its admission slot against ownership transfers")
+            f.complete(); await wait { !store.busy }
+            store.closeAll()
+        }
         print("Pinned reader host lifecycle: \(checks) checks passed")
     }
 }

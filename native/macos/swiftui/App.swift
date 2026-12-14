@@ -348,6 +348,11 @@ private struct AtlasPreparedProjectRefresh: Sendable {
     @State private var pinnedReaders = AtlasPinnedReaders<AtlasPagedReaderModel>(
         canFork: { $0.canPin }, fork: { try await $0.fork() }, retire: { $0.close() },
         failureMessage: { ($0 as? AtlasReaderError)?.message ?? "The source could not be pinned." })
+    @State private var pinnedObservedReaders = AtlasPinnedReaders<AtlasObservedReaderPresentation>(
+        canFork: { $0.canPinToWorkspace }, fork: { _ in throw AtlasObservedReaderError.unavailable },
+        retire: { $0.close() })
+    @State private var showsObservedPins = false
+    @State private var showsBothObservedPins = false
     @State private var hits: [SearchHit] = []
     @State private var selectedHit: AtlasSearchRowID?
     @State private var searchTitle = "Search project"
@@ -486,8 +491,53 @@ private struct AtlasPreparedProjectRefresh: Sendable {
     }
 
     private func closeObservedReader() {
-        observedReader?.close()
+        observedReader?.dismiss()
         observedReader = nil
+    }
+
+    private func canPinObservedReader(_ presentation: AtlasObservedReaderPresentation) -> Bool {
+        guard observedReader === presentation, presentation.canPinToWorkspace,
+              pinnedObservedReaders.canAdd, let current = snapshotExportSource else { return false }
+        let source = presentation.source
+        return source.identity.project == current.identity.project
+            && source.input.root.utf8.elementsEqual(current.root.utf8)
+            && source.identity.grant == current.access.map(ObjectIdentifier.init)
+    }
+
+    private func pinObservedReader(_ presentation: AtlasObservedReaderPresentation) {
+        guard canPinObservedReader(presentation) else { return }
+        guard presentation.pinToWorkspace(admit: {
+            pinnedObservedReaders.adopt($0, root: root, label: $0.source.input.displayPath)
+        }) else { status = pinnedObservedReaders.notice; return }
+        // The old sheet may disappear later. Its presentation now belongs to
+        // the bounded workspace pin store, so dismissal cannot retire it.
+        observedReader = nil
+        showsObservedPins = true
+        showsBothObservedPins = pinnedObservedReaders.entries.count == 2
+        status = "Pinned the observed file. Its selected passage and retained history stay available while you browse."
+    }
+
+    /// Discovery refresh changes project generations without withdrawing an
+    /// already-open file grant. A different native root or grant revokes pins
+    /// immediately, including any worker still draining in their owners.
+    private func reconcileObservedPins() {
+        let grant: ObjectIdentifier?
+#if FCB_APP_STORE
+        guard let access = rootAccess, !rootAccessLoader.isLoading,
+              access.url.path.utf8.elementsEqual(root.utf8) else {
+            pinnedObservedReaders.closeAll(); return
+        }
+        grant = ObjectIdentifier(access)
+#else
+        grant = nil
+#endif
+        pinnedObservedReaders.bind(root: root, accessIdentity: grant)
+        for entry in pinnedObservedReaders.entries {
+            if !entry.reader.source.input.root.utf8.elementsEqual(root.utf8)
+                || entry.reader.source.identity.grant != grant {
+                pinnedObservedReaders.close(entry.id)
+            }
+        }
     }
 
     private func openWorkspaceStreamSearch() {
@@ -866,6 +916,7 @@ private struct AtlasPreparedProjectRefresh: Sendable {
         }
         .sheet(item: $observedReader, onDismiss: finishReadingDeskReview) { presentation in
             AtlasObservedReaderView(presentation: presentation, desk: readingDesk,
+                canPin: pinnedObservedReaders.canAdd, pin: { pinObservedReader(presentation) },
                 searchProject: observedSourceProjectSearch(for: presentation)).id(presentation.id)
         }
         .sheet(item: $workspaceStreamSearch, onDismiss: {
@@ -942,6 +993,7 @@ private struct AtlasPreparedProjectRefresh: Sendable {
             readingDesk.close()
             showsReadingDesk = false
             pinnedReaders.closeAll()
+            pinnedObservedReaders.closeAll()
             showsFileFinder = false
             cancelSourceLoad()
             loadTask?.cancel()
@@ -984,10 +1036,12 @@ private struct AtlasPreparedProjectRefresh: Sendable {
         }
         .onChange(of: readerHistory.current?.id) { _, visit in
             markdownPreview.activate(visit)
+            showsBothObservedPins = false
             if readerHistory.current != nil { presentWorkspaceReader() }
         }
         .onChange(of: snapshotExportSource?.identity) { previous, current in
             bindWorkspaceReaderHistory()
+            reconcileObservedPins()
             snapshotExport.cancel()
             // The first catalog page adds project services to an explicitly
             // opened startup reader. A replacement owner still revokes it.
@@ -1000,6 +1054,13 @@ private struct AtlasPreparedProjectRefresh: Sendable {
             closeWorkspaceStreamSearch()
             closeWorkspaceStructureSearch()
             closeProjectLinks()
+        }
+        .onChange(of: pinnedObservedReaders.entries.count) { _, count in
+            if count < 2 { showsBothObservedPins = false }
+            if count == 0 { showsObservedPins = false }
+        }
+        .onChange(of: showsObservedPins) { _, observed in
+            if !observed { showsBothObservedPins = false }
         }
         .onChange(of: atlasResidency.contentRevision) { _, _ in
             refreshResidentSearchOverlay()
@@ -2180,25 +2241,58 @@ private struct AtlasPreparedProjectRefresh: Sendable {
                         }
                     }
                 }
-                if (hasSourcePane && showsReader) || !pinnedReaders.entries.isEmpty || pinnedReaders.busy {
+                if (hasSourcePane && showsReader) || !pinnedReaders.entries.isEmpty || pinnedReaders.busy
+                    || !pinnedObservedReaders.entries.isEmpty {
                     Divider()
-                    HSplitView {
-                        if hasSourcePane && showsReader {
-                            sourcePane.frame(minWidth: 320)
+                    VStack(spacing: 0) {
+                        if !pinnedObservedReaders.entries.isEmpty {
+                            HStack(spacing: 8) {
+                                Label("Observed files \(pinnedObservedReaders.entries.count)/2", systemImage: "pin.fill")
+                                if !pinnedReaders.entries.isEmpty || pinnedReaders.busy {
+                                    Picker("Pinned readers", selection: $showsObservedPins) {
+                                        Text("Observed files").tag(true)
+                                        Text("Complete captures").tag(false)
+                                    }.pickerStyle(.segmented).frame(maxWidth: 280)
+                                }
+                                Spacer()
+                                if pinnedObservedReaders.entries.count == 2 {
+                                    Button(showsBothObservedPins ? "Return to current source" : "Read both observed files") {
+                                        showsObservedPins = true
+                                        showsBothObservedPins.toggle()
+                                    }
+                                    .help("Show at most two readers side by side. The other captures and their positions stay retained.")
+                                }
+                            }.font(.caption).controlSize(.small).padding(.horizontal, 8).padding(.vertical, 4)
                         }
-                        if !pinnedReaders.entries.isEmpty || pinnedReaders.busy {
-                            AtlasPinnedReadersView(readers: pinnedReaders,
-                                canKeep: readingDesk.canOperate, keep: keepSource,
-                                project: projectBrowser, searchProject: selectedSourceProjectSearch,
-                                findDeclarations: workspaceDeclarationSearch).frame(minWidth: 320)
+                        if showsBothObservedPins && pinnedObservedReaders.entries.count == 2 {
+                            AtlasPinnedObservedReadersView(readers: pinnedObservedReaders, desk: readingDesk,
+                                showsBoth: true, searchProject: observedSourceProjectSearch)
+                        } else {
+                            HSplitView {
+                                if hasSourcePane && showsReader {
+                                    sourcePane.frame(minWidth: 320)
+                                }
+                                if !pinnedObservedReaders.entries.isEmpty
+                                    && (showsObservedPins || pinnedReaders.entries.isEmpty && !pinnedReaders.busy) {
+                                    AtlasPinnedObservedReadersView(readers: pinnedObservedReaders, desk: readingDesk,
+                                        searchProject: observedSourceProjectSearch).frame(minWidth: 360)
+                                } else if !pinnedReaders.entries.isEmpty || pinnedReaders.busy {
+                                    AtlasPinnedReadersView(readers: pinnedReaders,
+                                        canKeep: readingDesk.canOperate, keep: keepSource,
+                                        project: projectBrowser, searchProject: selectedSourceProjectSearch,
+                                        findDeclarations: workspaceDeclarationSearch).frame(minWidth: 320)
+                                }
+                            }
                         }
                     }
-                    .frame(height: (!pinnedReaders.entries.isEmpty || pinnedReaders.busy) ? 380 : (usesPagedReader ? 320 : 240))
+                    .frame(height: !pinnedObservedReaders.entries.isEmpty ? 430
+                        : (!pinnedReaders.entries.isEmpty || pinnedReaders.busy) ? 380 : (usesPagedReader ? 320 : 240))
                 }
             }
             .frame(maxWidth: .infinity)
 
-            if selectedPath != nil && showsReader && pinnedReaders.entries.isEmpty && !pinnedReaders.busy {
+            if selectedPath != nil && showsReader && pinnedReaders.entries.isEmpty && !pinnedReaders.busy
+                && pinnedObservedReaders.entries.isEmpty {
                 Divider()
                 inspector.frame(width: 264)
             }
@@ -3077,6 +3171,7 @@ private struct AtlasPreparedProjectRefresh: Sendable {
         accessLease = nil
         projectChanges.bind(root: requestedRoot, accessLease: nil)
 #endif
+        pinnedObservedReaders.bind(root: requestedRoot, accessIdentity: accessLease.map(ObjectIdentifier.init))
         projectChanges.beginDiscovery(project: ticket.project)
         showsReader = false
         showsCatalog = true
@@ -3804,18 +3899,20 @@ private struct AtlasPreparedProjectRefresh: Sendable {
     }
 
     /// A bounded observation supplies exact selected text, not an immutable
-    /// source capture. Only this sheet's current project grant permits using
-    /// that spelling as a new project query.
+    /// source capture. A pin may survive discovery refresh under the same
+    /// root/grant; that current authority can search its retained spelling as
+    /// a new query without retargeting the original observation.
     private func observedSourceProjectSearch(for presentation: AtlasObservedReaderPresentation)
         -> ((AtlasObservedReaderSelectionQuery) -> Void)? {
         let source = presentation.source
         guard source.input.route == .project, let authority = snapshotExportSource,
-              source.identity.project == authority.identity.project,
+              (source.identity.project == authority.identity.project || pinnedObservedReaders.contains(presentation)),
               source.input.root.utf8.elementsEqual(authority.root.utf8),
               source.identity.grant == authority.access.map(ObjectIdentifier.init) else { return nil }
         let browser = projectBrowser
         return { selected in
-            guard observedReader?.id == presentation.id, projectBrowser === browser,
+            guard (observedReader?.id == presentation.id || pinnedObservedReaders.contains(presentation)),
+                  projectBrowser === browser,
                   selected.authority == source.identity,
                   presentation.model.textSelection?.id == selected.selectionID,
                   presentation.model.page?.observation == selected.observation,
@@ -4271,6 +4368,7 @@ private struct AtlasPreparedProjectRefresh: Sendable {
         // when the newly authorized folder happens to have the same path.
         projectChanges.close()
         pinnedReaders.closeAll()
+        pinnedObservedReaders.closeAll()
         access.remember()
         rootAccess = access
         root = access.url.path

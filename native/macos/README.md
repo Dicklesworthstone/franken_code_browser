@@ -3630,6 +3630,41 @@ Older embedded transports without this capability retain their existing Desk
 behavior. Host, CLI, C boundary, registry and native regression sources cover the
 workflow; executable and physical-Mac qualification remain pending.
 
+## Pinning observed files in the workspace
+
+Open an observed reader from the main project's source actions and choose
+**Pin in workspace**. This moves the existing reader into the workspace while
+preserving its opened file, accepted observations, selected text or original
+bytes, Find state and Back/Forward history. Pinning does not reread the source,
+allocate another reader owner, or describe unknown file ranges as captured.
+
+The workspace admits **two observed pins**. One can sit beside the current source;
+choose **Read both observed files** to display two observed readers together.
+**Return to current source** restores the current-source arrangement. When
+complete-capture pins also exist, the **Pinned readers** control switches between
+the two sets. At most two reading surfaces are displayed together.
+
+Each compact pane offers bounded previous/next ranges, retained Back/Forward,
+Find, copying, and keeping selected passages in the Reading Desk. **Go to…**
+opens the full byte/line controls; **Results…** opens Find controls and witnesses.
+The actions menu includes Hex bytes, wrapping, visible whitespace, observing the
+range again, reopening the current pathname and exporting a fresh byte range.
+New reads remain independent observations. Returning to a retained observation
+keeps its original bytes even if the current file has changed.
+
+Same-folder discovery refresh preserves the pins and their file grants; selected
+text can seed a fresh query in the refreshed project. Replacing the project or
+its native grant closes the old pins. Closing one pin leaves other readers intact,
+and an operation already in flight keeps its original access until it drains.
+Standalone selected-file readers and readers nested inside Quick Open or streamed
+search keep their existing ownership and do not yet expose this pin action.
+
+Ownership and lifecycle regression sources cover zero-read transfer, exact text
+and byte selections, source mutation, history, refused admission, the four-owner
+limit, grant changes, draining and delayed callbacks from the former sheet.
+The app build includes the pane, but these Swift/AppKit paths still require
+executable and physical-Mac qualification.
+
 ## Keeping large-file passages in the Reading Desk
 
 Select text in the **Observed Range Reader** and choose **Keep selected passage**.

@@ -20,6 +20,9 @@ extension AtlasObservedReaderModel {
 @MainActor struct AtlasObservedReaderView: View {
     let presentation: AtlasObservedReaderPresentation
     let showsCloseButton: Bool
+    let compact: Bool
+    let canPin: Bool
+    let pin: (() -> Void)?
     /// Supplied only by a host that owns the same current project authority.
     /// Standalone file and other range-only hosts keep this capability absent.
     let searchProject: ((AtlasObservedReaderSelectionQuery) -> Void)?
@@ -37,23 +40,37 @@ extension AtlasObservedReaderModel {
     @State private var showsReadingDesk = false
     @State private var keptPassageRequested = false
     @State private var readerCommands = AtlasReaderCommands()
+    @State private var paneReaderCommands = AtlasReaderCommands()
+    @State private var showsNavigationDetails = false
+    @State private var showsSearchDetails = false
+    @State private var initialSelection: AtlasReaderSelection?
     @State private var exporter = AtlasObservedReaderExportModel(transport: .native)
     @State private var exportTarget: AtlasObservedReaderExportTarget?
     @Environment(\.dismiss) private var dismiss
 
     init(presentation: AtlasObservedReaderPresentation, showsCloseButton: Bool = true,
          desk: AtlasReadingDeskModel? = nil,
+         compact: Bool = false, canPin: Bool = false, pin: (() -> Void)? = nil,
          searchProject: ((AtlasObservedReaderSelectionQuery) -> Void)? = nil) {
         self.presentation = presentation
         self.showsCloseButton = showsCloseButton
+        self.compact = compact; self.canPin = canPin; self.pin = pin
         self.searchProject = searchProject
         self.desk = desk
         _model = State(initialValue: presentation.model)
-        _showsHex = State(initialValue: presentation.initialOffset != nil)
+        _showsHex = State(initialValue: presentation.initialOffset != nil
+            || presentation.model.page?.isByteOnly == true || presentation.model.currentByteSelection != nil)
+        _initialSelection = State(initialValue: presentation.model.source.flatMap { source in
+            presentation.model.textSelection.map { AtlasReaderSelection(source: source, range: $0.nativeRange) }
+        })
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
+            if compact {
+                compactControls
+                compactSearch
+            } else {
             HStack {
                 Label("Observed Range Reader", systemImage: "doc.text.viewfinder").font(.headline)
                 Spacer()
@@ -63,10 +80,21 @@ extension AtlasObservedReaderModel {
                 if let desk {
                     Button("Reading desk…") { showsReadingDesk = true }.disabled(desk.closed)
                 }
+                if let pin {
+                    Button("Pin in workspace") {
+                        pin()
+                        if presentation.isWorkspacePinned {
+                            readerPresentation = UUID()
+                            readerCommands.configure(active: false, canMove: { false }, move: { _ in })
+                        }
+                    }
+                        .disabled(!canPin || !presentation.canPinToWorkspace)
+                        .help("Move this open reader into the workspace with its observations, selected passage and history. No source bytes are reread.")
+                }
                 Button("Reopen current file", action: model.reopenCurrentFile).disabled(!model.canReopen)
                     .help("Open the current pathname as a new descriptor and observe its first range. Keep the accepted observation if opening fails.")
                 if showsCloseButton {
-                    Button("Done") { presentation.close(); dismiss() }.keyboardShortcut(.cancelAction)
+                    Button("Done") { presentation.dismiss(); dismiss() }.keyboardShortcut(.cancelAction)
                 }
             }
             Text(verbatim: model.info?.identity.displayPath ?? String(reflecting: origin.input.displayPath))
@@ -97,12 +125,18 @@ extension AtlasObservedReaderModel {
             }
             controls.disabled(model.exporting)
             searchControls.disabled(model.exporting)
+            }
             Divider()
             if let page = model.page {
                 let observation = page.observation
-                if let notice = model.verifiedPageNotice {
+                if let notice = model.verifiedPageNotice, !compact {
                     Text(notice).font(.caption).foregroundStyle(.secondary)
                 }
+                if compact {
+                    Text("Observation \(observation.id) · bytes \(page.visibleRange.start)..<\(page.visibleRange.end) · other ranges remain unknown")
+                        .font(.caption2).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                        .help(model.coverage)
+                } else {
                 HStack(alignment: .firstTextBaseline) {
                     VStack(alignment: .leading, spacing: 3) {
                         let bytes = showsHex ? page.byteWindow : nil
@@ -136,7 +170,26 @@ extension AtlasObservedReaderModel {
                     Button("Copy original hex", action: copyOriginalHex).disabled(!model.canCopy)
                         .help("Copy the exact original bytes of this retained observation, not a new file read or the decoded selection")
                 }
+                }
                 if let selected = model.currentByteSelection {
+                    if compact {
+                        HStack {
+                            Text(selected.summary).font(.caption2).lineLimit(1)
+                            Spacer()
+                            Menu("Selected bytes") {
+                                if let desk {
+                                    Button("Keep selected bytes") {
+                                        if desk.keepObservedBytes(reader: model, selectionID: selected.id) {
+                                            keptPassageRequested = true
+                                        }
+                                    }.disabled(!desk.canKeepObservedBytes(reader: model, selectionID: selected.id))
+                                }
+                                Button("Find selected bytes in file") { model.findSelectedBytes(selectionID: selected.id) }
+                                    .disabled(!model.canFindSelectedBytes)
+                                Button("Clear byte selection", action: model.clearOriginalByteSelection).disabled(model.busy)
+                            }.fixedSize()
+                        }.controlSize(.small)
+                    } else {
                     HStack {
                         Text(selected.summary).font(.caption).textSelection(.enabled)
                         Spacer()
@@ -155,6 +208,7 @@ extension AtlasObservedReaderModel {
                         Button("Clear byte selection", action: model.clearOriginalByteSelection)
                             .disabled(model.busy)
                     }.controlSize(.small)
+                    }
                 }
                 if showsHex, let window = page.byteWindow {
                     let navigation = model.navigation
@@ -162,12 +216,14 @@ extension AtlasObservedReaderModel {
                     AtlasHexReaderView(window: window, selection: selectedHexRange,
                         isEnabled: model.canCopy,
                         onSelect: { start, end in
-                            guard showsHex, readerPresentation == presentation else { return }
+                            guard showsHex, readerPresentation == presentation,
+                                  compact || !self.presentation.isWorkspacePinned else { return }
                             copyNotice = ""
                             model.selectOriginalBytes(start: start, end: end,
                                 navigation: navigation, observation: observation)
                         }, onCopy: { start, end in
                             guard showsHex, readerPresentation == presentation,
+                                  compact || !self.presentation.isWorkspacePinned,
                                   model.canCopy, model.navigation == navigation,
                                   model.page?.observation == observation,
                                   selectedHexRange == (start..<end),
@@ -178,6 +234,9 @@ extension AtlasObservedReaderModel {
                 } else if let source = model.source {
                     let presentation = readerPresentation
                     let navigation = model.navigation
+                    if compact {
+                        compactSelectionControls
+                    } else {
                     HStack(spacing: 8) {
                         if model.resolvingTextSelection { ProgressView().controlSize(.small) }
                         Text(model.textSelectionNotice.isEmpty
@@ -226,24 +285,28 @@ extension AtlasObservedReaderModel {
                             Button("Retry selection", action: model.retryTextSelection).disabled(model.busy)
                         }
                     }.controlSize(.small)
+                    }
                     AtlasSourceReader(source: source, navigation: navigation,
                         selection: model.currentByteSelection == nil
-                            ? model.searchSelection.map { AtlasReaderSelection(source: source, range: $0) } : nil,
+                            ? initialSelection ?? model.searchSelection.map { AtlasReaderSelection(source: source, range: $0) } : nil,
                         selectionReset: model.currentByteSelection?.id,
                         wrapsLines: wrapsLines, showsLineNumbers: showsLineNumbers,
                         showsWhitespace: showsWhitespace, showsIndentGuides: showsIndentGuides,
                         firstLineStartsHere: page.visibleRange.start == 0 || page.observation.requestedVisible.start == 0 || page.lineNavigation != nil,
                         firstPhysicalLine: page.firstPhysicalLine,
                         backgroundColor: Monokai.background, foregroundColor: Monokai.color("plain"),
-                        readerCommands: readerCommands,
+                        readerCommands: compact ? paneReaderCommands : readerCommands,
                         canPagePrevious: model.canContinuePrevious, canPageNext: model.canContinueNext,
                         pageArrival: model.pageArrival,
                         onPageTurn: { source, navigation, direction in
-                            guard !showsHex, readerPresentation == presentation else { return false }
+                            guard !showsHex, readerPresentation == presentation,
+                                  compact || !self.presentation.isWorkspacePinned else { return false }
                             return model.turnPage(direction, source: source, navigation: navigation)
                         },
                         onSelectionChange: { source, navigation, range in
-                            guard !showsHex, readerPresentation == presentation else { return }
+                            guard !showsHex, readerPresentation == presentation,
+                                  compact || !self.presentation.isWorkspacePinned else { return }
+                            initialSelection = nil
                             model.updateTextSelection(source: source, navigation: navigation, range: range)
                         }) {
                             AtlasDocument.style(text: source.text, runs: [])
@@ -261,28 +324,32 @@ extension AtlasObservedReaderModel {
             }
             Divider()
             VStack(alignment: .leading, spacing: 4) {
-                Text(model.notice).textSelection(.enabled)
-                if !copyNotice.isEmpty { Text(copyNotice) }
+                Text(model.notice).textSelection(.enabled).lineLimit(compact ? 2 : nil)
+                if !copyNotice.isEmpty { Text(copyNotice).lineLimit(compact ? 2 : nil) }
                 if keptPassageRequested, let desk {
                     Text(desk.notice)
                     Button("Read passage or add note in desk…") { showsReadingDesk = true }
                         .disabled(desk.closed || desk.busy)
                 }
-                Text(model.coverage)
-                Text("Copy selection preserves the displayed decoding, original selected bytes, or extent provenance. In Hex view, copying uses the exact byte window, including BOMs and partial characters. At most eight observations are retained; an evicted range is unavailable until you explicitly observe it again.")
+                if !compact {
+                    Text(model.coverage)
+                    Text("Copy selection preserves the displayed decoding, original selected bytes, or extent provenance. In Hex view, copying uses the exact byte window, including BOMs and partial characters. At most eight observations are retained; an evicted range is unavailable until you explicitly observe it again.")
+                }
             }
             .font(.caption).foregroundStyle(.secondary)
         }
-        .padding(14).frame(minWidth: 880, idealWidth: 1120, minHeight: 740, idealHeight: 900)
+        .padding(compact ? 8 : 14)
+        .frame(minWidth: compact ? 360 : 880, idealWidth: compact ? 480 : 1120,
+            minHeight: compact ? 280 : 740, idealHeight: compact ? 400 : 900)
         .onAppear { presentation.start() }
-        .onDisappear { readerPresentation = UUID(); exporter.cancel(); presentation.close() }
+        .onDisappear { readerPresentation = UUID(); exporter.cancel(); presentation.dismiss() }
         .sheet(isPresented: $showsReadingDesk) {
             if let desk { AtlasReadingDeskView(model: desk) }
         }
         .sheet(item: $exportTarget) { target in
             AtlasObservedReaderExportView(reader: model, exporter: exporter, target: target)
         }
-        .onChange(of: model.navigation) { _, _ in copyNotice = "" }
+        .onChange(of: model.navigation) { _, _ in copyNotice = ""; initialSelection = nil }
         .onChange(of: model.currentByteSelection?.id) { _, _ in copyNotice = "" }
         .onChange(of: model.page?.byteWindow != nil) { _, available in
             if !available { setShowsHex(false) }
@@ -297,6 +364,138 @@ extension AtlasObservedReaderModel {
         .onChange(of: model.searchRegexWork) { _, _ in copyNotice = "" }
         .onChange(of: model.countAllSearchMatches) { _, _ in copyNotice = "" }
         .onChange(of: model.encoding) { _, _ in copyNotice = "" }
+    }
+
+    /// Pane chrome keeps source readable beside another reader. The complete
+    /// range/line controls and Find receipts remain available in popovers.
+    private var compactControls: some View {
+        HStack(spacing: 7) {
+            Button(action: model.back) { Image(systemName: "chevron.backward") }
+                .disabled(!model.canBack).help("Back to a retained observation")
+            Button(action: model.forward) { Image(systemName: "chevron.forward") }
+                .disabled(!model.canForward).help("Forward to a retained observation")
+            Button {
+                if showsHex { model.previousBytePage() } else { model.previousRange() }
+            } label: { Image(systemName: "arrow.up") }
+                .disabled(showsHex ? !model.canPreviousBytePage : !model.canPrevious)
+                .help("Observe previous bytes")
+            Button {
+                if showsHex { model.nextBytePage() } else { model.nextRange() }
+            } label: { Image(systemName: "arrow.down") }
+                .disabled(showsHex ? !model.canNextBytePage : !model.canNext)
+                .help("Observe next bytes")
+            Button("Go to…") { showsNavigationDetails = true }
+                .popover(isPresented: $showsNavigationDetails) {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text(presentation.source.input.displayPath).font(.headline).textSelection(.enabled)
+                            controls
+                            Text(model.coverage).font(.caption).textSelection(.enabled)
+                        }.padding(16)
+                    }.frame(width: 900, height: 430)
+                }
+            Spacer(minLength: 0)
+            Menu {
+                Toggle("Hex bytes", isOn: Binding(get: { showsHex }, set: setShowsHex))
+                    .disabled(model.page?.byteWindow == nil || model.page?.isByteOnly == true)
+                Toggle("Line numbers", isOn: $showsLineNumbers)
+                Toggle("Visible whitespace", isOn: $showsWhitespace)
+                Toggle("Indent guides", isOn: $showsIndentGuides)
+                Toggle("Wrap lines", isOn: $wrapsLines)
+                Divider()
+                Button("Observe this range again", action: model.observeAgain).disabled(model.page == nil || model.busy)
+                Button("Read file end", action: model.observeTail).disabled(!model.canReadTail)
+                Button("Reopen current file", action: model.reopenCurrentFile).disabled(!model.canReopen)
+                Button("Copy observation original hex", action: copyOriginalHex).disabled(!model.canCopy)
+                Button("Export byte range…") { exportTarget = model.freshExportTarget() }
+                    .disabled(model.freshExportTarget() == nil || exporter.busy)
+                if let desk {
+                    Button("Reading desk…") { showsReadingDesk = true }.disabled(desk.closed)
+                }
+            } label: { Image(systemName: "ellipsis.circle") }
+                .menuStyle(.borderlessButton).fixedSize().accessibilityLabel("Observed reader actions and display")
+            if model.busy {
+                ProgressView().controlSize(.small)
+                Button("Cancel", action: model.cancel)
+            }
+        }.controlSize(.small).disabled(model.exporting)
+    }
+
+    private var compactSearch: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                AtlasReaderFindField(text: $model.searchText, commands: paneReaderCommands,
+                    active: !model.closed && model.info != nil && !showsReadingDesk && !showsSearchDetails,
+                    canMove: { [model] in model.canNextSearchHit || model.canPreviousSearchHit },
+                    move: { [model] backwards in
+                        if backwards { model.previousSearchHit() } else { model.nextSearchHit() }
+                    }, submit: { model.find(); showsSearchDetails = true }, placeholder: model.searchMode.prompt)
+                    .accessibilityLabel(model.searchMode.label + " query in pinned observed file")
+                Button { model.find(); showsSearchDetails = true } label: { Image(systemName: "magnifyingglass") }
+                    .disabled(!model.canSearch).help("Find in this opened file")
+                Button(action: model.previousSearchHit) { Image(systemName: "chevron.up") }
+                    .disabled(!model.canPreviousSearchHit).help("Previous match · Shift-Command-G")
+                Button(action: model.nextSearchHit) { Image(systemName: "chevron.down") }
+                    .disabled(!model.canNextSearchHit).help("Next match · Command-G")
+                Button("Results…") { showsSearchDetails = true }
+                    .popover(isPresented: $showsSearchDetails) {
+                        ScrollView { searchControls.padding(16) }.frame(width: 980, height: 560)
+                    }
+            }.controlSize(.small)
+            if let witness = model.selectedSearchWitness {
+                HStack {
+                    Text("Match at bytes \(witness.target.hit.range.start)..<\(witness.target.hit.range.end)")
+                        .font(.caption2).lineLimit(1)
+                    Spacer(minLength: 0)
+                    Button("Go to match", action: model.goToVerifiedMatch).disabled(!model.canGoToVerifiedMatch)
+                        .help("Read current context and move only if the retained original match bytes still agree")
+                }.controlSize(.small)
+            }
+        }.disabled(model.exporting)
+    }
+
+    private var compactSelectionControls: some View {
+        HStack(spacing: 6) {
+            if model.resolvingTextSelection { ProgressView().controlSize(.small) }
+            Text(model.textSelectionNotice.isEmpty ? "Select a passage to copy, search or keep." : model.textSelectionNotice)
+                .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                .help(model.textSelectionNotice)
+            Spacer(minLength: 0)
+            Menu("Selection") {
+                Button("Copy selected text") { copySelected(.text) }.disabled(!model.canCopySelection)
+                Button("Copy text with location") { copySelected(.withLocation) }.disabled(!model.canCopySelection)
+                Button("Copy selected original hex") { copySelected(.originalHex) }.disabled(!model.canCopySelection)
+                if let selected = model.textSelection {
+                    Divider()
+                    Button("Find text in this file") {
+                        model.findSelectedText(selectionID: selected.id); showsSearchDetails = true
+                    }.disabled(!model.canFindSelectedText)
+                    Button("Find identifier occurrences in this file") {
+                        model.findSelectedOccurrences(selectionID: selected.id); showsSearchDetails = true
+                    }.disabled(!model.canFindSelectedOccurrences)
+                    if let searchProject, origin.input.route == .project {
+                        Button("Find text in project scope") {
+                            if let query = model.selectionQuery(.text, selectionID: selected.id) { searchProject(query) }
+                        }.disabled(model.selectionQuery(.text, selectionID: selected.id) == nil)
+                        Button("Find declaration candidates in project scope") {
+                            if let query = model.selectionQuery(.symbols, selectionID: selected.id) { searchProject(query) }
+                        }.disabled(model.selectionQuery(.symbols, selectionID: selected.id) == nil)
+                        Button("Find identifier occurrences in project scope") {
+                            if let query = model.selectionQuery(.occurrences, selectionID: selected.id) { searchProject(query) }
+                        }.disabled(model.selectionQuery(.occurrences, selectionID: selected.id) == nil)
+                    }
+                }
+                if let desk {
+                    Divider()
+                    Button("Keep selected passage") {
+                        if desk.keepObserved(reader: model) { keptPassageRequested = true }
+                    }.disabled(!desk.canKeepObserved(reader: model))
+                }
+                if model.hasTextSelectionIntent && model.textSelection == nil && !model.resolvingTextSelection {
+                    Button("Retry selection", action: model.retryTextSelection).disabled(model.busy)
+                }
+            }.fixedSize().controlSize(.small)
+        }
     }
 
     private var controls: some View {
@@ -405,7 +604,8 @@ extension AtlasObservedReaderModel {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 7) {
                 AtlasReaderFindField(text: $model.searchText, commands: readerCommands,
-                    active: !model.closed && model.info != nil && !showsReadingDesk,
+                    active: !model.closed && model.info != nil && !showsReadingDesk
+                        && (compact || !presentation.isWorkspacePinned),
                     canMove: { [model] in model.canNextSearchHit || model.canPreviousSearchHit },
                     move: { [model] backwards in
                         if backwards { model.previousSearchHit() } else { model.nextSearchHit() }
