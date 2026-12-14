@@ -346,6 +346,102 @@ struct AtlasProjectBrowserPage: Sendable {
     }
 }
 
+/// Geometry is prepared by the engine for one already retained metadata page.
+/// The session's complete-walk flag never becomes full-map membership proof.
+enum AtlasProjectAtlasPage {
+    static func decode(_ json: String?, root: String, expected: AtlasProjectBrowserPage,
+        discoveryPolicy: AtlasDiscoveryPolicy) throws -> AtlasProjectCatalog {
+        guard root.hasPrefix("/"), root.utf8.count <= 16_384, !root.utf8.contains(0) else {
+            throw AtlasProjectBrowserError.invalidResponse
+        }
+        let data = try AtlasProjectBrowserWire.admit(json, owner: expected.info.owner, command: "atlas-page")
+        do {
+            let info = try AtlasProjectBrowserInfo.decode(data, owner: expected.info.owner)
+            let wire = try JSONDecoder().decode(Wire.self, from: data)
+            guard info.scope == expected.info.scope, info.scope.echoed,
+                  info.policy == expected.info.policy,
+                  discoveryPolicy.admits(info.policy.name, legacyDefault: false),
+                  info.latest == expected.info.latest, info.firstRetained == expected.info.firstRetained,
+                  info.retainedPages == expected.info.retainedPages,
+                  info.retainedFiles == expected.info.retainedFiles,
+                  info.retainedPathBytes == expected.info.retainedPathBytes,
+                  info.discovered == expected.info.discovered,
+                  info.more == expected.info.more, info.complete == expected.info.complete,
+                  info.omissionCount == expected.info.omissionCount,
+                  wire.page_id.value == expected.id, wire.after_page.value == expected.id - 1,
+                  info.retains(wire.page_id.value), !wire.atlas_is_full_scope,
+                  !wire.source_payload_read, wire.payload_bytes_read.value == 0, wire.read_calls.value == 0,
+                  wire.atlas_files.value == UInt64(expected.files.count),
+                  wire.files.count == expected.files.count,
+                  wire.world.w == 4096, wire.world.h == 4096 else {
+                throw AtlasProjectBrowserError.invalidResponse
+            }
+            var entries: [AtlasProjectCatalog.Entry] = []
+            entries.reserveCapacity(wire.files.count)
+            for (geometry, member) in zip(wire.files, expected.files) {
+                guard geometry.member.matches(member),
+                      [geometry.x, geometry.y, geometry.w, geometry.h].allSatisfy({ $0.isFinite && $0 >= 0 }),
+                      geometry.x + geometry.w <= wire.world.w + 0.000001,
+                      geometry.y + geometry.h <= wire.world.h + 0.000001 else {
+                    throw AtlasProjectBrowserError.invalidResponse
+                }
+                let sourcePath = String(bytes: member.rawPath, encoding: .utf8).flatMap {
+                    $0.utf8.elementsEqual(member.rawPath) ? $0 : nil
+                }
+                entries.append(AtlasProjectCatalog.Entry(id: member.id, rawPath: member.rawPath,
+                    displayPath: member.display, sourcePath: sourcePath, observedBytes: member.observedBytes,
+                    x: geometry.x, y: geometry.y, width: geometry.w, height: geometry.h))
+            }
+            return AtlasProjectCatalog(entries: entries, discoveryComplete: false, policy: info.policy.name,
+                requestedRoot: root, requestedTarget: .directory(info.scope.directory),
+                batch: AtlasCatalogBatch(owner: info.owner, page: expected.id, discovered: info.discovered,
+                    more: info.more, discoveryComplete: info.complete, omissions: info.omissionCount))
+        } catch let error as AtlasProjectBrowserError { throw error }
+        catch { throw AtlasProjectBrowserError.invalidResponse }
+    }
+    private struct Geometry: Decodable {
+        let member: AtlasProjectBrowserFile
+        let x, y, w, h: Double
+        init(from decoder: Decoder) throws {
+            member = try AtlasProjectBrowserFile(from: decoder)
+            let c = try decoder.container(keyedBy: Key.self)
+            x = try c.decode(Double.self, forKey: .x); y = try c.decode(Double.self, forKey: .y)
+            w = try c.decode(Double.self, forKey: .w); h = try c.decode(Double.self, forKey: .h)
+        }
+        private enum Key: CodingKey { case x, y, w, h }
+    }
+    private struct World: Decodable { let w, h: Double }
+    private struct Wire: Decodable {
+        let page_id, after_page, atlas_files, payload_bytes_read, read_calls: AtlasCatalogNumber
+        let atlas_is_full_scope, source_payload_read: Bool
+        let world: World
+        let files: [Geometry]
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: Key.self)
+            page_id = try c.decode(AtlasCatalogNumber.self, forKey: .page_id)
+            after_page = try c.decode(AtlasCatalogNumber.self, forKey: .after_page)
+            atlas_files = try c.decode(AtlasCatalogNumber.self, forKey: .atlas_files)
+            payload_bytes_read = try c.decode(AtlasCatalogNumber.self, forKey: .payload_bytes_read)
+            read_calls = try c.decode(AtlasCatalogNumber.self, forKey: .read_calls)
+            atlas_is_full_scope = try c.decode(Bool.self, forKey: .atlas_is_full_scope)
+            source_payload_read = try c.decode(Bool.self, forKey: .source_payload_read)
+            world = try c.decode(World.self, forKey: .world)
+            var rows = try c.nestedUnkeyedContainer(forKey: .files)
+            guard rows.count.map({ $0 <= 256 }) ?? true else { throw AtlasProjectBrowserError.invalidResponse }
+            var files: [Geometry] = []; files.reserveCapacity(rows.count ?? 0)
+            while !rows.isAtEnd {
+                guard files.count < 256 else { throw AtlasProjectBrowserError.invalidResponse }
+                files.append(try rows.decode(Geometry.self))
+            }
+            self.files = files
+        }
+        private enum Key: CodingKey {
+            case page_id, after_page, atlas_files, payload_bytes_read, read_calls,
+                 atlas_is_full_scope, source_payload_read, world, files
+        }
+    }
+}
+
 enum AtlasProjectBrowserWire {
     static let maximumResponseBytes = 1024 * 1024
     static func admit(_ json: String?, owner: UInt64, command: String) throws -> Data {
@@ -398,18 +494,21 @@ struct AtlasProjectBrowserTransport: Sendable {
     let verifiedDocumentLink: VerifiedDocumentLink?
     let openWithPolicy: OpenWithPolicy?
     let openDirectoryWithPolicy: OpenDirectoryWithPolicy?
+    let atlasPage: (@Sendable (UInt64, UInt64) -> String?)?
 
     init(create: @escaping @Sendable () -> UInt64,
         run: @escaping @Sendable (UInt64, AtlasProjectBrowserRequest) -> String?,
         cancel: @escaping @Sendable (UInt64) -> Bool, close: @escaping @Sendable (UInt64) -> Bool,
         retirementFailed: @escaping @Sendable () -> Void, readerDomain: UUID?,
         verifiedDocumentLink: VerifiedDocumentLink? = nil, openWithPolicy: OpenWithPolicy? = nil,
-        openDirectoryWithPolicy: OpenDirectoryWithPolicy? = nil) {
+        openDirectoryWithPolicy: OpenDirectoryWithPolicy? = nil,
+        atlasPage: (@Sendable (UInt64, UInt64) -> String?)? = nil) {
         self.create = create; self.run = run; self.cancel = cancel; self.close = close
         self.retirementFailed = retirementFailed; self.readerDomain = readerDomain
         self.verifiedDocumentLink = verifiedDocumentLink
         self.openWithPolicy = openWithPolicy
         self.openDirectoryWithPolicy = openDirectoryWithPolicy
+        self.atlasPage = atlasPage
     }
 }
 
@@ -836,6 +935,8 @@ struct AtlasProjectBrowserBreadcrumb: Identifiable, Sendable {
     @ObservationIgnored private var flag: AtlasSearchCancellation?
     @ObservationIgnored private var task: Task<Void, Never>?
     @ObservationIgnored private var stopRequested = false
+    @ObservationIgnored private var atlasRecoveryRequired = false
+    @ObservationIgnored private var atlasPendingPage: UInt64?
 
     init(transport: AtlasProjectBrowserTransport) { self.transport = transport }
     var canOperate: Bool { !busy && !closed && info != nil }
@@ -972,6 +1073,63 @@ struct AtlasProjectBrowserBreadcrumb: Identifiable, Sendable {
             }
         }
     }
+    /// Used by a separate atlas cursor. Project Files keeps its own current
+    /// page, reader receipts and discovery lifetime. An interrupted advance may
+    /// move the cursor, but never authorizes publishing an unverified atlas.
+    func atlasCatalog(page requestedPage: UInt64? = nil, advance: Bool = false) async throws -> AtlasProjectCatalog {
+        try Task.checkCancellation()
+        guard canOperate, let lease = session, info != nil, let atlasPage = transport.atlasPage,
+              !(advance && requestedPage != nil) else { throw AtlasProjectBrowserError.unavailable }
+        let flag = AtlasSearchCancellation(); self.flag = flag; busy = true
+        let requestedRoot = root, requestedPolicy = discoveryPolicy
+        defer { finish() }
+        do {
+            return try await withTaskCancellationHandler(operation: {
+                if atlasRecoveryRequired {
+                    guard await recover(lease) else { throw AtlasProjectBrowserError.unavailable }
+                    try Task.checkCancellation()
+                }
+                guard let current = self.info, !closed, !flag.isCanceled, session === lease else {
+                    throw AtlasProjectBrowserError.canceled
+                }
+                // A canceled native advance may have consumed one page. Show
+                // that recovered page before asking the walker to move again.
+                let pending = advance ? atlasPendingPage : nil
+                if let pending, pending <= current.latest, !current.retains(pending) {
+                    throw AtlasProjectBrowserError.stale
+                }
+                let replayPending = pending.map { current.retains($0) } == true
+                let shouldAdvance = advance && !replayPending
+                let id = replayPending ? pending! : requestedPage ?? page?.id ?? current.latest
+                guard shouldAdvance ? (current.more && current.latest < UInt64.max) : current.retains(id) else {
+                    throw AtlasProjectBrowserError.stale
+                }
+                atlasRecoveryRequired = true
+                if shouldAdvance { atlasPendingPage = current.latest + 1 }
+                let candidate = try await readPage(lease,
+                    shouldAdvance ? .advance(after: current.latest) : .page(id),
+                    expected: shouldAdvance ? current.latest + 1 : id, flag: flag)
+                try lease.validate(candidate.info, expected: current)
+                let catalog = try await io.perform(cancellation: flag, keepingAlive: [lease]) {
+                    guard !flag.isCanceled else { throw AtlasProjectBrowserError.canceled }
+                    return try AtlasProjectAtlasPage.decode(atlasPage(lease.owner, candidate.id),
+                        root: requestedRoot, expected: candidate, discoveryPolicy: requestedPolicy)
+                }
+                try Task.checkCancellation()
+                guard !closed, !flag.isCanceled, session === lease,
+                      root.utf8.elementsEqual(requestedRoot.utf8), discoveryPolicy == requestedPolicy else {
+                    throw AtlasProjectBrowserError.canceled
+                }
+                accept(candidate); atlasRecoveryRequired = false
+                if candidate.id == atlasPendingPage { atlasPendingPage = nil }
+                return catalog
+            }, onCancel: { flag.cancel(); lease.cancel() })
+        } catch {
+            if !closed, !Task.isCancelled, !flag.isCanceled { _ = await recover(lease) }
+            throw error
+        }
+    }
+
     func load(page id: UInt64) {
         guard canOperate, info?.retains(id) == true else { return }
         perform { model, lease, flag in

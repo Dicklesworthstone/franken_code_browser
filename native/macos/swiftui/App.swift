@@ -412,6 +412,10 @@ private struct AtlasPreparedProjectRefresh: Sendable {
     @State private var showsCity = false
     @State private var atlasScopeLabel = "All"
     @State private var atlasDirectoryTarget: AtlasCatalogTarget?
+    @State private var atlasBatchBrowser: AtlasProjectBrowserModel?
+    @State private var atlasBatchOrigin: AtlasFolderDestination?
+    @State private var atlasBatchLoading = false
+    @State private var atlasBatchDiscovering = false
     @State private var atlasFolderNavigation = AtlasFolderNavigation()
     @State private var atlasFolderPersistence = AtlasFolderPersistence()
     @State private var atlasSavedDestination: AtlasFolderDestination?
@@ -451,6 +455,7 @@ private struct AtlasPreparedProjectRefresh: Sendable {
     }()
 
     private var atlasCatalogTarget: AtlasCatalogTarget { projectOpening.catalog?.requestedTarget ?? .project }
+    private var atlasBatch: AtlasCatalogBatch? { projectOpening.catalog?.batch }
     private var loadingProject: Bool { projectOpening.isDiscovering }
     private var loadGeneration: UUID { projectOpening.projectID }
     private var atlasDocuments: [String: AtlasDocument] { atlasResidency.documents }
@@ -1731,6 +1736,7 @@ private struct AtlasPreparedProjectRefresh: Sendable {
     }
 
     private func resetAtlasFolderNavigation() {
+        retireAtlasBatch()
         atlasFolderNavigation.reset()
         atlasSavedDestination = nil
         atlasDeferredSavedViews = nil
@@ -1745,7 +1751,7 @@ private struct AtlasPreparedProjectRefresh: Sendable {
     /// Load only after its current browser/grant has opened, then resolve every
     /// destination through the ordinary catalog/layout transaction.
     private func loadSavedAtlasViews(restoreCurrent: Bool) {
-        guard projectViewActive, projectOpening.canBrowse, !projectBrowser.closed,
+        guard atlasBatchBrowser == nil, projectViewActive, projectOpening.canBrowse, !projectBrowser.closed,
               browserProject == loadGeneration, projectBrowser.root.utf8.elementsEqual(root.utf8) else { return }
         let browser = projectBrowser, window = projectViewIdentity, project = loadGeneration
         let requestedRoot = root, policy = browser.discoveryPolicy
@@ -1801,7 +1807,7 @@ private struct AtlasPreparedProjectRefresh: Sendable {
             atlasDeferredSavedViews = nil
             return
         }
-        guard !atlasLayoutPending, !projectOpening.isPreparing, !projectRefresh.isRefreshing else { return }
+        guard atlasBatchBrowser == nil, !atlasLayoutPending, !projectOpening.isPreparing, !projectRefresh.isRefreshing else { return }
 #if FCB_APP_STORE
         guard !rootAccessLoader.isLoading else { return }
         guard rootAccess.map(ObjectIdentifier.init) == saved.access,
@@ -1852,7 +1858,7 @@ private struct AtlasPreparedProjectRefresh: Sendable {
     }
 
     private func saveCurrentAtlasView() {
-        guard canChangeAtlasDirectory, hasMetadataAtlas, !hasRetainedAtlas, !showsCity,
+        guard atlasBatch == nil, canChangeAtlasDirectory, hasMetadataAtlas, !hasRetainedAtlas, !showsCity,
               atlasFolderViewsReady, atlasFolderPersistence.canSave,
               let visible = currentAtlasDestination() else { return }
         // Explicit adoption replaces only the deferred current-map target; named
@@ -1863,6 +1869,8 @@ private struct AtlasPreparedProjectRefresh: Sendable {
     }
 
     private func persistAtlasFolderNavigation() {
+        // During batch browsing currentAtlasDestination returns the preserved
+        // semantic origin. Existing landmark edits can still be saved.
         guard projectViewActive, projectOpening.canBrowse, !projectBrowser.closed,
               atlasFolderViewsReady, atlasDeferredSavedViews == nil, !hasRetainedAtlas,
               atlasFolderPersistence.matches(root: root, policy: projectBrowser.discoveryPolicy.rawValue),
@@ -1875,6 +1883,7 @@ private struct AtlasPreparedProjectRefresh: Sendable {
     /// file parcel. It grants no source access and retains no catalog or capture.
     /// Resolve paths again after rebuilding; never reuse response-local file IDs.
     private func currentAtlasDestination(usingCurrentFilter: Bool = false) -> AtlasFolderDestination? {
+        if atlasBatch != nil { return atlasBatchOrigin }
         let accepted = atlasFolderNavigation.current
         let scope = hasMetadataAtlas && !usingCurrentFilter ? (accepted?.fileScope ?? fileScope) : fileScope
         let extensions = hasMetadataAtlas && !usingCurrentFilter ? (accepted?.customExtensions ?? customExtensions) : customExtensions
@@ -1940,7 +1949,7 @@ private struct AtlasPreparedProjectRefresh: Sendable {
     }
 
     private func beginAtlasLandmark(project: UUID, revision: UUID) {
-        guard project == loadGeneration, revision == atlasRevision, canChangeAtlasDirectory,
+        guard atlasBatch == nil, project == loadGeneration, revision == atlasRevision, canChangeAtlasDirectory,
               hasMetadataAtlas, !hasRetainedAtlas, !showsCity,
               let destination = currentAtlasDestination() else { return }
         atlasLandmarkDraft = (projectViewIdentity, destination)
@@ -1969,6 +1978,62 @@ private struct AtlasPreparedProjectRefresh: Sendable {
         requestAtlasDestination(landmark.destination, project: project, move: move)
     }
 
+    @ViewBuilder private var atlasBatchControls: some View {
+        if let cursor = atlasBatchBrowser {
+            let batch = atlasBatch, info = cursor.info
+            HStack(spacing: 10) {
+                if atlasBatchLoading { ProgressView().controlSize(.small) }
+                VStack(alignment: .leading, spacing: 2) {
+                    if let batch {
+                        Text("Batch \(batch.page) · \(atlasEntries.count) displayed files")
+                            .font(.callout.weight(.semibold))
+                    } else { Text("Preparing the first atlas batch…").font(.callout) }
+                    if let info {
+                        Text("\(info.discovered) files discovered · retained batches \(info.firstRetained)–\(info.latest)")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }.frame(maxWidth: .infinity, alignment: .leading)
+                if let batch, let info {
+                    Button("Previous batch") { requestAtlasBatch(page: batch.page - 1) }
+                        .disabled(!canChangeAtlasDirectory || !cursor.canOperate || batch.page <= info.firstRetained)
+                    Button("Next batch") {
+                        if batch.page < info.latest { requestAtlasBatch(page: batch.page + 1) }
+                        else { requestAtlasBatch(advance: true) }
+                    }.disabled(!canChangeAtlasDirectory || !cursor.canOperate
+                        || (batch.page < info.latest ? !info.retains(batch.page + 1) : !info.more))
+                    if batch.page != info.latest {
+                        Button("Latest batch") { requestAtlasBatch(page: info.latest) }
+                            .disabled(!canChangeAtlasDirectory || !cursor.canOperate)
+                    }
+                    if info.more {
+                        Button("Discover remaining") { requestAtlasBatch(advance: true, continuously: true) }
+                            .disabled(!canChangeAtlasDirectory || !cursor.canOperate)
+                            .help("Continue bounded discovery batches until finished or stopped. The latest batch replaces the current map.")
+                    }
+                }
+                if batch != nil {
+                    Button("Return to folder atlas", action: exitAtlasBatches)
+                        .disabled(!canChangeAtlasDirectory || atlasBatchOrigin == nil)
+                }
+                if info == nil, !cursor.busy, !atlasBatchLoading {
+                    Button("Reload discovery") { cursor.reload() }
+                        .disabled(!canChangeAtlasDirectory || cursor.closed)
+                }
+                if atlasBatchLoading {
+                    Button(atlasBatchDiscovering ? "Stop discovery" : "Cancel batch", action: cancelAtlasBatch)
+                }
+            }.padding(.horizontal, 10).padding(.vertical, 6)
+        } else if atlasCatalogTarget.file == nil {
+            HStack(spacing: 10) {
+                Button("Browse all files in batches") { requestAtlasBatch() }
+                    .disabled(!canChangeAtlasDirectory)
+                    .help("Traverse the complete folder or project with bounded maps, including files beyond the initial atlas catalog.")
+                Text("Each batch keeps source previews limited to the visible area.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }.padding(.horizontal, 10).padding(.vertical, 6)
+        }
+    }
+
     @ViewBuilder private var atlasDirectoryControls: some View {
         if projectOpening.canBrowse {
             let project = loadGeneration, revision = atlasRevision
@@ -1989,23 +2054,23 @@ private struct AtlasPreparedProjectRefresh: Sendable {
                     .keyboardShortcut("]", modifiers: [.command, .shift])
                     .help("Return to the next file or folder, file filter and map position (⇧⌘])")
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(target.file == nil ? "Atlas folder" : "Atlas file").font(.caption).foregroundStyle(.secondary)
+                    Text(atlasBatch != nil ? "Atlas batch" : target.file == nil ? "Atlas folder" : "Atlas file").font(.caption).foregroundStyle(.secondary)
                     Text(verbatim: target.display).font(.callout.weight(.semibold))
                         .lineLimit(2).textSelection(.enabled)
                 }.frame(maxWidth: .infinity, alignment: .leading)
                 Menu {
                     Button("Save current view…") { beginAtlasLandmark(project: project, revision: revision) }
-                        .disabled(!canChangeAtlasDirectory || !hasMetadataAtlas || hasRetainedAtlas || showsCity
+                        .disabled(atlasBatch != nil || !canChangeAtlasDirectory || !hasMetadataAtlas || hasRetainedAtlas || showsCity
                             || atlasFolderNavigation.landmarks.count >= 32)
                     Button("Save current view now", action: saveCurrentAtlasView)
-                        .disabled(!canChangeAtlasDirectory || !atlasFolderViewsReady || !atlasFolderPersistence.canSave
+                        .disabled(atlasBatch != nil || !canChangeAtlasDirectory || !atlasFolderViewsReady || !atlasFolderPersistence.canSave
                             || !hasMetadataAtlas || hasRetainedAtlas || showsCity)
                     if atlasSavedDestination != nil {
                         Button("Return to saved view", action: restoreSavedAtlasDestination)
                             .disabled(!canChangeAtlasDirectory)
                     }
                     Button("Reload saved views…") { showsAtlasViewsReload = true }
-                        .disabled(!canChangeAtlasDirectory || atlasFolderPersistence.isSaving)
+                        .disabled(atlasBatchBrowser != nil || !canChangeAtlasDirectory || atlasFolderPersistence.isSaving)
                     Divider()
                     Text("Atlas landmarks")
                     ForEach(atlasFolderNavigation.landmarks) { landmark in
@@ -2049,6 +2114,7 @@ private struct AtlasPreparedProjectRefresh: Sendable {
                     Button("Cancel focus", action: cancelAtlasDirectory)
                 }
             }.padding(10).background(.bar)
+            atlasBatchControls
             if !atlasFolderPersistence.notice.isEmpty || atlasDeferredSavedViews != nil {
                 HStack(spacing: 8) {
                     if atlasFolderPersistence.isLoading || atlasFolderPersistence.isSaving || atlasDeferredSavedViews != nil {
@@ -3148,7 +3214,7 @@ private struct AtlasPreparedProjectRefresh: Sendable {
         let previous = projectBrowser, previousProject = browserProject
         let requestedDiscoveryPolicy = discoveryPolicy ?? previous.discoveryPolicy
         let requestedDirectory = previous.directory
-        let retainingPreviousMembership = requestedDiscoveryPolicy == previous.discoveryPolicy
+        let retainingPreviousMembership = requestedDiscoveryPolicy == previous.discoveryPolicy && atlasBatch == nil
         let requestedRoot = root, requestedTarget = atlasCatalogTarget
         let previousRevision = atlasRevision, previousRequest = atlasLayoutRequest
         let requestedScope = fileScope, requestedExtensions = Array(customExtensions.utf8)
@@ -3156,7 +3222,7 @@ private struct AtlasPreparedProjectRefresh: Sendable {
             status = "Choose a valid file scope before refreshing the atlas."
             return false
         }
-        let previousEntries = atlasEntries, previousBounds = contentBounds, refreshAtlas = hasMetadataAtlas
+        let previousEntries = atlasBatch == nil ? atlasEntries : [], previousBounds = contentBounds, refreshAtlas = hasMetadataAtlas
         var stagedAtlas: AtlasPreparedProjectRefresh?
         let accessLease: AnyObject?
 #if FCB_APP_STORE
@@ -3228,6 +3294,10 @@ private struct AtlasPreparedProjectRefresh: Sendable {
 #else
         guard candidate.accessIdentity == nil else { return false }
 #endif
+        let batchReturn = atlasBatch == nil ? nil : atlasBatchOrigin.flatMap {
+            try? AtlasFolderDestination(catalogTarget: $0.catalogTarget, fileScope: fileScope,
+                customExtensions: customExtensions, anchorRawPath: $0.anchorRawPath, cameraAnchor: $0.cameraAnchor)
+        }
         let preservesFolderSession = previous.discoveryPolicy == candidate.browser.discoveryPolicy
         let outgoingFolderView = preservesFolderSession ? nil
             : atlasFolderNavigation.snapshot(current: atlasSavedDestination ?? currentAtlasDestination())
@@ -3276,6 +3346,7 @@ private struct AtlasPreparedProjectRefresh: Sendable {
         loadTask = nil
         loadCancellation = nil
         loadProgress = ""
+        retireAtlasBatch()
         projectOpening = replacementOpening
         browserProject = candidate.project
         candidate.browser.inheritDirectoryHistory(from: previous)
@@ -3300,7 +3371,9 @@ private struct AtlasPreparedProjectRefresh: Sendable {
         }
         if !preservesFolderSession { resetAtlasFolderNavigation() }
         atlasRestoredScope = nil
-        if let destination = currentAtlasDestination(usingCurrentFilter: true) {
+        if let destination = (preservesFolderSession
+            ? batchReturn.map { resolvedAtlasDestination($0, entries: atlasEntries) } : nil)
+            ?? currentAtlasDestination(usingCurrentFilter: true) {
             atlasFolderNavigation.rebaseCurrent(destination)
             if atlas != nil {
                 atlasPreservesNavigation = restoreAtlasPresentation(destination)
@@ -3396,6 +3469,7 @@ private struct AtlasPreparedProjectRefresh: Sendable {
     }
 
     private func cancelAtlasLoad() {
+        if atlasBatchLoading { cancelAtlasBatch() }
         if projectOpening.isDiscovering {
             projectChanges.cancelDiscovery(project: browserProject)
             // Revoke the unopened cursor before a delayed first page can make
@@ -3581,6 +3655,111 @@ private struct AtlasPreparedProjectRefresh: Sendable {
         }
     }
 
+    /// Batches use their own retained engine cursor. The accepted folder view
+    /// stays a semantic destination; transient page IDs never enter saved views.
+    private func retireAtlasBatch() {
+        atlasBatchBrowser?.close()
+        atlasBatchBrowser = nil; atlasBatchOrigin = nil
+        atlasBatchLoading = false; atlasBatchDiscovering = false
+    }
+
+    private func cancelAtlasBatch() {
+        guard atlasBatchLoading else { return }
+        atlasLayoutRequest = UUID()
+        atlasLayoutCancellation?.cancel(); atlasLayoutTask?.cancel(); atlasLayoutIO.cancel()
+        atlasLayoutTask = nil; atlasLayoutCancellation = nil; atlasLayoutPending = false
+        atlasBatchLoading = false; atlasBatchDiscovering = false
+        if atlasBatch == nil { retireAtlasBatch() }
+        status = "Atlas discovery stopped. The last accepted map and source readers remain available."
+    }
+
+    private func exitAtlasBatches() {
+        guard atlasBatch != nil, let destination = atlasBatchOrigin, canChangeAtlasDirectory else { return }
+        let move = atlasFolderNavigation.visit(destination, from: destination)
+        requestAtlasDestination(destination, project: loadGeneration, move: move)
+    }
+
+    private func requestAtlasBatch(page: UInt64? = nil, advance: Bool = false, continuously: Bool = false) {
+        guard canChangeAtlasDirectory, atlasCatalogTarget.file == nil,
+              !(advance && page != nil) else { return }
+        let requestedRoot = root, project = loadGeneration, browser = projectBrowser
+        let target = atlasCatalogTarget, discoveryPolicy = browser.discoveryPolicy
+        let originalScope = fileScope, originalExtensions = Array(customExtensions.utf8)
+        let accessLease: AnyObject?
+#if FCB_APP_STORE
+        guard !rootAccessLoader.isLoading, let access = rootAccess,
+              access.url.path.utf8.elementsEqual(requestedRoot.utf8),
+              browser.rootAccessIdentity == ObjectIdentifier(access) else {
+            status = "Choose the project folder again to grant read access."
+            return
+        }
+        accessLease = access
+#else
+        accessLease = nil
+#endif
+        let cursor: AtlasProjectBrowserModel
+        let opening: Bool
+        if let current = atlasBatchBrowser {
+            guard current.canOperate, current.root.utf8.elementsEqual(requestedRoot.utf8),
+                  current.rootAccessIdentity == accessLease.map(ObjectIdentifier.init),
+                  current.directory == target.directory, current.discoveryPolicy == discoveryPolicy else { return }
+            cursor = current; opening = false
+        } else {
+            guard page == nil, !advance, let origin = currentAtlasDestination() else { return }
+            cursor = AtlasProjectBrowserModel(transport: .native); opening = true
+            atlasBatchOrigin = origin; atlasBatchBrowser = cursor
+        }
+        let request = UUID(), cancellation = AtlasSearchCancellation()
+        atlasLayoutRequest = request; atlasLayoutCancellation = cancellation; atlasLayoutPending = true
+        atlasBatchLoading = true; atlasBatchDiscovering = continuously
+        // Project Files may own an independent reader. Keep its view mounted.
+        if !hasMetadataAtlas { showsCatalog = true }
+        atlasLayoutTask = Task {
+            defer {
+                if atlasLayoutRequest == request {
+                    atlasLayoutTask = nil; atlasLayoutCancellation = nil; atlasLayoutPending = false
+                    atlasBatchLoading = false; atlasBatchDiscovering = false
+                    if atlasBatch == nil { retireAtlasBatch() }
+                }
+            }
+            do {
+                if opening {
+                    try await cursor.open(root: requestedRoot, accessLease: accessLease,
+                        discoveryPolicy: discoveryPolicy, directory: target.directory)
+                }
+                var nextPage = page, shouldAdvance = advance
+                repeat {
+                    let expectedCatalog = projectOpening.catalogRevision
+                    let catalog = try await cursor.atlasCatalog(page: nextPage, advance: shouldAdvance)
+                    guard !Task.isCancelled, !cancellation.isCanceled, atlasLayoutRequest == request,
+                          projectViewActive, loadGeneration == project, projectBrowser === browser, !browser.closed,
+                          browserProject == project, atlasBatchBrowser === cursor, !cursor.closed,
+                          root.utf8.elementsEqual(requestedRoot.utf8), atlasCatalogTarget == target,
+                          projectOpening.catalogRevision == expectedCatalog,
+                          browser.discoveryPolicy == discoveryPolicy,
+                          fileScope == originalScope, Array(customExtensions.utf8) == originalExtensions,
+                          catalog.batch?.owner == cursor.info?.owner else { return }
+                    let installed = await installAtlasScope(root: requestedRoot, project: project, request: request,
+                        cancellation: cancellation, accessLease: accessLease, preservingCaptures: false,
+                        replacementCatalog: catalog)
+                    guard installed, atlasLayoutRequest == request, atlasBatchBrowser === cursor else { return }
+                    showsCity = false
+                    status = catalog.summary
+                        + (showsCatalog ? " Choose Show text atlas to view this batch." : "")
+                    guard continuously, cursor.info?.more == true else { break }
+                    nextPage = nil; shouldAdvance = true
+                    // Each iteration completes one bounded worker operation and
+                    // atomic map publication; Stop can cancel between batches.
+                    await Task.yield()
+                } while !Task.isCancelled && !cancellation.isCanceled
+            } catch {
+                guard !Task.isCancelled, !cancellation.isCanceled, atlasLayoutRequest == request else { return }
+                status = "The next atlas batch could not be prepared. The accepted map and readers remain available. "
+                    + ((error as? AtlasProjectBrowserError)?.message ?? "Retry this batch or return to its folder.")
+            }
+        }
+    }
+
     private func cancelAtlasDirectory() {
         guard atlasDirectoryTarget != nil else { return }
         atlasLayoutRequest = UUID()
@@ -3601,7 +3780,7 @@ private struct AtlasPreparedProjectRefresh: Sendable {
         catalogRevision: UUID? = nil) {
         guard project == loadGeneration, canChangeAtlasDirectory,
               catalogRevision.map({ $0 == projectOpening.catalogRevision }) != false else { return }
-        if target == atlasCatalogTarget, hasMetadataAtlas, !hasRetainedAtlas {
+        if atlasBatch == nil, target == atlasCatalogTarget, hasMetadataAtlas, !hasRetainedAtlas {
             showsCity = false
             status = "Atlas already focused on \(target.display)."
                 + (showsCatalog ? " Choose Show text atlas to view this location." : "")
@@ -3624,7 +3803,7 @@ private struct AtlasPreparedProjectRefresh: Sendable {
               atlasFolderNavigation.accepts(move),
               readerSource?.isCurrent(workspaceReaderAtlasNavigation) != false else { return }
         let target = destination.catalogTarget
-        if target == atlasCatalogTarget, hasMetadataAtlas, !hasRetainedAtlas,
+        if atlasBatch == nil, target == atlasCatalogTarget, hasMetadataAtlas, !hasRetainedAtlas,
            destination.matchesScope(fileScope: fileScope, customExtensions: customExtensions),
            atlasFolderNavigation.current?.catalogTarget == target,
            atlasFolderNavigation.current?.matchesScope(fileScope: destination.fileScope,
@@ -3680,7 +3859,7 @@ private struct AtlasPreparedProjectRefresh: Sendable {
             }
             do {
                 let catalog: AtlasProjectCatalog
-                if target == previousTarget, let currentCatalog {
+                if target == previousTarget, let currentCatalog, currentCatalog.batch == nil {
                     catalog = currentCatalog
                 } else {
                     catalog = try await atlasLayoutIO.perform(cancellation: cancellation,
@@ -3794,7 +3973,9 @@ private struct AtlasPreparedProjectRefresh: Sendable {
             return false
         }
         var acceptedNavigation = atlasFolderNavigation
-        if let folderMove {
+        if catalog.batch != nil {
+            guard folderMove == nil else { return false }
+        } else if let folderMove {
             guard acceptedNavigation.commit(folderMove, resolved: resolvedDestination) else { return false }
         } else {
             acceptedNavigation.rebaseCurrent(resolvedDestination)
@@ -3808,8 +3989,11 @@ private struct AtlasPreparedProjectRefresh: Sendable {
         }
         projectCache = prepared.cache
         if replacementCatalog != nil { projectOpening = acceptedOpening }
-        atlasFolderNavigation = acceptedNavigation
-        atlasSavedDestination = nil
+        if catalog.batch == nil {
+            retireAtlasBatch()
+            atlasFolderNavigation = acceptedNavigation
+            atlasSavedDestination = nil
+        }
         invalidateVisibleSearchScope()
         retainedAtlasRevision = nil
         atlasPreservesNavigation = false
@@ -3834,7 +4018,7 @@ private struct AtlasPreparedProjectRefresh: Sendable {
         catalogEntries = compacted
         refreshResidentSearchOverlay(rebindingCurrentReport: hadCurrentSearch)
         if folderMove != nil, !query.isEmpty { runSearch(debounce: true) }
-        persistAtlasFolderNavigation()
+        if catalog.batch == nil { persistAtlasFolderNavigation() }
         return true
     }
 
@@ -3844,7 +4028,7 @@ private struct AtlasPreparedProjectRefresh: Sendable {
             status = "Choose valid file types before rebuilding the atlas."
             return
         }
-        let move = atlasFolderNavigation.visit(destination, from: currentAtlasDestination())
+        let move = atlasBatch == nil ? atlasFolderNavigation.visit(destination, from: currentAtlasDestination()) : nil
         atlasDirectoryTarget = nil
         invalidateVisibleSearchScope()
         atlasLayoutTask?.cancel(); atlasLayoutCancellation?.cancel(); atlasLayoutIO.cancel()
@@ -3978,6 +4162,8 @@ private struct AtlasPreparedProjectRefresh: Sendable {
     }
 
     private func suspendAtlasPreparation(suspendingResidency: Bool = true) {
+        atlasBatchLoading = false; atlasBatchDiscovering = false
+        if atlasBatch == nil { retireAtlasBatch() }
         atlasDirectoryTarget = nil
         invalidateVisibleSearchScope()
         atlasLayoutRequest = UUID()
@@ -3988,6 +4174,7 @@ private struct AtlasPreparedProjectRefresh: Sendable {
     }
 
     private func closeAtlasResidency() {
+        retireAtlasBatch()
         suspendAtlasPreparation()
         retainedAtlasRevision = nil
         atlasPreservesNavigation = false
@@ -3999,6 +4186,7 @@ private struct AtlasPreparedProjectRefresh: Sendable {
     private func applyFileScope() {
         guard !isRestoredAtlasScope else { return }
         atlasRestoredScope = nil
+        if atlasBatchLoading { cancelAtlasBatch() }
         if atlasDirectoryTarget != nil { cancelAtlasDirectory() }
         readerHistory.catalogRefreshed()
         cancelSourceLoad()

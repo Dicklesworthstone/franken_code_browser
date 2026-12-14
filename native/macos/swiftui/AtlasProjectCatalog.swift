@@ -110,6 +110,14 @@ enum AtlasParcelFocus { case file, folder }
 
 /// First-use metadata from the shared Rust catalog. Source payload, syntax,
 /// line counts and text previews are deliberately absent from this protocol.
+/// Transient membership of one retained discovery page. A finished walk does
+/// not make this bounded map a complete project or folder catalog.
+struct AtlasCatalogBatch: Equatable, Sendable {
+    let owner, page, discovered: UInt64
+    let more, discoveryComplete: Bool
+    let omissions: UInt64
+}
+
 struct AtlasProjectCatalog: Sendable {
     enum DecodeError: Error { case invalidResponse, limit }
     struct Entry: Sendable, Identifiable {
@@ -153,6 +161,7 @@ struct AtlasProjectCatalog: Sendable {
     let openableCount: Int
     let discoveryComplete: Bool
     let policy: String
+    let batch: AtlasCatalogBatch?
     /// Supplied by the requesting worker, NOT decoded from the response. This
     /// correlates startup selection with a catalog; it is not a native grant.
     let requestedRoot: String?
@@ -164,8 +173,9 @@ struct AtlasProjectCatalog: Sendable {
             requestedRoot: requestedRoot, requestedTarget: .directory(requestedDirectory))
     }
     init(entries: [Entry], discoveryComplete: Bool, policy: String, requestedRoot: String? = nil,
-        requestedTarget: AtlasCatalogTarget) {
-        self.entries = entries; self.discoveryComplete = discoveryComplete
+        requestedTarget: AtlasCatalogTarget, batch: AtlasCatalogBatch? = nil) {
+        self.entries = entries; self.discoveryComplete = batch == nil && discoveryComplete
+        self.batch = batch
         openableCount = entries.reduce(into: 0) { count, entry in
             if entry.readerRoute(captureLimit: .max) != nil { count += 1 }
         }
@@ -174,7 +184,13 @@ struct AtlasProjectCatalog: Sendable {
     var summary: String {
         let unavailable = entries.count - openableCount
         var text = discoveryComplete ? "\(entries.count) catalogued files." : "Partial catalog: \(entries.count) known files; more may exist."
-        if requestedTarget.file != nil {
+        if let batch {
+            text = "Batch \(batch.page): \(entries.count) files; \(batch.discovered) discovered so far."
+            if batch.discoveryComplete { text += " Discovery finished for this scope and policy." }
+            else if !batch.more { text += " Discovery finished with omissions." }
+            if batch.omissions > 0 { text += " \(batch.omissions) discovery omissions." }
+            text += " This map contains only the displayed batch."
+        } else if requestedTarget.file != nil {
             text = discoveryComplete ? "Single-file scope: \(entries.count) catalogued file."
                 : "Single-file scope: discovery is incomplete; \(entries.count) known file."
         }

@@ -660,6 +660,67 @@ private final class ProjectBrowserDirectoryFixture: @unchecked Sendable {
     }
 }
 
+/// The injected boundary projects the same immutable metadata rows. Production
+/// decoder, cancellation recovery and the native worker lease remain unchanged.
+private final class ProjectAtlasFixture: @unchecked Sendable {
+    let pages: ProjectBrowserDirectoryFixture
+    let entered = DispatchSemaphore(value: 0), resume = DispatchSemaphore(value: 0)
+    private let lock = NSLock()
+    private var failure: String?
+    private var blocked = false
+    private var projected: [(UInt64, UInt64)] = []
+    init(complete: Bool = false, emptyFirst: Bool = false) {
+        pages = ProjectBrowserDirectoryFixture(complete: complete, folderRows: true, emptyFirst: emptyFirst)
+    }
+    private func locked<T>(_ work: () -> T) -> T { lock.lock(); defer { lock.unlock() }; return work() }
+    func corrupt(_ failure: String?) { locked { self.failure = failure } }
+    func blockProjection() { locked { blocked = true } }
+    var projections: [(UInt64, UInt64)] { locked { projected } }
+    func geometry(_ page: [String: Any]) -> [String: Any] {
+        var value = page
+        value["command"] = "atlas-page"
+        value["atlas_is_full_scope"] = false
+        value["source_payload_read"] = false
+        value["payload_bytes_read"] = "0"; value["read_calls"] = "0"
+        value["world"] = ["w": 4096, "h": 4096]
+        let files = value["files"] as! [[String: Any]]
+        value["atlas_files"] = String(files.count)
+        value["files"] = files.map { file in
+            var file = file
+            file["x"] = 0; file["y"] = 0; file["w"] = 32; file["h"] = 16
+            return file
+        }
+        // The engine projects file geometry, not the directory row list.
+        value.removeValue(forKey: "directories")
+        return value
+    }
+    var transport: AtlasProjectBrowserTransport {
+        let original = pages.transport
+        return AtlasProjectBrowserTransport(create: original.create, run: original.run,
+            cancel: original.cancel, close: original.close, retirementFailed: original.retirementFailed,
+            readerDomain: original.readerDomain, verifiedDocumentLink: original.verifiedDocumentLink,
+            openWithPolicy: original.openWithPolicy, openDirectoryWithPolicy: original.openDirectoryWithPolicy,
+            atlasPage: { [self] owner, page in
+                precondition(!Thread.isMainThread)
+                guard let json = original.run(owner, .page(page)),
+                      let raw = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any] else { return nil }
+                let (delay, failure) = locked {
+                    projected.append((owner, page))
+                    let delay = blocked; blocked = false
+                    return (delay, self.failure)
+                }
+                if delay { entered.signal(); resume.wait() }
+                var value = geometry(raw)
+                if failure == "lost" { return nil }
+                if failure == "wrong-path", var files = value["files"] as? [[String: Any]], !files.isEmpty {
+                    files[0]["path"] = pages.base.path(Array("unselected.rs".utf8)); value["files"] = files
+                }
+                if failure == "full-scope" { value["atlas_is_full_scope"] = true }
+                return pages.base.json(value)
+            })
+    }
+}
+
 @main private enum AtlasProjectBrowserTests {
     @MainActor private static func wait(_ message: String, _ ready: () -> Bool) async {
         for _ in 0..<2000 { if ready() { return }; try? await Task.sleep(nanoseconds: 1_000_000) }
@@ -672,6 +733,9 @@ private final class ProjectBrowserDirectoryFixture: @unchecked Sendable {
         do { try await operation(); preconditionFailure(message) } catch { }
     }
     @MainActor static func main() async throws {
+        try await atlasBatchWireRejectsUnqualifiedGeometry()
+        try await atlasBatchesKeepIndependentPagesAndReaders()
+        try await atlasBatchCancellationRecoversWithoutSkippingAndDrainsGrant()
         try await projectCapturesKeepImageAccessThroughForkAndDrain()
         try await projectLinkImagesUseTheVerifiedTargetPath()
         try await retainedLabelsAndNonUTF8PathsStayImageInert()
@@ -725,6 +789,161 @@ private final class ProjectBrowserDirectoryFixture: @unchecked Sendable {
         try await malformedQualifiedHeadingReceiptsNeverPublishTargets()
         print("Progressive project pages, repository-rule coverage, staged refresh, recovery, raw-file capture, page-independent document-link proofs, independent targets and grant-lifetime regressions passed.")
     }
+    @MainActor private static func atlasBatchWireRejectsUnqualifiedGeometry() async throws {
+        let fixture = ProjectAtlasFixture(complete: true)
+        let model = AtlasProjectBrowserModel(transport: fixture.transport)
+        let directory = try AtlasDirectoryFocus(rawPath: [255])
+        try await model.open(root: "/repo", accessLease: nil, directory: directory)
+        let expected = model.page!, owner = expected.info.owner
+        let valid = fixture.geometry(fixture.pages.page(owner: owner))
+        let catalog = try AtlasProjectAtlasPage.decode(fixture.pages.base.json(valid), root: "/repo",
+            expected: expected, discoveryPolicy: .repositoryRules)
+        precondition(catalog.entries.count == 1 && catalog.entries[0].rawPath == expected.files[0].rawPath)
+        precondition(catalog.entries[0].sourcePath == nil && catalog.entries[0].readerRoute(captureLimit: .max) == .observed)
+        precondition(catalog.requestedRoot == "/repo" && catalog.requestedDirectory == directory)
+        precondition(catalog.batch?.owner == owner && catalog.batch?.page == 1
+            && catalog.batch?.discoveryComplete == true && catalog.batch?.more == false)
+        precondition(!catalog.discoveryComplete && catalog.summary.contains("only the displayed batch"),
+            "A completed walk must never qualify one batch as a complete folder atlas")
+        let changes: [(String, (inout [String: Any]) -> Void)] = [
+            ("owner", { $0["owner"] = String(owner + 1) }),
+            ("page", { $0["page_id"] = "2" }),
+            ("after", { $0["after_page"] = "1" }),
+            ("full scope", { $0["atlas_is_full_scope"] = true }),
+            ("missing scope proof", { $0.removeValue(forKey: "atlas_is_full_scope") }),
+            ("count", { $0["atlas_files"] = "2" }),
+            ("noncanonical count", { $0["atlas_files"] = "01" }),
+            ("source payload", { $0["source_payload_read"] = true }),
+            ("source read", { $0["payload_bytes_read"] = "1" }),
+            ("world", { $0["world"] = ["w": 8192, "h": 4096] }),
+            ("scope", { $0["discovery_directory"] = fixture.pages.base.path(Array("other".utf8)) }),
+            ("policy", { $0["policy"] = "all-regular-files/no-rule-files-v1"; $0["rule_files_enabled"] = false; $0["rule_policy"] = NSNull() }),
+            ("path", {
+                var files = $0["files"] as! [[String: Any]]
+                files[0]["path"] = fixture.pages.base.path(directory.rawPath + Array("/other.rs".utf8)); $0["files"] = files
+            }),
+            ("file identity", {
+                var files = $0["files"] as! [[String: Any]]; files[0]["file_id"] = "2"; $0["files"] = files
+            }),
+            ("observed bytes", {
+                var files = $0["files"] as! [[String: Any]]; files[0]["observed_bytes"] = "1"; $0["files"] = files
+            }),
+            ("geometry", {
+                var files = $0["files"] as! [[String: Any]]; files[0]["x"] = 4096; $0["files"] = files
+            }),
+            ("negative geometry", {
+                var files = $0["files"] as! [[String: Any]]; files[0]["w"] = -1; $0["files"] = files
+            }),
+            ("unbounded rows", {
+                let row = ($0["files"] as! [[String: Any]])[0]
+                $0["files"] = Array(repeating: row, count: 257); $0["atlas_files"] = "257"
+            })
+        ]
+        for (name, mutate) in changes {
+            var forged = valid; mutate(&forged)
+            reject("Accepted atlas geometry with " + name) {
+                _ = try AtlasProjectAtlasPage.decode(fixture.pages.base.json(forged), root: "/repo",
+                    expected: expected, discoveryPolicy: .repositoryRules)
+            }
+        }
+        model.close()
+        let empty = ProjectAtlasFixture(emptyFirst: true), emptyModel = AtlasProjectBrowserModel(transport: empty.transport)
+        try await emptyModel.open(root: "/repo", accessLease: nil, discoveryPolicy: .includeExcluded)
+        let emptyCatalog = try await emptyModel.atlasCatalog()
+        precondition(emptyCatalog.entries.isEmpty && emptyCatalog.batch?.more == true
+            && !emptyCatalog.discoveryComplete && emptyCatalog.policy == AtlasDiscoveryPolicy.includeExcluded.wireName)
+        emptyModel.close()
+    }
+
+    @MainActor private static func atlasBatchesKeepIndependentPagesAndReaders() async throws {
+        let fixture = ProjectAtlasFixture(), files = AtlasProjectBrowserModel(transport: fixture.pages.transport)
+        let atlas = AtlasProjectBrowserModel(transport: fixture.transport)
+        final class Grant { }
+        let grant = Grant()
+        try await files.open(root: "/repo", accessLease: grant)
+        let firstFiles = files.page!
+        let capture = try await files.openFile(firstFiles.files[0], from: firstFiles,
+            readerTransport: fixture.pages.base.readerTransport)
+        let sourceIdentity = capture.reader.page!.identity
+        try await atlas.open(root: "/repo", accessLease: grant)
+        let first = try await atlas.atlasCatalog()
+        precondition(first.batch?.owner != firstFiles.info.owner && first.batch?.page == 1)
+        let raw = try await atlas.atlasCatalog(advance: true)
+        precondition(raw.entries[0].rawPath == [255, 46, 114, 115] && raw.entries[0].sourcePath == nil)
+        for page in 3...7 {
+            let next = try await atlas.atlasCatalog(advance: true)
+            precondition(next.batch?.page == UInt64(page) && next.entries.count == 1)
+            precondition(atlas.info!.retainedPages <= 4 && atlas.info!.retainedFiles <= 4)
+        }
+        precondition(atlas.info?.firstRetained == 4 && atlas.info?.discovered == 7)
+        let replay = try await atlas.atlasCatalog(page: 4)
+        precondition(replay.batch?.page == 4 && replay.batch?.discovered == 7 && atlas.info?.latest == 7)
+        await refuse("An evicted atlas page was replayed") { _ = try await atlas.atlasCatalog(page: 1) }
+        fixture.corrupt("wrong-path")
+        await refuse("Unverified atlas rows were published") { _ = try await atlas.atlasCatalog(page: 7) }
+        fixture.corrupt(nil)
+        let repaired = try await atlas.atlasCatalog(page: 7)
+        precondition(repaired.entries[0].rawPath == fixture.pages.base.raw(7))
+        precondition(files.page?.id == firstFiles.id && files.info?.latest == 1
+            && files.currentFile(firstFiles.files[0], from: firstFiles) != nil)
+        precondition(capture.reader.page?.identity.matches(sourceIdentity) == true && !capture.reader.closed,
+            "Atlas discovery and page eviction must preserve Project Files reader captures")
+        let sourceCalls = fixture.pages.base.calls.filter { $0.hasPrefix("capture:") }
+        precondition(sourceCalls.count == 1, "Metadata atlas traversal must perform no source captures")
+        atlas.close()
+        precondition(!capture.reader.closed && files.canOperate)
+        capture.reader.close(); files.close()
+    }
+
+    @MainActor private static func atlasBatchCancellationRecoversWithoutSkippingAndDrainsGrant() async throws {
+        let fixture = ProjectAtlasFixture(), model = AtlasProjectBrowserModel(transport: fixture.transport)
+        try await model.open(root: "/repo", accessLease: nil)
+        let accepted = try await model.atlasCatalog()
+        fixture.blockProjection()
+        let canceled = Task { try await model.atlasCatalog(advance: true) }
+        await wait("Atlas projection did not enter its worker") { fixture.entered.wait(timeout: .now()) == .success }
+        canceled.cancel()
+        precondition(model.busy && accepted.batch?.page == 1)
+        fixture.resume.signal()
+        await refuse("A canceled atlas candidate was published") { _ = try await canceled.value }
+        precondition(!model.busy && model.page?.id == 1)
+        let recovered = try await model.atlasCatalog(advance: true)
+        precondition(recovered.batch?.page == 2 && model.info?.latest == 2,
+            "Resume must show the page consumed by cancellation before advancing again")
+        precondition(fixture.pages.base.calls.filter { $0 == "advance:40:1" }.count == 1)
+        fixture.corrupt("lost")
+        await refuse("A missing atlas reply was published") { _ = try await model.atlasCatalog(advance: true) }
+        precondition(model.info?.latest == 3, "Lost geometry can recover metadata without publishing its map")
+        fixture.corrupt(nil)
+        let earlier = try await model.atlasCatalog(page: 1)
+        precondition(earlier.batch?.page == 1 && model.info?.latest == 3,
+            "Replaying an earlier retained page must not discard a pending unmapped advance")
+        let retried = try await model.atlasCatalog(advance: true)
+        precondition(retried.batch?.page == 3 && model.info?.latest == 3,
+            "Metadata recovery must not skip the pending unmapped page")
+        precondition(fixture.pages.base.calls.filter { $0 == "advance:40:2" }.count == 1
+            && !fixture.pages.base.calls.contains("advance:40:3"))
+        let next = try await model.atlasCatalog(advance: true)
+        precondition(next.batch?.page == 4)
+        model.close()
+
+        final class Grant { }
+        let draining = ProjectAtlasFixture(), closing = AtlasProjectBrowserModel(transport: draining.transport)
+        var grant: Grant? = Grant()
+        weak var retainedGrant = grant
+        try await closing.open(root: "/repo", accessLease: grant)
+        _ = try await closing.atlasCatalog()
+        draining.blockProjection()
+        let entered = Task { try await closing.atlasCatalog(advance: true) }
+        await wait("Closing atlas projection did not enter") { draining.entered.wait(timeout: .now()) == .success }
+        closing.close(); grant = nil
+        precondition(retainedGrant != nil, "The root grant must outlive an entered atlas worker")
+        draining.resume.signal()
+        await refuse("A closed atlas cursor published late geometry") { _ = try await entered.value }
+        await wait("Atlas cursor did not retire its grant after the worker drained") { retainedGrant == nil }
+        precondition(closing.page == nil && closing.info == nil && closing.closed)
+    }
+
     @MainActor private static func prepareImages(_ reader: AtlasPagedReaderModel) async {
         reader.documentPreview.prepare()
         await wait("image display did not prepare") {

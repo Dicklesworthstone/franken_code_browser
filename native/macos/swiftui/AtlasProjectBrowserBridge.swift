@@ -9,6 +9,7 @@ import Foundation
     _ policy: UInt64) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("fcb_catalog_info") private func catalogInfo(_ handle: UInt64) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("fcb_catalog_page") private func catalogPage(_ handle: UInt64, _ page: UInt64) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("fcb_catalog_atlas_page") private func catalogAtlasPage(_ handle: UInt64, _ page: UInt64) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("fcb_catalog_advance") private func catalogAdvance(_ handle: UInt64, _ page: UInt64) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("fcb_catalog_stop") private func catalogStop(_ handle: UInt64) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("fcb_catalog_open_reader") private func catalogReader(_ handle: UInt64, _ reader: UInt64,
@@ -55,6 +56,8 @@ extension AtlasProjectBrowserTransport {
                 take(catalogOpenDirectoryWithPolicy(handle, rootBytes, path.baseAddress, UInt64(path.count), policy.rawValue))
             }
         }
+    }, atlasPage: { handle, page in
+        take(catalogAtlasPage(handle, page))
     })
 
     private static func take(_ pointer: UnsafeMutablePointer<CChar>?) -> String? {

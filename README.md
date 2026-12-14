@@ -157,6 +157,18 @@ Back/Forward, saved landmarks and visible-file search preserve that exact file
 target and the selected discovery policy. The native integration and its
 regression sources await independent executable and physical-Mac verification.
 
+Use **Browse all files in batches** to explore the project or selected folder
+beyond the initial 20,000-file map. **Previous batch**, **Next batch**, and
+**Latest batch** navigate the retained discovery window. **Discover remaining**
+continues in bounded steps until discovery finishes or you choose **Stop discovery**.
+Each map contains at most one 256-entry discovery page. A separate cursor leaves
+Project Files and captured readers intact. Batch maps preserve raw file paths and the selected ignore
+policy, retain at most four metadata pages, and never imply whole-workspace
+coverage when discovery finishes. Returning to the ordinary atlas restores its
+semantic view; transient batch positions do not overwrite saved landmarks or
+folder history. This integration awaits independent executable and physical-Mac
+verification.
+
 The main retained reader's **Locate** menu also reaches these destinations
 directly from Quick Open, source links and reader history, without retaining a
 discovery row or initial atlas entry. **Focus file in atlas** and **Focus folder
@@ -213,7 +225,7 @@ for exact evidence, current-context behavior and pending native qualification.
 
 The current source also adds **Search large project files…** in the search sidebar.
 It progressively discovers and streams UTF-8 or UTF-16 files beyond
-ordinary capture limits and the atlas's 20,000-file ceiling, with a selectable
+ordinary capture limits and the initial atlas's 20,000-file ceiling, with a selectable
 256 MiB–4 GiB total I/O budget,
 progressive finalized-file previews, **Pause** / **Continue** for the same scan,
 **Stop and keep matches**, optional

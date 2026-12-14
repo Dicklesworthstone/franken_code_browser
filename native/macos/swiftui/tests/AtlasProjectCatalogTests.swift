@@ -370,6 +370,15 @@ import Foundation
     }
 
     @MainActor static func main() throws {
+        let complete = try decode(wire())
+        let batch = AtlasProjectCatalog(entries: complete.entries, discoveryComplete: true, policy: complete.policy,
+            requestedRoot: "/repo", requestedTarget: .project,
+            batch: AtlasCatalogBatch(owner: 9, page: 81, discovered: 20_619, more: false,
+                discoveryComplete: true, omissions: 0))
+        check(!batch.discoveryComplete && batch.entries.count == 1 && batch.batch?.discovered == 20_619,
+            "Complete cursor progress must never qualify bounded batch membership as complete")
+        check(batch.summary.contains("Batch 81") && batch.summary.contains("20619")
+            && batch.summary.contains("only the displayed batch"), "Batch summary distinguishes map membership and discovery progress")
         try exactFileScope()
         try atlasFileNavigation()
         parcelDisplayGeometry()
