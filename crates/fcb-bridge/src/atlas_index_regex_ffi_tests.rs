@@ -14,6 +14,10 @@ fn take(pointer: *mut c_char) -> String {
 }
 
 fn workspace(files: &[(&str, &[u8])], index: u64) -> (PathBuf, u64) {
+    // An uncovered gram index is still a complete captured source universe.
+    workspace_with_grams(files, index, 0)
+}
+fn workspace_with_grams(files: &[(&str, &[u8])], index: u64, grams: u64) -> (PathBuf, u64) {
     let path = std::env::temp_dir().join(format!("fcb-index-regex-c-{}-{}", std::process::id(),
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
     fs::create_dir_all(&path).unwrap();
@@ -26,8 +30,7 @@ fn workspace(files: &[(&str, &[u8])], index: u64) -> (PathBuf, u64) {
     let handle = fcb_atlas_create();
     assert_ne!(handle, 0);
     assert!(take(unsafe { fcb_atlas_open(handle, root.as_ptr(), 100) }).contains("\"status\":\"ok\""));
-    // An uncovered gram index is still a complete captured source universe.
-    let built = take(fcb_atlas_index_prepare(handle, index, 100, 8192, 65536, 0));
+    let built = take(fcb_atlas_index_prepare(handle, index, 100, 8192, 65536, grams));
     assert!(built.contains("\"capture_complete\":true"), "{built}");
     (path, handle)
 }
@@ -45,6 +48,35 @@ fn finish(handle: u64, generation: u64) -> String {
         if response.contains("\"search_in_progress\":false") { return response; }
     }
     panic!("bounded indexed regex did not terminate");
+}
+
+#[test]
+fn indexed_regex_skip_then_open_and_expand_the_retained_hit_after_atlas_close() {
+    use crate::reader_ffi::fcb_reader_enclosing_block;
+    let _guard = FFI_TEST_LOCK.lock().unwrap();
+    let source = b"{foo(needle42)}";
+    let (root, atlas) = workspace_with_grams(&[
+        ("a.rs", b"unrelated"), ("b.rs", source), ("c.rs", b"other")], 1, 4096);
+    fs::write(root.join("b.rs"), b"no brackets here").unwrap();
+    let pattern = CString::new(r"needle\d+").unwrap();
+    let admitted = begin(atlas, 2, 1, &pattern, 0, 1, source.len() as u64, 10_000);
+    assert!(admitted.contains("\"regex_literal_probes\":\"1\""), "{admitted}");
+    let result = finish(atlas, 2);
+    for field in ["\"skipped_by_index\":\"2\"", "\"verified_files\":\"1\"",
+        "\"match_count_complete\":true", "\"matches_seen\":\"1\"", "\"matched_text\":\"needle42\"",
+        "\"original_range\":{\"start\":\"5\",\"end\":\"13\"}", "\"read_calls\":\"0\""] {
+        assert!(result.contains(field), "missing {field}: {result}");
+    }
+    let reader = fcb_reader_create();
+    let opened = take(fcb_atlas_search_open_reader(atlas, reader, 2, 1));
+    assert!(opened.contains("\"source_reopened\":false"), "{opened}");
+    assert_eq!(fcb_atlas_close(atlas), 1);
+    let inner = take(fcb_reader_enclosing_block(reader, 5, 13));
+    assert!(inner.contains("\"block_range\":{\"start\":\"4\",\"end\":\"14\"}"), "{inner}");
+    let outer = take(fcb_reader_enclosing_block(reader, 4, 14));
+    assert!(outer.contains("\"block_range\":{\"start\":\"0\",\"end\":\"15\"}"), "{outer}");
+    assert!(outer.contains("\"additional_source_bytes_read\":\"0\""));
+    assert_eq!(fcb_reader_close(reader), 1);
 }
 
 #[test]

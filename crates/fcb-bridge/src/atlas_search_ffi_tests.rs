@@ -409,9 +409,17 @@ fn c_counted_exact_search_scans_later_files_after_row_limit() {
         "\"retained_hits\":\"1\"", "\"stop_reason\":\"all-files-examined\""] {
         assert!(second.contains(expected), "missing {expected}: {second}");
     }
-    let insensitive = take(unsafe { fcb_atlas_search_begin_counted_matching(atlas, 2, needle.as_ptr(),
+    let upper = CString::new("NEEDLE").unwrap();
+    let insensitive = take(unsafe { fcb_atlas_search_begin_counted_matching(atlas, 2, upper.as_ptr(),
         std::ptr::null(), std::ptr::null(), 0, std::ptr::null(), 0, 1, 10, 1024, 4096) });
-    assert!(insensitive.contains("INVALID_ARGUMENT"), "{insensitive}");
+    assert!(insensitive.contains("\"case_sensitive\":false"), "{insensitive}");
+    assert!(take(fcb_atlas_search_step(atlas, 2)).contains("\"matches_seen\":\"2\""));
+    let complete = take(fcb_atlas_search_step(atlas, 2));
+    assert!(complete.contains("\"matches_seen\":\"3\""), "{complete}");
+    assert!(complete.contains("\"match_count_complete\":true"));
+    let invalid = take(unsafe { fcb_atlas_search_begin_counted_matching(atlas, 3, needle.as_ptr(),
+        std::ptr::null(), std::ptr::null(), 0, std::ptr::null(), 2, 1, 10, 1024, 4096) });
+    assert!(invalid.contains("INVALID_ARGUMENT"), "{invalid}");
     assert_eq!(fcb_atlas_close(atlas), 1);
     let _ = fs::remove_dir_all(root);
 }
