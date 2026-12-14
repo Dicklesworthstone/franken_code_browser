@@ -147,6 +147,54 @@ fn short_languages_and_multi_window_corpora_agree_with_complete_scans() {
 }
 
 #[test]
+fn filtered_batches_keep_lookahead_alternatives_and_previous_match_exclusions() {
+    for prefix in [61, 63, 64, 65, 126, 127, 128, 129, 191] {
+        let text = format!("{}START{}END\nWARN42\nERROR99\n😀🚥\n",
+            "x".repeat(prefix), "q".repeat(140));
+        for pattern in [
+            r"START.{140}END", r"q{70}END", r"START.{140}|q{8}END",
+            r"(?m)^(?:WARN|ERROR)[0-9]{2}$", r"(?m)^(?:WARN|x{2})[0-9]{2}$",
+            r"(?m)^.{0,80}END$", r"(?:ERROR)?99", r"😀🚥\n\z",
+        ] {
+            assert_oracle(Arc::new(RegexPattern::compile(pattern).unwrap()), &text);
+        }
+    }
+    // A prefix alone can never prove the whole spelling or its assertions.
+    let text = "not-a-needle NEEDLEx\n".repeat(80) + "\nNEEDLE";
+    let result = search(r"(?m)^NEEDLE$", &text);
+    assert_eq!(result.matches_seen, 1);
+    assert_eq!(result.hits[0].matched.original_byte_range.start().get(), (text.len() - 6) as u64);
+}
+
+#[test]
+fn every_rejected_window_charges_probes_and_obeys_cancellation_before_publication() {
+    let compiled = Arc::new(RegexPattern::compile("needle").unwrap());
+    assert_eq!(compiled.literal_probe_count(), 1);
+    // 64 possible starts plus six lookahead bytes contain 68 trigrams.
+    for (limit, cancel, coverage, filtered) in [
+        (0, false, Some(RegexCoverage::WorkLimit), 0),
+        (67, false, Some(RegexCoverage::WorkLimit), 0),
+        (68, false, None, 1),
+        (68, true, Some(RegexCoverage::Canceled), 0),
+    ] {
+        let mut cursor = RegexStreamCursor::new(Arc::clone(&compiled), limit).unwrap();
+        for offset in 0..69 {
+            cursor.push(scalar('x', offset, offset, Encoding::Utf8), || false).unwrap();
+        }
+        let mut polls = 0;
+        cursor.push(scalar('x', 69, 69, Encoding::Utf8), || {
+            polls += 1;
+            cancel && polls == 3
+        }).unwrap();
+        assert_eq!(cursor.coverage(), coverage);
+        assert_eq!(cursor.filtered_windows(), filtered);
+        assert_eq!(cursor.transitions(), limit);
+        assert_eq!(cursor.matches_seen(), 0);
+        assert!(!cursor.has_pending_matches());
+    }
+}
+
+#[test]
 fn leftmost_longest_selection_survives_a_match_crossing_the_flush_cut() {
     let text = "x".repeat(63) + "ab" + &"x".repeat(130);
     for pattern in ["a|ab", "ab|a"] {

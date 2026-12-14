@@ -137,7 +137,7 @@ fn byte_and_call_cutoffs_do_not_turn_a_regex_suffix_into_eof() {
 }
 
 #[test]
-fn a_no_match_step_yields_after_one_regex_work_window() {
+fn a_no_match_step_coalesces_proved_negatives_and_still_yields_inside_a_read() {
     let bytes = vec![b'x'; 2 * STREAM_BUFFER_BYTES];
     let budget = budget();
     let pattern = StreamingNeedle::regex(owner(), "needle", &budget, allocation(1)).unwrap();
@@ -145,13 +145,43 @@ fn a_no_match_step_yields_after_one_regex_work_window() {
         &pattern, StreamReadOptions::new(generation(1)), &budget, allocation(2)).unwrap();
     for index in 0..3 {
         assert_eq!(query.step(StreamReadStep::default(), generation(1), || false).unwrap(), StreamReadState::Pending);
-        assert!(query.stats().last_step_scanned > 0 && query.stats().last_step_scanned < STREAM_BUFFER_BYTES);
+        assert!(query.stats().last_step_scanned > 512 && query.stats().last_step_scanned <= 32 * 64 + 6);
+        assert!(query.stats().last_step_scanned < STREAM_BUFFER_BYTES);
         assert_eq!(query.stats().last_step_read, if index == 0 { STREAM_BUFFER_BYTES } else { 0 });
         assert!(query.hits().is_empty());
     }
     finish(&mut query, StreamReadStep::default());
     let (_, report) = query.finish().unwrap();
     assert!(report.input_complete()); assert_eq!(report.matches_seen(), 0);
+}
+
+#[test]
+fn sparse_regex_reaches_late_cross_read_hits_under_one_bounded_work_allowance() {
+    let budget = budget();
+    let pattern = StreamingNeedle::regex(owner(), r"(?m)^ERROR[^\n]{0,80}", &budget, allocation(1)).unwrap();
+    // In both encodings the first two letters of ERROR end a 16 KiB read.
+    for little in [None, Some(true), Some(false)] {
+        let offset = 8 * STREAM_BUFFER_BYTES - if little.is_some() { 4 } else { 2 };
+        let prefix = if little.is_some() { (offset - 2) / 2 } else { offset };
+        let text = format!("{}\nERROR: 😀\n{}", "x".repeat(prefix - 1), "q".repeat(16_384));
+        let bytes = little.map_or_else(|| text.as_bytes().to_vec(), |le| utf16(&text, le));
+        let spelling = "ERROR: 😀";
+        let witness = little.map_or_else(|| spelling.as_bytes().to_vec(), |le| utf16(spelling, le)[2..].to_vec());
+        let mut query = ReaderSearch::new_counting(bytes.as_slice(), request(), ByteLength::new(bytes.len() as u64),
+            &pattern, StreamReadOptions::new(generation(1)), &budget, allocation(2)).unwrap()
+            .with_regex_transition_limit(512 * 1024).unwrap()
+            .with_context(StreamContextOptions { before_bytes: 8, after_bytes: 8 }, &budget, allocation(3)).unwrap();
+        finish(&mut query, StreamReadStep::default());
+        let (_, report) = query.finish().unwrap();
+        assert!(report.input_complete());
+        assert_eq!(report.matches_seen(), 1);
+        assert_eq!(report.hits()[0].original_range().start().get(), offset as u64);
+        assert_eq!(report.witness_bytes(0).unwrap(), witness);
+        assert_eq!(report.matched_text(0).unwrap(), spelling);
+        assert!(report.regex_transitions().unwrap() < 512 * 1024);
+        let context = report.context(0).unwrap().unwrap();
+        assert_eq!(context.bytes(), &bytes[offset - 8..offset + witness.len() + 8]);
+    }
 }
 
 #[test]

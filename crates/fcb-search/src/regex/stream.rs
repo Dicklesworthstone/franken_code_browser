@@ -6,6 +6,9 @@
 //! retained. The extra scalar beyond each candidate's maximum endpoint supplies
 //! right-hand assertion context. Reverse DP therefore proves each published
 //! match without retaining the source or restarting from every candidate.
+//! A necessary literal missing from this entire decoded window can rule out
+//! all its candidate starts before allocating any DP tables. Lookahead is
+//! still retained for the next window and assertions still require exact DP.
 
 use std::sync::Arc;
 use fcb_core::{ByteOffset, DecodedUtf8Offset};
@@ -42,6 +45,7 @@ pub struct RegexStreamCursor {
     next_match: usize,
     discard: usize,
     matches_seen: u64,
+    filtered_windows: u64,
     transitions: u64,
     transition_limit: u64,
     ending: bool,
@@ -59,11 +63,17 @@ impl RegexStreamCursor {
         text.try_reserve_exact(capacity * 4).map_err(|_| RegexError::AllocationFailed)?;
         Ok(Self { pattern, width, scalars, text, previous: None, raw_end: None,
             decoded_end: 0, next_start: 0, matches: Vec::new(), next_match: 0,
-            discard: 0, matches_seen: 0, transitions: 0, transition_limit: max_transitions,
+            discard: 0, matches_seen: 0, filtered_windows: 0, transitions: 0, transition_limit: max_transitions,
             ending: false, coverage: None })
     }
 
     pub const fn matches_seen(&self) -> u64 { self.matches_seen }
+    /// Number of finalized negative windows proved without running the NFA.
+    /// This lets a worker coalesce cheap skips while still yielding after
+    /// each full DP pass. No additional input is read to compute this count.
+    pub const fn filtered_windows(&self) -> u64 { self.filtered_windows }
+    /// Includes one unit for each fixed three-byte literal comparison,
+    /// including positive probes subsequently verified by the NFA.
     pub const fn transitions(&self) -> u64 { self.transitions }
     pub const fn is_finished(&self) -> bool { self.coverage.is_some() }
     /// `None` means more source or EOF batches remain; it never means complete.
@@ -149,6 +159,45 @@ impl RegexStreamCursor {
         self.text.clear();
     }
 
+    /// Test the first UTF-8 trigram of each requested literal. A trigram hit
+    /// permits false positives when later bytes differ. Only absence
+    /// proves the full literal impossible. The decoded observation contains
+    /// every possible endpoint for the starts being finalized, even when the
+    /// literal is at the end of a match spanning several 64-start batches.
+    fn filter_window(&mut self, canceled: &mut impl FnMut() -> bool) -> Result<bool, RegexCoverage> {
+        let probes = self.pattern.literal_probe_count();
+        if probes == 0 || self.scalars.len() < STARTS_PER_WINDOW { return Ok(false); }
+        let bytes = self.text.as_bytes();
+        let positions = bytes.len() - 2;
+        // Keep even a positive window's maximum probe overhead within a
+        // quarter of the instruction count. These products are bounded by
+        // the 256-state, 319-scalar, 16-probe limits. Do not adapt the plan
+        // to remaining work: replay with the exact observed cost must agree.
+        if positions * probes * 4 > (self.scalars.len() + 1) * self.pattern.state_count() {
+            return Ok(false);
+        }
+        let mut cutoff = None;
+        let remaining = self.transition_limit - self.transitions;
+        let mut spent = 0u64;
+        let possible = self.pattern.literal_filter(|literal| {
+            if cutoff.is_some() { return true; }
+            if canceled() { cutoff = Some(RegexCoverage::Canceled); return true; }
+            let Some(prefix) = literal.as_bytes().get(..3) else { return true; };
+            let admitted = (remaining - spent).min(positions as u64) as usize;
+            if let Some(index) = bytes.windows(3).take(admitted).position(|part| part == prefix) {
+                spent += index as u64 + 1;
+                return true;
+            }
+            spent += admitted as u64;
+            if admitted < positions { cutoff = Some(RegexCoverage::WorkLimit); return true; }
+            false
+        });
+        self.transitions += spent;
+        if let Some(reason) = cutoff { return Err(reason); }
+        if canceled() { return Err(RegexCoverage::Canceled); }
+        Ok(possible == Some(false))
+    }
+
     fn process(&mut self, eof: bool, canceled: &mut impl FnMut() -> bool) -> Result<(), RegexError> {
         let starts = if eof { self.scalars.len().min(STARTS_PER_WINDOW) }
             else { self.scalars.len().saturating_sub(self.width).min(STARTS_PER_WINDOW) };
@@ -156,6 +205,18 @@ impl RegexStreamCursor {
         let base = self.scalars.first().ok_or(RegexError::InvalidRange)?.decoded_start;
         self.text.clear();
         for scalar in &self.scalars { self.text.push(scalar.ch); }
+        match self.filter_window(canceled) {
+            Err(reason) => { self.stop(reason); return Ok(()); }
+            Ok(true) => {
+                // Do not reset next_start. An earlier match may extend past
+                // this whole batch. retire_window preserves its left context.
+                self.filtered_windows += 1;
+                self.discard = starts;
+                if eof && starts == self.scalars.len() { self.coverage = Some(RegexCoverage::Complete); }
+                return Ok(());
+            }
+            Ok(false) => {}
+        }
         let starts_before = if starts == self.scalars.len() { self.text.len() }
             else { usize::try_from(self.scalars[starts].decoded_start - base).map_err(|_| RegexError::InvalidRange)? };
         let start_at = self.next_start.saturating_sub(base).min(self.text.len() as u64) as usize;

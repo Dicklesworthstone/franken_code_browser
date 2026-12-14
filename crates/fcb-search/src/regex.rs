@@ -181,6 +181,7 @@ pub struct RegexPattern {
     /// Each same-position dependency precedes its consuming instruction.
     order: Vec<usize>,
     max_match_scalars: Option<usize>,
+    literals: parser::LiteralPlan,
 }
 impl RegexPattern {
     pub fn compile(pattern: &str) -> Result<Self, RegexError> { parser::compile(pattern) }
@@ -189,6 +190,19 @@ impl RegexPattern {
     /// Zero-count subtrees are erased just as they are in the compiled program.
     /// This is a conservative syntax bound, not a guessed limit on source data.
     pub const fn max_match_scalars(&self) -> Option<usize> { self.max_match_scalars }
+
+    /// Evaluate necessary conditions on the complete decoded search domain,
+    /// or on a window containing every possible match for the admitted starts.
+    /// The callback must return true whenever the exact literal could occur.
+    /// Only Some(false) rules out a match. Neither None nor Some(true)
+    /// supplies a hit, match count, offset or evidence of valid decoding.
+    pub fn literal_filter(&self, present: impl FnMut(&str) -> bool) -> Option<bool> {
+        self.literals.evaluate(present)
+    }
+
+    /// At most sixteen probes, each at least three UTF-8 bytes. Their total
+    /// length never exceeds the original pattern length, even under repetition.
+    pub fn literal_probe_count(&self) -> usize { self.literals.count() }
 }
 
 fn reserve<T>(items: &mut Vec<T>, count: usize) -> Result<(), RegexError> {

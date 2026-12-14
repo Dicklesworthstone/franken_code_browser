@@ -1,6 +1,9 @@
 use super::*;
 use std::{iter::Peekable, str::Chars};
 
+mod literals;
+pub(super) use literals::LiteralPlan;
+
 const MAX_NESTING: usize = 32;
 
 enum NodeKind {
@@ -38,7 +41,8 @@ pub(super) fn compile(pattern: &str) -> Result<RegexPattern, RegexError> {
         ordered(state, &instructions, &mut visited, &mut order)?;
     }
     let max_match_scalars = maximum_width(&parser.nodes, root);
-    Ok(RegexPattern { instructions, start, order, max_match_scalars })
+    let literals = LiteralPlan::compile(&parser.nodes, root, pattern.len())?;
+    Ok(RegexPattern { instructions, start, order, max_match_scalars, literals })
 }
 
 fn maximum_width(nodes: &[Node], node: usize) -> Option<usize> {

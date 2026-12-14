@@ -84,8 +84,8 @@ impl<'needle, R: Read> ReaderSearch<'needle, R> {
         Ok(self)
     }
 
-    /// Actual Regex instruction/comparison work spent so far, including a
-    /// tentative window discarded at a work limit or cancellation checkpoint.
+    /// Regex instructions, class comparisons and literal probes spent so far,
+    /// including a tentative window discarded at a work limit or cancellation.
     pub fn regex_transitions(&self) -> Option<u64> {
         self.regex.as_ref().map(|work| work.cursor.transitions())
     }
@@ -99,6 +99,8 @@ impl<'needle, R: Read> ReaderSearch<'needle, R> {
         let end = self.ready.min(self.consumed + step.max_bytes.min(STREAM_BUFFER_BYTES));
         let mut emitted = 0;
         let mut processed_batch = false;
+        let mut filtered_batches = 0;
+        let mut probe_work = 0;
         while emitted < step.max_hits.min(MAX_STREAM_STEP_HITS) {
             if canceled() { self.cancel(); return Ok(()); }
             let work = self.regex.as_mut().ok_or(StreamReadError::InvalidRange)?;
@@ -115,9 +117,10 @@ impl<'needle, R: Read> ReaderSearch<'needle, R> {
                 Some(_) => return Err(StreamReadError::InvalidLimits),
                 None => {}
             }
-            // One step performs at most one new DP window. Pending hits from
-            // that window may be drained here, but no-hit source must still
-            // yield rather than spending an entire file's work allowance.
+            // One step performs at most one new DP window. Coalesce up to
+            // 32 proved-negative windows to avoid a host round trip for every
+            // 64 ASCII bytes. Yield at the first window boundary after 4096
+            // probe comparisons as well for wide or highly branched patterns.
             if processed_batch { break; }
             let next = work.window.as_ref().and_then(|map| map.decoded_text()[work.position..].chars().next());
             let Some(ch) = next else {
@@ -147,8 +150,15 @@ impl<'needle, R: Read> ReaderSearch<'needle, R> {
             self.stats.last_step_scanned = self.consumed - before;
             self.stats.scanned_bytes = self.base + self.consumed as u64;
             let transitions = work.cursor.transitions();
+            let filtered = work.cursor.filtered_windows();
             work.cursor.push(SourceScalar { ch, raw_start, raw_end, decoded_start, decoded_end }, &mut *canceled)?;
-            processed_batch = work.cursor.transitions() != transitions || work.cursor.is_finished();
+            if work.cursor.filtered_windows() != filtered {
+                filtered_batches += 1;
+                probe_work += work.cursor.transitions() - transitions;
+                processed_batch = filtered_batches >= 32 || probe_work >= 4096;
+            } else {
+                processed_batch = work.cursor.transitions() != transitions || work.cursor.is_finished();
+            }
         }
         self.stats.last_step_scanned = self.consumed - before;
         self.stats.scanned_bytes = self.base + self.consumed as u64;
