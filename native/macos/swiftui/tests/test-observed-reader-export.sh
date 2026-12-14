@@ -9,14 +9,14 @@ set --
 if [ "$(uname -s)" = Linux ]; then set -- -static-stdlib; fi
 swiftc "$@" -swift-version 6 -warnings-as-errors \
     "$src/AtlasSearch.swift" "$src/AtlasSearchExpression.swift" "$src/AtlasSearchCoordinator.swift" "$src/AtlasProjectIO.swift" \
-    "$src/AtlasSource.swift" "$src/AtlasByteWindow.swift" "$src/AtlasObservedReader.swift" \
+    "$src/AtlasSource.swift" "$src/AtlasByteWindow.swift" "$src/AtlasObservedReader.swift" "$src/AtlasObservedReaderComparison.swift" \
     "$src/AtlasObservedReaderSearch.swift" "$src/AtlasObservedReaderModel.swift" "$src/AtlasObservedReaderExport.swift" \
     "$src/tests/AtlasObservedReaderFixture.swift" "$src/tests/AtlasObservedReaderExportTests.swift" -o "$out/model"
 "$out/model"
 clang -std=gnu11 -Wall -Wextra -Werror -c "$src/tests/AtlasObservedReaderExportBridgeFixtures.c" -o "$out/fixture.o"
 swiftc "$@" -swift-version 6 -warnings-as-errors \
     "$src/AtlasSearch.swift" "$src/AtlasSearchExpression.swift" "$src/AtlasSearchCoordinator.swift" "$src/AtlasProjectIO.swift" \
-    "$src/AtlasSource.swift" "$src/AtlasByteWindow.swift" "$src/AtlasObservedReader.swift" \
+    "$src/AtlasSource.swift" "$src/AtlasByteWindow.swift" "$src/AtlasObservedReader.swift" "$src/AtlasObservedReaderComparison.swift" \
     "$src/AtlasObservedReaderSearch.swift" "$src/AtlasObservedReaderModel.swift" "$src/AtlasObservedReaderExport.swift" \
     "$src/AtlasObservedReaderExportBridge.swift" "$src/tests/AtlasObservedReaderExportBridgeTests.swift" "$out/fixture.o" -o "$out/bridge"
 "$out/bridge"

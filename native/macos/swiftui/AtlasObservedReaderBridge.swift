@@ -69,6 +69,10 @@ private typealias ObservedReaderPoll = @convention(c) (UnsafeMutableRawPointer?)
 @_silgen_name("fcb_observed_reader_observe_hit") private func observedReaderObserveHit(
     _ handle: UInt64, _ generation: UInt64, _ index: UInt64, _ contextBytes: UInt64, _ windowBytes: UInt64,
     _ poll: ObservedReaderPoll?, _ context: UnsafeMutableRawPointer?) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("fcb_observed_reader_compare_ranges") private func observedReaderCompareRanges(
+    _ beforeOwner: UInt64, _ beforeObservation: UInt64, _ beforeStart: UInt64, _ beforeEnd: UInt64,
+    _ afterOwner: UInt64, _ afterObservation: UInt64, _ afterStart: UInt64, _ afterEnd: UInt64,
+    _ generation: UInt64, _ maxEditDistance: UInt64, _ maxWork: UInt64) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("fcb_observed_reader_cancel") private func observedReaderCancel(_ handle: UInt64) -> UInt8
 @_silgen_name("fcb_observed_reader_close") private func observedReaderClose(_ handle: UInt64) -> UInt8
 @_silgen_name("fcb_free_string") private func observedReaderFree(_ pointer: UnsafeMutablePointer<CChar>?)
@@ -212,7 +216,17 @@ extension AtlasObservedReaderTransport {
             try observedReaderPolling(cancellation) { poll, context in
                 observedReaderTail(handle, request.bytes, request.encoding.abi, poll, context)
             }
-        }, domain: nativeDomain)
+        }, domain: nativeDomain, compareRanges: { request in
+            let before = request.input.before, after = request.input.after
+            guard request.input.domain == nativeDomain, request.generation > 0 else {
+                throw AtlasObservedReaderError.invalidInput
+            }
+            try request.limits.validate()
+            return try observedReaderTake(observedReaderCompareRanges(
+                before.observation.identity.owner, before.observation.id, before.range.start, before.range.end,
+                after.observation.identity.owner, after.observation.id, after.range.start, after.range.end,
+                request.generation, request.limits.edits, request.limits.work))
+        })
 }
 
 private func observedReaderPolling(_ cancellation: AtlasSearchCancellation,

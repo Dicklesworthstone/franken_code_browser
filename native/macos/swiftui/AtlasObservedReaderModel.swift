@@ -272,6 +272,7 @@ private final class AtlasObservedReaderSession: @unchecked Sendable {
     private(set) var pageArrival: AtlasSourcePageTurn?
     private(set) var busy = false
     private(set) var exporting = false
+    private(set) var comparing = false
     private(set) var closed = false
     private(set) var notice = "Choose an original-byte offset to observe a bounded range of the opened file."
     private(set) var searchReport: AtlasObservedReaderSearchReport?
@@ -353,6 +354,11 @@ private final class AtlasObservedReaderSession: @unchecked Sendable {
     @ObservationIgnored private var exportOperation: UUID?
     @ObservationIgnored private var exportCancellation: AtlasSearchCancellation?
     @ObservationIgnored private var lastSearchGeneration: UInt64 = 0
+    // Generations belong to this owner, not a sheet. A new comparison sheet
+    // cannot replay generation one against a previously attempted request.
+    @ObservationIgnored private var lastComparisonGeneration: UInt64 = 0
+    @ObservationIgnored private var comparisonOperation: UUID?
+    @ObservationIgnored private var comparisonCancellation: AtlasSearchCancellation?
     @ObservationIgnored private var latestObservation: UInt64 = 0
     private var history: [AtlasObservedReaderPage] = []
     private var historyIndex = 0
@@ -362,11 +368,11 @@ private final class AtlasObservedReaderSession: @unchecked Sendable {
 
     static func retryRetirements() { AtlasObservedReaderRetirement.shared.retry() }
 
-    var canBack: Bool { !busy && !exporting && historyIndex > 0 }
-    var canForward: Bool { !busy && !exporting && historyIndex + 1 < history.count }
-    var canPrevious: Bool { !busy && !exporting && (page?.visibleRange.start ?? 0) > 0 }
+    var canBack: Bool { !busy && !exporting && !comparing && historyIndex > 0 }
+    var canForward: Bool { !busy && !exporting && !comparing && historyIndex + 1 < history.count }
+    var canPrevious: Bool { !busy && !exporting && !comparing && (page?.visibleRange.start ?? 0) > 0 }
     var canNext: Bool {
-        guard !busy, !exporting, let page, let next = page.nextOffset else { return false }
+        guard !busy, !exporting && !comparing, let page, let next = page.nextOffset else { return false }
         return next > page.observation.request.offset
     }
     private var canContinuePaging: Bool {
@@ -375,7 +381,7 @@ private final class AtlasObservedReaderSession: @unchecked Sendable {
     }
     var canContinuePrevious: Bool { pageTurnRequest(.previous) != nil }
     var canContinueNext: Bool { pageTurnRequest(.next) != nil }
-    var canObserve: Bool { !closed && !exporting && session != nil }
+    var canObserve: Bool { !closed && !exporting && !comparing && session != nil }
     /// The decoded range may omit a BOM or adjust a partial scalar. These
     /// controls instead follow the exact bounded original-byte receipt.
     var canPreviousBytePage: Bool { canObserve && !busy && (page?.byteWindow?.start ?? 0) > 0 }
@@ -387,7 +393,7 @@ private final class AtlasObservedReaderSession: @unchecked Sendable {
     var canReadLines: Bool { canObserve && transport.lines != nil && (try? lineRequest()) != nil }
     var supportsPosition: Bool { transport.position != nil }
     var canReadPosition: Bool { canObserve && supportsPosition && (try? positionRequest()) != nil }
-    var canReopen: Bool { !closed && !exporting && authority != nil }
+    var canReopen: Bool { !closed && !exporting && !comparing && authority != nil }
     /// Current path authority belongs to the accepted opened file, independently
     /// of which bounded observation is visible. A pending reopen cannot replace
     /// that capability until its first range validates.
@@ -399,14 +405,94 @@ private final class AtlasObservedReaderSession: @unchecked Sendable {
               info.identity.path == authority.input.absolutePath else { return nil }
         return (authority.input, authority.access, authority.identity, info.identity)
     }
-    var canCopy: Bool { !busy && !exporting && page != nil && session != nil && !closed }
+    var canCopy: Bool { !busy && !exporting && !comparing && page != nil && session != nil && !closed }
     var canTransferPresentation: Bool {
         canCopy && !textSelectionWorkerActive && !resolvingTextSelection && pendingTextSelection == nil
             && (!hasTextSelectionIntent || canCopySelection)
     }
 
+
+    var canCompareObservedPassages: Bool {
+        canTransferPresentation && transport.compareRanges != nil && transport.domain != nil
+            && lastComparisonGeneration < UInt64.max
+    }
+
+    /// The invocation freezes original intervals and the admitted page values.
+    /// Byte windows include boundary fragments which decoded text may omit.
+    func comparisonSource(selection: Bool) -> AtlasObservedReaderComparisonInput.Source? {
+        guard canCompareObservedPassages, let authority, let page else { return nil }
+        let range: AtlasObservedByteRange
+        if selection {
+            if let bytes = byteSelectionForRetention {
+                guard let selected = try? AtlasObservedByteRange(start: bytes.start, end: bytes.end) else { return nil }
+                range = selected
+            } else if let text = selectionForRetention { range = text.originalRange }
+            else { return nil }
+        } else if let bytes = page.byteWindow {
+            guard let visible = try? AtlasObservedByteRange(start: bytes.start, end: bytes.end) else { return nil }
+            range = visible
+        } else {
+            let first = max(page.visibleRange.start, max(page.observation.requestedVisible.start,
+                page.observation.capturedRange.start))
+            let last = min(page.visibleRange.end, min(page.observation.requestedVisible.end,
+                page.observation.capturedRange.end))
+            guard let visible = try? AtlasObservedByteRange(start: first, end: last) else { return nil }
+            range = visible
+        }
+        return try? .init(input: authority.input, page: page, range: range)
+    }
+
+    func canCompareFrozen(_ source: AtlasObservedReaderComparisonInput.Source, domain: UUID) -> Bool {
+        guard canCompareObservedPassages, transport.domain == domain,
+              let session, let authority, let info else { return false }
+        return session.handle == source.observation.identity.owner
+            && info.identity == source.observation.identity && authority.input == source.input
+    }
+
+    /// Reserve both owners without clearing their accepted Find, selection or
+    /// navigation state. The original sessions and grants survive cancellation
+    /// and close until the pair operation has drained. Refinement may use an
+    /// older retained observation; the host explicitly refuses an evicted one.
+    func compareObservedPassages(_ input: AtlasObservedReaderComparisonInput,
+        with after: AtlasObservedReaderModel, limits: AtlasObservedReaderComparisonLimits) async throws
+        -> AtlasObservedReaderComparisonReport {
+        try Task.checkCancellation()
+        try limits.validate()
+        guard self !== after, canCompareFrozen(input.before, domain: input.domain),
+              after.canCompareFrozen(input.after, domain: input.domain),
+              let original = session, let other = after.session,
+              let compare = transport.compareRanges else { throw AtlasObservedReaderError.unavailable }
+        lastComparisonGeneration += 1
+        let request = AtlasObservedReaderComparisonRequest(input: input,
+            generation: lastComparisonGeneration, limits: limits)
+        let ticket = UUID(), cancellation = AtlasSearchCancellation()
+        comparisonOperation = ticket; comparisonCancellation = cancellation; comparing = true
+        after.comparisonOperation = ticket; after.comparisonCancellation = cancellation; after.comparing = true
+        defer {
+            finishObservedComparison(ticket)
+            after.finishObservedComparison(ticket)
+        }
+        let result = try await withTaskCancellationHandler(operation: {
+            try await io.perform(cancellation: cancellation, keepingAlive: [original, other]) {
+                try AtlasObservedReaderComparisonReport.decode(compare(request), request: request)
+            }
+        }, onCancel: { cancellation.cancel(); original.cancel(); other.cancel() })
+        guard !Task.isCancelled, !cancellation.isCanceled, !closed, !after.closed,
+              session === original, after.session === other,
+              comparisonOperation == ticket, after.comparisonOperation == ticket else {
+            throw AtlasObservedReaderError.canceled
+        }
+        return result
+    }
+
+    private func finishObservedComparison(_ ticket: UUID) {
+        guard comparisonOperation == ticket else { return }
+        comparisonOperation = nil; comparisonCancellation = nil; comparing = false
+        if !closed { startTextSelectionWork() }
+    }
+
     func freshExportTarget() -> AtlasObservedReaderExportTarget? {
-        guard !busy, !exporting, !closed, !resolvingTextSelection,
+        guard !busy, !exporting && !comparing, !closed, !resolvingTextSelection,
               let authority, let session, let info, let page,
               info.identity.owner == session.handle, page.observation.identity == info.identity,
               transport.domain != nil else { return nil }
@@ -429,7 +515,7 @@ private final class AtlasObservedReaderSession: @unchecked Sendable {
     }
 
     func acceptsFreshExport(_ target: AtlasObservedReaderExportTarget) -> Bool {
-        guard !busy, !exporting, !closed, !resolvingTextSelection,
+        guard !busy, !exporting && !comparing, !closed, !resolvingTextSelection,
               let session, let authority, let info, let page,
               target.navigation == navigation, target.identity == info.identity,
               target.identity.owner == session.handle, target.authority == authority.identity,
@@ -483,7 +569,7 @@ private final class AtlasObservedReaderSession: @unchecked Sendable {
         return true
     }
     func clearOriginalByteSelection() {
-        guard !busy, !exporting else { return }
+        guard !busy, !exporting && !comparing else { return }
         byteSelection = nil
     }
     func selectedOriginalHex(selectionID: UUID) -> String? {
@@ -493,7 +579,7 @@ private final class AtlasObservedReaderSession: @unchecked Sendable {
     }
 
     var canCopySelection: Bool {
-        guard !closed, !busy, !exporting, let selection = textSelection, let page,
+        guard !closed, !busy, !exporting && !comparing, let selection = textSelection, let page,
               let intent = textSelectionIntent else { return false }
         return source === intent.source && navigation == intent.navigation
             && page.observation == selection.observation && page.visibleRange == selection.visibleRange
@@ -643,7 +729,7 @@ private final class AtlasObservedReaderSession: @unchecked Sendable {
     var supportsRegexSearch: Bool { transport.search?.findRegexPage != nil }
     var effectiveSearchCountAllMatches: Bool { searchMode == .expression || countAllSearchMatches }
     var canSearch: Bool {
-        !closed && !exporting && session != nil && transport.search != nil && lastSearchGeneration < UInt64.max
+        !closed && !exporting && !comparing && session != nil && transport.search != nil && lastSearchGeneration < UInt64.max
             && (searchMode != .hexBytes || supportsRawByteSearch)
             && (searchMode != .regex || supportsRegexSearch)
             && (try? AtlasObservedReaderSearchRequest(generation: 1, needle: searchText,
@@ -652,7 +738,7 @@ private final class AtlasObservedReaderSession: @unchecked Sendable {
                 maximumRegexWork: searchRegexWork)) != nil
     }
     var canSelectSearchHit: Bool {
-        searchAuthorized && !closed && !busy && !exporting && session != nil && !(searchReport?.hits.isEmpty ?? true)
+        searchAuthorized && !closed && !busy && !exporting && !comparing && session != nil && !(searchReport?.hits.isEmpty ?? true)
     }
     private var selectedSearchIndex: UInt64? {
         guard let report = searchReport, let witness = selectedSearchWitness,
@@ -746,7 +832,7 @@ private final class AtlasObservedReaderSession: @unchecked Sendable {
     /// one newest descriptor share the reader's bounded worker; selection never
     /// starts filesystem work or cancels a foreground navigation.
     func updateTextSelection(source: AtlasSource, navigation: UUID, range: NSRange?) {
-        guard !exporting else { return }
+        guard !exporting && !comparing else { return }
         guard self.source === source, self.navigation == navigation, let page else { return }
         guard let range, range.length != 0 else { clearTextSelection(); return }
         byteSelection = nil
@@ -770,7 +856,7 @@ private final class AtlasObservedReaderSession: @unchecked Sendable {
 
     func retryTextSelection() {
         guard let intent = textSelectionIntent, self.source === intent.source,
-              navigation == intent.navigation, !busy, !closed, !exporting else { return }
+              navigation == intent.navigation, !busy, !closed, !exporting && !comparing else { return }
         textSelectionIntent = nil
         updateTextSelection(source: intent.source, navigation: intent.navigation, range: intent.range)
     }
@@ -789,7 +875,7 @@ private final class AtlasObservedReaderSession: @unchecked Sendable {
     }
 
     private func startTextSelectionWork() {
-        guard textSelectionTask == nil, pendingTextSelection != nil, !busy, !closed, !exporting else { return }
+        guard textSelectionTask == nil, pendingTextSelection != nil, !busy, !closed, !exporting && !comparing else { return }
         textSelectionWorkerActive = true
         textSelectionTask = Task {
             defer {
@@ -797,7 +883,7 @@ private final class AtlasObservedReaderSession: @unchecked Sendable {
                 textSelectionWorkerActive = false
                 startTextSelectionWork()
             }
-            while !Task.isCancelled, !busy, !closed, !exporting, let intent = pendingTextSelection {
+            while !Task.isCancelled, !busy, !closed, !exporting && !comparing, let intent = pendingTextSelection {
                 pendingTextSelection = nil
                 guard textSelectionIntent?.id == intent.id, self.source === intent.source,
                       navigation == intent.navigation, let session, let input = authority?.input,
@@ -812,7 +898,7 @@ private final class AtlasObservedReaderSession: @unchecked Sendable {
                             resolve(session.handle, selectedPage.observation.id, request.utf8Start, request.utf8End),
                             input: input, request: request)
                     }
-                    guard !Task.isCancelled, !cancellation.isCanceled, !busy, !closed, !exporting,
+                    guard !Task.isCancelled, !cancellation.isCanceled, !busy, !closed, !exporting && !comparing,
                           textSelectionIntent?.id == intent.id, self.session === session,
                           self.source === intent.source, navigation == intent.navigation,
                           page?.observation == intent.page.observation,
@@ -820,7 +906,7 @@ private final class AtlasObservedReaderSession: @unchecked Sendable {
                     textSelection = resolved; resolvingTextSelection = false
                     textSelectionNotice = resolved.summary
                 } catch {
-                    guard !Task.isCancelled, !busy, !closed, !exporting, textSelectionIntent?.id == intent.id,
+                    guard !Task.isCancelled, !busy, !closed, !exporting && !comparing, textSelectionIntent?.id == intent.id,
                           self.source === intent.source, navigation == intent.navigation else { continue }
                     textSelection = nil; resolvingTextSelection = false
                     textSelectionNotice = "The selected range could not be resolved exactly. Retry a complete character range. "
@@ -831,7 +917,7 @@ private final class AtlasObservedReaderSession: @unchecked Sendable {
     }
 
     func open(_ source: AtlasObservedReaderSource, at location: (line: UInt64, column: UInt64)? = nil, offset: UInt64? = nil) {
-        guard !exporting else { return }
+        guard !exporting && !comparing else { return }
         close()
         authority = source; closed = false
         if let location {
@@ -846,7 +932,7 @@ private final class AtlasObservedReaderSession: @unchecked Sendable {
     func openSelectedFile(_ source: AtlasObservedReaderSource) async throws {
         try Task.checkCancellation()
         guard source.input.route == .selectedFile, authority == nil,
-              session == nil, pendingSession == nil, page == nil, !busy, !exporting else {
+              session == nil, pendingSession == nil, page == nil, !busy, !exporting && !comparing else {
             throw AtlasObservedReaderError.invalidInput
         }
         authority = source; closed = false
@@ -1142,7 +1228,7 @@ private final class AtlasObservedReaderSession: @unchecked Sendable {
     func back() { if canBack { restore(historyIndex - 1) } }
     func forward() { if canForward { restore(historyIndex + 1) } }
     private func restore(_ index: Int) {
-        guard !exporting, history.indices.contains(index), let session, let input = authority?.input else { return }
+        guard !exporting && !comparing, history.indices.contains(index), let session, let input = authority?.input else { return }
         let expected = history[index]
         let (ticket, flag) = begin("Restoring the retained observation without reading the file…")
         task = Task {
@@ -1479,6 +1565,10 @@ private final class AtlasObservedReaderSession: @unchecked Sendable {
     }
 
     func cancel() {
+        if comparing {
+            comparisonCancellation?.cancel(); session?.cancel()
+            return
+        }
         if exporting {
             exportCancellation?.cancel(); session?.cancel()
             notice = "Export cancellation requested. Waiting for the writer's receipt; the destination may already contain bytes."
@@ -1504,6 +1594,7 @@ private final class AtlasObservedReaderSession: @unchecked Sendable {
     }
     private func cancelWork() {
         exportCancellation?.cancel()
+        comparisonCancellation?.cancel()
         suspendTextSelection()
         operation = UUID(); flag?.cancel(); task?.cancel(); io.cancel()
         session?.cancel(); pendingSession?.cancel()

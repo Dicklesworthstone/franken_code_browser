@@ -538,6 +538,54 @@ import Foundation
                 && frees() == priorFrees + increment && allocations() == frees())
         }
         mode(0)
+        guard let compare = transport.compareRanges else { preconditionFailure("Native observed passage comparison is missing") }
+        func comparisonSource(owner: UInt64, id: UInt64, start: UInt64, end: UInt64) throws
+            -> AtlasObservedReaderComparisonInput.Source {
+            let identity = AtlasObservedReaderIdentity(owner: owner, file: 1, path: input.absolutePath, displayPath: "fixture")
+            let visible = try AtlasObservedByteRange(start: offset, end: offset + 32)
+            let capture = try AtlasObservedByteRange(start: offset - 8, end: offset + 40)
+            let basis = AtlasObservedReaderObservation(identity: identity, id: id,
+                request: try .init(offset: offset, bytes: 32), requestedVisible: visible, requestedCapture: capture,
+                observedLength: offset + 96, finalObservedLength: offset + 96, capturedRange: capture,
+                extentSHA256: String(repeating: "a", count: 64), consistency: "unchanged-metadata-not-atomic",
+                captureFilled: true, wholeFileObserved: false, sourceBytesRead: 48, readCalls: 1)
+            let page = AtlasObservedReaderPage(observation: basis, visibleRange: visible, boundariesAdjusted: false,
+                firstPhysicalLine: nil, text: String(repeating: "x", count: 32), originalHex: String(repeating: "78", count: 32),
+                hasReplacements: false, nextOffset: offset + 32, findHit: nil, lineNavigation: nil)
+            return try .init(input: input, page: page, range: .init(start: start, end: end))
+        }
+        let comparisonInput = try AtlasObservedReaderComparisonInput(domain: AtlasObservedReaderTransport.nativeDomain,
+            before: comparisonSource(owner: handle, id: observation, start: offset + 3, end: offset + 17),
+            after: comparisonSource(owner: handle - 1, id: observation + 1, start: offset + 7, end: offset + 21))
+        let comparisonRequest = AtlasObservedReaderComparisonRequest(input: comparisonInput,
+            generation: observation + 2, limits: .detailed)
+        let comparisonAllocations = allocations(), comparisonFrees = frees()
+        let compared = try compare(comparisonRequest)
+        precondition(compared == expected && count(38) == 1
+            && allocations() == comparisonAllocations + 1 && frees() == comparisonFrees + 1,
+            "Comparison preserves both full-width owner/observation IDs, ranges, generation and budgets and frees its receipt")
+        mode(1)
+        let absentComparison = try compare(comparisonRequest)
+        precondition(absentComparison == nil && allocations() == frees())
+        for invalid in [Int32(2), Int32(3)] {
+            mode(invalid); let released = frees()
+            do { _ = try compare(comparisonRequest); preconditionFailure("Malformed comparison response accepted") }
+            catch AtlasObservedReaderError.invalidResponse { }
+            precondition(frees() == released + 1 && allocations() == frees())
+        }
+        let comparisonEntries = count(38)
+        do {
+            _ = try compare(.init(input: comparisonInput, generation: 0, limits: .detailed))
+            preconditionFailure("Zero comparison generation crossed the ABI")
+        } catch AtlasObservedReaderError.invalidInput { }
+        let foreign = try AtlasObservedReaderComparisonInput(domain: UUID(),
+            before: comparisonInput.before, after: comparisonInput.after)
+        do {
+            _ = try compare(.init(input: foreign, generation: observation + 2, limits: .detailed))
+            preconditionFailure("Unrelated observed reader registry crossed the comparison ABI")
+        } catch AtlasObservedReaderError.invalidInput { }
+        precondition(count(38) == comparisonEntries && allocations() == frees())
+        mode(0)
         precondition(transport.cancel(handle) && transport.close(handle))
         mode(6)
         precondition(transport.create() == 0 && !transport.cancel(handle) && !transport.close(handle))

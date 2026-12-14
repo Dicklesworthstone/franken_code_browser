@@ -123,8 +123,8 @@ extension AtlasObservedReaderModel {
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
-            controls.disabled(model.exporting)
-            searchControls.disabled(model.exporting)
+            controls.disabled(model.exporting || model.comparing)
+            searchControls.disabled(model.exporting || model.comparing)
             }
             Divider()
             if let page = model.page {
@@ -418,7 +418,7 @@ extension AtlasObservedReaderModel {
                 ProgressView().controlSize(.small)
                 Button("Cancel", action: model.cancel)
             }
-        }.controlSize(.small).disabled(model.exporting)
+        }.controlSize(.small).disabled(model.exporting || model.comparing)
     }
 
     private var compactSearch: some View {
@@ -451,7 +451,7 @@ extension AtlasObservedReaderModel {
                         .help("Read current context and move only if the retained original match bytes still agree")
                 }.controlSize(.small)
             }
-        }.disabled(model.exporting)
+        }.disabled(model.exporting || model.comparing)
     }
 
     private var compactSelectionControls: some View {

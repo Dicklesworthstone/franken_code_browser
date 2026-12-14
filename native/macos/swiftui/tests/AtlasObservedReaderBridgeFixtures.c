@@ -10,7 +10,7 @@ enum { CREATE, OPEN, INFO, WINDOW, RETAINED, COPY, CANCEL, CLOSE, POLLS, FIND, H
     MATCHING_FIND, MATCHING_COUNTED, OCCURRENCES_FIND, OCCURRENCES_COUNTED, RESOLVE_SELECTION, OPEN_FILE,
     PAGED_FIND, PAGED_COUNTED, PAGED_LOWERCASE, PAGED_OCCURRENCES,
     EXPRESSION_FIND, EXPRESSION_COUNTED, EXPRESSION_LOWERCASE, PAGED_EXPRESSION, SEARCH_EXCERPT, POSITION, OCCURRENCES_LOWERCASE, TAIL,
-    RAW_FIND, RAW_COUNTED, RAW_PAGED, REGEX_FIND, REGEX_COUNTED, REGEX_PAGED, COUNTERS };
+    RAW_FIND, RAW_COUNTED, RAW_PAGED, REGEX_FIND, REGEX_COUNTED, REGEX_PAGED, COMPARE_RANGES, COUNTERS };
 static uint32_t counts[COUNTERS], allocations, frees, encoding_bits, position_kind_bits;
 static uint64_t regex_work;
 static int32_t mode;
@@ -252,6 +252,18 @@ char *fcb_observed_reader_search_excerpt(uint64_t handle, uint64_t generation, u
     fcb_observed_reader_poll poll, void *context) {
     assert(handle == handle_value && generation == observation_value && index == 255);
     ++counts[SEARCH_EXCERPT]; poll_context(poll, context); return response();
+}
+char *fcb_observed_reader_compare_ranges(
+    uint64_t before_owner, uint64_t before_observation, uint64_t before_start, uint64_t before_end,
+    uint64_t after_owner, uint64_t after_observation, uint64_t after_start, uint64_t after_end,
+    uint64_t generation, uint64_t max_edit_distance, uint64_t max_work) {
+    assert(before_owner == handle_value && before_observation == observation_value);
+    assert(after_owner == handle_value - 1 && after_observation == observation_value + 1);
+    assert(before_start == offset_value + 3 && before_end == offset_value + 17);
+    assert(after_start == offset_value + 7 && after_end == offset_value + 21);
+    assert(generation == observation_value + 2 && max_edit_distance == 512 && max_work == 64 * 1024 * 1024);
+    ++counts[COMPARE_RANGES];
+    return response();
 }
 uint8_t fcb_observed_reader_cancel(uint64_t handle) {
     assert(handle == handle_value); ++counts[CANCEL]; return mode == 6 ? 0 : 1;

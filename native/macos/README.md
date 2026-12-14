@@ -3726,6 +3726,43 @@ limit, grant changes, draining and delayed callbacks from the former sheet.
 The app build includes the pane, but these Swift/AppKit paths still require
 executable and physical-Mac qualification.
 
+## Comparing retained observed passages
+
+With two observed files pinned in the workspace, open **Compare passages**.
+Choose **Compare selections** when both readers have accepted text or original-byte
+selections, or **Compare visible passages** to compare their current byte windows.
+The first pin supplies Before and the second supplies After. The action freezes
+both accepted observations and intervals before opening the comparison.
+
+Each side admits up to **256 KiB of original bytes**, regardless of the full
+file's size or the passage's absolute offset. The shared engine compares only
+those delivered bytes. It preserves the original owner, observation ID,
+requested and delivered ranges, extent SHA-256, encoding and consistency
+evidence. Missing ranges and evicted observations are refused. There is no
+source reopening, new observation, file metadata query or whole-file claim.
+
+Use **Previous change**, **Next change** or **Inspect range** to examine paired
+equal, changed and unresolved spans. **Show full passages** restores both full
+inputs. Each side has an independent Hex view and exact byte copying. Text and
+text copying are available only when the existing admitted text reproduces the
+same original bytes; selections inside UTF-8 characters, UTF-16 code units,
+BOMs or malformed input remain valid byte comparisons.
+
+The default comparison has bounded work and edit allowances. **Refine** increases
+those allowances while keeping both original observation IDs and ranges fixed.
+If either old observation has been evicted or its owner has closed, further
+comparison is refused and the last accepted report stays available. While the
+comparison remains open, its frozen passages, span inspection and copy actions
+survive original-page navigation, live-file changes and source-owner closure.
+Removing the entire pinned/project presentation may dismiss its comparison sheet.
+
+Pair operations reserve both readers while entered work drains; canceling or
+closing either input prevents stale publication. Starting another comparison
+sheet uses a fresh generation on the before reader. Neither comparing nor
+inspecting a span replaces the original pins' selections, Find state or history.
+The host/C and native regression sources cover these guarantees; executable
+and physical-Mac verification remain pending.
+
 ## Keeping large-file passages in the Reading Desk
 
 Select text in the **Observed Range Reader** and choose **Keep selected passage**.

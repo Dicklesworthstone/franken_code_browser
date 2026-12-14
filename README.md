@@ -261,6 +261,16 @@ reopening the file. Same-folder refresh keeps the pins; changing the project or
 its access grant closes them. See [pinning observed files](native/macos/README.md#pinning-observed-files-in-the-workspace).
 Native lifecycle tests are included; physical-Mac qualification remains pending.
 
+**Compare retained passages from large observed files.** With two observed pins,
+choose **Compare passages → Compare selections** or **Compare visible passages**.
+The comparison freezes up to **256 KiB of original bytes per side**, preserves
+each observation's identity and SHA-256 receipt, and shows equal, changed and
+unresolved ranges without rereading either file. Inspect and copy either frozen
+side, then refine the same inputs if needed. Accepted results remain readable
+while the comparison is open even if an original reader moves or closes.
+See [observed-passage comparisons](native/macos/README.md#comparing-retained-observed-passages).
+Independent executable and physical-Mac verification remain pending.
+
 **Complete reader arrangements can be saved and restored.** The project menu's
 **Save reader arrangement** records the current complete source reader, up to
 two complete-source pins, their page positions and the selected pin. **Restore

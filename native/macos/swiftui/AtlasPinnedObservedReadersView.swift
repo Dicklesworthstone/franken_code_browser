@@ -9,8 +9,27 @@ import SwiftUI
     var showsBoth = false
     var searchProject: @MainActor (AtlasObservedReaderPresentation) -> ((AtlasObservedReaderSelectionQuery) -> Void)? = { _ in nil }
 
+    @State private var comparison: AtlasObservedReaderComparisonPresentation?
+
     var body: some View {
         VStack(spacing: 0) {
+            if readers.entries.count == 2 {
+                let before = readers.entries[0], after = readers.entries[1]
+                HStack {
+                    Text("Pinned observations").font(.caption.weight(.semibold))
+                    Spacer()
+                    Menu("Compare passages") {
+                        Button("Compare selections") { compare(before: before, after: after, selections: true) }
+                            .disabled(AtlasObservedReaderComparisonInput(before: before.reader.model,
+                                after: after.reader.model, selections: true) == nil)
+                        Button("Compare visible passages") { compare(before: before, after: after, selections: false) }
+                            .disabled(AtlasObservedReaderComparisonInput(before: before.reader.model,
+                                after: after.reader.model, selections: false) == nil)
+                    }
+                    .help("Compare up to 256 KiB of retained original bytes per pin. The first pin is before; the second is after.")
+                    .disabled(!before.reader.model.canCompareObservedPassages || !after.reader.model.canCompareObservedPassages)
+                }.padding(.horizontal, 8).padding(.vertical, 4).controlSize(.small).background(.bar)
+            }
             if showsBoth && readers.entries.count == 2 {
                 HSplitView {
                     ForEach(readers.entries) { entry in
@@ -38,6 +57,18 @@ import SwiftUI
                 if let entry = readers.selected { pane(entry) }
             }
         }.background(.background)
+        .sheet(item: $comparison) { presentation in
+            AtlasObservedReaderComparisonView(presentation: presentation)
+        }
+    }
+
+    private func compare(before: AtlasPinnedReaders<AtlasObservedReaderPresentation>.Entry,
+                         after: AtlasPinnedReaders<AtlasObservedReaderPresentation>.Entry,
+                         selections: Bool) {
+        guard let input = AtlasObservedReaderComparisonInput(before: before.reader.model,
+            after: after.reader.model, selections: selections) else { return }
+        comparison = .init(beforeLabel: before.label, afterLabel: after.label,
+            model: .init(input: input, before: before.reader.model, after: after.reader.model))
     }
 
     private func pane(_ entry: AtlasPinnedReaders<AtlasObservedReaderPresentation>.Entry) -> some View {

@@ -763,6 +763,7 @@ struct AtlasObservedReaderTransport: Sendable {
     var resolveSelection: (@Sendable (UInt64, UInt64, UInt64, UInt64) throws -> String?)? = nil
     var tail: (@Sendable (UInt64, AtlasObservedReaderTailRequest, AtlasSearchCancellation) throws -> String?)? = nil
     var domain: UUID? = nil
+    var compareRanges: (@Sendable (AtlasObservedReaderComparisonRequest) throws -> String?)? = nil
 }
 
 // Shared by the bounded range and search receipts. Neither admits a complete
