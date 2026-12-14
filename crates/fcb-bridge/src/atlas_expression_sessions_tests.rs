@@ -65,8 +65,7 @@ fn expression_predicates_and_ui_scope_intersect_before_exact_capture_activation(
     assert!(selected.as_str().contains("\"source_reopened\":false"));
     table.close(handle).unwrap();
     let exact = readers.execute(reader, ReaderCommand::Window { offset: 0, bytes: 64 }, || false).unwrap();
-    assert!(exact.as_str().contains("needle required needle"));
-    assert!(!exact.as_str().contains("replacement"));
+    assert!(exact.as_str().contains(r#""text":"needle required needle""#));
     readers.close(reader).unwrap();
 }
 

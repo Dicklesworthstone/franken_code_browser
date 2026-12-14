@@ -42,7 +42,7 @@ fn atlas_search_to_reader_occurrences_never_substitutes_current_source() {
     readers.close(reader).unwrap();
     // Returned evidence remains owned after every producing handle has closed.
     assert!(exact.as_str().contains("\"selection_namespace\":\"reference\""));
-    assert!(!exact.as_str().contains("replacement"));
+    assert!(exact.as_str().contains(r#""text":"fn needle() {}\nneedle(); // needle\nneedle_suffix\n""#));
 }
 
 #[test]

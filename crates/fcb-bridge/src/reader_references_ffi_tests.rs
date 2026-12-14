@@ -49,7 +49,9 @@ fn c_occurrence_navigation_copy_replacement_and_clear_keep_capture() {
     assert_eq!(fcb_reader_close(handle), 1);
     let retained = take(saved);
     assert!(retained.contains("\"selection_namespace\":\"reference\""));
-    assert!(retained.contains("// foo")); assert!(!retained.contains("replacement"));
+    // The metadata key "has_replacements" says nothing about which file
+    // supplied this page. Check the entire retained text after close.
+    assert!(retained.contains(r#""text":"foo foobar\n// foo\n\"foo\"\n""#), "{retained}");
     assert!(take(fcb_reader_copy_reference(handle, 2, 1)).contains("READER_HANDLE_UNKNOWN"));
 }
 

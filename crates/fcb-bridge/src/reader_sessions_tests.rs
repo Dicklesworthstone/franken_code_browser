@@ -39,15 +39,21 @@ fn a_loaded_handle_is_immutable_and_does_not_reopen_a_new_path() {
 #[test]
 fn empty_and_live_handles_share_the_same_capacity_bound() {
     let sessions = ReaderSessions::new();
+    assert_eq!(sessions.budget.accounting().reserved().get(), 0);
     let handles: Vec<_> = (0..MAX_READER_SESSIONS).map(|_| sessions.create().unwrap()).collect();
     sessions.supply(handles[0], b"one source").unwrap();
+    let total = MAX_READER_SESSIONS as u64 * READER_CELL_CHARGE;
+    assert_eq!(sessions.budget.accounting().reserved().get(), total);
     assert_eq!(sessions.create(), Err(AccessError::Capacity));
     sessions.close(handles[1]).unwrap();
+    assert_eq!(sessions.budget.accounting().reserved().get(), total - READER_CELL_CHARGE);
     let new = sessions.create().unwrap(); assert!(!handles.contains(&new));
+    assert_eq!(sessions.budget.accounting().reserved().get(), total);
     assert_eq!(sessions.live.load(Ordering::Acquire), MAX_READER_SESSIONS);
     sessions.close(new).unwrap();
     for (i, h) in handles.into_iter().enumerate() { if i != 1 { sessions.close(h).unwrap(); } }
     assert_eq!(sessions.live.load(Ordering::Acquire), 0);
+    assert_eq!(sessions.budget.accounting().reserved().get(), 0);
 }
 
 #[test]

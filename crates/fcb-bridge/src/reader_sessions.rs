@@ -144,6 +144,10 @@ struct Cell {
     // Last: source destruction precedes releasing the live/retiring slot.
     _permit: Permit,
 }
+// The fixed scanner checkpoints and retained views live inline, even in
+// an unopened slot. Keep the local ledger large enough for every handle.
+// Each live or retiring cell still reserves its share in the process pool.
+const READER_CELL_CHARGE: u64 = (size_of::<Cell>() + 256) as u64;
 impl Cell {
     fn validate(&self, epoch: u64) -> Result<(), AccessError> {
         if self.closed.load(Ordering::Acquire) { Err(AccessError::Closed) }
@@ -161,7 +165,7 @@ impl ReaderSessions {
     pub(super) fn new() -> Self {
         Self { cells: Mutex::new(std::array::from_fn(|_| None)), live: Arc::new(AtomicUsize::new(0)),
             budget: fcb_app::managed_budget(ArenaOwnerId::new(1).expect("nonzero registry owner"),
-                ByteLength::new(64 * 1024)).expect("constant registry admission") }
+                ByteLength::new(MAX_READER_SESSIONS as u64 * READER_CELL_CHARGE)).expect("bounded reader registry") }
     }
     /// Acquire a small empty handle before any source open, so another native
     /// thread can cancel/close even initial capture. There is no hidden work.
@@ -176,7 +180,7 @@ impl ReaderSessions {
         let id = fresh_handle()?;
         let lease = self.budget.try_reserve_managed(ArenaOwnerId::new(1).expect("nonzero registry owner"),
             ResourceAllocationId::new(id).map_err(|_| AccessError::IdentityExhausted)?,
-            ByteLength::new((size_of::<Cell>() + 256) as u64)).map_err(|_| AccessError::Capacity)?;
+            ByteLength::new(READER_CELL_CHARGE)).map_err(|_| AccessError::Capacity)?;
         cells[position] = Some(Arc::new(Cell { id, closed: AtomicBool::new(false), epoch: AtomicU64::new(1),
             state: Mutex::new(None), _lease: lease, _permit: permit }));
         Ok(id)
