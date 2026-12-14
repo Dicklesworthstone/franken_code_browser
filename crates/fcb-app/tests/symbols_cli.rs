@@ -863,3 +863,184 @@ fn outline_and_heading_pages_skip_filtered_matches_in_original_order() {
         assert_eq!(page.get("stats").get("matching_candidates_seen").number(), 3);
     }
 }
+
+#[test]
+fn late_qualified_symbols_keep_source_ordinals_and_original_utf16_name_evidence() {
+    let fixture = Fixture::new();
+    let mut text = String::new();
+    for ordinal in 0..4200 { text.push_str(&format!("fn filler_{ordinal}() {{}}\n")); }
+    text.push_str("mod api { impl Thing { fn target_needle(&self) {} } }\n");
+    let sources = [text.as_bytes().to_vec(), utf16(&text, true), utf16(&text, false)];
+    for (index, bytes) in sources.iter().enumerate() { fixture.file(&format!("late-{index}.rs"), bytes); }
+    fixture.save();
+    let verify = |mut args: Vec<OsString>, expected_rows: usize| {
+        values(&mut args, &["--name", "api::Thing::target_needle", "--limit", "3"]);
+        let (exit, page) = invoke(&args, || false);
+        assert_eq!(exit, EXIT_OK);
+        assert!(page.get("processing_complete").flag());
+        assert!(page.get("candidate_count_complete").flag());
+        assert!(!page.get("symbol_inventory_complete").flag());
+        assert_eq!(page.get("stats").get("matching_candidates_seen").number(), expected_rows as u64);
+        assert_eq!(page.get("stats").get("item_limited_files").number(), 0);
+        assert_eq!(page.get("stats").get("files_without_recognized_declarations").number(), 0);
+        let rows = page.get("candidates").array();
+        assert_eq!(rows.len(), expected_rows);
+        for row in rows {
+            assert_eq!(row.get("candidate_id").number(), 4203);
+            assert_eq!(row.get("parent_candidate_id").number(), 4202);
+            assert_eq!(row.get("qualified_name").text(), "api::Thing::target_needle");
+            assert_eq!(row.get("name").text(), "target_needle");
+            assert_eq!(row.get("kind").text(), "method");
+            assert_eq!(row.get("line").number(), 4201);
+            let path = row.get("path").get("hex").text();
+            let index = (0..3).find(|index| {
+                let suffix: String = format!("late-{index}.rs").bytes()
+                    .map(|byte| format!("{byte:02x}")).collect();
+                path.ends_with(&suffix)
+            }).unwrap();
+            let range = row.get("name_range");
+            let start = range.get("start").number() as usize;
+            let end = range.get("end").number() as usize;
+            let expected = if index == 0 { b"target_needle".to_vec() }
+                else { utf16("target_needle", index == 1)[2..].to_vec() };
+            assert_eq!(&sources[index][start..end], expected);
+        }
+    };
+    for index in 0..3 { verify(fixture.file_args(&format!("late-{index}.rs")), 1); }
+    verify(fixture.workspace_args(), 3);
+    fs::rename(fixture.root(), fixture.0.join("retired-late-root")).unwrap();
+    verify(fixture.saved_args(), 3);
+}
+
+#[test]
+fn symbol_pages_cross_the_old_inventory_boundary_without_truncating_counts() {
+    let fixture = Fixture::new();
+    let mut source = String::new();
+    for ordinal in 0..4105 { source.push_str(&format!("fn item_{ordinal:04}() {{}}\n")); }
+    fixture.file("many.rs", source.as_bytes());
+    fixture.save();
+    for base in [fixture.file_args("many.rs"), fixture.workspace_args(), fixture.saved_args()] {
+        for (skip, limit, expected) in [(4094, 4, 4), (4098, 4, 4), (4102, 4, 3), (4105, 4, 0), (u64::MAX, 4, 0), (0, 0, 0)] {
+            let mut args = base.clone();
+            values(&mut args, &["--skip-matches", &skip.to_string(), "--limit", &limit.to_string()]);
+            let (exit, page) = invoke(&args, || false);
+            assert_eq!(exit, EXIT_PARTIAL, "The row window is smaller than the complete candidate count");
+            assert!(page.get("processing_complete").flag());
+            assert!(page.get("candidate_count_complete").flag());
+            assert!(page.get("listing_truncated").flag());
+            assert_eq!(page.get("stats").get("matching_candidates_seen").number(), 4105);
+            assert_eq!(page.get("stats").get("item_limited_files").number(), 0);
+            assert_eq!(page.get("skipped_matches").number(), skip.min(4105));
+            let rows = page.get("candidates").array();
+            assert_eq!(rows.len(), expected);
+            for (index, row) in rows.iter().enumerate() {
+                let ordinal = skip + index as u64;
+                assert_eq!(row.get("candidate_id").number(), ordinal + 1);
+                assert_eq!(row.get("name").text(), format!("item_{ordinal:04}"));
+                let range = row.get("name_range");
+                assert_eq!(&source.as_bytes()[range.get("start").number() as usize..range.get("end").number() as usize],
+                    row.get("name").text().as_bytes());
+            }
+            if expected > 0 && skip + (expected as u64) < 4105 {
+                assert_eq!(page.get("next_match_offset").number(), skip + expected as u64);
+            } else { assert!(matches!(page.get("next_match_offset"), Json::Null)); }
+        }
+        let mut absent = base;
+        values(&mut absent, &["--name", "missing_declaration", "--limit", "0"]);
+        let (exit, page) = invoke(&absent, || false);
+        assert_eq!(exit, EXIT_NO_MATCH);
+        assert!(page.get("candidate_count_complete").flag());
+        assert_eq!(page.get("stats").get("matching_candidates_seen").number(), 0);
+        assert_eq!(page.get("stats").get("files_without_recognized_declarations").number(), 0);
+    }
+}
+
+#[test]
+fn filtered_late_symbol_offsets_count_matches_across_files_not_declaration_ids() {
+    let fixture = Fixture::new();
+    for (file, count) in [("a.rs", 3), ("b.rs", 2)] {
+        let mut source = String::new();
+        for ordinal in 0..4200 { source.push_str(&format!("fn filler_{ordinal}() {{}}\n")); }
+        for ordinal in 0..count { source.push_str(&format!("fn target_{ordinal}() {{}}\n")); }
+        fixture.file(file, source.as_bytes());
+    }
+    fixture.save();
+    for mut base in [fixture.workspace_args(), fixture.saved_args()] {
+        values(&mut base, &["--name", "target_", "--match", "prefix"]);
+        let (_, all) = invoke(&base, || false);
+        let all = all.get("candidates").array();
+        assert_eq!(all.len(), 5);
+        for offset in [0, 2, 4, 5] {
+            let mut args = base.clone();
+            values(&mut args, &["--skip-matches", &offset.to_string(), "--limit", "2"]);
+            let (_, page) = invoke(&args, || false);
+            assert!(page.get("candidate_count_complete").flag());
+            assert_eq!(page.get("stats").get("matching_candidates_seen").number(), 5);
+            assert_eq!(page.get("stats").get("item_limited_files").number(), 0);
+            let expected = &all[offset..(offset + 2).min(all.len())];
+            let rows = page.get("candidates").array();
+            assert_eq!(rows.len(), expected.len());
+            for (row, other) in rows.iter().zip(expected) {
+                assert_eq!(row.get("candidate_id").number(), other.get("candidate_id").number());
+                assert!(row.get("candidate_id").number() > 4096);
+                assert_eq!(row.get("file_id").number(), other.get("file_id").number());
+                assert_eq!(row.get("original_range").get("start").number(), other.get("original_range").get("start").number());
+            }
+        }
+    }
+}
+
+#[test]
+fn a_late_complexity_refusal_discards_tentative_symbol_matches() {
+    let fixture = Fixture::new();
+    let mut source = "fn target() {}\n".to_owned();
+    for ordinal in 0..4200 { source.push_str(&format!("fn filler_{ordinal}() {{}}\n")); }
+    source.push_str(&"impl TooDeep {".repeat(129));
+    fixture.file("deep.rs", source.as_bytes());
+    let mut args = fixture.file_args("deep.rs");
+    values(&mut args, &["--name", "target", "--limit", "1"]);
+    let (exit, page) = invoke(&args, || false);
+    assert_eq!(exit, EXIT_PARTIAL);
+    assert!(!page.get("processing_complete").flag());
+    assert!(!page.get("candidate_count_complete").flag());
+    assert!(page.get("candidates").array().is_empty());
+    assert_eq!(page.get("stats").get("refused_files").number(), 1);
+    assert_eq!(page.get("notices").array()[0].get("reason").text(), "SYMBOL_COMPLEXITY_LIMIT");
+}
+
+#[test]
+fn metadata_only_symbol_batches_keep_later_qualified_rows_and_count_the_source_once() {
+    let fixture = Fixture::new();
+    let mut source = format!("mod {} {{ mod mid {{\n", "x".repeat(4096));
+    source.push_str(&"fn wanted() {}\n".repeat(4097));
+    source.push_str("} }\nmod mid { fn wanted() {} }\n");
+    fixture.file("source.rs", source.as_bytes());
+    fixture.save();
+    for mut args in [fixture.file_args("source.rs"), fixture.workspace_args(), fixture.saved_args()] {
+        values(&mut args, &["--name", "mid::wanted", "--limit", "1"]);
+        let (exit, page) = invoke(&args, || false);
+        assert_eq!(exit, EXIT_PARTIAL);
+        assert!(page.get("processing_complete").flag());
+        assert!(page.get("candidate_count_complete").flag());
+        assert!(page.get("listing_truncated").flag());
+        let stats = page.get("stats");
+        assert_eq!(stats.get("analyzed_files").number(), 1);
+        assert_eq!(stats.get("matching_candidates_seen").number(), 4098);
+        assert_eq!(stats.get("emitted_candidates").number(), 1);
+        assert_eq!(stats.get("item_limited_files").number(), 0);
+        assert_eq!(stats.get("refused_files").number(), 0);
+        assert_eq!(stats.get("analysis_source_bytes").number(), source.len() as u64);
+        assert_eq!(stats.get("member_payload_bytes_read").number(), source.len() as u64);
+        let rows = page.get("candidates").array();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get("candidate_id").number(), 4101);
+        assert_eq!(rows[0].get("parent_candidate_id").number(), 4100);
+        assert_eq!(rows[0].get("qualified_name").text(), "mid::wanted");
+        let name = rows[0].get("name_range");
+        let start = source.rfind("wanted").unwrap() as u64;
+        assert_eq!(name.get("start").number(), start); assert_eq!(name.get("end").number(), start + 6);
+        assert!(matches!(page.get("next_match_offset"), Json::Null));
+        assert!(page.get("notices").array().iter().any(|notice|
+            notice.get("reason").text() == "SYMBOL_QUALIFICATION_METADATA_LIMIT"));
+    }
+}

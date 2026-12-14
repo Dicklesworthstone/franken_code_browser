@@ -49,7 +49,8 @@ Default name matching is exact and case-sensitive. Omit --name to list the outli
 Named lexical parents qualify queries: module::function (Rust/C++) or Class.method.\n\
 Ancestor components are exact; --match applies to the leaf. Synthetic parents stop qualification.\n\
 Outline input: at most 1 MiB original/decoded text and 65536 physical lines.\n\
-Declaration inventories remain bounded to 4096 candidates and 128 nesting levels.\n\
+Each window retains at most 4096 matching candidates and 128 nesting levels.\n\
+Queries scan all admitted declarations to count matches beyond the first window.\n\
 --references searches exact whole tokens in all admitted text files (32 MiB/file).\n\
 The aggregate --max-bytes allowance still defaults to 8 MiB (at most 64 MiB).\n\
 Comments and string literals participate; these are NOT compiler-resolved references.\n\
@@ -454,63 +455,78 @@ fn analyze(settings: &Settings, request: CaptureRequest, path: &[u8], route: Ana
         AnalysisRoute::References(language) => return references::analyze(settings, request, path,
             language, bytes, state, out, budget, canceled),
     };
-    let symbols = match CapturedSymbols::build(bytes, request, generation(), language, settings.encoding,
-        MAX_SYMBOL_ITEMS, budget, allocation(204), &mut *canceled) {
-        Ok(symbols) => symbols,
-        Err(SymbolError::Canceled) => return Err(Failure::canceled()),
-        Err(error) => { state.stats.refused += 1; state.notice(request.file(), path, error.code()); return Ok(()); }
-    };
-    state.stats.analyzed += 1; state.stats.analysis_bytes += bytes.len() as u64;
-    if symbols.no_recognized_declarations() { state.stats.unrecognized += 1; }
-    if symbols.output_limited() { state.stats.limited += 1; state.notice(request.file(), path, "SYMBOL_ITEM_LIMIT"); }
-    for candidate in symbols.candidates() {
-        if canceled() { return Err(Failure::canceled()); }
-        if let Some(name) = &settings.name {
-            if !symbols.matches_qualified_name(candidate.id(), name, settings.mode, true, &mut *canceled)
-                .map_err(symbol_query_failure)? { continue; }
-        }
-        state.stats.matches += 1;
-        if state.stats.matches as u64 <= settings.skip_matches || state.stats.emitted == settings.limit { continue; }
-        let qualified = symbols.qualified_name(candidate.id(), &mut *canceled).map_err(symbol_query_failure)?;
-        let mut qualified_buffer = [0u8; 4096];
-        let qualified_name = match qualified.as_ref() {
-            Some(name) => name.copy_to(&mut qualified_buffer), None => None,
+    let mut skip = settings.skip_matches.saturating_sub(state.stats.matches as u64);
+    let mut first_batch = true;
+    loop {
+        // Every batch completes the source scan before publishing its rows.
+        // Only metadata omissions can require another bounded matching batch;
+        // it borrows this same capture and never reopens the source.
+        let capacity = if state.stats.emitted < settings.limit { MAX_SYMBOL_ITEMS } else { 0 };
+        let symbols = match CapturedSymbols::build_matching_window(bytes, request, generation(), language,
+            settings.encoding, settings.name.as_deref().unwrap_or(""), settings.mode, true,
+            capacity, skip, budget, allocation(204), &mut *canceled) {
+            Ok(symbols) => symbols,
+            Err(SymbolError::Canceled) => return Err(Failure::canceled()),
+            Err(error) => { state.stats.refused += 1; state.notice(request.file(), path, error.code()); return Ok(()); }
         };
-        if qualified_name.is_none() && settings.name.as_ref()
-            .is_some_and(|name| !candidate.matches_name(name, settings.mode)) {
-            state.stats.qualification_omitted = true;
-            state.notice(request.file(), path, "SYMBOL_QUALIFICATION_METADATA_LIMIT");
-            continue;
+        let counted = symbols.total_matches_counted();
+        if first_batch {
+            state.stats.analyzed += 1; state.stats.analysis_bytes += bytes.len() as u64;
+            if !bytes.is_empty() && symbols.total_candidates_seen() == 0 { state.stats.unrecognized += 1; }
+            if !symbols.scan_complete() { state.stats.limited += 1; state.notice(request.file(), path, "SYMBOL_ITEM_LIMIT"); }
+            let matches = usize::try_from(counted).map_err(|_| Failure::new("SYMBOL_IDENTITY_EXHAUSTED"))?;
+            state.stats.matches = state.stats.matches.checked_add(matches)
+                .ok_or_else(|| Failure::new("SYMBOL_IDENTITY_EXHAUSTED"))?;
+            first_batch = false;
         }
-        if settings.json {
-            if state.stats.emitted > 0 { out.literal(",")?; }
-            out.literal("{\"file_id\":")?; out.integer(request.file().get())?;
-            out.literal(",\"source_revision\":")?; out.integer(request.revision().get())?;
-            out.literal(",\"candidate_id\":")?; out.integer(candidate.id())?;
-            out.literal(",\"parent_candidate_id\":")?;
-            match candidate.parent_id() { Some(id) => out.integer(id)?, None => out.literal("null")? }
-            out.literal(",\"depth\":")?; out.integer(candidate.depth() as u64)?;
-            out.literal(",\"path\":")?; out.path(&RawPath::from_bytes(path).to_path_buf())?;
-            out.literal(",\"name\":")?; out.quoted(candidate.name())?;
-            if let (Some(name), Some(label)) = (qualified_name, qualified.as_ref()) {
-                out.literal(",\"qualified_name\":")?; out.quoted(name)?;
-                out.literal(",\"qualification_basis\":")?; out.quoted(label.basis())?;
+        let mut consumed = skip.min(counted);
+        for candidate in symbols.candidates() {
+            if canceled() { return Err(Failure::canceled()); }
+            consumed = consumed.checked_add(1).ok_or_else(|| Failure::new("SYMBOL_IDENTITY_EXHAUSTED"))?;
+            let qualified = symbols.qualified_name(candidate.id(), &mut *canceled).map_err(symbol_query_failure)?;
+            let mut qualified_buffer = [0u8; 4096];
+            let qualified_name = match qualified.as_ref() {
+                Some(name) => name.copy_to(&mut qualified_buffer), None => None,
+            };
+            if qualified_name.is_none() && settings.name.as_ref()
+                .is_some_and(|name| !candidate.matches_name(name, settings.mode)) {
+                state.stats.qualification_omitted = true;
+                state.notice(request.file(), path, "SYMBOL_QUALIFICATION_METADATA_LIMIT");
+                continue;
             }
-            out.literal(",\"kind\":")?; out.quoted(candidate.kind().label())?;
-            out.literal(",\"language\":")?; out.quoted(language.name())?;
-            out.literal(",\"line\":")?; out.integer(candidate.line())?;
-            out.literal(",\"original_range\":")?; out.range(candidate.original_range())?;
-            out.literal(",\"name_range\":")?;
-            match candidate.name_range() { Some(range) => out.range(range)?, None => out.literal("null")? }
-            out.literal("}")?;
-        } else {
-            out.path(&RawPath::from_bytes(path).to_path_buf())?; out.literal(" ")?;
-            out.literal(candidate.kind().label())?; out.literal(" ")?; out.human_text(qualified_name.unwrap_or(candidate.name()))?;
-            out.literal(" at line ")?; out.literal(&candidate.line().to_string())?;
-            out.literal(" bytes ")?; out.literal(&candidate.original_range().start().get().to_string())?;
-            out.literal("..")?; out.literal(&candidate.original_range().end().get().to_string())?; out.literal(" [candidate]\n")?;
+            if settings.json {
+                if state.stats.emitted > 0 { out.literal(",")?; }
+                out.literal("{\"file_id\":")?; out.integer(request.file().get())?;
+                out.literal(",\"source_revision\":")?; out.integer(request.revision().get())?;
+                out.literal(",\"candidate_id\":")?; out.integer(candidate.id())?;
+                out.literal(",\"parent_candidate_id\":")?;
+                match candidate.parent_id() { Some(id) => out.integer(id)?, None => out.literal("null")? }
+                out.literal(",\"depth\":")?; out.integer(candidate.depth() as u64)?;
+                out.literal(",\"path\":")?; out.path(&RawPath::from_bytes(path).to_path_buf())?;
+                out.literal(",\"name\":")?; out.quoted(candidate.name())?;
+                if let (Some(name), Some(label)) = (qualified_name, qualified.as_ref()) {
+                    out.literal(",\"qualified_name\":")?; out.quoted(name)?;
+                    out.literal(",\"qualification_basis\":")?; out.quoted(label.basis())?;
+                }
+                out.literal(",\"kind\":")?; out.quoted(candidate.kind().label())?;
+                out.literal(",\"language\":")?; out.quoted(language.name())?;
+                out.literal(",\"line\":")?; out.integer(candidate.line())?;
+                out.literal(",\"original_range\":")?; out.range(candidate.original_range())?;
+                out.literal(",\"name_range\":")?;
+                match candidate.name_range() { Some(range) => out.range(range)?, None => out.literal("null")? }
+                out.literal("}")?;
+            } else {
+                out.path(&RawPath::from_bytes(path).to_path_buf())?; out.literal(" ")?;
+                out.literal(candidate.kind().label())?; out.literal(" ")?; out.human_text(qualified_name.unwrap_or(candidate.name()))?;
+                out.literal(" at line ")?; out.literal(&candidate.line().to_string())?;
+                out.literal(" bytes ")?; out.literal(&candidate.original_range().start().get().to_string())?;
+                out.literal("..")?; out.literal(&candidate.original_range().end().get().to_string())?; out.literal(" [candidate]\n")?;
+            }
+            state.stats.emitted += 1;
+            if state.stats.emitted == settings.limit { break; }
         }
-        state.stats.emitted += 1;
+        if state.stats.emitted == settings.limit || consumed == counted || symbols.candidates().is_empty() { break; }
+        skip = consumed;
     }
     Ok(())
 }
