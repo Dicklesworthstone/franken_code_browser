@@ -94,6 +94,7 @@ pub(super) enum Command<'a> {
     ResolveSelection { window_start: u64, window_end: u64, utf8_start: u64, utf8_end: u64 },
     IdentifierAtCaret { window_start: u64, window_end: u64, utf8_caret: u64 },
     MatchingDelimiter { start: u64, end: u64 },
+    EnclosingBlock { start: u64, end: u64 },
     CopyHit { generation: u64, index: usize },
     Outline { generation: u64, options: ReaderOutlineOptions },
     Symbols { generation: u64, needle: &'a str, mode: SymbolNameMode, start: usize, limit: usize },
@@ -394,6 +395,7 @@ impl ReaderSessions {
             Command::IdentifierAtCaret { window_start, window_end, utf8_caret } =>
                 reader.identifier_at_caret(window_start, window_end, utf8_caret, &mut stop),
             Command::MatchingDelimiter { start, end } => reader.matching_delimiter(start, end, &mut stop),
+            Command::EnclosingBlock { start, end } => reader.enclosing_block(start, end, &mut stop),
             Command::CopyHit { generation, index } => reader.copy_hit(generation, index, &mut stop),
             Command::Outline { generation, options } => reader.prepare_outline(generation, options, &mut stop),
             Command::Symbols { generation, needle, mode, start, limit } => reader.symbol_page(generation, needle, mode, start, limit, &mut stop),

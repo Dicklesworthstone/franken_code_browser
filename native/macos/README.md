@@ -4663,11 +4663,20 @@ independent strict-RCH execution and physical-Mac qualification.
 ## Going to a matching bracket
 
 Select a single parenthesis, square bracket or brace in a retained source
-reader, then choose **Go to matching bracket** beside the selection tools.
+reader, then choose **Brackets → Go to matching bracket** beside the selection.
 The reader searches the complete retained capture, opens the matching page
 and selects the corresponding bracket. The destination becomes an exact
 selection for copying, keeping in the Reading Desk or jumping back to its mate.
 Ordinary **Back** and **Forward** retain the visited source pages.
+
+To select an expression or block, place the cursor inside it or select some
+text. Choose **Select enclosing block** from **Brackets at cursor** or
+**Brackets**. The reader verifies the opening and closing brackets, then
+selects the smallest enclosing pair, including both brackets, even across
+pages. Use **Expand to enclosing block** to grow the selection one level
+at a time. A byte range or bookmark on a character boundary can also start
+an expansion. Keep and Export use the selected original bytes. The operation
+leaves the current page and navigation history in place.
 
 Matching uses language tokens and skips comments, strings and template
 contents. It reports lexical candidates rather than compiler-resolved

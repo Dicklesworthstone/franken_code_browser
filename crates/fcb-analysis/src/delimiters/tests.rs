@@ -11,6 +11,88 @@ fn range(start: usize, end: usize) -> ByteRange {
     ByteRange::new(ByteOffset::new(start as u64), ByteOffset::new(end as u64)).unwrap()
 }
 fn budget() -> ResourceBudget { ResourceBudget::new(owner(), ByteLength::new(256 * 1024 * 1024)).unwrap() }
+fn expand(source: &[u8], selection: ByteRange) -> Result<EnclosingBlock, DelimiterError> {
+    let budget = budget();
+    let result = enclosing_block(source, request(), SymbolLanguage::Rust, None, selection,
+        &budget, ResourceAllocationId::new(1).unwrap(), || false);
+    assert_eq!(budget.accounting().reserved().get(), 0);
+    result
+}
+
+#[test]
+fn selection_climbs_one_pair_at_a_time_and_spanning_siblings_skips_both() {
+    let text = "fn f() { /* } */ call([x, y], \"{fake}\") }";
+    let x = text.find('x').unwrap();
+    let first = range(text.find('[').unwrap(), text.find(']').unwrap() + 1);
+    let second = range(text.rfind('(').unwrap(), text.rfind(')').unwrap() + 1);
+    let third = range(text.find('{').unwrap(), text.len());
+    let mut selected = range(x, x + 1);
+    for (block, pair) in [(first, "[]"), (second, "()"), (third, "{}")] {
+        let result = expand(text.as_bytes(), selected).unwrap();
+        assert_eq!(result.request(), request());
+        assert_eq!(result.selected_range(), selected);
+        assert_eq!(result.language(), SymbolLanguage::Rust);
+        assert_eq!(result.state(), DelimiterState::Matched);
+        assert_eq!(result.block(), Some((block, pair)));
+        selected = block;
+    }
+    let outside = expand(text.as_bytes(), third).unwrap();
+    assert_eq!(outside.state(), DelimiterState::Unmatched);
+    assert_eq!(outside.block(), None);
+    let fake = text.find("fake").unwrap();
+    assert_eq!(expand(text.as_bytes(), range(fake, fake + 4)).unwrap().block(), Some((second, "()")));
+    assert_eq!(expand(text.as_bytes(), range(x, fake + 4)).unwrap().block(), Some((second, "()")));
+    assert_eq!(expand(b"{[a](b)}", range(2, 6)).unwrap().block(), Some((range(0, 8), "{}")));
+}
+
+#[test]
+fn bookmarks_use_interior_boundaries_and_malformed_pairs_never_escape() {
+    for (at, expected) in [
+        (0, None), (1, Some((range(0, 4), "{}"))), (2, Some((range(1, 3), "[]"))),
+        (3, Some((range(0, 4), "{}"))), (4, None),
+    ] {
+        assert_eq!(expand(b"{[]}", range(at, at)).unwrap().block(), expected);
+    }
+    for bytes in [b"{(x]}".as_slice(), b"[{x)]"] {
+        let result = expand(bytes, range(2, 3)).unwrap();
+        assert_eq!(result.state(), DelimiterState::Mismatched);
+        assert_eq!(result.block(), None);
+    }
+    assert_eq!(expand(b"{(][x]", range(4, 5)).unwrap().block(), Some((range(3, 6), "[]")));
+    let too_deep = vec![b'['; MAX_DELIMITER_DEPTH + 1];
+    assert_eq!(expand(&too_deep, range(too_deep.len(), too_deep.len())), Err(DelimiterError::ComplexityLimit));
+}
+
+#[test]
+fn enclosing_utf16_and_utf8_ranges_at_chunk_seams_reject_surrogate_and_bom_interiors() {
+    for encoding in [DetectedEncoding::Utf16Le, DetectedEncoding::Utf16Be, DetectedEncoding::Utf8 { has_bom: true }] {
+        let width = if encoding.is_utf16() { 2 } else { 1 };
+        let bom = encoding.bom_bytes_len() as usize;
+        let text = format!("{{{}😀}}", " ".repeat((4096 - bom) / width - 1));
+        let raw = delimiter_encoded(&text, encoding, true);
+        let expected = Some((range(bom, raw.len()), "{}"));
+        assert_eq!(expand(&raw, range(4096, 4096)).unwrap().block(), expected);
+        assert_eq!(expand(&raw, range(4096, 4100)).unwrap().block(), expected);
+        for at in [1, 4097, 4098, 4099] {
+            assert_eq!(expand(&raw, range(at, at)), Err(DelimiterError::InvalidSelection));
+            assert_eq!(expand(&raw, range(at, raw.len())), Err(DelimiterError::InvalidSelection));
+        }
+    }
+}
+
+#[test]
+fn enclosing_block_releases_scratch_and_refuses_a_last_poll_cancellation() {
+    let budget = budget();
+    let source = b"fn f() { call(x) }";
+    let run = |poll: &mut dyn FnMut() -> bool| enclosing_block(source, request(), SymbolLanguage::Rust,
+        None, range(14, 15), &budget, ResourceAllocationId::new(1).unwrap(), poll);
+    let mut polls = 0;
+    assert_eq!(run(&mut || { polls += 1; false }).unwrap().block(), Some((range(13, 16), "()")));
+    let mut n = 0;
+    assert_eq!(run(&mut || { n += 1; n == polls }), Err(DelimiterError::Canceled));
+    assert_eq!(budget.accounting().reserved().get(), 0);
+}
+
 fn run(source: &[u8], language: SymbolLanguage, selected: ByteRange) -> Result<DelimiterMatch, DelimiterError> {
     let budget = budget();
     let result = matching_delimiter(source, request(), language, None, selected, &budget,

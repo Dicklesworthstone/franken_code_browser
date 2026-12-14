@@ -167,6 +167,22 @@ impl<'source> SourceMap<'source> {
         Ok(name)
     }
 
+    /// Point bookmarks need a single scalar boundary, including a chunk seam
+    /// or EOF. A point inside a BOM or surrogate pair must never be snapped.
+    pub(crate) fn decoded_caret(&self, at: ByteOffset) -> Result<DecodedUtf8Offset, SourceMapError> {
+        if at.get() == self.source.len() as u64 {
+            return Ok(DecodedUtf8Offset::new(self.text.len() as u64));
+        }
+        let index = self.chunks.partition_point(|chunk| chunk.raw_end <= at.get());
+        let chunk = self.chunks.get(index).ok_or(SourceMapError::InvalidEvidence)?;
+        let map = self.chunk_map(chunk)?;
+        let decoded = map.byte_to_decoded_utf8_offset(at).map_err(|_| SourceMapError::InvalidEvidence)?;
+        if map.decoded_utf8_to_byte_offset(decoded).map_err(|_| SourceMapError::InvalidEvidence)? != at {
+            return Err(SourceMapError::InvalidEvidence);
+        }
+        Ok(decoded)
+    }
+
     /// Convert an exact original-source selection back to decoded UTF-8.
     /// Endpoint chunks are scalar-complete emitted decoder windows, including
     /// carried scalars. Only positive local ranges are converted; the exact

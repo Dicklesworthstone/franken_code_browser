@@ -262,6 +262,14 @@ pub extern "C" fn fcb_reader_matching_delimiter(handle: u64, start: u64, end: u6
         Command::MatchingDelimiter { start, end }, || false)))
 }
 
+/// Find the innermost strictly larger bracketed block in original bytes.
+/// See fcb_reader_sessions.h for the bookmark and response contracts.
+#[unsafe(no_mangle)]
+pub extern "C" fn fcb_reader_enclosing_block(handle: u64, start: u64, end: u64) -> *mut c_char {
+    reply(|| answer(handle, |readers| readers.execute(handle,
+        Command::EnclosingBlock { start, end }, || false)))
+}
+
 /// Original match bytes from the accepted query and this exact capture.
 #[unsafe(no_mangle)]
 pub extern "C" fn fcb_reader_copy_hit(handle: u64, generation: u64, index: u64) -> *mut c_char {

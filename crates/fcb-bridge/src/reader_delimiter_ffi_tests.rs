@@ -31,6 +31,37 @@ fn field(name: &str, start: u64, end: u64) -> String {
 }
 
 #[test]
+fn c_expands_across_pages_to_strict_parents_without_reopening_the_file() {
+    let _: extern "C" fn(u64, u64, u64) -> *mut c_char = fcb_reader_enclosing_block;
+    let _guard = FFI_TEST_LOCK.lock().unwrap();
+    let text = format!("{{call([{}needle])}}", " ".repeat(90_000));
+    let (path, handle) = source(text.as_bytes());
+    fs::write(&path, b"changed").unwrap();
+    let at = text.find("needle").unwrap() as u64;
+    let mut selected = (at, at + 6);
+    for (open, close, pair) in [('[', ']', "[]"), ('(', ')', "()"), ('{', '}', "{}")] {
+        let left = text.find(open).unwrap() as u64;
+        let end = text.find(close).unwrap() as u64 + 1;
+        let json = take(fcb_reader_enclosing_block(handle, selected.0, selected.1));
+        assert!(json.contains("\"command\":\"enclosing-block\""), "{json}");
+        assert!(json.contains(&field("selected_range", selected.0, selected.1)));
+        assert!(json.contains(&field("block_range", left, end)));
+        assert!(json.contains(&format!("\"delimiter_pair\":\"{pair}\"")));
+        assert!(json.contains("\"additional_source_bytes_read\":\"0\""));
+        assert!(json.contains("\"semantic_resolution\":false"));
+        selected = (left, end);
+    }
+    let none = take(fcb_reader_enclosing_block(handle, selected.0, selected.1));
+    assert!(none.contains("\"delimiter_state\":\"unmatched\""));
+    assert!(none.contains("\"block_range\":null,\"delimiter_pair\":null"));
+    assert!(take(fcb_reader_enclosing_block(handle, 0, u64::MAX)).contains("\"status\":\"error\""));
+    let bookmark = fcb_reader_enclosing_block(handle, at, at);
+    assert_eq!(fcb_reader_close(handle), 1);
+    assert!(take(bookmark).contains(&field("block_range", 6, at + 7)));
+    assert!(take(fcb_reader_enclosing_block(handle, 1, 2)).contains("READER_HANDLE_UNKNOWN"));
+}
+
+#[test]
 fn c_matching_uses_captured_code_and_ignores_comment_and_string_brackets() {
     let _guard = FFI_TEST_LOCK.lock().unwrap();
     let text = "fn main() { let s = \"}\"; /* } */ [1, (2)] }\n";

@@ -20,6 +20,9 @@ private func fcb_reader_cancel(_ handle: UInt64) -> UInt8
 @_silgen_name("fcb_reader_matching_delimiter")
 private func fcb_reader_matching_delimiter(_ handle: UInt64, _ start: UInt64,
     _ end: UInt64) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("fcb_reader_enclosing_block")
+private func fcb_reader_enclosing_block(_ handle: UInt64, _ start: UInt64,
+    _ end: UInt64) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("fcb_reader_close")
 private func fcb_reader_close(_ handle: UInt64) -> UInt8
 @_silgen_name("fcb_reader_fork")
@@ -74,7 +77,8 @@ extension AtlasReaderTransport {
             take(fcb_reader_compare_ranges(before, after, generation, ranges.before.start,
                 ranges.before.end, ranges.after.start, ranges.after.end, edits, work))
         }), references: .native, textSelection: .native,
-        matchingDelimiter: { take(fcb_reader_matching_delimiter($0, $1, $2)) })
+        matchingDelimiter: { take(fcb_reader_matching_delimiter($0, $1, $2)) },
+        enclosingBlock: { take(fcb_reader_enclosing_block($0, $1, $2)) })
 
     /// Bind live reads to the project and original member spelling. An opaque
     /// capture can still transfer bytes but its label never grants a live open.

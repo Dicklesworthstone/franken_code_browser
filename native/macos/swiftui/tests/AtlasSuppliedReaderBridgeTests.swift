@@ -116,7 +116,8 @@ import Foundation
             precondition(suppliedCalls() == before + 9 && suppliedLive() == 0,
                          "occurrence ABI case/count options, full-width offsets or response ownership changed")
         }
-        guard let matchingDelimiter = AtlasReaderTransport.native.matchingDelimiter else {
+        guard let matchingDelimiter = AtlasReaderTransport.native.matchingDelimiter,
+              let enclosingBlock = AtlasReaderTransport.native.enclosingBlock else {
             fatalError("native retained bracket capability missing")
         }
         for mode in [Int32(0), 2, 3, 4, 5] {
@@ -126,7 +127,11 @@ import Foundation
                 matchingDelimiter(handle, UInt64.max - 2, UInt64.max - 1)
             }.value
             precondition(matched == (mode == 0 ? "{\"delimiter_fixture\":true}" : nil))
-            precondition(suppliedCalls() == before + 1 && suppliedLive() == 0,
+            let enclosing = await Task.detached {
+                enclosingBlock(handle, UInt64.max - 3, UInt64.max)
+            }.value
+            precondition(enclosing == (mode == 0 ? "{\"enclosing_fixture\":true}" : nil))
+            precondition(suppliedCalls() == before + 2 && suppliedLive() == 0,
                          "bracket ABI arguments or response ownership changed")
         }
         guard let compareRanges = comparison.compareRanges else {

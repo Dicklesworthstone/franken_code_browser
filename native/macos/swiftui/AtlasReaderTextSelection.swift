@@ -429,15 +429,9 @@ struct AtlasReaderDelimiterMatch: Sendable {
         let data = try AtlasReaderWire.admit(json, handle: selection.identity.owner)
         do {
             let wire = try JSONDecoder().decode(Wire.self, from: data)
-            let identity = try wire.header.identity(handle: selection.identity.owner)
-            let selected = try wire.selected_range.values()
-            guard wire.header.command == "matching-delimiter", identity.matches(selection.identity),
-                  identity.capturedBytes <= sourceLimit,
-                  selected.start == selection.originalStart, selected.end == selection.originalEnd,
-                  wire.evidence_level == "lexical-delimiter-candidate",
-                  wire.source_context == "complete-capture", !wire.semantic_resolution,
-                  ["rust", "python", "javascript", "typescript", "jsx", "tsx", "go", "cpp", "swift", "java", "csharp"]
-                    .contains(wire.language) else { throw AtlasReaderError.invalidResponse }
+            let identity = selection.identity
+            let selected = try wire.validate(command: "matching-delimiter", identity: identity,
+                start: selection.originalStart, end: selection.originalEnd)
             let matchingRange: AtlasReaderComparisonReport.Range?
             if let range = wire.matching_range {
                 let match = try range.values()
@@ -460,15 +454,82 @@ struct AtlasReaderDelimiterMatch: Sendable {
         catch { throw AtlasReaderError.invalidResponse }
     }
 
+    /// Validate both byte coordinates and encoded bracket witnesses before a
+    /// result can authorize a new range in the reader, Desk or Export.
+    static func expansion(_ json: String?, selected: AtlasReaderByteSelection,
+                          window: (UInt64) throws -> AtlasReaderPage) throws -> AtlasReaderBlockExpansion {
+        let data = try AtlasReaderWire.admit(json, handle: selected.identity.owner)
+        do {
+            let wire = try JSONDecoder().decode(Wire.self, from: data)
+            let identity = selected.identity
+            let input = try wire.validate(command: "enclosing-block", identity: identity,
+                start: selected.start, end: selected.end)
+            let width: UInt64
+            switch identity.encoding {
+            case "utf8": width = 1
+            case "utf16le", "utf16be": width = 2
+            default: throw AtlasReaderError.invalidResponse
+            }
+            guard input.start.isMultiple(of: width), input.end.isMultiple(of: width) else {
+                throw AtlasReaderError.invalidResponse
+            }
+            if wire.delimiter_state != .matched {
+                guard wire.matching_range == nil, wire.delimiter_pair == nil,
+                      wire.delimiter_state == .unmatched || wire.delimiter_state == .mismatched else {
+                    throw AtlasReaderError.invalidResponse
+                }
+                return .init(selection: nil, notice: wire.delimiter_state == .mismatched
+                    ? "Inconsistent bracket nesting prevents expansion."
+                    : "No larger bracketed block surrounds this selection.")
+            }
+            guard let block = try wire.matching_range?.values(), let pair = wire.delimiter_pair,
+                  ["()", "[]", "{}"].contains(pair), pair.utf8.count == 2,
+                  block.start.isMultiple(of: width), block.end.isMultiple(of: width),
+                  block.end <= identity.capturedBytes, block.end - block.start >= 2 * width,
+                  block.start <= selected.start, block.end >= selected.end,
+                  block.start < selected.start || block.end > selected.end,
+                  selected.start != selected.end || (block.start < selected.start && block.end > selected.end) else {
+                throw AtlasReaderError.invalidResponse
+            }
+            for (offset, byte) in zip([block.start, block.end - width], pair.utf8) {
+                let page = try window(offset)
+                let hex = String(format: "%02x", byte)
+                let encoded = identity.encoding == "utf8" ? hex : (identity.encoding == "utf16le" ? hex + "00" : "00" + hex)
+                guard page.identity.matches(identity), page.start == offset, page.end >= offset + width,
+                      !page.hasReplacements, page.text.utf8.first == byte,
+                      page.originalHex.hasPrefix(encoded) else { throw AtlasReaderError.invalidResponse }
+            }
+            let next = try AtlasReaderByteSelection(identity: identity, start: block.start, end: block.end)
+            return .init(selection: next, notice: "Selected the enclosing \(pair) block using lexical bracket pairs.")
+        } catch let error as AtlasReaderError { throw error }
+        catch { throw AtlasReaderError.invalidResponse }
+    }
+
     private struct Wire: Decodable {
         let header: AtlasReaderWire.Header
         let delimiter_state: State
+        let delimiter_pair: String?
         let selected_range: AtlasReaderWire.Range
         let matching_range: AtlasReaderWire.Range?
         let evidence_level, source_context, language: String
         let semantic_resolution: Bool
+
+        func validate(command: String, identity: AtlasReaderIdentity, start: UInt64, end: UInt64)
+            throws -> (start: UInt64, end: UInt64) {
+            let received = try header.identity(handle: identity.owner)
+            let selected = try selected_range.values()
+            guard header.command == command, received.matches(identity),
+                  identity.capturedBytes <= AtlasReaderDelimiterMatch.sourceLimit,
+                  selected.start == start, selected.end == end,
+                  evidence_level == "lexical-delimiter-candidate",
+                  source_context == "complete-capture", !semantic_resolution,
+                  ["rust", "python", "javascript", "typescript", "jsx", "tsx", "go", "cpp", "swift", "java", "csharp"]
+                    .contains(language) else { throw AtlasReaderError.invalidResponse }
+            return (selected.start, selected.end)
+        }
+
         enum CodingKeys: String, CodingKey {
-            case delimiter_state, selected_range, matching_range, evidence_level,
+            case delimiter_state, selected_range, matching_range, block_range, delimiter_pair, evidence_level,
                  source_context, language, semantic_resolution
         }
         init(from decoder: Decoder) throws {
@@ -476,12 +537,23 @@ struct AtlasReaderDelimiterMatch: Sendable {
             let c = try decoder.container(keyedBy: CodingKeys.self)
             delimiter_state = try c.decode(State.self, forKey: .delimiter_state)
             selected_range = try c.decode(AtlasReaderWire.Range.self, forKey: .selected_range)
-            if try c.decodeNil(forKey: .matching_range) { matching_range = nil }
-            else { matching_range = try c.decode(AtlasReaderWire.Range.self, forKey: .matching_range) }
+            let enclosing = header.command == "enclosing-block"
+            let key: CodingKeys = enclosing ? .block_range : .matching_range
+            if try c.decodeNil(forKey: key) { matching_range = nil }
+            else { matching_range = try c.decode(AtlasReaderWire.Range.self, forKey: key) }
+            if enclosing {
+                if try c.decodeNil(forKey: .delimiter_pair) { delimiter_pair = nil }
+                else { delimiter_pair = try c.decode(String.self, forKey: .delimiter_pair) }
+            } else { delimiter_pair = nil }
             evidence_level = try c.decode(String.self, forKey: .evidence_level)
             source_context = try c.decode(String.self, forKey: .source_context)
             language = try c.decode(String.self, forKey: .language)
             semantic_resolution = try c.decode(Bool.self, forKey: .semantic_resolution)
         }
     }
+}
+
+struct AtlasReaderBlockExpansion: Sendable {
+    let selection: AtlasReaderByteSelection?
+    let notice: String
 }

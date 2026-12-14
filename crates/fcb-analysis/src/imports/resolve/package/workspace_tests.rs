@@ -13,7 +13,7 @@ fn manifest(path: &[u8], source: &[u8], file: u64) -> CapturedPackageManifest {
     CapturedPackageManifest::build(path, source, request(file), &resources(),
         ResourceAllocationId::new(file).unwrap(), || false).unwrap()
 }
-fn imports(path: &[u8], source: &[u8]) -> CapturedImports {
+fn imports<'source>(path: &[u8], source: &'source [u8]) -> CapturedImports<'source> {
     CapturedImports::build(source, request(1), QueryGeneration::new(owner(), 1).unwrap(),
         ImportLanguage::from_path(path).unwrap(), 32, &resources(),
         ResourceAllocationId::new(1).unwrap(), || false).unwrap()

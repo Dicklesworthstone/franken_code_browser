@@ -500,6 +500,69 @@ enum AtlasReaderCurrentComparisonScope: Equatable, Sendable {
             && searchableSelection?.matchingBracket != nil
     }
 
+    var enclosingSelectionID: UUID? {
+        guard canSelectOriginalBytes, coordinator.supportsEnclosingBlock, textSelectionTask == nil else { return nil }
+        if let selected = currentByteSelection { return selected.id }
+        guard let selected = searchableSelection, !selected.containsReplacements else { return nil }
+        return selected.id
+    }
+
+    var enclosingCaretID: UUID? {
+        guard canSelectOriginalBytes, !hasTextSelectionIntent, textSelectionTask == nil,
+              coordinator.supportsTextSelection, coordinator.supportsEnclosingBlock else { return nil }
+        return caretIntent?.id
+    }
+
+    /// A point, text selection or cross-page range may seed the first expansion.
+    /// Later actions use the actual installed range and climb one level at a time.
+    @discardableResult func selectEnclosingBlock(id: UUID) -> Bool {
+        guard let source, let page else { return false }
+        let displayed = navigation
+        let selected: AtlasReaderByteSelection?
+        let caret: CaretIntent?
+        if enclosingSelectionID == id {
+            caret = nil
+            if let bytes = currentByteSelection { selected = bytes }
+            else if let text = searchableSelection {
+                selected = try? AtlasReaderByteSelection(identity: text.identity,
+                    start: text.originalStart, end: text.originalEnd)
+            } else { return false }
+            guard selected != nil else { return false }
+        } else if enclosingCaretID == id {
+            selected = nil
+            caret = caretIntent
+        } else { return false }
+        let ticket = begin(delimiter: true)
+        notice = "Finding the smallest enclosing bracketed block…"
+        task = Task {
+            do {
+                let seed: AtlasReaderByteSelection
+                if let selected { seed = selected }
+                else if let caret {
+                    seed = try await coordinator.originalBookmark(page: page, location: caret.location)
+                    guard operation == ticket, !Task.isCancelled, caretIntent?.id == id else {
+                        throw AtlasReaderError.canceled
+                    }
+                } else { throw AtlasReaderError.invalidInput }
+                let result = try await coordinator.enclosingBlock(seed)
+                guard operation == ticket, !Task.isCancelled, busy, delimiterWork,
+                      self.source === source, navigation == displayed,
+                      self.page?.identity.matches(seed.identity) == true,
+                      textSelection?.id == id || currentByteSelection?.id == id || caretIntent?.id == id else {
+                    throw AtlasReaderError.canceled
+                }
+                if let block = result.selection { installByteSelection(block) }
+                notice = result.notice
+                finish(ticket)
+            } catch AtlasReaderError.engine("DELIMITER_INVALID_SELECTION") {
+                guard operation == ticket, !Task.isCancelled else { return }
+                notice = "Select complete characters or place a bookmark between characters to expand a block."
+                finish(ticket)
+            } catch { fail(error, ticket: ticket) }
+        }
+        return true
+    }
+
     enum MatchingBracketAction { case jump, selectBlock }
 
     private enum BracketOrigin {

@@ -90,6 +90,10 @@ char *fcb_reader_matching_delimiter(uint64_t handle, uint64_t start, uint64_t en
     assert(handle == fixture_handle && start == UINT64_MAX - 2 && end == UINT64_MAX - 1);
     return reference_reply("{\"delimiter_fixture\":true}");
 }
+char *fcb_reader_enclosing_block(uint64_t handle, uint64_t start, uint64_t end) {
+    assert(handle == fixture_handle && start == UINT64_MAX - 3 && end == UINT64_MAX);
+    return reference_reply("{\"enclosing_fixture\":true}");
+}
 char *fcb_reader_references(uint64_t handle, uint64_t generation,
     const char *name, uint64_t max_items) {
     assert(handle == fixture_handle && generation == UINT64_MAX);

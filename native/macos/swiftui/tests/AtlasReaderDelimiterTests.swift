@@ -66,8 +66,8 @@ private final class BracketFixture: @unchecked Sendable {
     let gate = DispatchSemaphore(value: 0)
     let raw: [UInt8]
 
-    init(padding: Int = 70_000) {
-        raw = Array(("(" + String(repeating: "x", count: padding) + ")").utf8)
+    init(padding: Int = 70_000, nested: Bool = false) {
+        raw = Array(((nested ? "([" : "(") + String(repeating: "x", count: padding) + (nested ? "])" : ")")).utf8)
     }
 
     private func locked<Value>(_ body: () -> Value) -> Value { lock.lock(); defer { lock.unlock() }; return body() }
@@ -152,6 +152,24 @@ private final class BracketFixture: @unchecked Sendable {
                 return bracketJSON(bracketReceipt(owner: behavior.1 == .wrongIdentity ? owner + 1 : owner,
                     length: UInt64(raw.count), start: start, end: end,
                     mate: state == "matched" ? (mate, mate + 1) : nil, state: state))
+            }, enclosingBlock: { [self] owner, start, end in
+                precondition(!Thread.isMainThread)
+                let current = locked { mode }
+                let length = UInt64(raw.count)
+                var wire = bracketReceipt(owner: current == .wrongIdentity ? owner + 1 : owner,
+                    length: length, start: start, end: end, mate: nil)
+                wire["command"] = "enclosing-block"
+                wire.removeValue(forKey: "matching_range")
+                if start == 0 && end == length {
+                    wire["delimiter_state"] = "unmatched"
+                    wire["block_range"] = NSNull()
+                    wire["delimiter_pair"] = NSNull()
+                } else {
+                    let outer = start == 1 && end == length - 1
+                    wire["block_range"] = ["start": outer ? "0" : "1", "end": String(outer ? length : length - 1)]
+                    wire["delimiter_pair"] = current == .wrongMate ? "{}" : (outer ? "()" : "[]")
+                }
+                return bracketJSON(wire)
             })
     }
 }
@@ -186,6 +204,7 @@ private final class BracketFixture: @unchecked Sendable {
         try sourceLimitAdmission()
         await navigatesAcrossPagesAndBack()
         await selectsMatchedBlockAcrossPages()
+        await expandsTextAndCursorAcrossPages()
         choosesCompleteBracketBesideCaret()
         await matchesFromCaretAndRejectsStaleActions()
         await navigatesBeyondFormerLimitAndPreservesAcceptedSelection()
@@ -383,6 +402,55 @@ private final class BracketFixture: @unchecked Sendable {
               "selecting from the closing bracket reversed the range or navigated")
     }
 
+    private static func expandsTextAndCursorAcrossPages() async {
+        let fixture = BracketFixture(nested: true), model = await open(fixture)
+        defer { model.close() }
+        let id = await select(model, NSRange(location: 14, length: 3))
+        let nav = model.navigation, source = model.source!, length = UInt64(fixture.raw.count)
+        check(!model.canGoToMatchingBracket && model.enclosingSelectionID == id,
+              "ordinary text could not seed block expansion")
+        for mode in [BracketFixture.Mode.wrongIdentity, .wrongMate] {
+            fixture.setMode(mode)
+            check(model.selectEnclosingBlock(id: id), "verification refused before the worker")
+            await wait("invalid expansion did not drain") { !model.busy }
+            check(model.textSelection?.id == id && model.currentByteSelection == nil,
+                  "unverified endpoint replaced the text selection")
+        }
+        fixture.setMode(.matched)
+        let windows = fixture.calls.windows
+        check(model.selectEnclosingBlock(id: id), "valid expansion did not start")
+        await wait("cross-page expansion did not drain") { !model.busy }
+        check(model.currentByteSelection?.start == 1 && model.currentByteSelection?.end == length - 1
+              && fixture.calls.windows == windows + 2 && !model.canGoBack && model.navigation == nav,
+              "first expansion failed to verify both endpoints or changed pages")
+        let inner = model.currentByteSelection!.id
+        check(!model.selectEnclosingBlock(id: id) && model.selectEnclosingBlock(id: inner),
+              "a stale selection survived or an accepted byte selection could not expand")
+        await wait("parent expansion did not drain") { !model.busy }
+        check(model.currentByteSelection?.start == 0 && model.currentByteSelection?.end == length,
+              "parent excluded a bracket")
+        let outer = model.currentByteSelection!.id
+        check(model.selectEnclosingBlock(id: outer), "outermost block request failed")
+        await wait("outermost block did not return") { !model.busy }
+        check(model.currentByteSelection?.id == outer && model.notice.contains("No larger"),
+              "missing parent destroyed the accepted outer selection")
+        model.clearOriginalByteSelection()
+        model.updateCaret(source: source, navigation: nav, location: 42)
+        check(model.selectEnclosingBlock(id: model.enclosingCaretID!), "interior caret could not expand")
+        await wait("interior caret did not expand") { !model.busy }
+        check(model.currentByteSelection?.start == 1 && model.currentByteSelection?.end == length - 1
+              && fixture.calls.opened == 1 && model.navigation == nav,
+              "cursor expansion changed pages or reopened the source")
+        fixture.blockWindow()
+        check(model.selectEnclosingBlock(id: model.currentByteSelection!.id), "blocked expansion did not start")
+        await wait("first endpoint did not block") { fixture.calls.blocked == 1 }
+        model.updateTextSelection(source: source, navigation: nav, range: NSRange(location: 32, length: 2))
+        fixture.gate.signal()
+        await wait("newer text selection did not resolve") { !model.busy && model.textSelection?.text == "xx" }
+        check(model.currentByteSelection == nil && model.navigation == nav,
+              "an obsolete block replaced the newer selection")
+    }
+
     private static func navigatesBeyondFormerLimitAndPreservesAcceptedSelection() async {
         let fixture = BracketFixture(padding: 600_000), model = await open(fixture)
         defer { model.close() }
@@ -492,5 +560,7 @@ private final class BracketFixture: @unchecked Sendable {
         let supplied = try AtlasSuppliedReaderSource(root: "/project", path: "source", text: "()")
         check(fixture.transport.importing(supplied).matchingDelimiter != nil,
               "supplied-source adapter dropped retained bracket navigation")
+        check(fixture.transport.importing(supplied).enclosingBlock != nil,
+              "supplied-source adapter dropped retained block selection")
     }
 }

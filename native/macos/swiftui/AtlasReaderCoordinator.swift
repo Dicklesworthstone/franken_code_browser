@@ -32,6 +32,7 @@ struct AtlasReaderTransport: Sendable {
     let textSelection: AtlasReaderTextSelectionTransport?
     /// Bounded lexical bracket navigation over this exact retained capture.
     let matchingDelimiter: (@Sendable (UInt64, UInt64, UInt64) -> String?)?
+    let enclosingBlock: (@Sendable (UInt64, UInt64, UInt64) -> String?)?
 
     init(create: @escaping @Sendable () -> UInt64,
          open: @escaping @Sendable (UInt64, String, UInt64) -> String?,
@@ -46,7 +47,8 @@ struct AtlasReaderTransport: Sendable {
          comparison: AtlasReaderComparisonTransport? = nil,
          references: AtlasReaderReferencesTransport? = nil,
          textSelection: AtlasReaderTextSelectionTransport? = nil,
-         matchingDelimiter: (@Sendable (UInt64, UInt64, UInt64) -> String?)? = nil) {
+         matchingDelimiter: (@Sendable (UInt64, UInt64, UInt64) -> String?)? = nil,
+         enclosingBlock: (@Sendable (UInt64, UInt64, UInt64) -> String?)? = nil) {
         self.create = create; self.open = open; self.window = window; self.lines = lines
         self.cancel = cancel; self.close = close; self.retirementFailed = retirementFailed
         self.fork = fork
@@ -55,6 +57,7 @@ struct AtlasReaderTransport: Sendable {
         self.references = references
         self.textSelection = textSelection
         self.matchingDelimiter = matchingDelimiter
+        self.enclosingBlock = enclosingBlock
         self.position = position
     }
 }
@@ -285,6 +288,7 @@ private final class AtlasReaderSession: @unchecked Sendable {
     var supportsTextSelection: Bool { (session?.transport ?? transport).textSelection != nil }
     var supportsIdentifierAtCaret: Bool { (session?.transport ?? transport).textSelection?.identifier != nil }
     var supportsMatchingDelimiter: Bool { (session?.transport ?? transport).matchingDelimiter != nil }
+    var supportsEnclosingBlock: Bool { (session?.transport ?? transport).enclosingBlock != nil }
     var canFork: Bool { session?.transport.fork != nil && info != nil }
     var supportsComparison: Bool {
         guard let info else { return false }
@@ -680,6 +684,20 @@ private final class AtlasReaderSession: @unchecked Sendable {
         })
     }
 
+    /// Resolve one adjacent grapheme through the retained page decoder, using
+    /// its exact shared edge as the bookmark. No native offset is a byte index.
+    func originalBookmark(page: AtlasReaderPage, location: Int) async throws -> AtlasReaderByteSelection {
+        let neighbor = try await resolveTextSelection(page: page, choosingRange: {
+            let text = page.text as NSString
+            guard location >= 0, location <= text.length, text.length > 0 else { return nil }
+            let range = text.rangeOfComposedCharacterSequence(at: min(location, text.length - 1))
+            return location == range.location || location == NSMaxRange(range) ? range : nil
+        })
+        guard let neighbor, !neighbor.containsReplacements else { throw AtlasReaderError.invalidInput }
+        let offset = location == neighbor.nativeRange.location ? neighbor.originalStart : neighbor.originalEnd
+        return try AtlasReaderByteSelection(identity: neighbor.identity, start: offset, end: offset)
+    }
+
     private func resolveTextSelection(page: AtlasReaderPage,
         choosingRange: @escaping @Sendable () -> NSRange?) async throws -> AtlasReaderTextSelection? {
         try Task.checkCancellation()
@@ -759,6 +777,39 @@ private final class AtlasReaderSession: @unchecked Sendable {
                     let json = match(source.handle, selection.originalStart, selection.originalEnd)
                     guard !flag.isCanceled else { throw AtlasReaderError.canceled }
                     return try AtlasReaderDelimiterMatch.decode(json, selection: selection)
+                }
+            }, onCancel: { flag.cancel(); source.cancel() })
+            try Task.checkCancellation()
+            guard session === source, operation == ticket, !flag.isCanceled,
+                  info?.identity.matches(original.identity) == true else { throw AtlasReaderError.canceled }
+            cancellation = nil
+            return result
+        } catch {
+            if operation == ticket { cancellation = nil }
+            throw Self.readerError(error)
+        }
+    }
+
+    /// Both bracket endpoints are checked against tiny independent retained
+    /// windows on the same worker. Neither window replaces the displayed page.
+    func enclosingBlock(_ selected: AtlasReaderByteSelection) async throws -> AtlasReaderBlockExpansion {
+        try Task.checkCancellation()
+        guard let source = session, let original = info, selected.identity.matches(original.identity),
+              let expand = source.transport.enclosingBlock else { throw AtlasReaderError.unavailable }
+        cancel()
+        let ticket = UUID(), flag = AtlasSearchCancellation()
+        operation = ticket; cancellation = flag
+        do {
+            let result = try await withTaskCancellationHandler(operation: {
+                try await io.perform(cancellation: flag, keepingAlive: [source]) {
+                    let json = expand(source.handle, selected.start, selected.end)
+                    guard !flag.isCanceled else { throw AtlasReaderError.canceled }
+                    return try AtlasReaderDelimiterMatch.expansion(json, selected: selected) { offset in
+                        guard !flag.isCanceled else { throw AtlasReaderError.canceled }
+                        let window = source.transport.window(source.handle, offset, 4)
+                        guard !flag.isCanceled else { throw AtlasReaderError.canceled }
+                        return try AtlasReaderPage.decode(window, info: original, request: .window(offset: offset, bytes: 4))
+                    }
                 }
             }, onCancel: { flag.cancel(); source.cancel() })
             try Task.checkCancellation()

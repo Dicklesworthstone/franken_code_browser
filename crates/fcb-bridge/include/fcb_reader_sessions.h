@@ -299,6 +299,16 @@ char *fcb_reader_identifier_at_caret(uint64_t handle, uint64_t window_start,
  * the existing handle epoch; free every non-null JSON with fcb_free_string. */
 char *fcb_reader_matching_delimiter(uint64_t handle, uint64_t start, uint64_t end);
 
+/* Find the smallest lexical pair strictly containing the selected original
+ * bytes. Repeat on the returned range to expand to its parent. Empty ranges
+ * are bookmarks and must lie between the two brackets. Split scalars and
+ * BOM bytes are invalid. Same limits, evidence, cancellation and ownership
+ * as matching_delimiter. Command "enclosing-block" echoes selected_range.
+ * When delimiter_state is "matched", block_range includes both ends and
+ * delimiter_pair is "()", "[]" or "{}". Both fields are explicitly null
+ * for "unmatched" (no larger block) or "mismatched" (inconsistent nesting). */
+char *fcb_reader_enclosing_block(uint64_t handle, uint64_t start, uint64_t end);
+
 /* cancel invalidates in-flight work, leaving the capture available afterward.
  * It is cooperative, not interruption of an OS syscall or rollback of already
  * accepted state. Retry only after the current worker call has returned.

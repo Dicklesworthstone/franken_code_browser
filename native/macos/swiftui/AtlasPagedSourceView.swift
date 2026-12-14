@@ -488,6 +488,9 @@ import AppKit
                             .font(.caption2).foregroundStyle(.secondary)
                     }
                     Spacer(minLength: 4)
+                    Button("Expand to enclosing block") { model.selectEnclosingBlock(id: selected.id) }
+                        .disabled(model.enclosingSelectionID != selected.id)
+                        .help("Grow this original-byte range to the next larger pair of code brackets across pages. Repeat to select an outer block.")
                     Button("Go to range start") {
                         model.offsetInput = String(selected.start)
                         model.goToByte()
@@ -504,12 +507,15 @@ import AppKit
                         .lineLimit(3).textSelection(.enabled)
                     Spacer(minLength: 4)
                     if let selected = model.textSelection {
-                        Button("Go to matching bracket") { model.goToMatchingBracket(selectionID: selected.id) }
-                            .disabled(!model.canGoToMatchingBracket)
-                            .help("Select one parenthesis, square bracket, or brace. Uses lexical structure across the complete retained source and skips comments and strings; the result is a candidate, without compiler semantics.")
-                        Button("Select matched block") { model.useMatchingBracket(.selectBlock, selectionID: selected.id) }
-                            .disabled(!model.canGoToMatchingBracket)
-                            .help("Select the original bytes between the two brackets, including both ends, even across pages. Export uses the selected byte range. Keep accepts passages up to 256 KiB.")
+                        Menu("Brackets") {
+                            Button("Select enclosing block") { model.selectEnclosingBlock(id: selected.id) }
+                                .disabled(model.enclosingSelectionID != selected.id)
+                            Button("Go to matching bracket") { model.goToMatchingBracket(selectionID: selected.id) }
+                                .disabled(!model.canGoToMatchingBracket)
+                            Button("Select matched block") { model.useMatchingBracket(.selectBlock, selectionID: selected.id) }
+                                .disabled(!model.canGoToMatchingBracket)
+                        }
+                        .help("Select the smallest code bracket pair around this selection. Select a single bracket to jump to its mate or select the matched block. Brackets inside comments and strings are ignored.")
                         Menu("Search selection") {
                             Button("Find text in this file") { model.findSelectedText(selectionID: selected.id) }
                                 .disabled(!model.canFindSelectedText)
@@ -846,14 +852,18 @@ import AppKit
                     }
                 if !showsHex {
                     let caretID = model.bracketCaretID
+                    let enclosingID = model.enclosingCaretID
                     Menu("Brackets at cursor") {
+                        if let enclosingID {
+                            Button("Select enclosing block") { model.selectEnclosingBlock(id: enclosingID) }
+                        }
                         if let caretID {
                             Button("Go to matching bracket") { model.useMatchingBracket(.jump, caretID: caretID) }
                             Button("Select matched block") { model.useMatchingBracket(.selectBlock, caretID: caretID) }
                         }
                     }
-                    .disabled(caretID == nil)
-                    .help("Place the cursor beside a visible bracket to jump to its mate or select the complete block across pages. When two brackets touch, the bracket after the cursor takes priority.")
+                    .disabled(caretID == nil && enclosingID == nil)
+                    .help("Select the smallest block around the cursor. Beside a bracket you can also jump to its mate or select that pair. When two brackets touch, the bracket after the cursor takes priority.")
                 }
                 if findDeclarations != nil || searchProject != nil {
                     Menu("Search at cursor") {
