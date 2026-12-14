@@ -18,6 +18,7 @@
 #[path = "file_finder_session.rs"]
 pub mod finder;
 mod document_links;
+mod atlas_page;
 pub use document_links::{CatalogDocumentLinkSelection, CatalogReaderAcceptance, FIRST_CATALOG_LINK_FILE_ID, MAX_CATALOG_READER_RECEIPTS};
 mod content_search;
 pub use content_search::{CatalogContentSearchError, CatalogContentSearchMode, CatalogContentSearchOptions,
@@ -98,6 +99,7 @@ impl CatalogDiscoveryPolicy {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CatalogSessionError {
     App(AppError), Source(SourceError), Rules(RuleError), Reader(ReaderSessionError),
+    Atlas(fcb::map::AtlasError), Layout(fcb::map::LayoutError),
     InvalidLimits, ForeignOwner, StalePage, MissingFile, NoMorePages,
     StaleReaderReceipt, ReaderReceiptMismatch, OriginCaptureChanged, UnsupportedDocumentLink,
     LinkTargetNotRetained, AmbiguousLinkTarget,
@@ -106,7 +108,7 @@ pub enum CatalogSessionError {
 impl CatalogSessionError {
     pub fn is_canceled(self) -> bool {
         match self {
-            Self::Canceled | Self::Source(SourceError::Canceled) | Self::Rules(RuleError::Source(SourceError::Canceled))
+            Self::Canceled | Self::Atlas(fcb::map::AtlasError::Canceled) | Self::Source(SourceError::Canceled) | Self::Rules(RuleError::Source(SourceError::Canceled))
                 | Self::Reader(ReaderSessionError::Canceled | ReaderSessionError::Source(SourceError::Canceled)) => true,
             Self::App(error) => error.is_canceled(),
             Self::Reader(ReaderSessionError::Host(HostError::App(error)) | ReaderSessionError::App(error)) => error.is_canceled(),
@@ -119,6 +121,7 @@ impl std::fmt::Display for CatalogSessionError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::App(e) => write!(f, "{e}"), Self::Source(e) => write!(f, "{e}"), Self::Rules(e) => write!(f, "{e}"), Self::Reader(e) => write!(f, "{e}"),
+            Self::Atlas(e) => write!(f, "{e}"), Self::Layout(e) => write!(f, "{e}"),
             Self::InvalidLimits => f.write_str("CATALOG_SESSION_INVALID_LIMITS"),
             Self::ForeignOwner => f.write_str("CATALOG_SESSION_FOREIGN_OWNER"),
             Self::StalePage => f.write_str("CATALOG_SESSION_STALE_PAGE"),
@@ -141,6 +144,8 @@ impl From<SourceError> for CatalogSessionError { fn from(e: SourceError) -> Self
 impl From<RuleError> for CatalogSessionError { fn from(e: RuleError) -> Self { Self::Rules(e) } }
 impl From<ReaderSessionError> for CatalogSessionError { fn from(e: ReaderSessionError) -> Self { Self::Reader(e) } }
 impl From<OutputError> for CatalogSessionError { fn from(e: OutputError) -> Self { Self::App(e.into()) } }
+impl From<fcb::map::AtlasError> for CatalogSessionError { fn from(e: fcb::map::AtlasError) -> Self { Self::Atlas(e) } }
+impl From<fcb::map::LayoutError> for CatalogSessionError { fn from(e: fcb::map::LayoutError) -> Self { Self::Layout(e) } }
 
 struct CatalogFile { id: FileId, path: NormalizedPath, observed_bytes: u64 }
 // A session-local metadata identity in a namespace separate from FileId. It is

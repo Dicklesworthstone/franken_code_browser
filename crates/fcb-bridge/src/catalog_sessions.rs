@@ -56,7 +56,7 @@ impl AccessError {
 }
 
 pub(super) enum Command {
-    Info, Page { page: u64 }, Advance { after_page: u64 }, Stop,
+    Info, Page { page: u64 }, AtlasPage { page: u64 }, Advance { after_page: u64 }, Stop,
 }
 struct Permit(Arc<AtomicUsize>);
 impl Drop for Permit { fn drop(&mut self) { self.0.fetch_sub(1, Ordering::AcqRel); } }
@@ -153,6 +153,7 @@ impl CatalogSessions {
         let result = match command {
             Command::Info => session.info(&mut stop),
             Command::Page { page } => session.page(page, &mut stop),
+            Command::AtlasPage { page } => session.atlas_page(page, &mut stop),
             Command::Advance { after_page } => session.advance(after_page, &mut stop),
             Command::Stop => session.stop(&mut stop),
         };

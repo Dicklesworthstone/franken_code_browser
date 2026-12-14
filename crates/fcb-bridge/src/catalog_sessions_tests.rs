@@ -384,3 +384,73 @@ fn linked_capture_receipts_follow_installation_across_both_final_cancellation_bo
     readers.close(back).unwrap(); readers.close(accepted).unwrap();
     readers.close(origin).unwrap(); catalogs.close(handle).unwrap();
 }
+
+
+#[test]
+fn atlas_pages_replay_without_advancing_or_widening_discovery() {
+    let root = root();
+    for i in 0..600 { fs::write(root.join(format!("batch-{i:04}.rs")), b"source").unwrap(); }
+    let catalogs = CatalogSessions::new();
+    let handle = catalogs.create().unwrap();
+    catalogs.open_with_policy(handle, &root, CatalogDiscoveryPolicy::IncludeExcluded, || false).unwrap();
+    let before = info(&catalogs, handle);
+    let first = catalogs.execute(handle, Command::AtlasPage { page: 1 }, || false).unwrap();
+    for expected in ["\"command\":\"atlas-page\"", "\"atlas_is_full_scope\":false",
+        "\"policy\":\"all-regular-files/no-rule-files-v1\"", "\"discovery_scope\":\"workspace\"",
+        "\"discovery_source_bytes_read\":\"0\""] { assert!(first.as_str().contains(expected)); }
+    assert_eq!(number(first.as_str(), "owner"), handle);
+    assert_eq!(number(first.as_str(), "page_id"), 1);
+    assert!((1..=256).contains(&number(first.as_str(), "atlas_files")));
+    let replay = catalogs.execute(handle, Command::AtlasPage { page: 1 }, || false).unwrap();
+    assert_eq!(first.as_str(), replay.as_str());
+    assert_eq!(before, info(&catalogs, handle));
+    catalogs.execute(handle, Command::Advance { after_page: 1 }, || false).unwrap();
+    let after = info(&catalogs, handle);
+    let second = catalogs.execute(handle, Command::AtlasPage { page: 2 }, || false).unwrap();
+    assert_eq!(number(second.as_str(), "page_id"), 2);
+    assert_eq!(number(second.as_str(), "after_page"), 1);
+    let recovered = catalogs.execute(handle, Command::Advance { after_page: 1 }, || false).unwrap();
+    assert_eq!(number(recovered.as_str(), "page_id"), 2);
+    assert_eq!(after, info(&catalogs, handle));
+    catalogs.close(handle).unwrap();
+}
+
+
+#[test]
+fn atlas_page_projection_respects_handle_epoch_and_retained_page_admission() {
+    let catalogs = CatalogSessions::new();
+    let empty = catalogs.create().unwrap();
+    assert!(matches!(catalogs.execute(empty, Command::AtlasPage { page: 1 }, || false), Err(AccessError::NotOpen)));
+    assert!(matches!(catalogs.execute(u64::MAX, Command::AtlasPage { page: 1 }, || false), Err(AccessError::Unknown)));
+    catalogs.close(empty).unwrap();
+    let root = root();
+    for i in 0..1300 { fs::write(root.join(format!("batch-{i:04}.rs")), b"source").unwrap(); }
+    let handle = opened(&catalogs, &root);
+    let before = info(&catalogs, handle);
+    assert!(catalogs.execute(handle, Command::AtlasPage { page: 1 }, || true).is_err());
+    let mut polls = 0;
+    let canceled = catalogs.execute(handle, Command::AtlasPage { page: 1 }, || {
+        polls += 1;
+        if polls == 2 { catalogs.cancel(handle).unwrap(); }
+        false
+    });
+    assert!(matches!(canceled, Err(AccessError::Canceled)));
+    assert_eq!(before, info(&catalogs, handle));
+    let cell = catalogs.get(handle).unwrap();
+    let held = cell.state.lock().unwrap();
+    assert!(matches!(catalogs.execute(handle, Command::AtlasPage { page: 1 }, || false), Err(AccessError::Busy)));
+    drop(held);
+    drop(cell);
+    for after_page in 1..5 {
+        catalogs.execute(handle, Command::Advance { after_page }, || false).unwrap();
+    }
+    for page in [0, 1, u64::MAX] {
+        assert!(matches!(catalogs.execute(handle, Command::AtlasPage { page }, || false),
+            Err(AccessError::Catalog(CatalogSessionError::StalePage))));
+    }
+    let retained = catalogs.execute(handle, Command::AtlasPage { page: 5 }, || false).unwrap();
+    assert_eq!(number(retained.as_str(), "page_id"), 5);
+    assert!(number(retained.as_str(), "retained_files") <= 1024);
+    catalogs.close(handle).unwrap();
+    assert!(matches!(catalogs.execute(handle, Command::AtlasPage { page: 5 }, || false), Err(AccessError::Unknown)));
+}

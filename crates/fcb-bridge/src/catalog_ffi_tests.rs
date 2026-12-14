@@ -51,7 +51,7 @@ fn actual_catalog_c_api_opens_raw_named_utf16_rows_and_owns_returned_data() {
 #[test]
 fn c_catalog_errors_are_bounded_and_empty_complete_is_not_failed_open() {
     let _guard = FFI_TEST_LOCK.lock().unwrap();
-    for pointer in [fcb_catalog_info(u64::MAX), fcb_catalog_page(u64::MAX, 1),
+    for pointer in [fcb_catalog_info(u64::MAX), fcb_catalog_page(u64::MAX, 1), fcb_catalog_atlas_page(u64::MAX, 1),
         fcb_catalog_advance(u64::MAX, 1), fcb_catalog_stop(u64::MAX),
         fcb_catalog_open_reader(u64::MAX, u64::MAX, 1, 1, 1024),
         fcb_catalog_open_document_link(u64::MAX, 1, 2, 1, 1, 1, 1, 1024),
@@ -80,6 +80,7 @@ fn c_catalog_signatures_match_the_public_header() {
     let _: unsafe extern "C" fn(u64, *const c_char) -> *mut c_char = fcb_catalog_open;
     let _: extern "C" fn(u64) -> *mut c_char = fcb_catalog_info;
     let _: extern "C" fn(u64, u64) -> *mut c_char = fcb_catalog_page;
+    let _: extern "C" fn(u64, u64) -> *mut c_char = fcb_catalog_atlas_page;
     let _: extern "C" fn(u64, u64) -> *mut c_char = fcb_catalog_advance;
     let _: extern "C" fn(u64) -> *mut c_char = fcb_catalog_stop;
     let _: extern "C" fn(u64, u64, u64, u64, u64) -> *mut c_char = fcb_catalog_open_reader;
@@ -89,7 +90,7 @@ fn c_catalog_signatures_match_the_public_header() {
     let _: extern "C" fn(u64) -> u8 = fcb_catalog_close;
     let header = include_str!("../include/fcb_project_catalog.h");
     for symbol in ["fcb_catalog_create", "fcb_catalog_open", "fcb_catalog_info", "fcb_catalog_page",
-        "fcb_catalog_advance", "fcb_catalog_stop", "fcb_catalog_open_reader", "fcb_catalog_open_document_link",
+        "fcb_catalog_atlas_page", "fcb_catalog_advance", "fcb_catalog_stop", "fcb_catalog_open_reader", "fcb_catalog_open_document_link",
         "fcb_catalog_open_verified_document_link", "fcb_catalog_cancel", "fcb_catalog_close"] {
         assert_eq!(header.matches(&format!("{symbol}(")).count(), 1, "{symbol}");
     }
@@ -277,4 +278,31 @@ fn catalog_policy_bypasses_malformed_ignore_configuration_and_rejects_unknown_po
 
     let _: unsafe extern "C" fn(u64, *const c_char, u64) -> *mut c_char = fcb_catalog_open_with_policy;
     assert_eq!(include_str!("../include/fcb_project_catalog.h").matches("fcb_catalog_open_with_policy(").count(), 1);
+}
+
+
+#[test]
+fn c_atlas_page_keeps_raw_identity_and_delivered_geometry_after_cursor_close() {
+    let _guard = FFI_TEST_LOCK.lock().unwrap();
+    let root = root();
+    fs::write(root.join(OsString::from_vec(b"batch-\xff.rs".to_vec())), b"first\n").unwrap();
+    let croot = CString::new(root.to_str().unwrap()).unwrap();
+    let handle = fcb_catalog_create(); assert_ne!(handle, 0);
+    assert!(take(fcb_catalog_atlas_page(handle, 1)).contains("CATALOG_HANDLE_NOT_OPEN"));
+    assert!(take(unsafe { fcb_catalog_open(handle, croot.as_ptr()) }).contains("\"status\":\"ok\""));
+    let before = take(fcb_catalog_info(handle));
+    assert!(take(fcb_catalog_atlas_page(handle, 0)).contains("CATALOG_SESSION_STALE_PAGE"));
+    assert!(take(fcb_catalog_atlas_page(handle, 2)).contains("CATALOG_SESSION_STALE_PAGE"));
+    let pointer = fcb_catalog_atlas_page(handle, 1);
+    assert!(!pointer.is_null());
+    assert_eq!(before, take(fcb_catalog_info(handle)));
+    assert_eq!(fcb_catalog_close(handle), 1);
+    let projected = take(pointer);
+    for expected in ["\"command\":\"atlas-page\"", "\"atlas_files\":\"1\"",
+        "\"atlas_is_full_scope\":false", "\"discovery_complete\":true",
+        "\"world\":", "\"files\":[", "\"discovery_source_bytes_read\":\"0\"",
+        "62617463682dff2e7273"] {
+        assert!(projected.contains(expected), "{expected}: {projected}");
+    }
+    assert!(take(fcb_catalog_atlas_page(handle, 1)).contains("CATALOG_HANDLE_UNKNOWN"));
 }

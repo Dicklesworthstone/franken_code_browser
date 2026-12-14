@@ -85,6 +85,14 @@ pub extern "C" fn fcb_catalog_info(handle: u64) -> *mut c_char {
 pub extern "C" fn fcb_catalog_page(handle: u64, page: u64) -> *mut c_char {
     reply(|| answer(handle, |catalogs| catalogs.execute(handle, Command::Page { page }, || false)))
 }
+/// Project exactly one retained discovery page into bounded atlas geometry.
+/// This never advances the walker or reads source. The session/page proof and
+/// original root grant remain authoritative; eviction refuses before layout.
+/// Whole-walk completion is independent of the explicitly page-local atlas.
+#[unsafe(no_mangle)]
+pub extern "C" fn fcb_catalog_atlas_page(handle: u64, page: u64) -> *mut c_char {
+    reply(|| answer(handle, |catalogs| catalogs.execute(handle, Command::AtlasPage { page }, || false)))
+}
 /// Advance after the current page, or replay its already consumed successor.
 #[unsafe(no_mangle)]
 pub extern "C" fn fcb_catalog_advance(handle: u64, after_page: u64) -> *mut c_char {

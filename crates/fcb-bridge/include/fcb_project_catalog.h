@@ -173,6 +173,32 @@ char *fcb_catalog_info(uint64_t handle);
  */
 char *fcb_catalog_page(uint64_t handle, uint64_t page);
 
+/* Project exactly one retained page into bounded atlas geometry. This is a
+ * replay-only metadata operation: it neither advances discovery nor reads any
+ * source payload. Use the existing advance(after_page) contract to discover a
+ * successor, then request its atlas. Page zero, future or evicted pages refuse;
+ * closed/foreign handles never acquire another session's row authority.
+ *
+ * Successful JSON retains schema fcb.project-catalog-session/1, command
+ * "atlas-page", exact owner/page/scope/policy and CURRENT discovery/retention
+ * counters. atlas_is_full_scope is always false: discovery_complete describes
+ * the whole walker, never coverage of this page's map. atlas_files is the
+ * number of projected files (at most 256); empty pages may still have more=true.
+ * The world and each file's x/y/w/h are finite bounded geometry from the shared
+ * map engine. IDs/path/observed_bytes name the same immutable retained rows.
+ * Geometry is deterministic within this page, not a global workspace order.
+ *
+ * Hosts must replace batch-local map/residency identity atomically, retain the
+ * original project grant, and keep transient batch cameras out of semantic
+ * folder history. This endpoint is not an accepted frame or source capture.
+ * Source activation still requires the existing retained page/file proof or
+ * an independently admitted scoped capture. Cancellation observes the handle's
+ * epoch; delivered output remains independent after close. Worker-only; free
+ * every non-null result exactly once with fcb_free_string. The existing 1 MiB
+ * response bound and four-page retention apply.
+ */
+char *fcb_catalog_atlas_page(uint64_t handle, uint64_t page);
+
 /* If after_page is latest, consume one batch and retain its successor. If that
  * successor already exists and is retained, replay it without another walk.
  * Future/evicted cursors fail. The consumed page is retained BEFORE delivery;
