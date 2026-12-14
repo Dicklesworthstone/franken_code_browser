@@ -20,9 +20,66 @@ pub fn scan_regex_text(text: &str, pattern: &RegexPattern, options: RegexOptions
 
 pub(super) fn scan_text(text: &str, pattern: &RegexPattern, options: RegexOptions,
     canceled: &mut impl FnMut() -> bool) -> Result<RegexResult, RegexError> {
-    scan_window(text, pattern, options, WindowContext {
+    // Only a fully decoded, admitted domain reaches this point. In particular,
+    // a malformed suffix or a byte cutoff can never become a negative proof.
+    let mut spent = 0;
+    match excluded(text, pattern, None, &mut spent, options.max_transitions, canceled) {
+        Ok(false) => {}
+        outcome => {
+            let mut result = RegexResult::empty(outcome.err().unwrap_or(RegexCoverage::Complete), options);
+            result.transitions = spent;
+            result.scanned_bytes = text.len() as u64;
+            return Ok(result);
+        }
+    }
+    let remaining = RegexOptions { max_transitions: options.max_transitions - spent, ..options };
+    let mut result = scan_window(text, pattern, remaining, WindowContext {
         at_start: true, at_end: true, previous: None, start_at: 0, starts_before: text.len(),
-    }, canceled)
+    }, canceled)?;
+    result.transitions += spent;
+    Ok(result)
+}
+
+/// A missing first trigram rules out a necessary literal. A hit requires
+/// exact verification. Stream windows include all lookahead, while complete
+/// captures can use the same proof even for unbounded-width expressions.
+/// Replay is independent of remaining work. The worst-case comparison cost
+/// must fit a quarter of the normal instruction count on this same input.
+pub(super) fn excluded(text: &str, pattern: &RegexPattern, scalar_count: Option<usize>,
+    spent: &mut u64, limit: u64, canceled: &mut impl FnMut() -> bool) -> Result<bool, RegexCoverage> {
+    let probes = pattern.literal_probe_count();
+    if probes == 0 || text.len() < 64 { return Ok(false); }
+    let scalars = scalar_count.unwrap_or_else(|| text.chars().count());
+    let bytes = text.as_bytes();
+    let positions = bytes.len() - 2;
+    // 1 MiB decoded input, 16 probes and 256 states at most.
+    if scalars < 64 || positions * probes * 4 > (scalars + 1) * pattern.state_count() {
+        return Ok(false);
+    }
+    let mut cutoff = None;
+    let possible = pattern.literal_filter(|literal| {
+        if cutoff.is_some() { return true; }
+        let Some(prefix) = literal.as_bytes().get(..3) else { return true; };
+        // Chunk the candidate starts, not the bytes. Keep two bytes of
+        // lookahead so a literal split across a cancellation poll survives.
+        let mut start = 0;
+        while start < positions {
+            if canceled() { cutoff = Some(RegexCoverage::Canceled); return true; }
+            let count = (positions - start).min(1024).min((limit - *spent).min(1024) as usize);
+            if count == 0 { cutoff = Some(RegexCoverage::WorkLimit); return true; }
+            let chunk = &bytes[start..start + count + 2];
+            if let Some(index) = chunk.windows(3).position(|part| part == prefix) {
+                *spent += index as u64 + 1;
+                return true;
+            }
+            *spent += count as u64;
+            start += count;
+        }
+        false
+    });
+    if let Some(reason) = cutoff { return Err(reason); }
+    if canceled() { return Err(RegexCoverage::Canceled); }
+    Ok(possible == Some(false))
 }
 
 /// Only the streaming adapter constructs an incomplete domain. Its width proof

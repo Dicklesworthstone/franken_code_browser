@@ -1291,6 +1291,15 @@ original bytes admitted for regex verification; `--max-file-bytes` and
 global row limit, including across files that produce no matches. The engine
 does not backtrack and bounds work independently of source bytes.
 
+Complete-capture searches can rule out a file before computing match endpoints,
+including for patterns with unbounded width such as `start.*finish`. The engine
+validates the whole input first. It borrows valid UTF-8 directly and maps ranges
+past any initial BOM. For larger inputs it checks necessary three-byte prefixes
+when their worst-case comparison cost fits a quarter of the normal instruction
+count. Each comparison consumes one work unit. A possible match still requires
+the full verifier with the remaining budget. A cutoff during either stage
+leaves the count incomplete.
+
 Use `--skip-matches N` with `--limit N` to retain a later page from the
 same search. In a workspace the offset spans completely scanned captures in
 catalog order. Each hit keeps its member-local `occurrence_id` and its
@@ -1531,7 +1540,7 @@ different from the literal verifier's 64 KiB continuation boundary.
 
 The host accepts at most 4,096 files, 32 MiB of source and 4,096 retained rows.
 `max_transitions` separately bounds aggregate matching work across the query,
-up to 1,073,741,824 instruction/class-comparison operations. Each file is also
+up to 1,073,741,824 instruction, class or literal comparison operations. Each file is also
 limited to 67,108,864 transitions, matching the captured reader's replay
 allowance. A file exhausting that allowance is unavailable while other files
 can continue within the remaining aggregate budget. Zero aggregate work
@@ -1911,7 +1920,7 @@ length identifiers such as `a1` and `a333`, with each hit carrying its matched
 source spelling and original bytes rather than the pattern text.
 
 Regex admits at most **1 MiB of original bytes and 1 MiB of decoded UTF-8 per
-source**, and shares **67,108,864 NFA transitions** across one result window.
+source**, and shares **67,108,864 matching work units** across one result window.
 The response records actual aggregate and per-source transitions. Source-size,
 decoded-size, malformed-text, byte and work limits remain explicit partial
 coverage. Incomplete Regex members contribute no tentative matches; a short

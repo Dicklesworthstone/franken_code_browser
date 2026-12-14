@@ -37,6 +37,28 @@ pub fn scan_regex_capture(bytes: &[u8], pattern: &RegexPattern, options: RegexOp
         return Ok(RegexResult::empty(RegexCoverage::ByteLimit, options));
     }
     let encoding = detect_encoding(bytes);
+    // Valid UTF-8 is already the exact scalar domain after removing one
+    // initial BOM. Borrow it directly, avoiding a second source-sized string
+    // and both decoder-map passes. Invalid UTF-8 stays on the shared decoder
+    // path to preserve malformed-input diagnostics and byte accounting.
+    let header = encoding.bom_bytes_len();
+    if encoding.is_utf8() && let Ok(text) = std::str::from_utf8(&bytes[header as usize..]) {
+        let mut result = engine::scan_text(text, pattern, options, &mut canceled)?;
+        result.scanned_bytes = bytes.len() as u64;
+        if header != 0 {
+            for (i, hit) in result.matches.iter_mut().enumerate() {
+                if i % 256 == 0 && canceled() {
+                    return Ok(engine::incomplete(result, RegexCoverage::Canceled));
+                }
+                // Both endpoints are bounded by the admitted source length.
+                hit.original_byte_range = ByteRange::new(
+                    ByteOffset::new(header + hit.decoded_range.start().get()),
+                    ByteOffset::new(header + hit.decoded_range.end().get()))
+                    .map_err(|_| RegexError::InvalidRange)?;
+            }
+        }
+        return Ok(result);
+    }
     let mut decoder = StatefulChunkDecoder::new(encoding);
     let mut text = String::new();
     // All admitted encodings need no more than 3 decoded bytes per original

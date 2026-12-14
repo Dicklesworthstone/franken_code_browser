@@ -96,7 +96,7 @@ pub struct RegexOptions {
     pub skip_matches: u64,
     /// Complete original input admission, not an artificial EOF for a prefix.
     pub max_bytes_scanned: u64,
-    /// Instruction and character-class comparison work, independent of bytes.
+    /// Instruction, character-class and three-byte literal comparison work.
     pub max_transitions: u64,
 }
 impl Default for RegexOptions {

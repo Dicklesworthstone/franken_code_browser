@@ -17,6 +17,74 @@ fn utf16(text: &str, little: bool) -> Vec<u8> {
 }
 
 #[test]
+fn large_absent_unbounded_expression_finishes_under_one_probe_pass_per_term() {
+    let pattern = RegexPattern::compile(r"start.{96,}finish").unwrap();
+    assert_eq!(pattern.max_match_scalars(), None);
+    let bytes = vec![b'x'; MAX_REGEX_SOURCE_BYTES];
+    // Full reverse analysis alone would exceed the normal per-source limit.
+    assert!(pattern.state_count() * bytes.len() > RegexOptions::default().max_transitions as usize);
+    let probes = 2 * (bytes.len() - 2) as u64;
+    for limit in [0, 1, 1024, probes - 1, probes] {
+        let options = RegexOptions { max_transitions: limit, ..RegexOptions::default() };
+        let result = scan_regex_capture(&bytes, &pattern, options, || false).unwrap();
+        assert_eq!(result.transitions, limit);
+        assert_eq!(result.scanned_bytes, bytes.len() as u64);
+        assert_eq!(result.coverage, if limit < probes { RegexCoverage::WorkLimit }
+            else { RegexCoverage::Complete });
+        assert_eq!(result.matches_seen, 0);
+        assert!(result.matches.is_empty());
+    }
+    let mut calls = 0;
+    let canceled = scan_regex_capture(&bytes, &pattern, RegexOptions::default(),
+        || { calls += 1; calls > 5 }).unwrap();
+    assert_eq!(canceled.coverage, RegexCoverage::Canceled);
+    assert!((1..probes).contains(&canceled.transitions));
+    assert!(canceled.matches.is_empty());
+    let mut malformed = bytes;
+    *malformed.last_mut().unwrap() = 0xff;
+    let invalid = scan_regex_capture(&malformed, &pattern, RegexOptions::default(), || false).unwrap();
+    assert_eq!(invalid.coverage, RegexCoverage::UnsupportedText);
+    assert_eq!(invalid.transitions, 0);
+}
+
+#[test]
+fn complete_probes_cover_split_trigrams_and_preserve_original_ranges_on_replay() {
+    let pattern = RegexPattern::compile(r"(?m)^start.*finish$").unwrap();
+    for offset in [1022, 1023, 1024, 2047, 16383] {
+        let prefix = "x".repeat(offset - 1) + "\n";
+        let spelling = "start🦀finish";
+        let text = format!("{prefix}{spelling}\nstartfinish\n");
+        let oracle = scan_regex_text(&text, &pattern, RegexOptions::default(), || false).unwrap();
+        assert_eq!(oracle.matches_seen, 2);
+        let options = RegexOptions { max_transitions: oracle.transitions,
+            skip_matches: 1, max_matches: 1, ..RegexOptions::default() };
+        for (bytes, original) in [
+            (text.as_bytes().to_vec(), offset + spelling.len() + 1),
+            (format!("\u{feff}{text}").into_bytes(), 3 + offset + spelling.len() + 1),
+            (utf16(&text, true), 2 + 2 * (offset + spelling.encode_utf16().count() + 1)),
+            (utf16(&text, false), 2 + 2 * (offset + spelling.encode_utf16().count() + 1)),
+        ] {
+            let result = scan_regex_capture(&bytes, &pattern, options, || false).unwrap();
+            assert_eq!(result.coverage, RegexCoverage::Complete);
+            assert_eq!(result.scanned_bytes, bytes.len() as u64);
+            assert_eq!(result.transitions, oracle.transitions);
+            assert_eq!(result.matches_seen, 2);
+            assert_eq!(result.matches.len(), 1);
+            let hit = result.matches[0];
+            assert_eq!(hit.occurrence_id, 2);
+            assert_eq!(hit.decoded_range, oracle.matches[1].decoded_range);
+            assert_eq!(hit.original_byte_range.start().get(), original as u64);
+            let limited = RegexOptions { max_transitions: oracle.transitions - 1, ..options };
+            let partial = scan_regex_capture(&bytes, &pattern, limited, || false).unwrap();
+            assert_eq!(partial.coverage, RegexCoverage::WorkLimit);
+            assert_eq!(partial.transitions, limited.max_transitions);
+            assert_eq!(partial.matches_seen, 0);
+            assert!(partial.matches.is_empty());
+        }
+    }
+}
+
+#[test]
 fn leftmost_longest_selection_is_nonoverlapping_and_independent_of_alternative_order() {
     assert_eq!(ranges("aaaaa", "a|aa"), [(0, 2), (2, 4), (4, 5)]);
     assert_eq!(ranges("aaaaa", "aa|a"), [(0, 2), (2, 4), (4, 5)]);
