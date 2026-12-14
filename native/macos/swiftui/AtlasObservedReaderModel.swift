@@ -250,6 +250,7 @@ private final class AtlasObservedReaderSession: @unchecked Sendable {
     private(set) var page: AtlasObservedReaderPage?
     private(set) var source: AtlasSource?
     private(set) var navigation = UUID()
+    private(set) var pageArrival: AtlasSourcePageTurn?
     private(set) var busy = false
     private(set) var exporting = false
     private(set) var closed = false
@@ -262,6 +263,9 @@ private final class AtlasObservedReaderSession: @unchecked Sendable {
     private(set) var textSelection: AtlasObservedReaderSelection?
     private var byteSelection: AtlasObservedReaderByteSelection?
     private(set) var resolvingTextSelection = false
+    // The task itself is not observed. Publish its drain so edge paging can
+    // resume even when the user already cleared the displayed selection.
+    private var textSelectionWorkerActive = false
     private(set) var hasTextSelectionIntent = false
     private(set) var textSelectionNotice = ""
     private struct TextSelectionIntent {
@@ -346,6 +350,12 @@ private final class AtlasObservedReaderSession: @unchecked Sendable {
         guard !busy, !exporting, let page, let next = page.nextOffset else { return false }
         return next > page.observation.request.offset
     }
+    private var canContinuePaging: Bool {
+        canObserve && !busy && !resolvingTextSelection && !textSelectionWorkerActive
+            && pendingTextSelection == nil && source != nil
+    }
+    var canContinuePrevious: Bool { pageTurnRequest(.previous) != nil }
+    var canContinueNext: Bool { pageTurnRequest(.next) != nil }
     var canObserve: Bool { !closed && !exporting && session != nil }
     /// The decoded range may omit a BOM or adjust a partial scalar. These
     /// controls instead follow the exact bounded original-byte receipt.
@@ -757,9 +767,11 @@ private final class AtlasObservedReaderSession: @unchecked Sendable {
 
     private func startTextSelectionWork() {
         guard textSelectionTask == nil, pendingTextSelection != nil, !busy, !closed, !exporting else { return }
+        textSelectionWorkerActive = true
         textSelectionTask = Task {
             defer {
                 textSelectionTask = nil; textSelectionFlag = nil
+                textSelectionWorkerActive = false
                 startTextSelectionWork()
             }
             while !Task.isCancelled, !busy, !closed, !exporting, let intent = pendingTextSelection {
@@ -925,6 +937,33 @@ private final class AtlasObservedReaderSession: @unchecked Sendable {
         guard canNext, let next = page?.nextOffset else { return }
         observe(offset: next)
     }
+    private func pageTurnRequest(_ direction: AtlasSourcePageTurn) -> AtlasObservedReaderRequest? {
+        guard canContinuePaging, let page else { return nil }
+        let offset: UInt64
+        switch direction {
+        case .previous:
+            // A decoded page can start after a BOM or a partial scalar. Only
+            // its original request establishes that an earlier page exists.
+            let start = page.observation.request.offset
+            guard start > 0 else { return nil }
+            offset = start > pageBytes ? start - pageBytes : 0
+        case .next:
+            guard let next = page.nextOffset, next > page.observation.request.offset else { return nil }
+            offset = next
+        }
+        return try? .init(offset: offset, bytes: pageBytes, encoding: encoding)
+    }
+
+    /// An accepted edge gesture makes one new observation on this opened file.
+    /// It cannot interrupt Find, export, selection resolution or a newer page.
+    /// Back/Forward retain each observation's own bytes and provenance.
+    @discardableResult
+    func turnPage(_ direction: AtlasSourcePageTurn, source: AtlasSource, navigation: UUID) -> Bool {
+        guard self.source === source, self.navigation == navigation,
+              let request = pageTurnRequest(direction) else { return false }
+        observe(request, pageTurn: direction)
+        return true
+    }
     func observeAgain() {
         guard let page else { return }
         if page.isTail {
@@ -1027,7 +1066,11 @@ private final class AtlasObservedReaderSession: @unchecked Sendable {
         let request: AtlasObservedReaderRequest
         do { request = try AtlasObservedReaderRequest(offset: offset, bytes: pageBytes, encoding: encoding) }
         catch { notice = AtlasObservedReaderError.invalidInput.message; return }
-        readWindow("Reading a new bounded observation at byte \(offset)…") { session, input, flag in
+        observe(request)
+    }
+
+    private func observe(_ request: AtlasObservedReaderRequest, pageTurn: AtlasSourcePageTurn? = nil) {
+        readWindow("Reading a new bounded observation at byte \(request.offset)…", pageTurn: pageTurn) { session, input, flag in
             try AtlasObservedReaderPage.decode(session.transport.window(session.handle, request, flag),
                 handle: session.handle, input: input, request: request)
         }
@@ -1044,9 +1087,10 @@ private final class AtlasObservedReaderSession: @unchecked Sendable {
         }
     }
 
-    private func readWindow(_ progress: String, load: @escaping @Sendable
+    private func readWindow(_ progress: String, pageTurn: AtlasSourcePageTurn? = nil, load: @escaping @Sendable
         (AtlasObservedReaderSession, AtlasObservedReaderInput, AtlasSearchCancellation) throws -> AtlasObservedReaderPage) {
         guard canObserve, let session, let input = authority?.input else { return }
+        let previous = page, previousSource = source, previousNavigation = navigation
         let (ticket, flag) = begin(progress)
         task = Task {
             do {
@@ -1059,7 +1103,14 @@ private final class AtlasObservedReaderSession: @unchecked Sendable {
                 guard page.observation.id > latestObservation else {
                     throw AtlasObservedReaderError.invalidResponse
                 }
-                install(page, append: true); finish(ticket)
+                if pageTurn != nil {
+                    guard let previous, self.page?.observation == previous.observation,
+                          self.source === previousSource, navigation == previousNavigation,
+                          page.observation.identity == previous.observation.identity else {
+                        throw AtlasObservedReaderError.invalidResponse
+                    }
+                }
+                install(page, append: true, pageTurn: pageTurn); finish(ticket)
                 notice = "Retained observation \(page.observation.id) from the opened file. Earlier observations keep their original bytes."
             } catch { fail(error, ticket: ticket) }
         }
@@ -1387,7 +1438,9 @@ private final class AtlasObservedReaderSession: @unchecked Sendable {
         // page receipt or make its exact highlight disappear during a failed
         // replacement operation.
         let retainedSelection = page?.positionSelection ?? page?.verifiedSearchSelection
-        if searchSelection != retainedSelection { clearTextSelection(); navigation = UUID() }
+        if searchSelection != retainedSelection {
+            clearTextSelection(); navigation = UUID(); pageArrival = nil
+        }
         searchSelection = retainedSelection; searchContext = nil; externalContext = nil
     }
     private func revokeSearch() {
@@ -1415,7 +1468,7 @@ private final class AtlasObservedReaderSession: @unchecked Sendable {
     func close() {
         cancelWork(); clearTextSelection(); byteSelection = nil; closed = true
         session = nil; pendingSession = nil; authority = nil
-        info = nil; page = nil; source = nil; history = []; historyIndex = 0
+        info = nil; page = nil; source = nil; pageArrival = nil; history = []; historyIndex = 0
         latestObservation = 0
         searchReport = nil; searchAuthorized = false; selectedSearchWitness = nil; searchContext = nil; searchSelection = nil; externalContext = nil
         navigation = UUID()
@@ -1494,7 +1547,7 @@ private final class AtlasObservedReaderSession: @unchecked Sendable {
         if let error = error as? AtlasProjectIOError, case .canceled = error { return AtlasObservedReaderError.canceled.message }
         return AtlasObservedReaderError.invalidResponse.message
     }
-    private func install(_ page: AtlasObservedReaderPage, append: Bool) {
+    private func install(_ page: AtlasObservedReaderPage, append: Bool, pageTurn: AtlasSourcePageTurn? = nil) {
         clearTextSelection()
         byteSelection = nil
         clearSearchContext()
@@ -1536,6 +1589,7 @@ private final class AtlasObservedReaderSession: @unchecked Sendable {
             lineScanBytes = lines.maximumScanBytes
         }
         navigation = UUID()
+        pageArrival = pageTurn
         if page.isByteOnly, let hit = page.findHit, let window = page.byteWindow,
            window.start <= hit.originalRange.start, hit.originalRange.end <= window.end {
             byteSelection = .init(navigation: navigation, observation: page.observation,

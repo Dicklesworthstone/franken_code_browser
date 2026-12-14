@@ -444,6 +444,14 @@ search, and exact copying from retained observations. Each newly read range is
 an observation of the current file, with its own identity and coverage. It does
 not claim a whole-file immutable revision or replace an earlier exact capture.
 
+In the decoded text view, an outward scroll gesture or **Page Up**/**Page Down**
+at the corresponding page edge reads the adjoining bounded range. The same native text view
+keeps keyboard focus and horizontal position; the next range arrives at its top
+and the previous range at its bottom. Each accepted range keeps its own
+observation in the existing eight-entry Back/Forward history. A failed or
+canceled read leaves the accepted page readable. Paging waits while Find,
+selection resolution, export, or another page request owns the reader.
+
 The clicked file must still belong to the displayed retained discovery page and
 the same project root and access grant. Raw native filenames, including names
 that are not UTF-8, follow their retained byte identity. The app closes this

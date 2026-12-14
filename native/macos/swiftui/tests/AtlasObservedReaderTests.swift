@@ -31,6 +31,9 @@ import Foundation
         try lineInputAndWire()
         try positionInputAndWire()
         try await retainedNavigation()
+        try await continuousPaging()
+        try await continuousPagingOwnership()
+        try await continuousPagingBoundaries()
         try await tailNavigation()
         try await lineNavigation()
         try await lineEditsAndCancellation()
@@ -876,6 +879,184 @@ import Foundation
             "Evicted copy refuses without substituting live source or discarding the accepted display")
         reader.close()
         await wait("Reader did not retire") { probe.closedCount == probe.createCount }
+    }
+
+    @MainActor private static func continuousPaging() async throws {
+        let probe = ObservedReaderProbe(), model = AtlasObservedReaderModel(transport: probe.transport)
+        let input = try AtlasObservedReaderInput(root: "/repo", relativePath: [102, 255, 46, 108, 111, 103])
+        model.pageBytes = 4; model.open(source(input))
+        await wait("Continuous reader never opened") { !model.busy && model.page != nil }
+        let first = model.page!, firstSource = model.source!, firstNavigation = model.navigation
+        check(!model.canContinuePrevious && model.canContinueNext && model.pageArrival == nil,
+            "The first page admits only forward continuation")
+        let duplicate = AtlasSource(path: firstSource.path, text: firstSource.text)
+        check(!model.turnPage(.next, source: duplicate, navigation: firstNavigation)
+            && !model.turnPage(.next, source: firstSource, navigation: UUID())
+            && probe.windowOffsets == [0], "A copied source or obsolete navigation cannot turn the visible page")
+
+        probe.setContent("new\n")
+        check(model.turnPage(.next, source: firstSource, navigation: firstNavigation), "A current edge gesture enters one range read")
+        await wait("Continuous next page never appeared") { !model.busy && model.page?.observation.request.offset == 4 }
+        let second = model.page!
+        check(second.observation.id > first.observation.id && second.text == "new\n"
+            && second.observation.identity == first.observation.identity
+            && second.observation.identity.path == input.absolutePath
+            && second.observation.request.bytes == 4 && model.pageArrival == .next
+            && model.navigation != firstNavigation && model.canContinuePrevious && model.canContinueNext,
+            "Continuation preserves raw file identity and gives the next bytes their own observation and arrival")
+        check(!model.turnPage(.next, source: firstSource, navigation: model.navigation)
+            && !model.turnPage(.next, source: model.source!, navigation: firstNavigation)
+            && probe.windowOffsets == [0, 4], "Delayed callbacks cannot borrow a new page's source or navigation")
+
+        model.back()
+        await wait("Back lost the first continuous page") { !model.busy && model.page?.matches(first) == true }
+        check(model.pageArrival == nil && probe.windowOffsets == [0, 4], "Back restores the original observation without another read or page arrival")
+        model.forward()
+        await wait("Forward lost the second continuous page") { !model.busy && model.page?.matches(second) == true }
+        check(model.pageArrival == nil && probe.windowOffsets == [0, 4], "Forward restores the retained observation without rereading")
+        check(model.turnPage(.previous, source: model.source!, navigation: model.navigation), "Previous continuation is admitted")
+        await wait("Continuous previous page never appeared") { !model.busy && model.page?.observation.request.offset == 0 }
+        check(model.page!.observation.id > second.observation.id && model.page?.text == "new\n"
+            && model.pageArrival == .previous && !model.canContinuePrevious
+            && probe.windowOffsets == [0, 4, 0], "Previous continuation observes current bytes and retains earlier observations separately")
+
+        for index in 1...10 {
+            check(model.turnPage(.next, source: model.source!, navigation: model.navigation), "Bounded continuation \(index) is admitted")
+            await wait("Continuous page \(index) never appeared") {
+                !model.busy && model.page?.observation.request.offset == UInt64(index * 4)
+            }
+        }
+        let reads = probe.windowOffsets
+        for _ in 1..<AtlasObservedReaderLimits.retainedObservations {
+            check(model.canBack, "The retained observation history remains navigable")
+            let id = model.page!.observation.id
+            model.back()
+            await wait("Continuous history did not restore") { !model.busy && model.page!.observation.id < id }
+        }
+        check(!model.canBack && model.canForward && probe.windowOffsets == reads,
+            "Continuous paging keeps exactly the existing eight-observation history without extra source reads")
+        model.close()
+        await wait("Continuous reader did not retire") { probe.closedCount == probe.createCount }
+    }
+
+    @MainActor private static func continuousPagingOwnership() async throws {
+        let probe = ObservedReaderProbe(), domain = UUID()
+        var transport = probe.transport; transport.domain = domain
+        let model = AtlasObservedReaderModel(transport: transport)
+        let input = try AtlasObservedReaderInput(root: "/repo", relativePath: Array("changing.log".utf8))
+        model.pageBytes = 4; model.open(source(input))
+        await wait("Paging ownership reader never opened") { !model.busy && model.source != nil }
+
+        let firstSource = model.source!, firstNavigation = model.navigation, gate = ObservedReaderGate()
+        probe.block(4, on: gate)
+        check(model.turnPage(.next, source: firstSource, navigation: firstNavigation), "A bounded next-page request starts")
+        await wait("Next-page request never entered") { gate.entered }
+        check(!model.canContinuePrevious && !model.canContinueNext
+            && !model.turnPage(.next, source: firstSource, navigation: firstNavigation)
+            && model.busy && probe.windowOffsets == [0, 4], "A second gesture cannot cancel or queue behind the active page read")
+        model.pageBytes = 8; model.encoding = .utf16le
+        gate.release()
+        await wait("Frozen next-page request never completed") { !model.busy && model.page?.observation.request.offset == 4 }
+        check(model.page?.observation.request.bytes == 4 && model.page?.observation.request.encoding == .utf8,
+            "Changing controls cannot alter the original byte budget or encoding of an admitted page request")
+        model.pageBytes = 4; model.encoding = .utf8
+
+        let accepted = model.page!, acceptedSource = model.source!, acceptedNavigation = model.navigation
+        let canceled = ObservedReaderGate(); probe.block(8, on: canceled)
+        check(model.turnPage(.next, source: acceptedSource, navigation: acceptedNavigation), "Cancelable page read enters")
+        await wait("Cancelable page read never entered") { canceled.entered }
+        model.cancel(); canceled.release()
+        await wait("Canceled page read did not drain") { probe.activeReads == 0 }
+        await Task.yield()
+        check(model.page?.matches(accepted) == true && model.source === acceptedSource
+            && model.navigation == acceptedNavigation && model.pageArrival == .next,
+            "A late successful reply cannot replace the accepted page or its arrival after cancellation")
+        probe.failWindow("OBSERVED_READER_LENGTH_CHANGED_DURING_ADMISSION")
+        check(model.turnPage(.next, source: acceptedSource, navigation: acceptedNavigation), "A retry can enter after cancellation")
+        await wait("Failed next-page read did not settle") { !model.busy }
+        check(model.page?.matches(accepted) == true && model.source === acceptedSource
+            && model.navigation == acceptedNavigation && model.canContinueNext,
+            "A refused read preserves the accepted page and offers another continuation")
+        check(model.turnPage(.next, source: acceptedSource, navigation: acceptedNavigation), "A failed range can be retried")
+        await wait("Retried next page never appeared") { !model.busy && model.page?.observation.request.offset == 8 }
+
+        let selectionSource = model.source!, selectionNavigation = model.navigation
+        let selectionGate = ObservedReaderGate(); probe.blockSelection(0, on: selectionGate)
+        model.updateTextSelection(source: selectionSource, navigation: selectionNavigation, range: NSRange(location: 0, length: 1))
+        await wait("Selection resolution never entered") { selectionGate.entered }
+        let beforeSelection = probe.windowOffsets
+        check(!model.canContinuePrevious && !model.canContinueNext
+            && !model.turnPage(.next, source: selectionSource, navigation: selectionNavigation)
+            && model.resolvingTextSelection && probe.windowOffsets == beforeSelection,
+            "An edge gesture cannot preempt exact selection resolution")
+        model.updateTextSelection(source: selectionSource, navigation: selectionNavigation, range: nil)
+        check(!model.canContinueNext
+            && !model.turnPage(.next, source: selectionSource, navigation: selectionNavigation),
+            "A cleared selection still owns its worker until entered resolution drains")
+        selectionGate.release()
+        await wait("Selection worker did not release paging") { probe.activeReads == 0 && model.canContinueNext }
+
+        let target = model.freshExportTarget()!
+        var export = model.beginFreshExport(target, registryDomain: domain, cancellation: AtlasSearchCancellation())
+        check(export != nil && model.exporting && !model.canContinuePrevious && !model.canContinueNext
+            && !model.turnPage(.next, source: selectionSource, navigation: selectionNavigation)
+            && probe.windowOffsets == beforeSelection, "Fresh export retains exclusive ownership of reader navigation")
+        export!.finish(); export = nil
+        check(model.canContinuePrevious && model.canContinueNext && model.page?.observation.request.offset == 8,
+            "Finishing export restores paging on the same accepted observation")
+
+        let closing = ObservedReaderGate(); probe.block(12, on: closing)
+        check(model.turnPage(.next, source: model.source!, navigation: model.navigation), "A closing reader has entered bounded work")
+        await wait("Closing page read never entered") { closing.entered }
+        model.close()
+        check(model.source == nil && model.page == nil && model.pageArrival == nil
+            && !model.turnPage(.next, source: selectionSource, navigation: selectionNavigation),
+            "Closing revokes every continuation callback and its arrival")
+        closing.release()
+        await wait("Closing page read did not drain and retire") { probe.activeReads == 0 && probe.closedCount == probe.createCount }
+        check(model.source == nil && model.page == nil && probe.maximumActive == 1,
+            "Late page work cannot reopen a closed reader or overlap another operation")
+    }
+
+    @MainActor private static func continuousPagingBoundaries() async throws {
+        let input = try AtlasObservedReaderInput(root: "/repo", relativePath: Array("bom.log".utf8))
+        let probe = ObservedReaderProbe(), base = probe.transport
+        let transport = AtlasObservedReaderTransport(create: base.create, open: base.open, info: base.info,
+            window: { owner, request, _ in
+                var page = ObservedReaderFixture.page(owner, input, 1, request, length: 4, text: "a")
+                page["boundaries_adjusted"] = true
+                page["visible_range"] = ObservedReaderFixture.range(3, 4)
+                return try ObservedReaderFixture.encode(page)
+            }, retained: base.retained, copy: base.copy, cancel: base.cancel, close: base.close,
+            retirementFailed: base.retirementFailed)
+        let bom = AtlasObservedReaderModel(transport: transport)
+        bom.pageBytes = 4; bom.open(source(input))
+        await wait("BOM page never appeared") { !bom.busy && bom.page != nil }
+        check(bom.page?.visibleRange.start == 3 && bom.page?.observation.request.offset == 0
+            && !bom.canContinuePrevious && !bom.canContinueNext
+            && !bom.turnPage(.previous, source: bom.source!, navigation: bom.navigation),
+            "A first range trimmed past its BOM cannot repeatedly page backward to byte zero")
+        bom.close()
+        await wait("BOM reader did not retire") { probe.closedCount == probe.createCount }
+
+        let eofProbe = ObservedReaderProbe(), eof = AtlasObservedReaderModel(transport: eofProbe.transport)
+        eof.pageBytes = 4; eof.open(source(input), offset: ObservedReaderFixture.length - 4)
+        await wait("Full-width EOF page never appeared") { !eof.busy && eof.page != nil }
+        let end = eof.page!.visibleRange.end, reads = eofProbe.windowOffsets
+        check(end == ObservedReaderFixture.length && eof.canContinuePrevious && !eof.canContinueNext
+            && !eof.turnPage(.next, source: eof.source!, navigation: eof.navigation)
+            && eofProbe.windowOffsets == reads, "Observed EOF refuses forward paging at full UInt64 offsets")
+        check(eof.turnPage(.previous, source: eof.source!, navigation: eof.navigation), "EOF admits an earlier byte range")
+        await wait("Previous full-width range never appeared") {
+            !eof.busy && eof.page?.observation.request.offset == end - 8
+        }
+        check(eof.pageArrival == .previous && eof.page?.observation.request.bytes == 4,
+            "Previous paging subtracts the exact budget without narrowing the original offset")
+        eof.pageBytes = UInt64.max
+        check(!eof.canContinuePrevious && !eof.canContinueNext,
+            "An invalid or overflowing page budget cannot admit a continuation")
+        eof.close()
+        await wait("EOF reader did not retire") { eofProbe.closedCount == eofProbe.createCount }
     }
 
     @MainActor private static func latestAndReopen() async throws {

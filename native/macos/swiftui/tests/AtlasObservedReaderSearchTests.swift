@@ -666,6 +666,11 @@ private final class ObservedSearchProbe: @unchecked Sendable {
 
         let gate = ObservedReaderGate(); probe.blockFind(gate); model.find()
         try await wait("blocked obsolete find") { gate.entered }
+        let windowsDuringFind = probe.windowCount
+        precondition(!model.canContinuePrevious && !model.canContinueNext
+            && !model.turnPage(.next, source: model.source!, navigation: model.navigation)
+            && model.searching && model.busy && probe.windowCount == windowsDuringFind,
+            "Continuous paging cannot cancel Find or queue a competing range read")
         model.searchText = "different"
         precondition(!model.busy && model.searchReport == nil)
         gate.release()

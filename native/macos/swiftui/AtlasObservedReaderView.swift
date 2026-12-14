@@ -177,6 +177,7 @@ extension AtlasObservedReaderModel {
                         .id(AtlasReaderPresentationID(navigation: navigation, generation: presentation))
                 } else if let source = model.source {
                     let presentation = readerPresentation
+                    let navigation = model.navigation
                     HStack(spacing: 8) {
                         if model.resolvingTextSelection { ProgressView().controlSize(.small) }
                         Text(model.textSelectionNotice.isEmpty
@@ -225,7 +226,7 @@ extension AtlasObservedReaderModel {
                             Button("Retry selection", action: model.retryTextSelection).disabled(model.busy)
                         }
                     }.controlSize(.small)
-                    AtlasSourceReader(source: source, navigation: model.navigation,
+                    AtlasSourceReader(source: source, navigation: navigation,
                         selection: model.currentByteSelection == nil
                             ? model.searchSelection.map { AtlasReaderSelection(source: source, range: $0) } : nil,
                         selectionReset: model.currentByteSelection?.id,
@@ -235,13 +236,21 @@ extension AtlasObservedReaderModel {
                         firstPhysicalLine: page.firstPhysicalLine,
                         backgroundColor: Monokai.background, foregroundColor: Monokai.color("plain"),
                         readerCommands: readerCommands,
+                        canPagePrevious: model.canContinuePrevious, canPageNext: model.canContinueNext,
+                        pageArrival: model.pageArrival,
+                        onPageTurn: { source, navigation, direction in
+                            guard !showsHex, readerPresentation == presentation else { return false }
+                            return model.turnPage(direction, source: source, navigation: navigation)
+                        },
                         onSelectionChange: { source, navigation, range in
                             guard !showsHex, readerPresentation == presentation else { return }
                             model.updateTextSelection(source: source, navigation: navigation, range: range)
                         }) {
                             AtlasDocument.style(text: source.text, runs: [])
                         }
-                        .id(AtlasReaderPresentationID(navigation: model.navigation, generation: presentation))
+                        // Keep the native text view, focus and gesture gate
+                        // while each accepted page receives its own observation.
+                        .id(presentation)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             } else {
