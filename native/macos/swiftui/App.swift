@@ -255,6 +255,25 @@ private struct AtlasPreparedProjectRefresh: Sendable {
 }
 
 @MainActor struct ContentView: View {
+    private struct ArrangementReaderOrigin: Equatable {
+        let reader: ObjectIdentifier
+        let navigation: UUID
+        let textSelection, byteSelection: UUID?
+        let ready: Bool
+        @MainActor init(_ reader: AtlasPagedReaderModel) {
+            self.reader = ObjectIdentifier(reader); navigation = reader.navigation
+            textSelection = reader.textSelection?.id; byteSelection = reader.byteSelection?.id
+            ready = reader.canPin && (!reader.hasTextSelectionIntent || reader.textSelection != nil)
+        }
+    }
+    private struct ReaderArrangementOrigin: Equatable {
+        let root: [UInt8]
+        let project, window, focus, pins, observedPins: UUID
+        let browser: ObjectIdentifier
+        let current: UUID?
+        let readers: [ArrangementReaderOrigin]
+        let historyBusy, pinsBusy, showsReader, showsObserved, showsBothObserved: Bool
+    }
     private struct SavedAtlasViews {
         let snapshot: AtlasFolderNavigation.Snapshot?
         let window, project: UUID
@@ -351,6 +370,12 @@ private struct AtlasPreparedProjectRefresh: Sendable {
     @State private var pinnedObservedReaders = AtlasPinnedReaders<AtlasObservedReaderPresentation>(
         canFork: { $0.canPinToWorkspace }, fork: { _ in throw AtlasObservedReaderError.unavailable },
         retire: { $0.close() })
+    @State private var readerArrangement = AtlasReaderArrangementRestoration<AtlasWorkspaceReaderCapture>(
+        retire: { $0.reader.close() }, failureMessage: {
+            ($0 as? AtlasReaderError)?.message ?? ($0 as? AtlasProjectBrowserError)?.message
+                ?? "A saved source is unavailable under the current project grant."
+        })
+    @State private var restoredReaderVisibility: (id: UUID, shows: Bool)?
     @State private var showsObservedPins = false
     @State private var showsBothObservedPins = false
     @State private var hits: [SearchHit] = []
@@ -965,6 +990,7 @@ private struct AtlasPreparedProjectRefresh: Sendable {
         }
         .onDisappear {
             persistAtlasFolderNavigation()
+            readerArrangement.close()
             atlasFolderPersistence.close()
             projectViewActive = false
             nativeOpen.close()
@@ -1037,7 +1063,16 @@ private struct AtlasPreparedProjectRefresh: Sendable {
         .onChange(of: readerHistory.current?.id) { _, visit in
             markdownPreview.activate(visit)
             showsBothObservedPins = false
-            if readerHistory.current != nil { presentWorkspaceReader() }
+            if readerHistory.current != nil {
+                presentWorkspaceReader()
+                if let restored = restoredReaderVisibility, restored.id == visit {
+                    showsReader = restored.shows
+                }
+            }
+            restoredReaderVisibility = nil
+        }
+        .onChange(of: readerArrangement.notice) { _, notice in
+            if !notice.isEmpty { status = notice }
         }
         .onChange(of: snapshotExportSource?.identity) { previous, current in
             bindWorkspaceReaderHistory()
@@ -1593,6 +1628,22 @@ private struct AtlasPreparedProjectRefresh: Sendable {
     private var projectPicker: some View {
         Menu {
             Button("Choose Folder…") { chooseProject() }
+            Button("Save reader arrangement") { saveReaderArrangement() }
+                .disabled(!canPrepareReaderArrangement || readerArrangement.busy || currentReaderArrangement == nil
+                    || !atlasFolderPersistence.canSave)
+                .help("Save the current complete source page, two pinned complete readers and their page positions on this Mac.")
+            if let arrangement = atlasFolderNavigation.readerArrangement {
+                Button("Restore saved reader arrangement (\(arrangement.count) sources)") { restoreReaderArrangement(arrangement) }
+                    .disabled(!canPrepareReaderArrangement || readerArrangement.busy)
+                Button("Forget saved reader arrangement") {
+                    guard canUseReadingPlace, atlasFolderPersistence.canSave, !readerArrangement.busy else { return }
+                    atlasFolderNavigation.readerArrangement = nil
+                    atlasFolderPersistence.saveReaderArrangement(nil)
+                }.disabled(!canUseReadingPlace || !atlasFolderPersistence.canSave || readerArrangement.busy)
+            }
+            if readerArrangement.busy {
+                Button("Cancel restoring readers", action: readerArrangement.cancel).disabled(readerArrangement.canceling)
+            }
             if let place = atlasFolderNavigation.readingPlace {
                 Button("Resume \(place.file.display) at byte \(place.offset)") { resumeSavedReadingPlace(place) }
                     .disabled(!canUseReadingPlace)
@@ -2161,6 +2212,7 @@ private struct AtlasPreparedProjectRefresh: Sendable {
                 atlasDirectoryControls
                 atlasRefreshNotice
                 retainedAtlasNotice
+                readerArrangementControls
                 if (showsCatalog || !hasMetadataAtlas), !projectBrowser.root.isEmpty {
                     progressiveProjectView
                 } else if !hasMetadataAtlas {
@@ -2843,6 +2895,147 @@ private struct AtlasPreparedProjectRefresh: Sendable {
         return try? AtlasSavedReadingPlace(rawPath: captured.relativePath, captureSHA256: digest, offset: page.start)
     }
 
+    private var readerArrangementOrigin: ReaderArrangementOrigin {
+        ReaderArrangementOrigin(root: Array(root.utf8), project: loadGeneration, window: projectViewIdentity,
+            focus: focusRequest, pins: pinnedReaders.revision, observedPins: pinnedObservedReaders.revision,
+            browser: ObjectIdentifier(projectBrowser), current: workspaceReader?.id,
+            readers: (workspaceReader.map { [ArrangementReaderOrigin($0.reader)] } ?? [])
+                + pinnedReaders.entries.map { ArrangementReaderOrigin($0.reader) },
+            historyBusy: readerHistory.busy, pinsBusy: pinnedReaders.busy, showsReader: showsReader,
+            showsObserved: showsObservedPins, showsBothObserved: showsBothObservedPins)
+    }
+
+    private var canPrepareReaderArrangement: Bool {
+        canUseReadingPlace && !pinnedReaders.busy && sourceTask == nil
+            && readerArrangementOrigin.readers.allSatisfy(\.ready)
+    }
+
+    private func savedReaderPlace(_ reader: AtlasPagedReaderModel, relativePath: [UInt8]? = nil) -> AtlasSavedReadingPlace? {
+        guard reader.canPin, let page = reader.page, let digest = reader.retainedCaptureSHA256 else { return nil }
+        let prefix = Array(root.utf8) + (root.hasSuffix("/") ? [] : [47])
+        let raw: [UInt8]
+        if let relativePath {
+            guard page.identity.pathBytes == relativePath || page.identity.pathBytes == prefix + relativePath else { return nil }
+            raw = relativePath
+        } else if page.identity.pathBytes.first == 47 {
+            guard page.identity.pathBytes.starts(with: prefix) else { return nil }
+            raw = Array(page.identity.pathBytes.dropFirst(prefix.count))
+        } else { raw = page.identity.pathBytes }
+        return try? AtlasSavedReadingPlace(rawPath: raw, captureSHA256: digest, offset: page.start)
+    }
+
+    private var currentReaderArrangement: AtlasSavedReaderArrangement? {
+        let current = workspaceReader.flatMap { savedReaderPlace($0.reader, relativePath: $0.relativePath) }
+        guard workspaceReader == nil || current != nil,
+              !(hasSourcePane && showsReader && !usesPagedReader) else { return nil }
+        let pins = pinnedReaders.entries.compactMap { savedReaderPlace($0.reader) }
+        guard pins.count == pinnedReaders.entries.count else { return nil }
+        return try? AtlasSavedReaderArrangement(current: current, pins: pins,
+            selectedPin: pinnedReaders.entries.firstIndex(where: { $0.id == pinnedReaders.selectedID }),
+            showsCurrent: current != nil && showsReader)
+    }
+
+    @ViewBuilder private var readerArrangementControls: some View {
+        if readerArrangement.busy || atlasFolderNavigation.readerArrangement != nil {
+            HStack(spacing: 10) {
+                if readerArrangement.busy {
+                    ProgressView().controlSize(.small)
+                    Text(readerArrangement.canceling ? "Finishing canceled reader restoration…" : "Verifying saved reader pages…")
+                    Spacer()
+                    Button("Cancel", action: readerArrangement.cancel).disabled(readerArrangement.canceling)
+                } else if let saved = atlasFolderNavigation.readerArrangement {
+                    Label("Saved reader arrangement · \(saved.count) sources", systemImage: "rectangle.split.2x1")
+                    Spacer()
+                    Button("Restore readers") { restoreReaderArrangement(saved) }.disabled(!canPrepareReaderArrangement)
+                    Button("Save current arrangement", action: saveReaderArrangement)
+                        .disabled(!canPrepareReaderArrangement || currentReaderArrangement == nil || !atlasFolderPersistence.canSave)
+                }
+            }.font(.caption).controlSize(.small).padding(.horizontal, 12).padding(.vertical, 6)
+                .help("Complete readers reopen only when their current bytes match the saved capture. Observed file pins stay in this session; keep important observed passages on the Reading Desk.")
+        }
+    }
+
+    private func saveReaderArrangement() {
+        guard canPrepareReaderArrangement, !readerArrangement.busy, atlasFolderPersistence.canSave,
+              let saved = currentReaderArrangement else { return }
+        atlasFolderNavigation.readerArrangement = saved
+        atlasFolderPersistence.saveReaderArrangement(saved)
+        status = "Saving \(saved.count) complete source pages and the selected pin on this Mac. Restore them from the project menu."
+        if !pinnedObservedReaders.entries.isEmpty || observedReader != nil {
+            status += " Observed file pins are session-only; keep important observed passages on the Reading Desk."
+        }
+    }
+
+    private func restoreReaderArrangement(_ saved: AtlasSavedReaderArrangement) {
+        guard canPrepareReaderArrangement, !readerArrangement.busy,
+              atlasFolderNavigation.readerArrangement == saved else { return }
+        let requestedRoot = root, policy = projectBrowser.discoveryPolicy
+        let access: AnyObject?
+#if FCB_APP_STORE
+        guard !rootAccessLoader.isLoading, let grant = rootAccess,
+              projectBrowser.rootAccessIdentity == ObjectIdentifier(grant),
+              grant.url.path.utf8.elementsEqual(root.utf8) else {
+            status = "Choose the project folder again to restore its readers."; return
+        }
+        access = grant
+#else
+        access = nil
+#endif
+        let accessIdentity = access.map(ObjectIdentifier.init)
+        bindWorkspaceReaderHistory()
+        pinnedReaders.bind(root: requestedRoot, accessIdentity: accessIdentity)
+        readerArrangement.bind(root: requestedRoot, accessIdentity: accessIdentity)
+        let origin = readerArrangementOrigin
+        readerArrangement.restore(saved, root: requestedRoot, accessIdentity: accessIdentity,
+            isCurrent: {
+                canPrepareReaderArrangement && readerArrangementOrigin == origin
+                    && atlasFolderNavigation.readerArrangement == saved
+                    && pinnedReaders.matches(root: requestedRoot, accessIdentity: accessIdentity)
+            }, open: { place in
+                let browser = AtlasProjectBrowserModel(transport: .native)
+                defer { browser.close() }
+                try await browser.open(root: requestedRoot, accessLease: access, discoveryPolicy: policy,
+                    directory: place.file.directory)
+                let opened = try await browser.openSavedFile(place.file.rawPath,
+                    destination: .verifiedPage(digest: place.captureSHA256, offset: place.offset),
+                    readerTransport: .native, search: .native, outline: .native, document: .native)
+                do {
+                    return try AtlasWorkspaceReaderCapture(root: requestedRoot, relativePath: opened.file.rawPath,
+                        label: opened.file.display, reader: opened.reader)
+                } catch { opened.reader.close(); throw error }
+            }, publish: { prepared in
+                guard readerArrangementOrigin == origin, canPrepareReaderArrangement,
+                      prepared.pins.count == saved.pins.count else { return false }
+                let candidates = (prepared.current.map { [$0] } ?? []) + prepared.pins
+                guard candidates.count == saved.count,
+                      Set(candidates.map { ObjectIdentifier($0.reader) }).count == candidates.count,
+                      zip(candidates, saved.places).allSatisfy({ capture, place in
+                          capture.root.utf8.elementsEqual(requestedRoot.utf8)
+                              && capture.relativePath == place.file.rawPath && capture.reader.canPin
+                              && capture.reader.retainedCaptureSHA256 == place.captureSHA256
+                              && capture.reader.page?.start == place.offset
+                      }) else { return false }
+                guard readerHistory.replacePrepared(prepared.current, root: requestedRoot, accessIdentity: accessIdentity,
+                    alongside: {
+                        pinnedReaders.replace(with: prepared.pins.map { (reader: $0.reader, label: $0.label) },
+                            selectedIndex: saved.selectedPin, root: requestedRoot, accessIdentity: accessIdentity)
+                    }) else { return false }
+                cancelSourceLoad(); selectedHit = nil
+                showsObservedPins = false; showsBothObservedPins = false
+                if let current = prepared.current {
+                    restoredReaderVisibility = (current.id, saved.showsCurrent)
+                    presentWorkspaceReader()
+                    showsReader = saved.showsCurrent
+                } else {
+                    restoredReaderVisibility = nil
+                    usesPagedReader = false; showsReader = false; selectedPath = nil
+                    selectedSource = nil; selectedReaderSelection = nil; retainedReaderPresentation = nil
+                    fileText = ""; sourceError = nil; acceptedAtlasSearchRow = nil; selectedMatch = nil
+                }
+                return true
+            })
+    }
+
     private func resumeSavedReadingPlace(_ place: AtlasSavedReadingPlace, fromStart: Bool = false) {
         guard canUseReadingPlace, atlasFolderNavigation.readingPlace == place else { return }
         let requestedRoot = root, policy = projectBrowser.discoveryPolicy
@@ -3121,6 +3314,8 @@ private struct AtlasPreparedProjectRefresh: Sendable {
     /// Text capture/highlighting/raster preparation is a subsequent action.
     private func replaceProject() {
         persistAtlasFolderNavigation()
+        readerArrangement.close()
+        restoredReaderVisibility = nil
         atlasFolderPersistence.close()
         liveRefresh.close()
         automaticRefreshProject = nil
@@ -3159,7 +3354,6 @@ private struct AtlasPreparedProjectRefresh: Sendable {
         loadCancellation = cancellation
         let requestedRoot = root
         let accessLease: AnyObject?
-        pinnedReaders.bind(root: requestedRoot)
 #if FCB_APP_STORE
         accessLease = rootAccess
         if rootAccess?.url.path.utf8.elementsEqual(requestedRoot.utf8) == true {
@@ -3171,6 +3365,7 @@ private struct AtlasPreparedProjectRefresh: Sendable {
         accessLease = nil
         projectChanges.bind(root: requestedRoot, accessLease: nil)
 #endif
+        pinnedReaders.bind(root: requestedRoot, accessIdentity: accessLease.map(ObjectIdentifier.init))
         pinnedObservedReaders.bind(root: requestedRoot, accessIdentity: accessLease.map(ObjectIdentifier.init))
         projectChanges.beginDiscovery(project: ticket.project)
         showsReader = false
@@ -4362,6 +4557,7 @@ private struct AtlasPreparedProjectRefresh: Sendable {
 #if FCB_APP_STORE
     private func activateProject(_ access: AppStoreRootAccess) {
         persistAtlasFolderNavigation()
+        readerArrangement.close()
         atlasFolderPersistence.close()
         nativeOpen.closeReader()
         // Replacing the native grant revokes this window's pin deliveries even

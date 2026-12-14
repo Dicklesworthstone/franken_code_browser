@@ -22,14 +22,16 @@ Path(sys.argv[2]).write_text("import Foundation\n"
     + declaration("enum AtlasFileScope:", "final class AtlasSearchAccessLease:")
     + identity)
 PY
-for suite in folder-navigation reader-atlas-navigation; do
+for suite in folder-navigation reader-atlas-navigation reader-arrangement; do
     case "$suite" in
         folder-navigation) test_source=swiftui/tests/AtlasFolderNavigationTests.swift ;;
         reader-atlas-navigation) test_source=swiftui/tests/AtlasReaderAtlasNavigationTests.swift ;;
+        reader-arrangement) test_source=swiftui/tests/AtlasReaderArrangementTests.swift ;;
     esac
     swiftc -swift-version 6 -warnings-as-errors -parse-as-library \
         "$out/Scope.swift" swiftui/AtlasNavigationHistory.swift swiftui/AtlasCamera.swift \
         swiftui/AtlasProjectCatalog.swift swiftui/AtlasFolderNavigation.swift swiftui/AtlasReaderAtlasNavigation.swift \
+        swiftui/AtlasReaderArrangementRestoration.swift swiftui/AtlasDocumentLinkHistory.swift swiftui/AtlasPinnedReaders.swift \
         "$test_source" -o "$out/$suite"
     "$out/$suite"
 done

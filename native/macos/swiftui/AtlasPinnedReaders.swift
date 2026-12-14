@@ -25,6 +25,7 @@ import Observation
     private(set) var selectedID: UUID?
     private(set) var busy = false
     private(set) var notice = ""
+    private(set) var revision = UUID()
     @ObservationIgnored private var root: String?
     @ObservationIgnored private var accessIdentity: ObjectIdentifier?
     @ObservationIgnored private var attempt: Attempt?
@@ -50,6 +51,9 @@ import Observation
     var selected: Entry? { entries.first { $0.id == selectedID } }
     var canAdd: Bool { root != nil && !busy && entries.count < Self.maximumPins }
     func contains(_ reader: Reader) -> Bool { entries.contains { $0.reader === reader } }
+    func matches(root expected: String, accessIdentity expectedAccess: ObjectIdentifier?) -> Bool {
+        root?.utf8.elementsEqual(expected.utf8) == true && accessIdentity == expectedAccess
+    }
 
     /// Re-enumerating one root does not replace pinned captures. A different
     /// native path is a different authority even if Swift considers the two
@@ -100,6 +104,7 @@ import Observation
                 let entry = Entry(id: UUID(), label: label, reader: child)
                 self.entries.append(entry)
                 self.selectedID = entry.id
+                self.revision = UUID()
                 self.notice = "Pinned source stays available while you open other files."
             } catch {
                 guard let self, self.attempt === request, !request.canceled, !Task.isCancelled else { return }
@@ -127,19 +132,22 @@ import Observation
         let entry = Entry(id: UUID(), label: label, reader: reader)
         entries.append(entry)
         selectedID = entry.id
+        revision = UUID()
         notice = "Pinned the open reader with its accepted observations and reading position."
         return true
     }
 
     func select(_ id: UUID) {
-        guard entries.contains(where: { $0.id == id }) else { return }
+        guard id != selectedID, entries.contains(where: { $0.id == id }) else { return }
         selectedID = id
+        revision = UUID()
     }
 
     func close(_ id: UUID) {
         guard let index = entries.firstIndex(where: { $0.id == id }) else { return }
         let entry = entries.remove(at: index)
         if selectedID == id { selectedID = entries.last?.id }
+        revision = UUID()
         retire(entry.reader)
         notice = ""
     }
@@ -166,7 +174,30 @@ import Observation
         let previous = entries
         entries = []
         selectedID = nil
+        revision = UUID()
         for entry in previous { retire(entry.reader) }
         notice = ""
+    }
+
+    /// Take an entirely prepared arrangement. Validation happens before any
+    /// existing owner is retired; failure leaves all candidates with the caller.
+    @discardableResult
+    func replace(with readers: [(reader: Reader, label: String)], selectedIndex: Int?,
+        root expectedRoot: String, accessIdentity expectedAccess: ObjectIdentifier?) -> Bool {
+        guard !busy, matches(root: expectedRoot, accessIdentity: expectedAccess),
+              readers.count <= Self.maximumPins,
+              (readers.isEmpty ? selectedIndex == nil : selectedIndex.map({ readers.indices.contains($0) }) == true),
+              Set(readers.map { ObjectIdentifier($0.reader) }).count == readers.count,
+              readers.allSatisfy({ $0.label.utf8.count <= 65_536 && canFork($0.reader) && !contains($0.reader) }) else {
+            return false
+        }
+        let replacement = readers.map { Entry(id: UUID(), label: $0.label, reader: $0.reader) }
+        let previous = entries
+        entries = replacement
+        selectedID = selectedIndex.map { replacement[$0].id }
+        revision = UUID()
+        notice = ""
+        for entry in previous { retire(entry.reader) }
+        return true
     }
 }

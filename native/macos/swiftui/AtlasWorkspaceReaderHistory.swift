@@ -164,6 +164,22 @@ import Observation
         requestedLabel = nil
         history.catalogRefreshed()
     }
+    /// All file I/O and page verification precede this synchronous transfer.
+    /// Pin publication is part of the same main-actor transaction. A failed
+    /// companion publication does not consume the source or its old history.
+    @discardableResult
+    func replacePrepared(_ capture: AtlasWorkspaceReaderCapture?, root: String,
+        accessIdentity: ObjectIdentifier?, alongside publish: @MainActor () -> Bool) -> Bool {
+        guard pending == nil, !busy,
+              capture.map({ next in
+                  next.root.utf8.elementsEqual(root.utf8) && !next.reader.busy && next.reader.page != nil
+                      && !history.captures.contains(where: { $0.reader === next.reader })
+              }) != false,
+              history.replacePrepared(capture, root: root, accessIdentity: accessIdentity, alongside: publish) else { return false }
+        requestID = UUID(); requestedLabel = nil; rejectedPlace = nil; reopening = false
+        return true
+    }
+
     func close() {
         discardPending()
         requestID = UUID()

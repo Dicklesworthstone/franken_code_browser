@@ -178,7 +178,38 @@ The production regression sources are in `AtlasFolderNavigationTests.swift`,
 `test_swiftui_folder_navigation.sh`, `test_swiftui_folder_persistence.sh` and
 `test_swiftui_camera.sh` entry points. Independent executable and physical-Mac
 verification remain pending. Continuous precision rebasing across a hierarchy
-and complete multi-pane workspace restoration remain separate work.
+and restoration of observed-range panes remain separate work.
+
+## Saving and restoring reader arrangements
+
+Choose **Save reader arrangement** in the project menu to retain the current
+complete source reader and up to two complete-source pins. The saved record
+keeps each source's raw relative path, capture SHA-256 and page offset, the pin
+order and selected pin, and whether the current pane is visible. Saving is
+explicit; it does not automatically replace the arrangement while browsing.
+
+After reopening the project, use **Restore readers** in the saved-arrangement
+bar or **Restore saved reader arrangement** in the project menu. Restoration
+uses the current project access grant and discovery policy. It opens the saved
+sources sequentially, verifies every capture digest and page position, then
+replaces the current reader and pins together. A changed, missing, excluded or
+over-budget source leaves the existing readers and saved locators intact.
+Canceling, changing the project grant or navigating elsewhere prevents an older
+restore from replacing the newer reading state.
+
+Arrangements use version 4 of the existing private AtlasViews store, with its
+bounded records, checksum validation and revision conflict checks. Earlier
+navigation records remain readable; saving an arrangement preserves the
+separate single-file reading place, map history and landmarks. Saved paths
+locate sources and never grant access by themselves.
+
+The format records page positions, not selections, Find state, exact pixel
+scroll offsets or the reader's Back/Forward history. Observed-range pins remain
+session-only; keep important observed passages on Reading Desk for independent
+recovery. The production ownership and persistence regressions include atomic
+publication, source refusal, cancellation, grant replacement, migration and
+late replies after window teardown. They are authored but unexecuted in this
+session; independent executable and physical-Mac verification remain pending.
 
 ## Browse the 2D atlas with the keyboard
 

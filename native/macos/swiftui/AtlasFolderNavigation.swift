@@ -61,6 +61,29 @@ struct AtlasSavedReadingPlace: Equatable, Sendable {
     }
 }
 
+/// A bounded arrangement of complete source captures. These are locators for
+/// fresh, digest-verified opens under a current grant, not saved source bytes or
+/// access capabilities. Independently observed extents cannot use this format.
+struct AtlasSavedReaderArrangement: Equatable, Sendable {
+    enum ValidationError: Error { case invalidArrangement }
+    static let maximumPins = 2
+    let current: AtlasSavedReadingPlace?
+    let pins: [AtlasSavedReadingPlace]
+    let selectedPin: Int?
+    let showsCurrent: Bool
+    var count: Int { pins.count + (current == nil ? 0 : 1) }
+    var places: [AtlasSavedReadingPlace] { (current.map { [$0] } ?? []) + pins }
+
+    init(current: AtlasSavedReadingPlace?, pins: [AtlasSavedReadingPlace], selectedPin: Int?, showsCurrent: Bool) throws {
+        guard pins.count <= Self.maximumPins, current != nil || !pins.isEmpty,
+              !showsCurrent || current != nil,
+              (pins.isEmpty ? selectedPin == nil : selectedPin.map({ pins.indices.contains($0) }) == true) else {
+            throw ValidationError.invalidArrangement
+        }
+        self.current = current; self.pins = pins; self.selectedPin = selectedPin; self.showsCurrent = showsCurrent
+    }
+}
+
 /// Transactional semantic navigation. Preparing a move stages the latest camera
 /// origin in a copy; canceled/failed work cannot consume Back or discard Forward.
 /// Only the owner of the accepted root, catalog and layout may commit a proposal.
@@ -80,6 +103,7 @@ struct AtlasFolderNavigation {
         let history: AtlasNavigationHistory<AtlasFolderDestination>.Snapshot
         let landmarks: [Landmark]
         var readingPlace: AtlasSavedReadingPlace? = nil
+        var readerArrangement: AtlasSavedReaderArrangement? = nil
     }
     enum LandmarkError: Error { case invalidLabel, limit, missing }
     static let maximumLandmarks = 32
@@ -87,6 +111,7 @@ struct AtlasFolderNavigation {
 
     private var history: AtlasNavigationHistory<AtlasFolderDestination>
     var readingPlace: AtlasSavedReadingPlace?
+    var readerArrangement: AtlasSavedReaderArrangement?
     private var revision = UUID()
     private let landmarkCapacity: Int
     private(set) var landmarks: [Landmark] = []
@@ -101,7 +126,8 @@ struct AtlasFolderNavigation {
     }
 
     func snapshot(current: AtlasFolderDestination? = nil) -> Snapshot {
-        Snapshot(history: history.snapshot(current: current), landmarks: landmarks, readingPlace: readingPlace)
+        Snapshot(history: history.snapshot(current: current), landmarks: landmarks,
+            readingPlace: readingPlace, readerArrangement: readerArrangement)
     }
 
     /// A decoded personal view grants no source authority. The host must open
@@ -119,6 +145,7 @@ struct AtlasFolderNavigation {
         var restored = history
         try restored.restore(snapshot.history)
         history = restored; landmarks = snapshot.landmarks; readingPlace = snapshot.readingPlace
+        readerArrangement = snapshot.readerArrangement
         revision = UUID()
     }
 
@@ -169,6 +196,7 @@ struct AtlasFolderNavigation {
         history.reset(to: destination)
         landmarks.removeAll(keepingCapacity: true)
         readingPlace = nil
+        readerArrangement = nil
         revision = UUID()
     }
 

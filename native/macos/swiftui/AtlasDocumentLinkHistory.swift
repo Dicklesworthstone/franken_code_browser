@@ -137,6 +137,24 @@ import Observation
         }
     }
 
+    /// Publish one independently prepared current source together with other
+    /// prepared panes in the same main-actor turn. The companion publication
+    /// must take all of its candidates or none; it performs no asynchronous work
+    /// and cannot mutate this history. Refusal preserves current and Forward.
+    @discardableResult
+    func replacePrepared(_ candidate: Capture?, root: String, accessIdentity: ObjectIdentifier?,
+        alongside publish: @MainActor () -> Bool) -> Bool {
+        guard canFollow, scope == Scope(root: root, access: accessIdentity),
+              candidate.map({ next in !captures.contains(where: { $0 === next }) }) != false else { return false }
+        guard publish() else { return false }
+        let previous = captures
+        captures = candidate.map { [$0] } ?? []
+        position = 0; epoch = UUID()
+        notice = candidate == nil ? "" : "Restored the verified source page."
+        for old in previous { retire(old) }
+        return true
+    }
+
     func close() {
         cancel()
         epoch = UUID()

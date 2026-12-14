@@ -122,6 +122,7 @@ struct AtlasFolderViewStore: Sendable {
         let previous, following: [Place]
         let landmarks: [Landmark]
         var readingPlace: ReadingPlace?
+        var readerArrangement: ReaderArrangement?
     }
     private struct ReadingPlace: Codable {
         let file: Data
@@ -132,6 +133,24 @@ struct AtlasFolderViewStore: Sendable {
         }
         func validated() throws -> AtlasSavedReadingPlace {
             try AtlasSavedReadingPlace(rawPath: Array(file), captureSHA256: digest, offset: offset)
+        }
+    }
+    private struct ReaderArrangement: Codable {
+        let current: ReadingPlace?
+        let pins: [ReadingPlace]
+        let selectedPin: Int?
+        let showsCurrent: Bool
+        init(_ arrangement: AtlasSavedReaderArrangement) {
+            current = arrangement.current.map(ReadingPlace.init)
+            pins = arrangement.pins.map(ReadingPlace.init)
+            selectedPin = arrangement.selectedPin; showsCurrent = arrangement.showsCurrent
+        }
+        func validated() throws -> AtlasSavedReaderArrangement {
+            guard pins.count <= AtlasSavedReaderArrangement.maximumPins else {
+                throw AtlasFolderPersistenceError.corrupt
+            }
+            return try AtlasSavedReaderArrangement(current: current?.validated(), pins: pins.map { try $0.validated() },
+                selectedPin: selectedPin, showsCurrent: showsCurrent)
         }
     }
     private struct Landmark: Codable {
@@ -202,11 +221,13 @@ struct AtlasFolderViewStore: Sendable {
         // Old readers refuse version 2 instead of silently widening a saved
         // file to its parent. Folder-only records stay compatible with v1.
         let version = destinations.contains(where: { $0.catalogTarget.file != nil }) ? 2 : 1
-        let record = Record(version: snapshot.readingPlace == nil ? version : 3, root: Data(context.root.utf8), policy: context.policy, revision: revision,
+        let record = Record(version: snapshot.readerArrangement != nil ? 4 : (snapshot.readingPlace == nil ? version : 3),
+            root: Data(context.root.utf8), policy: context.policy, revision: revision,
             current: snapshot.history.current.map(Place.init),
             previous: snapshot.history.previous.map(Place.init), following: snapshot.history.following.map(Place.init),
             landmarks: snapshot.landmarks.map { Landmark(id: $0.id, label: $0.label, destination: Place($0.destination)) },
-            readingPlace: snapshot.readingPlace.map(ReadingPlace.init))
+            readingPlace: snapshot.readingPlace.map(ReadingPlace.init),
+            readerArrangement: snapshot.readerArrangement.map(ReaderArrangement.init))
         // Bound aggregate input before JSON/base64 growth. Existing navigation
         // remains usable when unusually long paths exceed persistence admission.
         try validateSize(record)
@@ -228,7 +249,9 @@ struct AtlasFolderViewStore: Sendable {
                 throw AtlasFolderPersistenceError.corrupt
             }
             let record = try decoder.decode(Record.self, from: seal.body)
-            guard (1...3).contains(record.version), (record.version == 3) == (record.readingPlace != nil),
+            guard (1...4).contains(record.version),
+                  (record.version == 4) == (record.readerArrangement != nil),
+                  record.version == 4 || (record.version == 3) == (record.readingPlace != nil),
                   record.root == Data(context.root.utf8), record.policy == context.policy else {
                 throw AtlasFolderPersistenceError.corrupt
             }
@@ -244,7 +267,8 @@ struct AtlasFolderViewStore: Sendable {
                     following: try record.following.map { try $0.destination() }),
                 landmarks: try record.landmarks.map {
                     .init(id: $0.id, label: $0.label, destination: try $0.destination.destination())
-                }, readingPlace: try record.readingPlace?.validated())
+                }, readingPlace: try record.readingPlace?.validated(),
+                readerArrangement: try record.readerArrangement?.validated())
             var check = AtlasFolderNavigation()
             try check.restore(snapshot)
             return AtlasFolderPersistenceReceipt(revision: record.revision, snapshot: snapshot, synchronizationConfirmed: true)
@@ -252,7 +276,8 @@ struct AtlasFolderViewStore: Sendable {
     }
 
     private func validateSize(_ record: Record) throws {
-        guard record.previous.count + record.following.count <= 128, record.landmarks.count <= 32 else {
+        guard record.previous.count + record.following.count <= 128, record.landmarks.count <= 32,
+              (record.readerArrangement?.pins.count ?? 0) <= AtlasSavedReaderArrangement.maximumPins else {
             throw AtlasFolderPersistenceError.limit
         }
         let places = record.previous + record.following + record.landmarks.map(\.destination)
@@ -260,6 +285,8 @@ struct AtlasFolderViewStore: Sendable {
         let bytes = places.reduce(record.root.count) { $0 + $1.rawBytes }
             + record.landmarks.reduce(0) { $0 + $1.label.utf8.count }
             + (record.readingPlace?.file.count ?? 0)
+            + (record.readerArrangement?.current?.file.count ?? 0)
+            + (record.readerArrangement?.pins.reduce(0) { $0 + $1.file.count + 80 } ?? 0)
         guard bytes <= 512 * 1024 else { throw AtlasFolderPersistenceError.limit }
     }
 
@@ -518,6 +545,15 @@ struct AtlasFolderViewStore: Sendable {
         guard canSave else { return }
         var snapshot = desired ?? confirmed ?? AtlasFolderNavigation().snapshot()
         snapshot.readingPlace = place
+        save(snapshot)
+    }
+
+    /// Preserve the last accepted map and independent single-file bookmark
+    /// when a reader arrangement is saved while another catalog is displayed.
+    func saveReaderArrangement(_ arrangement: AtlasSavedReaderArrangement?) {
+        guard canSave else { return }
+        var snapshot = desired ?? confirmed ?? AtlasFolderNavigation().snapshot()
+        snapshot.readerArrangement = arrangement
         save(snapshot)
     }
 

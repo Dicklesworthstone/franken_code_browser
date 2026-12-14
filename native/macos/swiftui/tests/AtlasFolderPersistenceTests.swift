@@ -335,7 +335,94 @@ import CryptoKit
         }
     }
 
+    static func readerArrangementRoundTripAndMigration() throws {
+        let store = store(), context = try AtlasFolderPersistenceContext(root: "/Arrangements", policy: 0)
+        let original = try snapshot("Preserved map")
+        let first = try store.save(original, context: context, expecting: nil)
+        let single = try AtlasSavedReadingPlace(rawPath: Array("single.rs".utf8),
+            captureSHA256: String(repeating: "a", count: 64), offset: 7)
+        let raw = try AtlasSavedReadingPlace(rawPath: [0xff, 47, 0xfe],
+            captureSHA256: String(repeating: "b", count: 64), offset: 4096)
+        let last = try AtlasSavedReadingPlace(rawPath: Array("wide.rs".utf8),
+            captureSHA256: String(repeating: "c", count: 64), offset: UInt64.max)
+        var before = original
+        before.readingPlace = single
+        let legacy = try store.save(before, context: context, expecting: first.revision)
+        var navigation = AtlasFolderNavigation()
+        try navigation.restore(store.load(context).snapshot!)
+        check(navigation.readerArrangement == nil && navigation.readingPlace == single,
+            "version 1 and version 3 records load without inventing an arrangement")
+        let arrangement = try AtlasSavedReaderArrangement(current: raw, pins: [single, last],
+            selectedPin: 1, showsCurrent: false)
+        navigation.readerArrangement = arrangement
+        let accepted = try store.save(navigation.snapshot(), context: context, expecting: legacy.revision)
+        let bytes = try data(store, context)
+        var restored = AtlasFolderNavigation()
+        try restored.restore(store.load(context).snapshot!)
+        check(restored.readerArrangement == arrangement && restored.readingPlace == single
+            && restored.current == original.history.current && restored.landmarks == original.landmarks,
+            "raw names, full-width locators, selected pin and hidden current pane survive without replacing the map or bookmark")
+        let seal = try JSONSerialization.jsonObject(with: bytes) as! [String: Any]
+        let record = try JSONSerialization.jsonObject(with: Data(base64Encoded: seal["body"] as! String)!) as! [String: Any]
+        check(record["version"] as? Int == 4, "reader arrangements require version 4")
+        for fault in ["selection", "too-many-pins", "no-pins", "missing-current", "digest", "path", "old-version", "absent"] {
+            let invalid = try rewriting(bytes) { body in
+                var value = body["readerArrangement"] as! [String: Any]
+                var pins = value["pins"] as! [[String: Any]]
+                switch fault {
+                case "selection": value["selectedPin"] = 2
+                case "too-many-pins": value["pins"] = pins + pins
+                case "no-pins": value["pins"] = []
+                case "missing-current": value["current"] = NSNull(); value["showsCurrent"] = true
+                case "digest": pins[0]["digest"] = "wrong"; value["pins"] = pins
+                case "path": pins[0]["file"] = Data("../escape".utf8).base64EncodedString(); value["pins"] = pins
+                case "old-version": body["version"] = 3
+                case "absent": body["readerArrangement"] = NSNull(); return
+                default: preconditionFailure("unknown fixture")
+                }
+                body["readerArrangement"] = value
+            }
+            try invalid.write(to: store.directory.appendingPathComponent(context.filename))
+            expect(.corrupt) { _ = try store.load(context) }
+            expect(.corrupt) { _ = try store.save(before, context: context, expecting: accepted.revision) }
+            try check(data(store, context) == invalid, "invalid arrangements preserve original personal-state evidence")
+        }
+        try bytes.write(to: store.directory.appendingPathComponent(context.filename))
+        restored.readerArrangement = nil
+        _ = try store.save(restored.snapshot(), context: context, expecting: accepted.revision)
+        try check(store.load(context).snapshot == before,
+            "forgetting an arrangement preserves the separately saved page, landmarks and navigation")
+    }
+
+    @MainActor static func arrangementSavesPreserveQueuedMapAcrossClose() async throws {
+        let store = store(), context = try AtlasFolderPersistenceContext(root: "/QueuedArrangement", policy: 0)
+        let original = try snapshot("Original"), latestMap = try snapshot("Latest map")
+        let saved = try AtlasSavedReaderArrangement(current: AtlasSavedReadingPlace(rawPath: [0xff, 46, 114, 115],
+            captureSHA256: String(repeating: "c", count: 64), offset: 512), pins: [], selectedPin: nil, showsCurrent: true)
+        _ = try store.save(original, context: context, expecting: nil)
+        let gate = Gate(blocked: [2])
+        let model = AtlasFolderPersistence(makeStore: { gate.enter(); return store })
+        model.open(root: context.root, policy: context.policy) { _ in }
+        try await until { !model.isLoading }
+        model.save(latestMap)
+        try await until { gate.count == 2 }
+        model.saveReaderArrangement(saved)
+        var reopened = false
+        model.open(root: "/DifferentProject", policy: 0) { _ in reopened = true }
+        gate.release.signal()
+        try await until { reopened }
+        var expected = latestMap
+        expected.readerArrangement = saved
+        try check(store.load(context).snapshot == expected && gate.count == 4,
+            "the latest map and arrangement drain under their original root before a replacement root load")
+        check(model.matches(root: "/DifferentProject", policy: 0) && !model.hasUnsavedChanges,
+            "an earlier committed arrangement cannot relabel the new project")
+        model.close()
+    }
+
     @MainActor static func main() async throws {
+        try readerArrangementRoundTripAndMigration()
+        try await arrangementSavesPreserveQueuedMapAcrossClose()
         try exactFileTargetsRoundTripWithoutWidening()
         try readingPlaceRoundTripAndMigration()
         try roundTripRawIdentityAndPolicy()
@@ -345,6 +432,6 @@ import CryptoKit
         try await staleLoadsCannotPublish()
         try await latestSaveDrainsAcrossRootClose()
         try await acceptedLoadMayImmediatelySave()
-        print("9 durable atlas-view regression groups passed")
+        print("11 durable atlas-view regression groups passed")
     }
 }

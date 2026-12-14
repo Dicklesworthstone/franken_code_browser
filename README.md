@@ -261,6 +261,16 @@ reopening the file. Same-folder refresh keeps the pins; changing the project or
 its access grant closes them. See [pinning observed files](native/macos/README.md#pinning-observed-files-in-the-workspace).
 Native lifecycle tests are included; physical-Mac qualification remains pending.
 
+**Complete reader arrangements can be saved and restored.** The project menu's
+**Save reader arrangement** records the current complete source reader, up to
+two complete-source pins, their page positions and the selected pin. **Restore
+readers** reopens them under the current project grant and verifies every
+capture before replacing the panes together. Changed or unavailable sources
+leave the existing readers and saved locators intact. See
+[reader arrangement recovery](native/macos/README.md#saving-and-restoring-reader-arrangements)
+for scope and limits. Regression sources are included; executable and
+physical-Mac verification remain pending.
+
 The Observed Range Reader also offers **Export byte range…** for ranges spanning
 many windows. Choose original-byte offsets and a new destination to stream up to
 **4 GiB** from the already opened file with a fixed **64 KiB** buffer. This makes
