@@ -278,7 +278,13 @@ private final class DeskSearchFixture: @unchecked Sendable {
             result["query_syntax"] = "fcb-bounded-regex/1"
             result["match_policy"] = "leftmost-longest-nonoverlapping"
             result["transition_limit"] = "67108864"; result["transitions"] = String(complete * 20)
-            result["max_regex_source_bytes"] = "1048576"; result["max_match_witness_bytes"] = "16384"
+            // The fixture supplies one known finite program; it does not
+            // implement or infer the production Regex parser.
+            let finite = query.needle == "a[0-9]{1,2}"
+            result["regex_strategy"] = finite ? "finite-windowed" : "complete-capture"
+            result["max_match_scalars"] = finite ? "3" as Any : NSNull()
+            result["max_regex_source_bytes"] = finite ? "33554432" : "1048576"
+            result["max_match_witness_bytes"] = "16384"
         }
         var preceding: UInt64 = 0
         result["sources"] = query.sources.enumerated().map { index, source -> [String: Any] in
@@ -318,6 +324,7 @@ private final class DeskSearchFixture: @unchecked Sendable {
     @MainActor static func main() async throws {
         try decoder()
         try regexDecoder()
+        try largeFiniteRegexDecoder()
         try await model()
         try await regexModel()
         print("Desk open-capture Find wire, frozen windows, exact activation and cancellation fixtures passed")
@@ -466,6 +473,8 @@ private final class DeskSearchFixture: @unchecked Sendable {
             { $0.removeValue(forKey: "transition_limit") }, { $0["transition_limit"] = "67108865" },
             { $0["transitions"] = "67108865" }, { $0["transitions"] = "39" },
             { $0["max_regex_source_bytes"] = "1048577" }, { $0["max_match_witness_bytes"] = "16385" },
+            { $0.removeValue(forKey: "regex_strategy") }, { $0["regex_strategy"] = "guessed-width" },
+            { $0["max_match_scalars"] = "3" },
             { $0["primary_needle"] = "a1" },
             { object in
                 var sources = object["sources"] as! [[String: Any]]
@@ -497,6 +506,74 @@ private final class DeskSearchFixture: @unchecked Sendable {
         precondition(next.pageStart == 2 && next.scopeGeneration == 1 && next.nextStartAfter == nil)
         precondition(next.hits[0].original_range.start == 6 && next.hits[0].original_range.end == 10)
         precondition(next.hits[0].original_hex == "61003100")
+    }
+    private static func largeFiniteRegexDecoder() throws {
+        let fixture = DeskSearchFixture(supportsRegex: true), transport = fixture.transport.search!
+        let state = try AtlasDeskState.decode(fixture.currentState, handle: 44)
+        let pattern = "a[0-9]{1,2}"
+        let raw = transport.begin(44, 1, 1, .regex, true, pattern)!
+        let sourceBytes: UInt64 = 2 * 1024 * 1024
+        // Only the receipt is synthesized; Rust tests exercise the real large
+        // bytes and verifier. Native must admit and preserve the late ranges.
+        let json = try rewritten(raw) { object in
+            var sources = object["sources"] as! [[String: Any]]
+            for key in ["source_bytes", "scanned_bytes", "scan_bytes_read"] {
+                sources[0][key] = String(sourceBytes)
+            }
+            object["sources"] = sources
+            object["scanned_bytes"] = String(sourceBytes + 11)
+            object["scan_bytes_read"] = String(sourceBytes + 11)
+            var hits = object["hits"] as! [[String: Any]]
+            hits[0]["original_range"] = ["start": String(sourceBytes - 8), "end": String(sourceBytes - 6)]
+            hits[1]["original_range"] = ["start": String(sourceBytes - 3), "end": String(sourceBytes - 1)]
+            object["hits"] = hits
+        }
+        let page = try AtlasDeskSearchPage.decode(json, state: state, generation: 1,
+            query: pattern, mode: .regex, caseSensitive: true)
+        precondition(page.sources[0].source_bytes.value == sourceBytes)
+        precondition(page.hits[0].original_range.start == sourceBytes - 8)
+        precondition(page.regexAdmission?.strategy == "finite-windowed"
+            && page.regexAdmission?.maximumScalars == 3
+            && page.regexAdmission?.sourceLimit == 32 * 1024 * 1024)
+        let corruptions: [(inout [String: Any]) -> Void] = [
+            { $0.removeValue(forKey: "max_match_scalars") },
+            { $0["max_match_scalars"] = NSNull() }, { $0["max_match_scalars"] = "0" },
+            { $0["max_match_scalars"] = "256" }, { $0["max_regex_source_bytes"] = "1048576" },
+            { $0["max_regex_source_bytes"] = "33554433" },
+            { object in
+                object["regex_strategy"] = "complete-capture"
+                object["max_match_scalars"] = NSNull()
+                object["max_regex_source_bytes"] = "1048576"
+            },
+            { object in
+                var sources = object["sources"] as! [[String: Any]]
+                sources[2]["state"] = "decoded-limit"; object["sources"] = sources
+            }
+        ]
+        for corrupt in corruptions {
+            do {
+                _ = try AtlasDeskSearchPage.decode(try rewritten(json, corrupt), state: state,
+                    generation: 1, query: pattern, mode: .regex, caseSensitive: true)
+                preconditionFailure("An invalid large-source Regex proof was admitted")
+            } catch AtlasReadingDeskError.invalidResponse { }
+        }
+        let continuation = try rewritten(transport.next(44, 1, 1, 2)!) { object in
+            var sources = object["sources"] as! [[String: Any]]
+            for key in ["source_bytes", "scanned_bytes", "scan_bytes_read"] {
+                sources[0][key] = String(sourceBytes)
+            }
+            object["sources"] = sources
+            object["scanned_bytes"] = String(sourceBytes + 11)
+            object["scan_bytes_read"] = String(sourceBytes + 11)
+        }
+        let next = try AtlasDeskSearchPage.decode(continuation, state: state, generation: 2,
+            query: pattern, mode: .regex, caseSensitive: true, previous: page)
+        precondition(next.regexAdmission == page.regexAdmission && next.pageStart == 2)
+        do {
+            _ = try AtlasDeskSearchPage.decode(try rewritten(continuation) { $0["max_match_scalars"] = "4" },
+                state: state, generation: 2, query: pattern, mode: .regex, caseSensitive: true, previous: page)
+            preconditionFailure("A continuation changed the accepted compiled-width proof")
+        } catch AtlasReadingDeskError.invalidResponse { }
     }
     @MainActor private static func regexModel() async throws {
         let fixture = DeskSearchFixture(supportsRegex: true)

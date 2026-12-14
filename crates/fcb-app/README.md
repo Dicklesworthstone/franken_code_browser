@@ -1930,9 +1930,18 @@ that can match empty input are refused. For example, `a[0-9]+` finds variable
 length identifiers such as `a1` and `a333`, with each hit carrying its matched
 source spelling and original bytes rather than the pattern text.
 
-Regex admits at most **1 MiB of original bytes and 1 MiB of decoded UTF-8 per
-source**, and shares **67,108,864 matching work units** across one result window.
-The response records actual aggregate and per-source transitions. Source-size,
+Finite-width patterns such as `needle[0-9]{1,6}` search every complete capture
+admitted by the Desk (up to **4 MiB per source**), using bounded decoder and
+matcher windows. UTF-16 expansion beyond 1 MiB of decoded text remains
+searchable. Unbounded repetitions such as `+`, `*` and `{m,}` retain the
+**1 MiB original and decoded limit**. All sources share **67,108,864 matching
+work units** per result window. The shared finite verifier's 32 MiB ceiling
+does not change the Desk's separate capture-admission limit.
+
+The response records `regex_strategy` (`finite-windowed` or `complete-capture`),
+`max_match_scalars` (`null` for unbounded patterns), the applicable
+`max_regex_source_bytes`, and actual aggregate/per-source transitions.
+Continuations preserve the same compiled-width policy. Source-size,
 decoded-size, malformed-text, byte and work limits remain explicit partial
 coverage. Incomplete Regex members contribute no tentative matches; a short
 byte allowance never turns a source prefix into a false end-of-input match.

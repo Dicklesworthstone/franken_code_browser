@@ -1503,7 +1503,7 @@ enum AtlasDeskSearchMode: UInt64, CaseIterable, Identifiable, Sendable {
         case .literal: return "Find decoded text in each open captured source, including overlapping matches."
         case .expression: return "Use quoted phrases, required terms and exclusions within each complete capture. Path and language filters are unavailable in this scope."
         case .identifier: return "Find whole identifier tokens, including comments and strings. Results do not establish compiler references."
-        case .regex: return "Case-sensitive Regex supports character classes, alternation and repetition. Matches are leftmost, longest and nonoverlapping. Each source must fit within 1 MiB in both original and decoded form; incomplete coverage is shown below."
+        case .regex: return "Case-sensitive Regex supports character classes, alternation and repetition. Matches are leftmost, longest and nonoverlapping. Finite-width patterns search every admitted Desk capture; unbounded repetition requires at most 1 MiB in both original and decoded form. Incomplete coverage is shown below."
         }
     }
     func wireMode(caseSensitive: Bool) -> String {
@@ -1890,6 +1890,7 @@ struct AtlasDeskSearchTransport: Sendable {
     static let maximumQueryBytes = 1024
     static let regexTransitionLimit: UInt64 = 64 * 1024 * 1024
     static let maximumRegexSourceBytes: UInt64 = 1024 * 1024
+    static let maximumFiniteRegexSourceBytes: UInt64 = 32 * 1024 * 1024
     static let maximumRegexWitnessBytes: UInt64 = 16 * 1024
     static func validQuery(_ query: String) -> Bool {
         !query.isEmpty && query.utf8.count <= maximumQueryBytes
@@ -1900,6 +1901,13 @@ struct AtlasDeskSearchTransport: Sendable {
 /// notes. Every row names an exact retained source in the accepted frozen scope.
 /// Swift checks the receipt and never matches or decodes source content itself.
 struct AtlasDeskSearchPage: Sendable {
+    /// Rust supplies the compiled width proof. Swift validates its bounded
+    /// receipt and keeps the same policy across frozen-scope continuations.
+    struct RegexAdmission: Sendable, Equatable {
+        let strategy: String
+        let maximumScalars: UInt64?
+        let sourceLimit: UInt64
+    }
     struct Source: Decodable, Sendable, Identifiable {
         let source_index, preferred_pane, file_id, source_revision, source_bytes: AtlasDeskNumber
         let panes: [AtlasDeskNumber]
@@ -1929,6 +1937,7 @@ struct AtlasDeskSearchPage: Sendable {
         var id: UInt64 { hit.value }
     }
     let owner, generation, scopeGeneration, scopeRevision: UInt64
+    let regexAdmission: RegexAdmission?
     let query: String
     let mode: AtlasDeskSearchMode
     let caseSensitive: Bool
@@ -1976,6 +1985,7 @@ struct AtlasDeskSearchPage: Sendable {
         do {
             let w = try JSONDecoder().decode(Wire.self, from: data)
             let start = previous?.nextStartAfter ?? 0
+            var regexAdmission: RegexAdmission?
             if mode == .expression {
                 guard w.query_syntax == "fcb-bounded-expression/1", w.predicate_scope == "one-retained-capture",
                       let primary = w.primary_needle, AtlasDeskSearchTransport.validQuery(primary) else {
@@ -1987,9 +1997,26 @@ struct AtlasDeskSearchPage: Sendable {
                       w.requested_mode == "regex", w.realized_mode == "decoded-text-regex",
                       w.transition_limit?.value == AtlasDeskSearchTransport.regexTransitionLimit,
                       let transitions = w.transitions, transitions.value <= AtlasDeskSearchTransport.regexTransitionLimit,
-                      w.max_regex_source_bytes?.value == AtlasDeskSearchTransport.maximumRegexSourceBytes,
+                      let strategy = w.regex_strategy, let sourceLimit = w.max_regex_source_bytes?.value,
                       w.max_match_witness_bytes?.value == AtlasDeskSearchTransport.maximumRegexWitnessBytes,
                       w.predicate_scope == nil, w.primary_needle == nil else {
+                    throw AtlasReadingDeskError.invalidResponse
+                }
+                let width = w.max_match_scalars?.value
+                switch strategy {
+                case "finite-windowed":
+                    guard let width, width > 0, width < 256,
+                          sourceLimit == AtlasDeskSearchTransport.maximumFiniteRegexSourceBytes else {
+                        throw AtlasReadingDeskError.invalidResponse
+                    }
+                case "complete-capture":
+                    guard width == nil, sourceLimit == AtlasDeskSearchTransport.maximumRegexSourceBytes else {
+                        throw AtlasReadingDeskError.invalidResponse
+                    }
+                default: throw AtlasReadingDeskError.invalidResponse
+                }
+                regexAdmission = RegexAdmission(strategy: strategy, maximumScalars: width, sourceLimit: sourceLimit)
+                if let previous, previous.regexAdmission != regexAdmission {
                     throw AtlasReadingDeskError.invalidResponse
                 }
             } else if w.query_syntax != nil || w.predicate_scope != nil || w.primary_needle != nil {
@@ -1997,7 +2024,9 @@ struct AtlasDeskSearchPage: Sendable {
             }
             if mode != .regex, w.match_policy != nil || w.requested_mode != nil || w.realized_mode != nil
                 || w.transition_limit != nil || w.transitions != nil || w.max_regex_source_bytes != nil
-                || w.max_match_witness_bytes != nil { throw AtlasReadingDeskError.invalidResponse }
+                || w.max_match_witness_bytes != nil || w.regex_strategy != nil || w.max_match_scalars != nil {
+                throw AtlasReadingDeskError.invalidResponse
+            }
             guard generation > 0, w.query_generation.value == generation,
                   w.model_revision.value == state.revision, w.last_attempt.value == state.lastAttempt,
                   w.scope == "open-desk-captures", w.occurrence_basis == "observed-matches-in-frozen-source-order",
@@ -2058,12 +2087,13 @@ struct AtlasDeskSearchPage: Sendable {
                 }
                 if mode != .expression, source.expression_qualified.value != nil { throw AtlasReadingDeskError.invalidResponse }
                 if mode == .regex {
-                    guard let transitions = source.transitions,
+                    guard let admission = regexAdmission, let transitions = source.transitions,
                           transitions.value <= AtlasDeskSearchTransport.regexTransitionLimit,
                           source.unsupported_at.value == nil,
                           source.scanned_bytes.value == source.scan_bytes_read.value,
-                          source.source_bytes.value <= AtlasDeskSearchTransport.maximumRegexSourceBytes
+                          source.source_bytes.value <= admission.sourceLimit
                             || source.state == "regex-source-limit" || source.state == "unexamined",
+                          admission.strategy != "finite-windowed" || source.state != "decoded-limit",
                           !source.search_complete || source.scanned_bytes.value == source.source_bytes.value,
                           source.search_complete || (source.matches_seen.value == 0
                             && source.skipped_matches.value == 0 && source.retained_hits.value == 0) else {
@@ -2074,7 +2104,7 @@ struct AtlasDeskSearchPage: Sendable {
                         throw AtlasReadingDeskError.invalidResponse
                     }
                     if source.state == "regex-source-limit",
-                       source.source_bytes.value <= AtlasDeskSearchTransport.maximumRegexSourceBytes {
+                       source.source_bytes.value <= admission.sourceLimit {
                         throw AtlasReadingDeskError.invalidResponse
                     }
                     totalTransitions += transitions.value
@@ -2145,8 +2175,8 @@ struct AtlasDeskSearchPage: Sendable {
                   w.next_start_after.value?.value == (remaining && !w.hits.isEmpty ? start + UInt64(w.hits.count) : nil),
                   !w.rows_truncated || totalSeen > UInt64(w.hits.count) else { throw AtlasReadingDeskError.invalidResponse }
             return Self(owner: state.owner, generation: generation, scopeGeneration: w.scope_generation.value,
-                scopeRevision: w.scope_model_revision.value, query: query, mode: mode, caseSensitive: caseSensitive,
-                startAfter: start, skipped: w.skipped_matches.value, nextStartAfter: w.next_start_after.value?.value,
+                scopeRevision: w.scope_model_revision.value, regexAdmission: regexAdmission,
+                query: query, mode: mode, caseSensitive: caseSensitive, startAfter: start, skipped: w.skipped_matches.value, nextStartAfter: w.next_start_after.value?.value,
                 matchesSeen: totalSeen, complete: w.search_complete, rowsTruncated: w.rows_truncated,
                 scannedBytes: totalScanned, completeSources: w.complete_sources.value,
                 unavailableSources: w.unavailable_sources.value, unexaminedSources: w.unexamined_sources.value,
@@ -2158,8 +2188,8 @@ struct AtlasDeskSearchPage: Sendable {
         let model_revision, last_attempt, query_generation, scope_generation, scope_model_revision: AtlasDeskNumber
         let scope, occurrence_basis, mode, needle: String
         let query_syntax, predicate_scope, primary_needle: String?
-        let requested_mode, realized_mode, match_policy: String?
-        let transition_limit, transitions, max_regex_source_bytes, max_match_witness_bytes: AtlasDeskNumber?
+        let requested_mode, realized_mode, match_policy, regex_strategy: String?
+        let transition_limit, transitions, max_regex_source_bytes, max_match_witness_bytes, max_match_scalars: AtlasDeskNumber?
         let case_sensitive, count_all_matches, has_more_matches, search_complete, match_count_complete, rows_truncated: Bool
         let retained_limit, max_scan_bytes, page_start_after, skipped_matches: AtlasDeskNumber
         let next_start_after: AtlasDeskPresentOptional<AtlasDeskNumber>

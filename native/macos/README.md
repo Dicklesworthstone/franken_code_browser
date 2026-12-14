@@ -3586,17 +3586,24 @@ longest and nonoverlapping. The controls show that fixed case policy while
 preserving your case preference for the other modes. Older injected transports
 that do not advertise Regex keep their existing mode choices.
 
-Regex admits at most **1 MiB in both original and decoded form per source** and
-**67,108,864 aggregate transitions** per result window. The source list explains
-size exclusions, malformed text, decoded-size limits, exhausted work and
-unexamined sources. Incomplete sources contribute no tentative matches;
+Finite-width patterns such as `needle[0-9]{1,6}` search every complete capture
+admitted by the Desk (up to **4 MiB per source**), using bounded decoder and
+matcher windows. UTF-16 expansion beyond 1 MiB of decoded text remains
+searchable. Unbounded repetitions such as `+`, `*` and `{m,}` retain the
+**1 MiB original and decoded limit**. All sources share **67,108,864 matching
+work units** per result window. The shared finite verifier's 32 MiB ceiling
+does not change the Desk's separate capture-admission limit.
+
+The source list explains size exclusions, malformed text, exhausted work and
+unexamined sources; unbounded patterns can also reach the decoded-size limit. Incomplete sources contribute no tentative matches;
 later healthy sources remain searchable after source-size or decoding
 exclusions. The query can retain matches of up to **16 KiB in both original and
 decoded form**. A larger retained match returns a specific error and preserves
 the preceding accepted query; narrow the pattern to obtain navigable results.
 
-The native decoder verifies the Regex syntax/matching policy, work limits,
-per-source coverage and transition totals before enabling rows. A result's
+The native decoder verifies the Regex syntax/matching policy, finite-width
+proof and source ceiling, work limits, per-source coverage and transition totals
+before enabling rows. Continuations must retain the same compiled-width policy. A result's
 matched spelling can differ from its pattern: searching `a[0-9]+` can select
 `a333` at its exact original UTF-8 or UTF-16 range. Existing frozen continuation,
 lost-response reconciliation and capture-specific activation apply to Regex.

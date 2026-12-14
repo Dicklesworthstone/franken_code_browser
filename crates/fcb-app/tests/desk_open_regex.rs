@@ -7,7 +7,7 @@
 mod support;
 use support::{Json, parse};
 use fcb::{ArenaOwnerId, FileId, SourceCapture, SourceRevision};
-use fcb::search::regex::{RegexError, MAX_REGEX_SOURCE_BYTES};
+use fcb::search::regex::{RegexError, MAX_REGEX_SOURCE_BYTES, MAX_REGEX_FINITE_CAPTURE_BYTES};
 use fcb_app::{EXIT_OK, EXIT_PARTIAL};
 use fcb_app::host::{HostResponse, desk::{DeskCommand, DeskError, DeskFindOptions,
     DeskLimits, DeskPaneId, DeskSession, DeskSessionError,
@@ -107,6 +107,8 @@ fn frozen_scope_pages_keep_original_utf8_utf16_witnesses_and_exact_activation() 
         assert_eq!(page.get("match_policy").text(), "leftmost-longest-nonoverlapping");
         assert_eq!(page.get("transition_limit").number(), MAX_OPEN_REGEX_TRANSITIONS);
         assert_eq!(page.get("max_regex_source_bytes").number(), MAX_REGEX_SOURCE_BYTES as u64);
+        assert_eq!(page.get("regex_strategy").text(), "complete-capture");
+        assert_eq!(page.get("max_match_scalars"), &Json::Null);
         assert_eq!(page.get("max_match_witness_bytes").number(), MAX_OPEN_REGEX_MATCH_BYTES as u64);
         assert!(page.get("case_sensitive").flag());
         assert!(page.get("count_all_matches").flag());
@@ -245,32 +247,105 @@ fn counted_line_and_word_assertions_replay_exact_frozen_sources_without_personal
 }
 
 #[test]
-fn oversized_malformed_and_decoded_limited_members_do_not_hide_later_healthy_sources() {
+fn finite_members_admit_large_sources_and_utf16_expansion_but_discard_malformed_suffixes() {
     let mut s = session();
     keep(&mut s, source(1, 1, &vec![b'x'; MAX_REGEX_SOURCE_BYTES + 1]));
     keep(&mut s, source(2, 2, b"needle\xff"));
     let expanded = encoded(&format!("\u{feff}needle{}", "\u{0800}".repeat(400_000)), 1);
     assert!(expanded.len() < MAX_REGEX_SOURCE_BYTES);
-    keep(&mut s, source(3, 3, &expanded));
+    let expanded_pane = keep(&mut s, source(3, 3, &expanded));
     let healthy = keep(&mut s, source(4, 4, b"needle"));
     let page = begin(&mut s, 1, "needle", 8, 4 * 1024 * 1024, true, 0);
+    assert_eq!(page.get("regex_strategy").text(), "finite-windowed");
+    assert_eq!(page.get("max_match_scalars").number(), 6);
+    assert_eq!(page.get("max_regex_source_bytes").number(), MAX_REGEX_FINITE_CAPTURE_BYTES as u64);
     assert!(!page.get("search_complete").flag());
     assert!(!page.get("match_count_complete").flag());
-    assert_eq!(page.get("complete_sources").number(), 1);
-    assert_eq!(page.get("unavailable_sources").number(), 3);
+    assert_eq!(page.get("complete_sources").number(), 3);
+    assert_eq!(page.get("unavailable_sources").number(), 1);
     assert_eq!(page.get("unexamined_sources").number(), 0);
-    assert_eq!(page.get("matches_seen").number(), 1);
-    assert_eq!(page.get("retained_hits").number(), 1);
+    assert_eq!(page.get("matches_seen").number(), 2);
+    assert_eq!(page.get("retained_hits").number(), 2);
     let sources = page.get("sources").array();
     assert_eq!(sources.iter().map(|source| source.get("state").text()).collect::<Vec<_>>(),
-        ["regex-source-limit", "unsupported-text", "decoded-limit", "complete-observed-input"]);
-    assert_eq!(sources[0].get("scanned_bytes").number(), 0);
-    assert!(sources[1].get("scanned_bytes").number() > 0);
-    assert!(sources[2].get("scanned_bytes").number() > 0);
-    assert_eq!(page.get("hits").array()[0].get("source_index").number(), 3);
+        ["complete-observed-input", "unsupported-text", "complete-observed-input", "complete-observed-input"]);
+    assert_eq!(sources[0].get("scanned_bytes").number(), (MAX_REGEX_SOURCE_BYTES + 1) as u64);
+    assert_eq!(sources[1].get("matches_seen").number(), 0);
+    assert_eq!(sources[2].get("scanned_bytes").number(), expanded.len() as u64);
+    assert_eq!(page.get("hits").array()[0].get("source_index").number(), 2);
     assert_eq!(page.get("hits").array()[0].get("scope_occurrence_id").number(), 1);
-    assert_eq!(activate(&mut s, 1, 0), healthy);
+    assert_eq!(activate(&mut s, 1, 0), expanded_pane);
+    assert_eq!(s.model().selected_bytes(expanded_pane, s.model().revision()).unwrap(),
+        encoded("needle", 1));
+    assert_eq!(activate(&mut s, 1, 1), healthy);
     counters(&page);
+
+    // Unbounded repetition still needs the complete bounded decoded domain.
+    let unbounded = begin(&mut s, 2, "needle+", 8, 4 * 1024 * 1024, true, 0);
+    assert_eq!(unbounded.get("regex_strategy").text(), "complete-capture");
+    assert_eq!(unbounded.get("max_match_scalars"), &Json::Null);
+    assert_eq!(unbounded.get("max_regex_source_bytes").number(), MAX_REGEX_SOURCE_BYTES as u64);
+    assert_eq!(unbounded.get("sources").array().iter()
+        .map(|source| source.get("state").text()).collect::<Vec<_>>(),
+        ["regex-source-limit", "unsupported-text", "decoded-limit", "complete-observed-input"]);
+    assert_eq!(unbounded.get("matches_seen").number(), 1);
+    assert_eq!(unbounded.get("hits").array()[0].get("source_index").number(), 3);
+    assert_eq!(activate(&mut s, 2, 0), healthy);
+    counters(&unbounded);
+}
+
+#[test]
+fn large_finite_regex_pages_keep_late_original_ranges_and_activate_exact_retained_bytes() {
+    for encoding in 0..3 {
+        let mut s = session();
+        let first_prefix = format!("\u{feff}{}\n", "x".repeat(600_000));
+        let last_prefix = format!("{first_prefix}needle12{}\n", "x".repeat(600_000));
+        let bytes = encoded(&format!("{last_prefix}needle34"), encoding);
+        assert!(bytes.len() > MAX_REGEX_SOURCE_BYTES);
+        assert!(bytes.len() < 4 * 1024 * 1024);
+        let pane = keep(&mut s, source(1, 1, &bytes));
+        let alias = apply(&mut s, DeskCommand::Duplicate(pane)).unwrap();
+        let first = begin(&mut s, 1, r"needle\d{2}", 1, bytes.len() as u64, true, 0);
+        assert!(first.get("search_complete").flag());
+        assert_eq!(first.get("source_count").number(), 1);
+        assert_eq!(first.get("duplicate_panes").number(), 1);
+        assert_eq!(first.get("matches_seen").number(), 2);
+        assert_eq!(first.get("next_start_after").number(), 1);
+        witness(&first.get("hits").array()[0], "needle12", &first_prefix, encoding);
+        assert_eq!(activate(&mut s, 1, 0), pane);
+        assert_eq!(s.model().selected_bytes(pane, s.model().revision()).unwrap(), encoded("needle12", encoding));
+        counters(&first);
+
+        apply(&mut s, DeskCommand::Close(pane));
+        let later = next(&mut s, 1, 2);
+        assert!(later.get("search_complete").flag());
+        assert_eq!(later.get("scope_generation").number(), 1);
+        assert_eq!(later.get("matches_seen").number(), 2);
+        assert_eq!(later.get("next_start_after"), &Json::Null);
+        let hit = &later.get("hits").array()[0];
+        assert_eq!(hit.get("scope_occurrence_id").number(), 2);
+        assert_eq!(hit.get("source_occurrence_id").number(), 2);
+        witness(hit, "needle34", &last_prefix, encoding);
+        assert_eq!(activate(&mut s, 2, 0), alias);
+        assert_eq!(s.model().selected_bytes(alias, s.model().revision()).unwrap(), encoded("needle34", encoding));
+        counters(&later);
+
+        let counted = begin(&mut s, 3, r"needle\d{2}", 0, bytes.len() as u64, true, 0);
+        assert!(counted.get("search_complete").flag());
+        assert_eq!(counted.get("matches_seen").number(), 2);
+        assert!(counted.get("hits").array().is_empty());
+        counters(&counted);
+        let short = begin(&mut s, 4, r"needle\d{2}\z", 8, bytes.len() as u64 - 1, true, 0);
+        assert_eq!(short.get("sources").array()[0].get("state").text(), "byte-limit");
+        assert_eq!(short.get("scanned_bytes").number(), 0);
+        assert_eq!(short.get("matches_seen").number(), 0);
+        assert_eq!(short.get("transitions").number(), 0);
+        counters(&short);
+        let unbounded = begin(&mut s, 5, r"needle\d+", 8, bytes.len() as u64, true, 0);
+        assert_eq!(unbounded.get("sources").array()[0].get("state").text(), "regex-source-limit");
+        assert_eq!(unbounded.get("matches_seen").number(), 0);
+        counters(&unbounded);
+    }
 }
 
 #[test]

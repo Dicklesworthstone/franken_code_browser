@@ -110,8 +110,10 @@ find-captures searches all distinct complete captures in the CURRENT OPEN panes,
 once per file/revision even when multiple panes show it. History-only captures\n\
 and observed passages are outside that scope. MODE/CASE/COUNT match find-page;\n\
 this scope also accepts MODE regex with CASE sensitive. Regex uses bounded\n\
-first-party leftmost-longest nonoverlapping matching, <=1 MiB original AND\n\
-decoded bytes per source, and <=67,108,864 aggregate transitions. Unsupported\n\
+first-party leftmost-longest nonoverlapping matching. Finite-width patterns\n\
+search every admitted Desk capture through bounded windows; unbounded patterns\n\
+require <=1 MiB original AND decoded bytes. All share <=67,108,864 aggregate\n\
+transitions. Unsupported\n\
 text and size/work limits stay explicit; no partial source matches are accepted.\n\
 Stored Regex witnesses are <=16 KiB original AND decoded bytes; longer matches\n\
 require a narrower pattern or count-only LIMIT 0 with COUNT count-all.\n\

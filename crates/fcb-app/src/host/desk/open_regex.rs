@@ -6,7 +6,8 @@
 
 use super::*;
 use fcb::search::regex::{RegexAccumulator, RegexOptions, RegexPattern,
-    DEFAULT_REGEX_TRANSITIONS, MAX_REGEX_SOURCE_BYTES, REGEX_PATTERN_WORKSPACE_BYTES};
+    DEFAULT_REGEX_TRANSITIONS, MAX_REGEX_SOURCE_BYTES, MAX_REGEX_FINITE_CAPTURE_BYTES,
+    REGEX_PATTERN_WORKSPACE_BYTES};
 use fcb::source::{CaptureEncodingMap, SpanKind, detect_encoding};
 
 /// Aggregate NFA work across one entire frozen-scope result window.
@@ -21,13 +22,24 @@ pub(super) struct AdmittedRegex {
     _lease: ResourceLease,
 }
 impl AdmittedRegex {
+    fn source_limit(&self) -> usize {
+        if self.pattern.max_match_scalars().is_some() { MAX_REGEX_FINITE_CAPTURE_BYTES }
+        else { MAX_REGEX_SOURCE_BYTES }
+    }
     pub(super) fn encode(&self, out: &mut Output, transitions: u64) -> Result<(), OutputError> {
         out.literal(",\"requested_mode\":\"regex\",\"realized_mode\":\"decoded-text-regex\"")?;
         out.literal(",\"query_syntax\":\"fcb-bounded-regex/1\",\"match_policy\":\"leftmost-longest-nonoverlapping\"")?;
         for (key, value) in [("transition_limit", MAX_OPEN_REGEX_TRANSITIONS),
-            ("transitions", transitions), ("max_regex_source_bytes", MAX_REGEX_SOURCE_BYTES as u64),
+            ("transitions", transitions), ("max_regex_source_bytes", self.source_limit() as u64),
             ("max_match_witness_bytes", MAX_OPEN_REGEX_MATCH_BYTES as u64)] {
             field(out, key)?; out.integer(value)?;
+        }
+        out.literal(",\"regex_strategy\":")?;
+        out.quoted(if self.pattern.max_match_scalars().is_some() { "finite-windowed" } else { "complete-capture" })?;
+        out.literal(",\"max_match_scalars\":")?;
+        match self.pattern.max_match_scalars() {
+            Some(width) => out.integer(width as u64)?,
+            None => out.literal("null")?,
         }
         Ok(())
     }
@@ -38,10 +50,12 @@ impl DeskSession {
     /// Uses the independent open-source query namespace; pane Find is unchanged.
     /// Every continuation reuses this scope's exact bytes, pattern and budgets.
     ///
-    /// The shared verifier caps original and decoded source at 1 MiB per member,
-    /// with one 64 Mi-transition allowance for the complete collection. A source
-    /// with unsupported text or an exhausted work/byte allowance contributes no
-    /// tentative matches. Such coverage gaps remain explicit in the receipt.
+    /// Proven finite-width patterns use bounded decoder/matcher windows over
+    /// complete retained members up to 32 MiB. Unbounded repetition retains the
+    /// 1 MiB original/decoded limit. Both share one 64 Mi-transition allowance
+    /// for the collection and the caller's explicit whole-member byte budget.
+    /// Unsupported text or exhausted work contributes no tentative rows/counts;
+    /// every incomplete member remains explicit in the receipt.
     /// COUNT=false may stop between members after proving another row exists;
     /// COUNT=true visits every member allowed by the aggregate work budgets.
     ///
@@ -76,14 +90,14 @@ impl DeskSession {
         for (source_index, source) in scope.sources.iter().enumerate() {
             check(canceled)?;
             let capture = source.view.source();
-            if capture.bytes().len() > MAX_REGEX_SOURCE_BYTES {
+            if capture.bytes().len() > compiled.source_limit() {
                 // An engine size exclusion is separate from this operation's
                 // scan budget; later smaller captures remain searchable.
                 page.members[source_index].state = Some(OpenMemberState::RegexSourceLimit);
                 continue;
             }
             if accumulator.next_options().max_transitions == 0 { break; }
-            let scratch = accumulator.scratch_bytes(capture.bytes().len())?;
+            let scratch = accumulator.windowed_scratch_bytes(capture.bytes().len(), &compiled.pattern)?;
             let _scratch_lease = if scratch == 0 { None } else {
                 let charge = scratch.checked_add(if accumulator.next_options().max_matches == 0 {
                     0
@@ -92,7 +106,8 @@ impl DeskSession {
                 Some(self.budget.try_reserve_managed(self.desk.owner(), id,
                     ByteLength::new(charge as u64)).map_err(|_| AppError::Admission)?)
             };
-            let member = accumulator.scan_capture(capture.bytes(), &compiled.pattern, &mut *canceled)?;
+            let member = accumulator.scan_capture_windowed_with_transition_limit(capture.bytes(),
+                &compiled.pattern, MAX_OPEN_REGEX_TRANSITIONS, &mut *canceled)?;
             check(canceled)?;
             let report = &member.result;
             if report.coverage == RegexCoverage::Canceled { return Err(DeskError::Canceled.into()); }
