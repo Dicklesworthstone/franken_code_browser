@@ -7,6 +7,7 @@ use std::io::{Read, Seek};
 use fcb::search::paged_snapshot::PagedSnapshot;
 use fcb::search::paged_snapshot::regex::{search, SavedRegexFilter, SavedRegexReport};
 use fcb::search::snapshot_scope::SnapshotScope;
+use fcb::search::snapshot::MAX_PAGED_SNAPSHOT_FILE_BYTES;
 use fcb::search::regex::{RegexOptions, RegexPattern, DEFAULT_REGEX_TRANSITIONS,
     MAX_REGEX_SOURCE_BYTES, REGEX_PATTERN_WORKSPACE_BYTES};
 use super::{ByteLength, Failure, Output, RawPath, ResourceBudget, Settings, allocation,
@@ -25,7 +26,7 @@ pub(super) fn execute(settings: &Settings, expression: &str, out: &mut Output, b
     let options = RegexOptions { max_matches: settings.limit, skip_matches: settings.skip_matches,
         max_bytes_scanned: settings.max_scan_bytes, ..Default::default() };
     let report = search(&mut archive, scope, generation(), &pattern, options, budget,
-        [allocation(152), allocation(153), allocation(154)], &mut *canceled)?;
+        [allocation(152), allocation(155), allocation(153), allocation(154)], &mut *canceled)?;
     render(Presentation { command: "snapshot-search", scope, max_scan_bytes: settings.max_scan_bytes,
         skip_matches: settings.skip_matches, count_all_matches: settings.count_all_matches,
         json: settings.json, index_available: false }, &archive, expression, &report, out, canceled, |_| Ok(()))
@@ -64,6 +65,10 @@ pub(super) fn render<R: Read + Seek>(settings: Presentation<'_>, archive: &Paged
         out.quoted(if settings.index_available { SavedRegexFilter::POLICY } else { "direct-verified-member-scan" })?;
         out.literal(",\"case_sensitive\":true,\"normalization\":\"exact\",\"anchor_scope\":\"whole-captured-member\"")?;
         out.literal(",\"match_semantics\":\"leftmost-longest-nonoverlapping\"")?;
+        out.literal(",\"matcher_strategy\":")?;
+        out.quoted(if report.max_match_scalars().is_some() { "streamed-verified-member" } else { "bounded-complete-member" })?;
+        out.literal(",\"max_match_scalars\":")?;
+        if let Some(width) = report.max_match_scalars() { out.integer(width as u64)?; } else { out.literal("null")?; }
         matching::scope_fields(out, scope, stats.members, stats.captured, stats.membership_complete, complete)?;
         out.literal(",\"match_count_complete\":")?; out.boolean(complete)?;
         out.literal(",\"count_all_matches\":")?; out.boolean(settings.count_all_matches)?;
@@ -73,7 +78,10 @@ pub(super) fn render<R: Read + Seek>(settings: Presentation<'_>, archive: &Paged
             ("unsupported_text_files_count", stats.unsupported as u64), ("decoded_limited_files", stats.decoded_limited as u64),
             ("work_limited_files", stats.work_limited as u64), ("member_payload_bytes_loaded", stats.verified_bytes),
             ("member_read_calls", archive.load_stats().read_calls), ("scanned_input_bytes", stats.scanned_bytes),
-            ("max_scan_bytes", settings.max_scan_bytes), ("max_regex_source_bytes", MAX_REGEX_SOURCE_BYTES as u64),
+            ("max_scan_bytes", settings.max_scan_bytes),
+            ("max_regex_source_bytes", if report.max_match_scalars().is_some() {
+                MAX_PAGED_SNAPSHOT_FILE_BYTES as u64 } else { MAX_REGEX_SOURCE_BYTES as u64 }),
+            ("streamed_files", stats.streamed_files as u64), ("peak_source_bytes", stats.peak_source_bytes as u64),
             ("transitions", stats.transitions), ("max_transitions", DEFAULT_REGEX_TRANSITIONS),
             ("index_eligible_files", stats.index.eligible_files as u64),
             ("index_literal_probes", stats.index.literal_probes as u64),

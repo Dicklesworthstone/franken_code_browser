@@ -43,6 +43,7 @@ mod parser;
 mod stream;
 
 use fcb_core::{ByteRange, DecodedUtf8Range};
+use std::sync::Arc;
 pub use capture::{regex_workspace_bytes, scan_regex_capture};
 pub use collection::{RegexAccumulator, RegexCollectionStats, RegexMemberResult};
 pub use engine::scan_regex_text;
@@ -174,8 +175,15 @@ enum Instruction {
     Assert(Anchor, usize),
 }
 
-#[derive(Debug)]
+/// An immutable compiled program. Cloning shares its bounded instructions and
+/// literal proof, allowing capture and streaming adapters to use one compile.
+#[derive(Clone, Debug)]
 pub struct RegexPattern {
+    program: Arc<RegexProgram>,
+}
+#[derive(Debug)]
+struct RegexProgram {
+    syntax: String,
     instructions: Vec<Instruction>,
     start: usize,
     /// Each same-position dependency precedes its consuming instruction.
@@ -185,11 +193,13 @@ pub struct RegexPattern {
 }
 impl RegexPattern {
     pub fn compile(pattern: &str) -> Result<Self, RegexError> { parser::compile(pattern) }
-    pub fn state_count(&self) -> usize { self.instructions.len() }
+    pub fn state_count(&self) -> usize { self.program.instructions.len() }
+    /// Exact syntax used to compile this program, never a source-hit witness.
+    pub fn syntax(&self) -> &str { &self.program.syntax }
     /// Maximum consumed Unicode scalars, or `None` for an unbounded repetition.
     /// Zero-count subtrees are erased just as they are in the compiled program.
     /// This is a conservative syntax bound, not a guessed limit on source data.
-    pub const fn max_match_scalars(&self) -> Option<usize> { self.max_match_scalars }
+    pub fn max_match_scalars(&self) -> Option<usize> { self.program.max_match_scalars }
 
     /// Evaluate necessary conditions on the complete decoded search domain,
     /// or on a window containing every possible match for the admitted starts.
@@ -197,12 +207,12 @@ impl RegexPattern {
     /// Only Some(false) rules out a match. Neither None nor Some(true)
     /// supplies a hit, match count, offset or evidence of valid decoding.
     pub fn literal_filter(&self, present: impl FnMut(&str) -> bool) -> Option<bool> {
-        self.literals.evaluate(present)
+        self.program.literals.evaluate(present)
     }
 
     /// At most sixteen probes, each at least three UTF-8 bytes. Their total
     /// length never exceeds the original pattern length, even under repetition.
-    pub fn literal_probe_count(&self) -> usize { self.literals.count() }
+    pub fn literal_probe_count(&self) -> usize { self.program.literals.count() }
 
     /// Visit every exact literal in the compiled necessary-condition plan.
     /// This bounded iterator does not short-circuit Boolean branches. It is
@@ -210,7 +220,7 @@ impl RegexPattern {
     /// each source. A literal is not independently required by every branch;
     /// only [`Self::literal_filter`] can combine the resulting evidence.
     pub fn literal_probes(&self) -> impl Iterator<Item = &str> + '_ {
-        self.literals.probes()
+        self.program.literals.probes()
     }
 }
 

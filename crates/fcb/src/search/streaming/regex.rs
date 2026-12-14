@@ -45,8 +45,26 @@ impl StreamingNeedle {
         let lease = budget.try_reserve_managed(owner, allocation, ByteLength::new(charge as u64))
             .map_err(|_| StreamReadError::ResourceDenied)?;
         let compiled = RegexPattern::compile(pattern)?;
+        Self::from_compiled_regex(owner, compiled, max_transitions, lease)
+    }
+
+    /// Share an already compiled immutable program. The adapter retains its
+    /// own admission for the shared program's lifetime; no member recompiles
+    /// the query or substitutes a different necessary-literal proof.
+    pub fn regex_compiled_with_limit(owner: ArenaOwnerId, pattern: &RegexPattern, max_transitions: u64,
+        budget: &ResourceBudget, allocation: ResourceAllocationId) -> Result<Self, StreamReadError> {
+        let charge = REGEX_PATTERN_WORKSPACE_BYTES.checked_add(size_of::<Self>())
+            .and_then(|bytes| bytes.checked_add(pattern.syntax().len())).ok_or(StreamReadError::InvalidLimits)?;
+        let lease = budget.try_reserve_managed(owner, allocation, ByteLength::new(charge as u64))
+            .map_err(|_| StreamReadError::ResourceDenied)?;
+        Self::from_compiled_regex(owner, pattern.clone(), max_transitions, lease)
+    }
+
+    fn from_compiled_regex(owner: ArenaOwnerId, compiled: RegexPattern, max_transitions: u64,
+        lease: ResourceLease) -> Result<Self, StreamReadError> {
         let width = compiled.max_match_scalars().ok_or(RegexError::UnboundedMatch)?;
         if width == 0 || width >= MAX_REGEX_STATES { return Err(RegexError::InvalidOptions.into()); }
+        let pattern = compiled.syntax();
         let mut utf8 = reserve(pattern.len())?;
         utf8.extend_from_slice(pattern.as_bytes());
         Ok(Self { owner, mode: StreamingMode::Regex, utf8, little: Vec::new(), big: Vec::new(),
@@ -184,7 +202,7 @@ impl<'needle, R: Read> ReaderSearch<'needle, R> {
         if range.len().get() != bytes.len() as u64 { return Err(StreamReadError::InvalidRange); }
         if let Some(context) = &mut self.context { context.retain(range, self.length)?; }
         self.witnesses.push(RetainedWitness { text, bytes });
-        self.hits.push(StreamingHit { occurrence, range });
+        self.hits.push(StreamingHit { occurrence, range, regex_decoded: Some(hit.decoded_range) });
         self.matches_seen = occurrence;
         Ok(())
     }

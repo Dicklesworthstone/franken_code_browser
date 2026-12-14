@@ -220,6 +220,54 @@ import Dispatch
         var missingIndex = excluded
         missingIndex.removeValue(forKey: "index_posting_entries_visited")
         rejected("partial index receipt accepted") { _ = try decode(missingIndex, q) }
+
+        // Streaming verifies a complete saved member even when the exact hit
+        // is beyond the old 1 MiB ceiling. Its original range is never rebased
+        // to the matcher buffer or to its decoded UTF-8 coordinates.
+        let length: UInt64 = 2 * 1024 * 1024 + 20
+        let largeRequest = AtlasSavedRegexRequest(generation: 9, pattern: "needle[0-9]{2}",
+            caseSensitive: true, matches: 2, scanBytes: AtlasSavedRegexRequest.scanLimit,
+            transitions: AtlasSavedRegexRequest.transitionLimit, offset: 0, scope: .member(path))
+        var large = indexed(first), largeHit = row(0)
+        largeHit["observed_bytes"] = String(length)
+        largeHit["original_range"] = ["start": String(length - 16), "end": String(length)]
+        large.merge(["query_generation": "9", "pattern": largeRequest.pattern,
+            "max_scan_bytes": String(largeRequest.scanBytes), "matches_seen": "1", "retained_hits": "1",
+            "next_match_offset": NSNull(), "has_more_matches": false,
+            "member_payload_bytes_loaded": String(length), "scanned_input_bytes": String(length),
+            "hits": [largeHit]] as [String: Any], uniquingKeysWith: { _, new in new })
+        let acceptedLarge = try decode(large, largeRequest)
+        precondition(acceptedLarge.complete && acceptedLarge.filesSearched == 1
+            && acceptedLarge.hits[0].start > 1024 * 1024 && acceptedLarge.hits[0].end == length
+            && acceptedLarge.hits[0].digest == digest && acceptedLarge.verifiedBytes == length)
+        var beyondAdmission = large, oversizedHit = largeHit
+        oversizedHit["observed_bytes"] = String(AtlasSavedWire.memberBytes + 1)
+        beyondAdmission["hits"] = [oversizedHit]
+        rejected("saved Regex exceeded the source reader's member admission") {
+            _ = try decode(beyondAdmission, largeRequest)
+        }
+
+        // On a work cutoff the unread suffix is still SHA-256 verified, but
+        // that does not qualify matches or a count for the incomplete member.
+        var drained = large
+        drained.merge(["files_searched": "0", "work_limited_files": "1", "match_count_complete": false,
+            "scanned_input_bytes": "65536", "transitions": String(AtlasSavedRegexRequest.transitionLimit),
+            "matches_seen": "0", "retained_hits": "0", "hits": []] as [String: Any],
+            uniquingKeysWith: { _, new in new })
+        let incomplete = try decode(drained, largeRequest)
+        precondition(!incomplete.complete && incomplete.verifiedBytes > incomplete.scannedBytes
+            && incomplete.workLimited == 1 && incomplete.hits.isEmpty && incomplete.matchesSeen == 0)
+        var forgedComplete = drained
+        forgedComplete["work_limited_files"] = "0"; forgedComplete["files_searched"] = "1"
+        forgedComplete["match_count_complete"] = true
+        rejected("integrity-only suffix became fully searched input") {
+            _ = try decode(forgedComplete, largeRequest)
+        }
+        var prematureHits = drained
+        prematureHits["hits"] = [largeHit]; prematureHits["retained_hits"] = "1"; prematureHits["matches_seen"] = "1"
+        rejected("partial-member Regex matches crossed the saved publication boundary") {
+            _ = try decode(prematureHits, largeRequest)
+        }
     }
 
     private static func savedRawScopesBindCoverageAndMembership() throws {

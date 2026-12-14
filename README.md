@@ -477,6 +477,20 @@ fcb snapshot index search saved.fcbs --index saved.fcbd --index-digest TRUSTED_S
 The public library, CLI and native Saved Repository consume the same expression
 engine. Independent executable and physical-Mac verification remain pending.
 
+**Saved Regex can search large captured files with bounded source buffers.**
+Finite-width patterns such as `needle[0-9]{2}` or `(?:TODO|FIXME)` search admitted
+members up to **32 MiB**, including UTF-16 and matches across read boundaries.
+The native Saved Repository and direct/indexed CLI routes share the same scanner.
+Rows and counts become available only after the entire member passes its saved
+SHA-256 check and matching completes. The source-byte and transition budgets still
+apply; unread, malformed or work-limited members cannot become complete misses.
+Unbounded repetitions such as `.*` and `+` retain the **1 MiB original/decoded**
+complete-scanner limit. Indexes preserve that distinction when ruling out members.
+
+```sh
+fcb snapshot search saved.fcbs --regex 'needle[0-9]{2}' --count-all --json
+```
+
 **Matching brackets connects exact selections across retained source pages.**
 Select one parenthesis, square bracket or brace and choose **Go to matching
 bracket**. The reader skips comments and strings, checks the destination in the

@@ -80,7 +80,7 @@ fn all_saved_layouts_preserve_boolean_branches_encodings_scopes_and_occurrence_w
             for (skip_matches, max_matches) in [(0, 20), (1, 2), (0, 0)] {
                 let options = RegexOptions { skip_matches, max_matches, ..Default::default() };
                 let expected = search(&mut source, scope, generation(), &pattern, options, &b,
-                    [id(20), id(21), id(22)], || false).unwrap();
+                    [id(20), id(23), id(21), id(22)], || false).unwrap();
                 for layout in 0..3 {
                     let before = source.load_stats();
                     let filter = match layout {
@@ -92,7 +92,7 @@ fn all_saved_layouts_preserve_boolean_branches_encodings_scopes_and_occurrence_w
                     let stats = filter.stats();
                     assert_eq!(stats.eligible_files, stats.candidate_files + stats.fallback_files + stats.excluded_files);
                     let actual = search_indexed(&mut source, generation(), &filter, options, &b,
-                        [id(30), id(31), id(32)], || false).unwrap();
+                        [id(30), id(33), id(31), id(32)], || false).unwrap();
                     same_results(&actual, &expected);
                     assert_eq!(actual.stats().files_searched + stats.excluded_files, expected.stats().files_searched);
                     assert!(actual.stats().verified_bytes <= expected.stats().verified_bytes);
@@ -135,7 +135,7 @@ fn unicode_nul_and_interior_bom_literals_keep_encoding_specific_candidates() {
         let pattern = RegexPattern::compile(syntax).unwrap();
         let options = RegexOptions { max_matches: 32, ..Default::default() };
         let expected = search(&mut source, SnapshotScope::Archive, generation(), &pattern,
-            options, &b, [id(20), id(21), id(22)], || false).unwrap();
+            options, &b, [id(20), id(23), id(21), id(22)], || false).unwrap();
         assert!(expected.is_complete());
         assert_eq!(expected.stats().matches_seen, matches, "{syntax:?}");
         assert!(expected.hits().iter().all(|hit| hit.target.ordinal() < 3),
@@ -161,7 +161,7 @@ fn unicode_nul_and_interior_bom_literals_keep_encoding_specific_candidates() {
                 assert_eq!(filter.stats().excluded_files, 6);
             }
             let actual = search_indexed(&mut source, generation(), &filter, options, &b,
-                [id(30), id(31), id(32)], || false).unwrap();
+                [id(30), id(33), id(31), id(32)], || false).unwrap();
             same_results(&actual, &expected);
         }
     }
@@ -177,7 +177,7 @@ fn certified_negatives_save_the_source_budget_and_can_finish_with_no_source_work
         &pattern, &b, id(10), || false).unwrap();
     assert_eq!(filter.stats().excluded_files, 1); assert_eq!(filter.stats().candidate_files, 1);
     let report = search_indexed(&mut source, generation(), &filter,
-        RegexOptions { max_bytes_scanned: 16, ..Default::default() }, &b, [id(20), id(21), id(22)], || false).unwrap();
+        RegexOptions { max_bytes_scanned: 16, ..Default::default() }, &b, [id(20), id(23), id(21), id(22)], || false).unwrap();
     assert_eq!(report.stats().matches_seen, 2); assert_eq!(report.stats().byte_limited, 0);
     assert_eq!(report.stats().verified_bytes, 16); assert!(!report.is_complete(), "incomplete folder membership remains partial");
     drop(report); drop(filter);
@@ -186,7 +186,7 @@ fn certified_negatives_save_the_source_budget_and_can_finish_with_no_source_work
     let before = source.load_stats();
     let report = search_indexed(&mut source, generation(), &filter, RegexOptions { max_matches: 0,
         max_bytes_scanned: 0, max_transitions: 0, ..Default::default() }, &b,
-        [id(20), id(21), id(22)], || false).unwrap();
+        [id(20), id(23), id(21), id(22)], || false).unwrap();
     assert!(report.is_complete(), "known singleton closes even in partial inventory");
     assert_eq!(report.stats().files_searched, 0); assert_eq!(report.stats().index.excluded_files, 1);
     assert_eq!(source.load_stats(), before);
@@ -204,13 +204,13 @@ fn unknown_and_uncovered_encodings_keep_direct_verification_and_qualified_failur
     assert_eq!(filter.stats().eligible_files, 3); assert_eq!(filter.stats().fallback_files, 3);
     assert_eq!(filter.stats().excluded_files, 0); assert_eq!(filter.stats().literal_probes, 0);
     let report = search_indexed(&mut source, generation(), &filter, RegexOptions::default(), &b,
-        [id(20), id(21), id(22)], || false).unwrap();
+        [id(20), id(23), id(21), id(22)], || false).unwrap();
     assert_eq!(report.stats().matches_seen, 2); assert_eq!(report.stats().unsupported, 1);
     assert!(!report.is_complete()); assert_eq!(report.stats().verified_bytes, (bytes.len() + 13) as u64);
 }
 
 #[test]
-fn absent_literals_cannot_hide_original_or_decoded_size_refusals() {
+fn unbounded_literals_cannot_hide_original_or_decoded_size_refusals() {
     let b = budget();
     let oversized = vec![b'x'; MAX_REGEX_SOURCE_BYTES + 1];
     let expanding = wide(&"界".repeat(MAX_REGEX_SOURCE_BYTES / 3 + 1), true);
@@ -224,7 +224,7 @@ fn absent_literals_cannot_hide_original_or_decoded_size_refusals() {
     let artifact = inverse.encode_paged(&b, id(7), || false).unwrap();
     let mut pages = PagedPostings::open_pinned(Cursor::new(artifact.bytes()), artifact.digest(),
         source.directory(), 1, &b, id(8), || false).unwrap();
-    let pattern = RegexPattern::compile("absent").unwrap();
+    let pattern = RegexPattern::compile("absent.*").unwrap();
     for layout in 0..3 {
         let filter = match layout {
             0 => SavedRegexFilter::indexed(&forward, source.directory(), SnapshotScope::Archive, &pattern, &b, id(10), || false),
@@ -234,9 +234,74 @@ fn absent_literals_cannot_hide_original_or_decoded_size_refusals() {
         assert_eq!(filter.stats().eligible_files, 1); assert_eq!(filter.stats().fallback_files, 1);
         assert_eq!(filter.stats().excluded_files, 0);
         let report = search_indexed(&mut source, generation(), &filter, RegexOptions::default(), &b,
-            [id(20), id(21), id(22)], || false).unwrap();
+            [id(20), id(23), id(21), id(22)], || false).unwrap();
         assert_eq!(report.stats().byte_limited, 1); assert_eq!(report.stats().decoded_limited, 1);
         assert_eq!(report.stats().matches_seen, 0); assert!(!report.is_complete());
+    }
+}
+
+#[test]
+fn finite_large_members_and_utf16_expansion_use_all_saved_index_layouts() {
+    let b = budget();
+    let mut large = vec![b'x'; MAX_REGEX_SOURCE_BYTES + 1 - 8]; large.extend_from_slice(b"needle42");
+    let expanding = wide(&format!("{}needle99", "界".repeat(MAX_REGEX_SOURCE_BYTES / 3 + 1)), true);
+    let mut source = archive(&[entry(b"a", &large), entry(b"b", &expanding)], true, &b, 1);
+    let forward = SnapshotIndex::build(&mut source, IndexLimits {
+        max_source_bytes_per_file: MAX_REGEX_SOURCE_BYTES, max_scratch_bytes: 4 * 1024 * 1024,
+        ..Default::default() }, &b, [id(2), id(3), id(4), id(5)], || false).unwrap();
+    assert_eq!(forward.stats().indexed_files, 1, "larger originals retain the uncovered scan route");
+    let inverse = forward.invert(&b, id(6), || false).unwrap();
+    let artifact = inverse.encode_paged(&b, id(7), || false).unwrap();
+    let mut pages = PagedPostings::open_pinned(Cursor::new(artifact.bytes()), artifact.digest(),
+        source.directory(), 1, &b, id(8), || false).unwrap();
+    for syntax in ["needle[0-9]{1,2}", "absent"] {
+        let pattern = RegexPattern::compile(syntax).unwrap();
+        let options = RegexOptions { max_bytes_scanned: 4 * 1024 * 1024, ..Default::default() };
+        let expected = search(&mut source, SnapshotScope::Archive, generation(), &pattern,
+            options, &b, [id(20), id(23), id(21), id(22)], || false).unwrap();
+        assert!(expected.is_complete());
+        assert_eq!(expected.stats().streamed_files, 2);
+        assert_eq!(expected.stats().matches_seen, if syntax == "absent" { 0 } else { 2 });
+        for layout in 0..3 {
+            let filter = match layout {
+                0 => SavedRegexFilter::indexed(&forward, source.directory(), SnapshotScope::Archive,
+                    &pattern, &b, id(10), || false),
+                1 => SavedRegexFilter::postings(&inverse, source.directory(), SnapshotScope::Archive,
+                    &pattern, &b, id(10), || false),
+                _ => SavedRegexFilter::paged(&mut pages, source.directory(), SnapshotScope::Archive,
+                    &pattern, &b, id(10), || false),
+            }.unwrap();
+            assert_eq!(filter.stats().eligible_files, 2);
+            assert_eq!(filter.stats().fallback_files, 1);
+            let actual = search_indexed(&mut source, generation(), &filter, options, &b,
+                [id(30), id(33), id(31), id(32)], || false).unwrap();
+            same_results(&actual, &expected);
+            if syntax == "absent" {
+                assert_eq!(actual.stats().index.excluded_files, 1);
+                assert_eq!(actual.stats().verified_bytes, large.len() as u64);
+                assert_eq!(actual.stats().streamed_files, 1);
+            } else { assert_eq!(actual.stats().streamed_files, 2); }
+            drop(actual); drop(filter);
+            if syntax == "absent" {
+                let filter = match layout {
+                    0 => SavedRegexFilter::indexed(&forward, source.directory(), SnapshotScope::Member(b"b"),
+                        &pattern, &b, id(10), || false),
+                    1 => SavedRegexFilter::postings(&inverse, source.directory(), SnapshotScope::Member(b"b"),
+                        &pattern, &b, id(10), || false),
+                    _ => SavedRegexFilter::paged(&mut pages, source.directory(), SnapshotScope::Member(b"b"),
+                        &pattern, &b, id(10), || false),
+                }.unwrap();
+                let before = source.load_stats();
+                let negative = search_indexed(&mut source, generation(), &filter, RegexOptions {
+                    max_bytes_scanned: 0, max_transitions: 0, ..options
+                }, &b, [id(30), id(33), id(31), id(32)], || false).unwrap();
+                assert!(negative.is_complete());
+                assert_eq!(negative.stats().index.excluded_files, 1);
+                assert_eq!(negative.stats().verified_bytes, 0);
+                assert_eq!(negative.stats().streamed_files, 0);
+                assert_eq!(source.load_stats(), before);
+            }
+        }
     }
 }
 
@@ -265,6 +330,6 @@ fn changed_pages_cancellation_admission_and_archive_identity_never_publish_parti
         &pattern, &b, id(10), || false).unwrap();
     let mut other = archive(&[entry(b"a", b"different")], true, &b, 40);
     assert!(matches!(search_indexed(&mut other, generation(), &filter, RegexOptions::default(), &b,
-        [id(20), id(21), id(22)], || false), Err(PagedSearchError::Index(SnapshotIndexError::SourceMismatch))));
+        [id(20), id(23), id(21), id(22)], || false), Err(PagedSearchError::Index(SnapshotIndexError::SourceMismatch))));
     assert_eq!(other.load_stats().loaded_members, 0);
 }

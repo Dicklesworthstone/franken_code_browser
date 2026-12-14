@@ -56,7 +56,8 @@ Declarations are heuristic candidates; headings have qualified original-byte ran
 Structure limits: 4096 hits; 64 MiB aggregate source; symbols 1 MiB, headings 512 KiB, occurrences 32 MiB per file.\n\
 Zero source allowance stops before a nonempty eligible member; zero hits probes existence.\n\
 Expressions: quoted phrases, whitespace conjunctions, -excluded terms, path: and lang:/type: filters.\n\
-Regex scans each complete UTF-8 or BOM-marked UTF-16 member separately (1 MiB input and decoded caps).\n\
+Regex scans each complete UTF-8 or BOM-marked UTF-16 member separately.\n\
+Finite-width patterns stream admitted members up to 32 MiB; unbounded patterns retain 1 MiB input/decoded caps.\n\
 Regex pagination uses --skip-matches, --limit and --count-all; --max-scan-bytes bounds total verified input.\n\
 Expression work: --max-scan-bytes N, default 256 MiB across ALL predicate and primary scans.\n\
 --text always remains literal; expressions do not enable regex, OR, or compiler semantics.\n\

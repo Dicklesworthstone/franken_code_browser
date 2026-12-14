@@ -1490,9 +1490,24 @@ Regex searches also use an attached index. The compiled pattern identifies
 necessary exact literals and combines them according to its alternatives and
 required terms. For example, `(?:TODO|FIXME)[^\n]*` can skip an eligible member
 only when the index rules out both markers. Every remaining candidate is
-loaded, digest-verified and matched against the complete saved source. Original
+matched against its complete saved source, with results held private until the
+entire member passes its saved SHA-256 check. Original
 byte ranges, occurrence order and result-window counts use the same matcher as
 an unindexed search.
+
+Finite-width patterns such as `needle[0-9]{2}` search saved members up to **32 MiB**
+through bounded source windows. Original UTF-8 and BOM-marked UTF-16 coordinates,
+cross-window matches and true end-of-member assertions retain their exact meaning.
+No whole member is loaded into matcher memory. Unbounded patterns such as
+`needle[0-9]+` or `.*` keep the **1 MiB original/decoded** complete-scanner limit;
+an explicit bounded repetition, such as `{1,32}`, selects the streaming route
+when the compiled pattern fits the shared state limit. The **256 MiB** query
+source allowance and **67,108,864**-transition allowance span all selected members.
+Later result windows replay the same saved input and count all completed members,
+including when no rows are retained. A work or decoding cutoff still verifies the
+member's unread suffix for integrity, but contributes no tentative matches or count.
+Native receipts accept large original ranges and distinguish these integrity-only
+reads from scanned text. Physical-Mac qualification remains pending.
 
 The Regex result summary shows how many members the index excluded without
 reading their source and how many require direct checks. Short or unconstrained

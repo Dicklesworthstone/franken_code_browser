@@ -100,10 +100,10 @@ pub(super) fn scan_window(text: &str, pattern: &RegexPattern, options: RegexOpti
     reserve(&mut endpoints, text.len() + 1)?;
     endpoints.resize(text.len() + 1, 0u32);
     let mut current = Vec::new(); let mut next = Vec::new();
-    reserve(&mut current, pattern.instructions.len())?;
-    reserve(&mut next, pattern.instructions.len())?;
-    current.resize(pattern.instructions.len(), 0u32);
-    next.resize(pattern.instructions.len(), 0u32);
+    reserve(&mut current, pattern.program.instructions.len())?;
+    reserve(&mut next, pattern.program.instructions.len())?;
+    current.resize(pattern.program.instructions.len(), 0u32);
+    next.resize(pattern.program.instructions.len(), 0u32);
     let mut work = Work { used: 0, limit: options.max_transitions };
     let bytes = text.as_bytes();
 
@@ -116,12 +116,12 @@ pub(super) fn scan_window(text: &str, pattern: &RegexPattern, options: RegexOpti
             result.coverage = RegexCoverage::Canceled; result.transitions = work.used;
             return Ok(result);
         }
-        for &state in &pattern.order {
+        for &state in &pattern.program.order {
             if !work.step() {
                 result.coverage = RegexCoverage::WorkLimit; result.transitions = work.used;
                 return Ok(result);
             }
-            current[state] = match &pattern.instructions[state] {
+            current[state] = match &pattern.program.instructions[state] {
                 Instruction::Accept => (offset + 1) as u32,
                 Instruction::Consume(predicate, target) => {
                     if let Some(ch) = scalar {
@@ -161,7 +161,7 @@ pub(super) fn scan_window(text: &str, pattern: &RegexPattern, options: RegexOpti
                 }
             };
         }
-        endpoints[offset] = current[pattern.start];
+        endpoints[offset] = current[pattern.program.start];
         std::mem::swap(&mut current, &mut next);
     }
     result.transitions = work.used;

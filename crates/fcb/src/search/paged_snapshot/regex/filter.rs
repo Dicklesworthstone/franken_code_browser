@@ -16,7 +16,8 @@ use super::{MAX_REGEX_SOURCE_BYTES, RegexPattern};
 
 #[derive(Clone, Copy, Default, Debug, Eq, PartialEq)]
 pub struct SavedRegexIndexStats {
-    /// Captured selected members within the original-byte Regex size limit.
+    /// Captured selected members within this pattern's input domain. Finite
+    /// width accepts streamed members; unbounded width retains the 1 MiB cap.
     /// Classification precedes query byte/work admission, so candidate/fallback
     /// totals do not imply that the corresponding sources were read.
     pub eligible_files: usize,
@@ -60,8 +61,9 @@ impl<'pattern> SavedRegexFilter<'pattern> {
         pattern: &'pattern RegexPattern, budget: &ResourceBudget, allocation: ResourceAllocationId,
         mut canceled: impl FnMut() -> bool) -> Result<Self, PagedSearchError> {
         index.validate_directory(directory)?;
+        let decoded_limit = decoded_limit(pattern);
         let mut filter = Self::prepare(directory, scope, pattern, budget, allocation,
-            |ordinal| index.regex_filterable(ordinal, MAX_REGEX_SOURCE_BYTES), &mut canceled)?;
+            |ordinal| index.regex_filterable(ordinal, decoded_limit), &mut canceled)?;
         for probe in 0..filter.terms.len() {
             let literal = filter.terms[probe];
             for ordinal in filter.selection.members.clone() {
@@ -82,8 +84,9 @@ impl<'pattern> SavedRegexFilter<'pattern> {
         pattern: &'pattern RegexPattern, budget: &ResourceBudget, allocation: ResourceAllocationId,
         mut canceled: impl FnMut() -> bool) -> Result<Self, PagedSearchError> {
         index.validate_directory(directory)?;
+        let decoded_limit = decoded_limit(pattern);
         let mut filter = Self::prepare(directory, scope, pattern, budget, allocation,
-            |ordinal| index.regex_filterable(ordinal, MAX_REGEX_SOURCE_BYTES), &mut canceled)?;
+            |ordinal| index.regex_filterable(ordinal, decoded_limit), &mut canceled)?;
         for probe in 0..filter.terms.len() {
             let mut cursor = index.text_candidates(filter.terms[probe]);
             loop {
@@ -110,8 +113,9 @@ impl<'pattern> SavedRegexFilter<'pattern> {
         allocation: ResourceAllocationId, mut canceled: impl FnMut() -> bool)
         -> Result<Self, PagedSearchError> {
         index.validate_directory(directory)?;
+        let decoded_limit = decoded_limit(pattern);
         let mut filter = Self::prepare(directory, scope, pattern, budget, allocation,
-            |ordinal| index.regex_filterable(ordinal, MAX_REGEX_SOURCE_BYTES), &mut canceled)?;
+            |ordinal| index.regex_filterable(ordinal, decoded_limit), &mut canceled)?;
         let before = index.io_stats();
         for probe in 0..filter.terms.len() {
             let mut cursor = index.text_candidates(filter.terms[probe]);
@@ -160,7 +164,7 @@ impl<'pattern> SavedRegexFilter<'pattern> {
             check(canceled)?;
             let member = directory.member(ordinal).ok_or(PagedSearchError::InvalidHit)?;
             let eligible = matches!(member.data, PagedMemberData::Captured { byte_length, .. }
-                if byte_length <= MAX_REGEX_SOURCE_BYTES);
+                if pattern.max_match_scalars().is_some() || byte_length <= MAX_REGEX_SOURCE_BYTES);
             eligible_files += usize::from(eligible);
             masks.push(ProbeMask { force_fallback: !eligible || !compatible(ordinal), ..Default::default() });
         }
@@ -205,7 +209,7 @@ impl<'pattern> SavedRegexFilter<'pattern> {
             check(canceled)?;
             let member = directory.member(ordinal).ok_or(PagedSearchError::InvalidHit)?;
             if !matches!(member.data, PagedMemberData::Captured { byte_length, .. }
-                if byte_length <= MAX_REGEX_SOURCE_BYTES) { continue; }
+                if self.pattern.max_match_scalars().is_some() || byte_length <= MAX_REGEX_SOURCE_BYTES) { continue; }
             match self.decision(ordinal)? {
                 IndexDecision::Excluded => self.stats.excluded_files += 1,
                 IndexDecision::Verify => self.stats.candidate_files += 1,
@@ -247,4 +251,11 @@ impl<'pattern> SavedRegexFilter<'pattern> {
 
 fn check(canceled: &mut impl FnMut() -> bool) -> Result<(), PagedSearchError> {
     if canceled() { Err(PagedSearchError::Canceled) } else { Ok(()) }
+}
+
+/// Streaming has no decoded materialization proportional to member length.
+/// Unbounded patterns must still prove the complete scanner's decoded cap;
+/// a negative literal cannot conceal its UTF-16 expansion refusal.
+fn decoded_limit(pattern: &RegexPattern) -> usize {
+    if pattern.max_match_scalars().is_some() { usize::MAX } else { MAX_REGEX_SOURCE_BYTES }
 }

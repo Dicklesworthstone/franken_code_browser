@@ -93,6 +93,16 @@ impl<'archive, 'needle, R: Read + Seek> MemberSearch<'archive, 'needle, R> {
         })
     }
 
+    /// A saved Regex invocation shares one transition allowance across members.
+    /// Narrow this worker before its first read without changing its compiled
+    /// pattern, source identity, integrity drain or retained result allowance.
+    pub(crate) fn with_regex_transition_limit(mut self, max_transitions: u64)
+        -> Result<Self, PagedSearchError> {
+        let scan = self.scan.take().ok_or(PagedSearchError::InvalidLimits)?;
+        self.scan = Some(scan.with_regex_transition_limit(max_transitions)?);
+        Ok(self)
+    }
+
     pub(crate) const fn stats(&self) -> MemberSearchStats {
         self.stats
     }

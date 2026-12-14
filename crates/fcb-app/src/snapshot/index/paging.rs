@@ -80,7 +80,7 @@ pub(super) fn execute(options: &Options, expression_plan: Option<&ExpressionPlan
         let filter = SavedRegexFilter::paged(&mut index, archive.directory(), options.search_scope(),
             pattern, budget, allocation(171), &mut *canceled)?;
         let report = search_indexed(&mut archive, generation(), &filter, regex_options(options), budget,
-            [allocation(172), allocation(173), allocation(174)], &mut *canceled)?;
+            [allocation(172), allocation(175), allocation(173), allocation(174)], &mut *canceled)?;
         if !options.json {
             out.literal("Index pages and source members are verified when read; unread backing integrity remains unchecked.\n")?;
         }

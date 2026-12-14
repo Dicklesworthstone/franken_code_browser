@@ -23,7 +23,7 @@
 //! Only the actual input end supplies EOF; exhausted work budgets remain partial.
 
 use std::{io::{self, Read}, mem::size_of, ops::Deref, sync::Arc};
-use fcb_core::{ArenaOwnerId, ByteLength, ByteOffset, ByteRange, DecodedUtf8Offset, FileId, QueryGeneration,
+use fcb_core::{ArenaOwnerId, ByteLength, ByteOffset, ByteRange, DecodedUtf8Offset, DecodedUtf8Range, FileId, QueryGeneration,
     ResourceAllocationId, ResourceBudget, ResourceLease, SourceRevision};
 use fcb_source::{CaptureEncodingMap, CaptureRequest, DetectedEncoding, MappingSpan, SourceError, SpanKind, detect_encoding};
 use fcb_search::stream::{ByteSearchCursor, StreamError, MAX_STREAM_NEEDLE_BYTES};
@@ -247,10 +247,18 @@ pub struct StreamReadStats {
     pub peak_buffer_bytes: usize,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct StreamingHit { occurrence: u64, range: ByteRange }
+pub struct StreamingHit { occurrence: u64, range: ByteRange, regex_decoded: Option<DecodedUtf8Range> }
 impl StreamingHit {
     pub const fn occurrence_id(self) -> u64 { self.occurrence }
     pub const fn original_range(self) -> ByteRange { self.range }
+    /// Regex coordinates from the shared cursor, including the original
+    /// decoded offset after BOM removal and across UTF-16/chunk boundaries.
+    /// Other search modes do not manufacture Regex occurrence metadata.
+    pub fn regex_match(self) -> Option<fcb_search::regex::RegexMatch> {
+        self.regex_decoded.map(|decoded_range| fcb_search::regex::RegexMatch {
+            occurrence_id: self.occurrence, original_byte_range: self.range, decoded_range,
+        })
+    }
 }
 
 struct RetainedWitness { text: String, bytes: Vec<u8> }
@@ -610,7 +618,7 @@ impl<'needle, R: Read> ReaderSearch<'needle, R> {
                 let range = ByteRange::new(ByteOffset::new(hit.start), ByteOffset::new(hit.end))
                     .map_err(|_| StreamReadError::InvalidRange)?;
                 if let Some(context) = &mut self.context { context.retain(range, self.length)?; }
-                self.hits.push(StreamingHit { occurrence, range });
+                self.hits.push(StreamingHit { occurrence, range, regex_decoded: None });
                 self.matches_seen = occurrence;
             }
         }
@@ -743,7 +751,7 @@ impl<'needle, R: Read> ReaderSearch<'needle, R> {
             // Keep rows, witnesses and accepted counts aligned if admission
             // fails while preparing a later original spelling or its context.
             if let Some(witness) = witness { self.witnesses.push(witness); }
-            self.hits.push(StreamingHit { occurrence, range });
+            self.hits.push(StreamingHit { occurrence, range, regex_decoded: None });
         } else if !self.count_all_matches {
             self.state = StreamReadState::Truncated;
         }
@@ -786,7 +794,7 @@ impl<'needle, R: Read> ReaderSearch<'needle, R> {
                         // Allocation failure must leave a valid retained prefix:
                         // omitted rows below the cap are not cap truncation.
                         self.witnesses.push(RetainedWitness { text, bytes });
-                        self.hits.push(StreamingHit { occurrence, range });
+                        self.hits.push(StreamingHit { occurrence, range, regex_decoded: None });
                         self.matches_seen = occurrence;
                     }
                     continue;

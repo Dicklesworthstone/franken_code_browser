@@ -1939,6 +1939,7 @@ private final class AtlasSavedIndexRefreshAccess {
         VStack(alignment: .leading, spacing: 8) {
             Text("Case-sensitive regex · counts all verified matches · up to 128 rows per window")
                 .font(.caption).foregroundStyle(.secondary)
+                .help("Finite-width patterns search saved files up to 32 MiB using bounded source buffers. Patterns with unbounded repetition require files that fit 1 MiB in both original and decoded form. Coverage remains partial when a file cannot be searched.")
             if let page = archive.regexPage {
                 Text(verbatim: "Accepted regex: " + page.request.pattern)
                     .font(.callout.monospaced()).textSelection(.enabled)

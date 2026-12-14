@@ -359,7 +359,7 @@ fn execute(options: &Options, out: &mut Output, budget: &ResourceBudget, effect:
     if let Some((pattern, _)) = &regex_plan {
         let filter = index.regex_filter(archive.directory(), options.search_scope(), pattern, budget, canceled)?;
         let report = search_indexed(&mut archive, generation(), &filter, regex_options(options), budget,
-            [allocation(172), allocation(173), allocation(174)], &mut *canceled)?;
+            [allocation(172), allocation(175), allocation(173), allocation(174)], &mut *canceled)?;
         return regex::render(regex_presentation(options), &archive,
             options.regex.as_deref().ok_or_else(|| Failure::new("CLI_INVALID_NEEDLE"))?, &report, out, canceled, |out| {
                 expression_index_fields(out, index.stats(), pin)?;

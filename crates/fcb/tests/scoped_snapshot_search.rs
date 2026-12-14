@@ -295,7 +295,7 @@ fn saved_regex_pages_cross_verified_members_and_reopen_utf16_bytes() {
     let pattern = RegexPattern::compile("a[0-9]+").unwrap();
     let options = RegexOptions { skip_matches: 2, max_matches: 2, ..Default::default() };
     let report = search(&mut saved, SnapshotScope::Directory(b"src"), generation(5),
-        &pattern, options, &budget, [id(4), id(5), id(6)], || false).unwrap();
+        &pattern, options, &budget, [id(4), id(40), id(5), id(6)], || false).unwrap();
     assert_eq!((report.stats().members, report.stats().files_searched, report.stats().matches_seen), (3, 2, 5));
     assert!(!report.is_complete());
     assert_eq!(report.next_match_offset(), Some(4));
@@ -309,7 +309,7 @@ fn saved_regex_pages_cross_verified_members_and_reopen_utf16_bytes() {
         &budget, [id(9), id(10)], || false), Err(PagedSearchError::StaleQuery)));
     drop(report);
     let report = search(&mut saved, SnapshotScope::Directory(b"src"), generation(5), &pattern,
-        RegexOptions { skip_matches: 4, ..options }, &budget, [id(4), id(5), id(6)], || false).unwrap();
+        RegexOptions { skip_matches: 4, ..options }, &budget, [id(4), id(40), id(5), id(6)], || false).unwrap();
     assert_eq!(report.hits()[0].scope_occurrence, 5);
     assert_eq!(report.next_match_offset(), None);
 }
@@ -325,20 +325,20 @@ fn saved_regex_skips_unadmitted_payloads_and_preserves_partial_counts() {
     let pattern = RegexPattern::compile("^ok$").unwrap();
     let options = RegexOptions { max_bytes_scanned: 3, max_matches: 0, ..Default::default() };
     let report = search(&mut saved, SnapshotScope::Archive, generation(2),
-        &pattern, options, &budget, [id(3), id(4), id(5)], || false).unwrap();
+        &pattern, options, &budget, [id(3), id(40), id(4), id(5)], || false).unwrap();
     assert_eq!((report.stats().byte_limited, report.stats().unsupported, report.stats().verified_bytes), (1, 1, 3));
     assert_eq!(report.stats().matches_seen, 1);
     assert!(report.hits().is_empty() && report.next_match_offset().is_none() && !report.is_complete());
     drop(report);
     let report = search(&mut saved, SnapshotScope::Member(b"c"), generation(2),
-        &pattern, options, &budget, [id(3), id(4), id(5)], || false).unwrap();
+        &pattern, options, &budget, [id(3), id(40), id(4), id(5)], || false).unwrap();
     assert!(report.is_complete());
     assert_eq!(report.stats().matches_seen, 1);
     drop(report);
     let report = search(&mut saved, SnapshotScope::Member(b"c"), generation(2), &pattern,
-        RegexOptions { max_transitions: 1, ..options }, &budget, [id(3), id(4), id(5)], || false).unwrap();
+        RegexOptions { max_transitions: 1, ..options }, &budget, [id(3), id(40), id(4), id(5)], || false).unwrap();
     assert_eq!(report.stats().work_limited, 1);
     assert!(!report.is_complete());
     assert!(matches!(search(&mut saved, SnapshotScope::Archive, generation(2),
-        &pattern, options, &budget, [id(6), id(7), id(8)], || true), Err(PagedSearchError::Canceled)));
+        &pattern, options, &budget, [id(6), id(40), id(7), id(8)], || true), Err(PagedSearchError::Canceled)));
 }

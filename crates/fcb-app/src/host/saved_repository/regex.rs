@@ -2,7 +2,8 @@
 
 use fcb::search::paged_snapshot::regex::{search, search_indexed, SavedRegexFilter};
 use fcb::search::regex::{RegexOptions, RegexPattern, DEFAULT_REGEX_TRANSITIONS,
-    MAX_REGEX_PATTERN_BYTES, REGEX_PATTERN_WORKSPACE_BYTES};
+    MAX_REGEX_PATTERN_BYTES, MAX_REGEX_SOURCE_BYTES, REGEX_PATTERN_WORKSPACE_BYTES};
+use fcb::search::snapshot::MAX_PAGED_SNAPSHOT_FILE_BYTES;
 use super::{check, query_attempt, scope_fields, window_fields, AppError, ByteLength, HostResponse,
     QueryGeneration, RawPath, SavedRepositoryError, SavedRepositorySession, SnapshotScope, MAX_SAVED_PAGE};
 
@@ -26,7 +27,7 @@ impl SavedRepositorySession {
         }
         let owner = self.owner();
         let query = QueryGeneration::new(owner, generation).map_err(|_| SavedRepositoryError::IdentityExhausted)?;
-        let [pattern_id, rows_id, source_id, scratch_id, filter_id] = self.allocations()?;
+        let [pattern_id, rows_id, stream_id, source_id, scratch_id, filter_id] = self.allocations()?;
         let index_identity = self.index.as_ref().map(|index| (index.generation, index.pin));
         let options = RegexOptions { max_matches, skip_matches, max_bytes_scanned: max_scan_bytes,
             max_transitions: DEFAULT_REGEX_TRANSITIONS };
@@ -38,10 +39,10 @@ impl SavedRepositorySession {
                 let filter = SavedRegexFilter::paged(&mut index.pages, self.archive.directory(), scope,
                     &compiled, &self.budget, filter_id, &mut canceled)?;
                 search_indexed(&mut self.archive, query, &filter, options, &self.budget,
-                    [rows_id, source_id, scratch_id], &mut canceled)?
+                    [rows_id, stream_id, source_id, scratch_id], &mut canceled)?
             } else {
                 search(&mut self.archive, scope, query, &compiled, options, &self.budget,
-                    [rows_id, source_id, scratch_id], &mut canceled)?
+                    [rows_id, stream_id, source_id, scratch_id], &mut canceled)?
             }
         };
         check(&mut canceled)?;
@@ -60,6 +61,10 @@ impl SavedRepositorySession {
         out.quoted(if index_identity.is_some() { SavedRegexFilter::POLICY } else { "direct-verified-member-scan" })?;
         out.literal(",\"pattern\":")?;
         out.quoted(pattern)?;
+        out.literal(",\"matcher_strategy\":")?;
+        out.quoted(if report.max_match_scalars().is_some() { "streamed-verified-member" } else { "bounded-complete-member" })?;
+        out.literal(",\"max_match_scalars\":")?;
+        if let Some(width) = report.max_match_scalars() { out.integer(width as u64)?; } else { out.literal("null")?; }
         scope_fields(&mut out, scope.label(), scope.path(), stats.members, stats.captured,
             stats.membership_complete)?;
         out.literal(",\"match_count_complete\":")?; out.boolean(complete)?;
@@ -70,6 +75,9 @@ impl SavedRepositorySession {
             ("decoded_limited_files", stats.decoded_limited as u64), ("work_limited_files", stats.work_limited as u64),
             ("unsupported_text_files_count", stats.unsupported as u64), ("member_payload_bytes_loaded", stats.verified_bytes),
             ("scanned_input_bytes", stats.scanned_bytes), ("max_scan_bytes", max_scan_bytes),
+            ("max_regex_source_bytes", if report.max_match_scalars().is_some() {
+                MAX_PAGED_SNAPSHOT_FILE_BYTES as u64 } else { MAX_REGEX_SOURCE_BYTES as u64 }),
+            ("streamed_files", stats.streamed_files as u64), ("peak_source_bytes", stats.peak_source_bytes as u64),
             ("transitions", stats.transitions), ("max_transitions", options.max_transitions),
             ("index_eligible_files", stats.index.eligible_files as u64),
             ("index_literal_probes", stats.index.literal_probes as u64),

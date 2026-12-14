@@ -32,7 +32,10 @@ enum AtlasSavedSearchMode: String, CaseIterable, Identifiable, Sendable {
 /// compiled by the shared Rust matcher over digest-verified archive members.
 struct AtlasSavedRegexRequest: Equatable, Sendable {
     static let hitLimit: UInt64 = 128
-    static let memberByteLimit: UInt64 = 1024 * 1024
+    // The archive's admitted member cap applies to finite-width streaming
+    // Regex too. Unbounded patterns retain the shared engine's smaller limit,
+    // reported as partial coverage by the worker rather than a wire refusal.
+    static let memberByteLimit: UInt64 = AtlasSavedWire.memberBytes
     static let scanLimit: UInt64 = 256 * 1024 * 1024
     static let transitionLimit: UInt64 = 64 * 1024 * 1024
     let generation: UInt64
@@ -134,8 +137,8 @@ struct AtlasSavedRegexIndexReceipt: Equatable, Sendable {
         guard eligible <= captured, excluded <= eligible, candidates <= eligible - excluded,
               fallback == eligible - excluded - candidates else { throw AtlasSavedError.invalidResponse }
         if generation != nil {
-            // Every admitted capture is classified before applying source work
-            // limits. Oversized captures remain byte-limited, even with an index.
+            // Every engine-eligible capture is classified before applying source
+            // work limits. Unbounded patterns may leave large members ineligible.
             guard captured - eligible <= byteLimited, searched <= eligible - excluded else {
                 throw AtlasSavedError.invalidResponse
             }
@@ -266,7 +269,8 @@ struct AtlasSavedRegexPage: Sendable {
             guard unaccounted == 0, loaded <= scope.captured * AtlasSavedRegexRequest.memberByteLimit,
                   seen <= searched * AtlasSavedRegexRequest.memberByteLimit,
                   scope.captured > 0 || work == 0,
-                  w.decoded_limited_files.value > 0 || w.unsupported_text_files_count.value > 0 || scanned == loaded else {
+                  w.decoded_limited_files.value > 0 || w.unsupported_text_files_count.value > 0
+                    || w.work_limited_files.value > 0 || scanned == loaded else {
                 throw AtlasSavedError.invalidResponse
             }
             var previous: AtlasSavedRegexHit?

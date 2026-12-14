@@ -42,7 +42,12 @@ pub(super) fn compile(pattern: &str) -> Result<RegexPattern, RegexError> {
     }
     let max_match_scalars = maximum_width(&parser.nodes, root);
     let literals = LiteralPlan::compile(&parser.nodes, root, pattern.len())?;
-    Ok(RegexPattern { instructions, start, order, max_match_scalars, literals })
+    let mut syntax = String::new();
+    syntax.try_reserve_exact(pattern.len()).map_err(|_| RegexError::AllocationFailed)?;
+    syntax.push_str(pattern);
+    Ok(RegexPattern { program: Arc::new(RegexProgram {
+        syntax, instructions, start, order, max_match_scalars, literals,
+    }) })
 }
 
 fn maximum_width(nodes: &[Node], node: usize) -> Option<usize> {
