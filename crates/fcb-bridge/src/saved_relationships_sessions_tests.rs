@@ -66,7 +66,10 @@ fn backlink_navigation_uses_verified_archive_bytes_and_readers_survive_projectio
     assert!(source.as_str().contains("src/lib.rs#entry"));
     let target = saved.open_reader(handle, &readers, target_reader,
         Selection::Relationship { generation: 1, id: link, side: RelationshipSide::Target }, || false).unwrap();
-    assert!(target.as_str().contains("\"fragment_resolution\":\"unresolved\""));
+    // Named Rust fragments have no qualified resolver. Opening the captured
+    // member is still useful, without inventing a selection for "#entry".
+    assert!(target.as_str().contains("\"fragment_resolution\":\"unsupported\""));
+    assert!(target.as_str().contains("\"live_source_reopened\":false"));
     assert_eq!(number(target.as_str(), "offset"), 0);
     saved.execute(handle, Command::ClearRelationships { generation: 2 }, || false).unwrap();
     saved.close(handle).unwrap();
@@ -74,7 +77,20 @@ fn backlink_navigation_uses_verified_archive_bytes_and_readers_survive_projectio
     assert!(captured.as_str().contains(&hex(SOURCE)));
     let doc = readers.execute(source_reader, ReaderCommand::Window { offset: 0, bytes: 1024 }, || false).unwrap();
     assert!(doc.as_str().contains(&hex(DOC)));
-    readers.close(source_reader).unwrap(); readers.close(target_reader).unwrap();
+    let pinned = readers.create().unwrap();
+    readers.fork(target_reader, pinned, || false).unwrap();
+    readers.close(source_reader).unwrap();
+    readers.close(target_reader).unwrap();
+    // Saved-link selection, pinning and block expansion all retain the same
+    // archived observation after the archive, projection and first reader close.
+    let open = SOURCE.iter().position(|byte| *byte == b'{').unwrap() as u64;
+    let at = open + 1;
+    let block = readers.execute(pinned, ReaderCommand::EnclosingBlock { start: at, end: at }, || false).unwrap();
+    assert!(block.as_str().contains(&format!("\"block_range\":{{\"start\":\"{open}\",\"end\":\"{}\"}}", at + 1)));
+    assert!(block.as_str().contains("\"additional_source_bytes_read\":\"0\""));
+    let copy = readers.execute(pinned, ReaderCommand::CopyRange { start: open, end: at + 1 }, || false).unwrap();
+    assert!(copy.as_str().contains("\"original_hex\":\"7b7d\""));
+    readers.close(pinned).unwrap();
 }
 
 #[test]
