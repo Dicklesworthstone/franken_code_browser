@@ -23,7 +23,7 @@ mod rust_include;
 mod go;
 mod java;
 pub mod graph;
-pub use resolve::{resolve_import, ImportResolution, ImportResolutionKind};
+pub use resolve::{resolve_import, ImportResolution, ImportResolutionKind, MAX_IMPORT_RESOLUTION_PATH_BYTES};
 pub use resolve::{CapturedPackageManifest, PackageManifestLocation, PackageDependencyLocation,
     PackageWorkspaceStatus, find_package_manifest, find_parent_package_manifest, is_package_import,
     resolve_package_import, resolve_package_workspace_import, MAX_PACKAGE_MANIFEST_SOURCE_BYTES,

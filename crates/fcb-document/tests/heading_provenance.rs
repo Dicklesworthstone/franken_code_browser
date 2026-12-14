@@ -107,5 +107,5 @@ fn isolated_ast_growth_refusal_and_cancellation_release_scratch_and_keep_the_rea
     assert_eq!(audit.accounting().reserved().get(), 0);
     assert_eq!(audit.accounting().active_allocations(), 0);
     assert_eq!(reader.capture().bytes(), source.as_bytes());
-    assert!(reader.window(0, 1).unwrap().lines()[0].text.starts_with('a'));
+    assert!(reader.window(0, 1).unwrap().lines()[0].rendered_text.starts_with('a'));
 }
