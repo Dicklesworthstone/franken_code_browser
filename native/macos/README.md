@@ -4367,6 +4367,27 @@ changes preserve source identity, manual selection, and the viewport anchor;
 ordinary text copy and the separate original-byte hex actions keep their
 existing semantics.
 
+At the top or bottom of a retained source page, an outward vertical wheel or
+trackpad gesture continues to the adjacent page of the same immutable capture.
+**Page Up** and **Page Down** first scroll within the displayed page; a fresh
+keypress at its edge continues to the previous or next page. The previous page
+opens at its bottom, and the next page at its top. Unwrapped text keeps its
+horizontal position within the new page's bounds. The native text view stays in
+place, preserving keyboard focus without taking it back from another control.
+
+Continuous paging admits one bounded read at a time and uses the existing
+64 KiB page requests. Trackpad momentum and repeated key events cannot turn
+additional pages; a phased gesture turns at most one page, including when the
+whole page fits in the viewport. Horizontal gestures, selection drags and
+modified keys keep their ordinary AppKit behavior. Find, pinning, document
+preview and pending selection work take precedence over an edge turn.
+Successful turns update the current history location without adding a step or
+discarding Forward; **Previous** and **Next** buttons retain their ordinary
+navigation-history behavior. A failed or canceled turn preserves the accepted
+page and history. Main, pinned, saved-source and Reading Desk readers share
+this path. Native model and AppKit regression sources cover these transitions;
+strict-RCH execution and physical-Mac interaction verification remain pending.
+
 Line navigation within a retained capture locates the requested first line,
 then stops scanning once enough bytes are known for the page and decoding
 context. A giant physical line can therefore return a small page without

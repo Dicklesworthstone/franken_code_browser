@@ -86,6 +86,71 @@ import AppKit
     }
 }
 
+/// One bounded source page stays in this native scroll view until an explicit
+/// outward edge gesture is accepted. Keeping the view also keeps keyboard focus
+/// and the current trackpad gesture; no page arrival synthesizes another turn.
+@MainActor final class AtlasReaderScrollView: NSScrollView {
+    var canPagePrevious = false
+    var canPageNext = false
+    var turnPage: ((AtlasSourcePageTurn) -> Bool)?
+    private var wheelPaging = AtlasSourceWheelPaging()
+    private var landing: (direction: AtlasSourcePageTurn, x: CGFloat)?
+
+    private var canInteract: Bool {
+        guard let window, !isHiddenOrHasHiddenAncestor,
+              documentView?.isHiddenOrHasHiddenAncestor == false,
+              window.attachedSheet == nil,
+              NSApp.modalWindow == nil || NSApp.modalWindow === window else { return false }
+        return true
+    }
+    private var atTop: Bool { documentVisibleRect.minY <= (documentView?.bounds.minY ?? 0) + 0.5 }
+    private var atBottom: Bool { documentVisibleRect.maxY >= (documentView?.bounds.maxY ?? 0) - 0.5 }
+
+    func cancelPageArrival() { landing = nil }
+    func land(_ direction: AtlasSourcePageTurn, horizontal: CGFloat) {
+        landing = (direction, horizontal.isFinite ? horizontal : 0)
+        needsLayout = true
+        layoutSubtreeIfNeeded()
+    }
+    override func layout() {
+        super.layout()
+        guard let landing, let documentView else { return }
+        self.landing = nil
+        let clip = contentView
+        var bounds = clip.bounds
+        bounds.origin = NSPoint(x: landing.x, y: landing.direction == .previous
+            ? max(documentView.bounds.minY, documentView.bounds.maxY - bounds.height)
+            : documentView.bounds.minY)
+        clip.scroll(to: clip.constrainBoundsRect(bounds).origin)
+        reflectScrolledClipView(clip)
+    }
+
+    /// AppKit keeps its ordinary Page Up/Down behavior within a materialized
+    /// page. A second deliberate keypress at its edge continues the capture.
+    @discardableResult
+    func pageFromKeyboard(_ direction: AtlasSourcePageTurn) -> Bool {
+        guard canInteract, window?.firstResponder === documentView,
+              direction == .previous ? (atTop && canPagePrevious) : (atBottom && canPageNext)
+        else { return false }
+        return turnPage?(direction) == true
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        guard canInteract, let turnPage,
+              event.modifierFlags.intersection([.command, .shift, .control, .option]).isEmpty,
+              NSEvent.pressedMouseButtons & 1 == 0,
+              event.phase.intersection([.ended, .cancelled, .mayBegin]).isEmpty else {
+            super.scrollWheel(with: event); return
+        }
+        if let direction = wheelPaging.turn(deltaX: Double(event.scrollingDeltaX),
+            deltaY: Double(event.scrollingDeltaY), atTop: atTop, atBottom: atBottom,
+            canPrevious: canPagePrevious, canNext: canPageNext,
+            beginsGesture: event.phase.contains(.began), phased: !event.phase.isEmpty,
+            inertial: !event.momentumPhase.isEmpty), turnPage(direction) { return }
+        super.scrollWheel(with: event)
+    }
+}
+
 /// The window asks its native views for key equivalents even when the workspace
 /// has no search hits and its Next/Previous toolbar items are disabled. Every
 /// handler rechecks the actual first responder before accepting the event.
@@ -157,6 +222,21 @@ import AppKit
         if let command = AtlasReaderCommands.command(for: event),
            readerCommands?.perform(command, in: window) == true { return true }
         return super.performKeyEquivalent(with: event)
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if !event.isARepeat,
+           event.modifierFlags.intersection([.command, .shift, .control, .option]).isEmpty,
+           let scroll = enclosingScrollView as? AtlasReaderScrollView {
+            let direction: AtlasSourcePageTurn?
+            switch event.charactersIgnoringModifiers {
+            case "\u{f72c}": direction = .previous
+            case "\u{f72d}": direction = .next
+            default: direction = nil
+            }
+            if let direction, scroll.pageFromKeyboard(direction) { return }
+        }
+        super.keyDown(with: event)
     }
 }
 
@@ -265,6 +345,10 @@ struct AtlasReaderSelection {
     var foregroundColor: NSColor = .textColor
     var usesSyntaxPalette = false
     var readerCommands: AtlasReaderCommands? = nil
+    var canPagePrevious = false
+    var canPageNext = false
+    var pageArrival: AtlasSourcePageTurn? = nil
+    var onPageTurn: ((AtlasSource, UUID, AtlasSourcePageTurn) -> Bool)? = nil
     /// Only user-driven native changes are delivered; the receiver resolves
     /// original bytes against this immutable presentation on its bounded worker.
     var onSelectionChange: ((AtlasSource, UUID, NSRange?) -> Void)? = nil
@@ -282,10 +366,13 @@ struct AtlasReaderSelection {
             backgroundColor: usesSyntaxPalette ? appearance.background.nsColor : backgroundColor,
             foregroundColor: usesSyntaxPalette ? appearance.color("plain").nsColor : foregroundColor,
             palette: usesSyntaxPalette ? appearance : .canonical,
+            canPagePrevious: canPagePrevious, canPageNext: canPageNext,
+            pageArrival: pageArrival, onPageTurn: onPageTurn,
             onSelectionChange: onSelectionChange, onCaretChange: onCaretChange, styledSource: styledSource)
     }
     static func dismantleNSView(_ view: NSStackView, coordinator: AtlasSourceReaderController) {
         coordinator.setReaderCommands(nil)
+        coordinator.disablePaging()
     }
 }
 
@@ -294,7 +381,7 @@ struct AtlasReaderSelection {
 /// manual selection or scroll position. Explicit navigation alone reveals a hit.
 @MainActor final class AtlasSourceReaderController: NSObject, NSTextViewDelegate {
     let view: NSStackView
-    let scrollView: NSScrollView
+    let scrollView: AtlasReaderScrollView
     let textView: NSTextView
     let notice: NSTextField
     let lineRuler: AtlasReaderLineRuler
@@ -302,6 +389,7 @@ struct AtlasReaderSelection {
     private var canonicalContent: NSAttributedString?
     private var installedPalette: AtlasAppearancePalette = .canonical
     private var lastNavigation: UUID?
+    private var pagingGeneration = UUID()
     private var lastTargetSource: AtlasSource?
     private var lastRange: NSRange?
     private var lastSelectionReset: UUID?
@@ -327,7 +415,7 @@ struct AtlasReaderSelection {
     }
 
     override init() {
-        scrollView = NSScrollView(frame: NSRect(x: 0, y: 0, width: 640, height: 220))
+        scrollView = AtlasReaderScrollView(frame: NSRect(x: 0, y: 0, width: 640, height: 220))
         textView = AtlasReaderTextView(frame: NSRect(x: 0, y: 0, width: 640, height: 220))
         lineRuler = AtlasReaderLineRuler(scrollView: scrollView, textView: textView)
         notice = NSTextField(labelWithString: "")
@@ -388,6 +476,14 @@ struct AtlasReaderSelection {
         textView.usesFindPanel = commands == nil
     }
 
+    func disablePaging() {
+        pagingGeneration = UUID()
+        scrollView.turnPage = nil
+        scrollView.canPagePrevious = false
+        scrollView.canPageNext = false
+        scrollView.cancelPageArrival()
+    }
+
     @discardableResult
     func update(source: AtlasSource, navigation: UUID, selection: AtlasReaderSelection?,
                 selectionReset: UUID? = nil,
@@ -396,6 +492,9 @@ struct AtlasReaderSelection {
                 firstLineStartsHere: Bool = true, firstPhysicalLine: UInt64? = nil,
                 backgroundColor: NSColor = .textBackgroundColor, foregroundColor: NSColor = .textColor,
                 palette: AtlasAppearancePalette = .canonical,
+                canPagePrevious: Bool = false, canPageNext: Bool = false,
+                pageArrival: AtlasSourcePageTurn? = nil,
+                onPageTurn: ((AtlasSource, UUID, AtlasSourcePageTurn) -> Bool)? = nil,
                 onSelectionChange: ((AtlasSource, UUID, NSRange?) -> Void)? = nil,
                 onCaretChange: ((AtlasSource, UUID, Int?) -> Void)? = nil,
                 styledSource: () -> NSAttributedString) -> Bool {
@@ -413,11 +512,22 @@ struct AtlasReaderSelection {
         }
         selectionCallback = onSelectionChange
         caretCallback = onCaretChange
+        let previousHorizontal = scrollView.contentView.bounds.minX
+        let pagingGeneration = UUID()
+        self.pagingGeneration = pagingGeneration
+        scrollView.canPagePrevious = canPagePrevious
+        scrollView.canPageNext = canPageNext
+        scrollView.turnPage = { [weak self] direction in
+            guard let self, !self.updatingPresentation, self.pagingGeneration == pagingGeneration,
+                  self.installedSource === source, self.lastNavigation == navigation else { return false }
+            return onPageTurn?(source, navigation, direction) == true
+        }
         if textView.backgroundColor != backgroundColor { textView.backgroundColor = backgroundColor }
         if scrollView.backgroundColor != backgroundColor { scrollView.backgroundColor = backgroundColor }
         textView.insertionPointColor = foregroundColor
         let changed = installedSource !== source
         if changed || lastNavigation != navigation {
+            scrollView.cancelPageArrival()
             reportedSource = nil; reportedNavigation = nil; reportedRange = nil; reportedCaret = nil
         }
         var replacementLines: AtlasReaderLineIndex?
@@ -484,8 +594,16 @@ struct AtlasReaderSelection {
             // Clearing search highlighting is not a request to discard manual
             // text selection. Opening a file explicitly does reset its caret.
             if moved {
-                textView.setSelectedRange(NSRange(location: 0, length: 0))
-                textView.scrollRangeToVisible(NSRange(location: 0, length: 0))
+                // Resolve only the arrival edge in this bounded page. AppKit's
+                // same text view retains focus; never reclaim a responder the
+                // user moved to a Find field, another pin, or a sheet meanwhile.
+                let edge = pageArrival == .previous ? (textView.string as NSString).length : 0
+                // Arrow/selection keys continue from the visible arrival edge.
+                textView.setSelectedRange(NSRange(location: edge, length: 0))
+                textView.scrollRangeToVisible(NSRange(location: edge, length: 0))
+                if let pageArrival {
+                    scrollView.land(pageArrival, horizontal: wrapsLines ? 0 : previousHorizontal)
+                }
             }
             return true
         }
@@ -636,6 +754,7 @@ struct AtlasReaderSelection {
     /// Selection-only refusals below intentionally retain the current source;
     /// source-admission failures must not leave it available to read or copy.
     private func refuseSource(_ message: String) -> Bool {
+        disablePaging()
         canonicalContent = nil
         textView.textStorage?.setAttributedString(NSAttributedString(string: ""))
         textView.setSelectedRange(NSRange(location: 0, length: 0))

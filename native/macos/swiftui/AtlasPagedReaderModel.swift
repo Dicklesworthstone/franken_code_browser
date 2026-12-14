@@ -39,6 +39,8 @@ enum AtlasReaderCurrentComparisonScope: Equatable, Sendable {
     /// Never inserted into the atlas/source capture tables or searched as a file.
     private(set) var source: AtlasSource?
     private(set) var navigation = UUID()
+    /// Accepted continuous paging only; explicit targets retain their own reveal.
+    private(set) var pageArrival: AtlasSourcePageTurn?
     private(set) var busy = false
     private(set) var isRefreshing = false
     private(set) var refreshedFromDisk = false
@@ -179,6 +181,12 @@ enum AtlasReaderCurrentComparisonScope: Equatable, Sendable {
     var canGoForward: Bool { history.canForward && !busy }
     var canGoPrevious: Bool { page?.previousWindow != nil && !busy }
     var canGoNext: Bool { page?.nextOffset != nil && !busy }
+    private var canContinuePaging: Bool {
+        !busy && !pinning && !documentPreview.busy && !resolvingTextSelection
+            && textSelectionTask == nil && page != nil && source != nil
+    }
+    var canContinuePrevious: Bool { canContinuePaging && page?.previousWindow != nil }
+    var canContinueNext: Bool { canContinuePaging && page?.nextOffset != nil }
     /// Raw paging uses the pre-decoder window, including BOMs and partial units.
     var canPreviousBytePage: Bool { !busy && (page?.byteWindow?.start ?? 0) > 0 }
     var canNextBytePage: Bool { !busy && page?.byteWindow?.nextOffset != nil }
@@ -1422,6 +1430,26 @@ enum AtlasReaderCurrentComparisonScope: Equatable, Sendable {
         guard let offset = page?.nextOffset else { return }
         navigate(.window(offset: offset, bytes: AtlasReaderLimits.pageBytes))
     }
+    /// Native edge gestures carry the exact installed source/navigation. They
+    /// cannot cancel a Find, pin, preview, selection, or a newer page request.
+    /// Continuous reading updates the current history location; explicit page
+    /// buttons and Go/Find actions continue to create normal navigation steps.
+    @discardableResult
+    func turnPage(_ direction: AtlasSourcePageTurn, source: AtlasSource, navigation: UUID) -> Bool {
+        guard canContinuePaging, self.source === source, self.navigation == navigation,
+              let page else { return false }
+        let request: AtlasReaderRequest
+        switch direction {
+        case .previous:
+            guard let previous = page.previousWindow else { return false }
+            request = previous
+        case .next:
+            guard let offset = page.nextOffset else { return false }
+            request = .window(offset: offset, bytes: AtlasReaderLimits.pageBytes)
+        }
+        navigate(request, pageTurn: direction)
+        return true
+    }
     func back() {
         guard canGoBack, let move = history.back() else { return }
         navigate(move.target, historyMove: move)
@@ -1952,7 +1980,7 @@ enum AtlasReaderCurrentComparisonScope: Equatable, Sendable {
         refreshInput = nil; refreshImageSource = nil; refreshAccessLease = nil
         isRefreshing = false; refreshedFromDisk = false; forkedCapture = false
         retainedOnly = false
-        page = nil; source = nil; history.reset(); comparisonSelection = nil; bracketSelection = nil; byteSelection = nil
+        page = nil; source = nil; pageArrival = nil; history.reset(); comparisonSelection = nil; bracketSelection = nil; byteSelection = nil
         findReport = nil; selectedHitIndex = nil; selectedRange = nil; knownFindMatchCount = nil
         queryWork = false; outlineWork = false; referenceWork = false; positionWork = false; delimiterWork = false; identifierWork = false
         fileQuery = ""
@@ -1974,7 +2002,8 @@ enum AtlasReaderCurrentComparisonScope: Equatable, Sendable {
     }
 
     private func navigate(_ request: AtlasReaderRequest, historyMove: SourceHistory.Move? = nil,
-                          hitIndex: Int? = nil, restoring: RestoredByteSelection? = nil) {
+                          hitIndex: Int? = nil, restoring: RestoredByteSelection? = nil,
+                          pageTurn: AtlasSourcePageTurn? = nil) {
         guard let previous = page else { return }
         do { try request.validate(capturedBytes: previous.identity.capturedBytes) }
         catch { notice = AtlasReaderError.invalidInput.message; return }
@@ -1992,7 +2021,8 @@ enum AtlasReaderCurrentComparisonScope: Equatable, Sendable {
                 let next = try await coordinator.read(request)
                 guard operation == ticket, !Task.isCancelled else { return }
                 if let restoring, !next.identity.matches(restoring.identity) { throw AtlasReaderError.invalidResponse }
-                guard install(next, request: request, moving: move) else { throw AtlasReaderError.invalidResponse }
+                if pageTurn != nil, !next.identity.matches(previous.identity) { throw AtlasReaderError.invalidResponse }
+                guard install(next, request: request, moving: move, pageTurn: pageTurn) else { throw AtlasReaderError.invalidResponse }
                 if let restoring { byteSelection = restoring.selection }
                 if let hitIndex { selectedHitIndex = hitIndex }
                 finish(ticket)
@@ -2018,7 +2048,8 @@ enum AtlasReaderCurrentComparisonScope: Equatable, Sendable {
         return operation
     }
     @discardableResult private func install(_ page: AtlasReaderPage, request: AtlasReaderRequest,
-                                           moving: SourceHistory.Move? = nil) -> Bool {
+                                           moving: SourceHistory.Move? = nil,
+                                           pageTurn: AtlasSourcePageTurn? = nil) -> Bool {
         // Both directions restore plain source pages, never an old query's hit
         // outline or occurrence target. Exact selection/copy authority must be re-earned.
         let position: AtlasReaderRequest
@@ -2027,7 +2058,12 @@ enum AtlasReaderCurrentComparisonScope: Equatable, Sendable {
             position = .window(offset: page.start, bytes: max(4, min(AtlasReaderLimits.maximumPageBytes, page.end - page.start)))
         default: position = request
         }
-        if let moving {
+        if pageTurn != nil {
+            // Commit only after the bounded read and generation checks succeed.
+            // Scrolling keeps Back/Forward meaningful instead of adding every
+            // materialized chunk to the navigation history.
+            history.replaceCurrent(position)
+        } else if let moving {
             guard history.commit(moving, resolved: position) else { return false }
         } else {
             history.reset(to: position)
@@ -2065,6 +2101,7 @@ enum AtlasReaderCurrentComparisonScope: Equatable, Sendable {
             ?? page.symbolSelection.flatMap { source.utf16Range(byteStart: $0.utf8Start, byteEnd: $0.utf8End) }
             ?? page.referenceSelection.flatMap { source.utf16Range(byteStart: $0.utf8Start, byteEnd: $0.utf8End) }
         navigation = UUID()
+        pageArrival = pageTurn
         offsetInput = String(page.start)
         if let position = page.position {
             lineInput = String(position.line)

@@ -62,6 +62,7 @@ private final class Driver: @unchecked Sendable {
     private var closeOnMain = false
     private var failedRetirements = 0
     private var blockNextWindow = false
+    private var refuseNextWindow = false
     private var blockNextOpen = false
     private var blockCloseOwner: UInt64?
     private var closeFailures = 0
@@ -69,6 +70,13 @@ private final class Driver: @unchecked Sendable {
     let gate = DispatchSemaphore(value: 0)
 
     func blockWindow() { lock.lock(); blockNextWindow = true; lock.unlock() }
+    func refuseWindow() { lock.lock(); refuseNextWindow = true; lock.unlock() }
+    private func takeWindowRefusal() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        let refused = refuseNextWindow
+        refuseNextWindow = false
+        return refused
+    }
     func blockOpen() { lock.lock(); blockNextOpen = true; lock.unlock() }
     func blockClose(_ owner: UInt64) { lock.lock(); blockCloseOwner = owner; lock.unlock() }
     func refuseClose(_ count: Int) { lock.lock(); closeFailures = count; lock.unlock() }
@@ -110,6 +118,10 @@ private final class Driver: @unchecked Sendable {
         }, window: { [self] owner, offset, bytes in
             precondition(!Thread.isMainThread)
             record("window:\(owner):\(offset)"); pause(open: false)
+            if takeWindowRefusal() {
+                return json(["schema": "fcb.reader-session/1", "owner": String(owner), "status": "error",
+                             "error": ["code": "READER_SESSION_UNAVAILABLE"]])
+            }
             var wire = window(owner: owner, start: offset, end: min(13, offset + bytes))
             let text = wire["text"] as! String
             wire["highlight"] = highlight(text.isEmpty ? [] : [(0, text.utf16.count, "comment")])
@@ -146,6 +158,100 @@ private final class Driver: @unchecked Sendable {
         while !satisfied, Date() < deadline { pump(); satisfied = condition() }
         check(satisfied, message)
     }
+    @MainActor private static func sourceWheelPagingRequiresDeliberateEdges() {
+        var paging = AtlasSourceWheelPaging()
+        func wheel(_ dy: Double = -3, dx: Double = 0, top: Bool = false, bottom: Bool = true,
+                   previous: Bool = true, next: Bool = true, began: Bool = false,
+                   phased: Bool = true, inertial: Bool = false) -> AtlasSourcePageTurn? {
+            paging.turn(deltaX: dx, deltaY: dy, atTop: top, atBottom: bottom,
+                canPrevious: previous, canNext: next, beginsGesture: began,
+                phased: phased, inertial: inertial)
+        }
+        check(wheel(bottom: false, began: true) == nil, "interior scroll requested another page")
+        check(wheel() == .next, "outward input at the bottom did not continue")
+        check(wheel(top: true) == nil, "short replacement page advanced again in the same gesture")
+        check(wheel(inertial: true) == nil, "momentum advanced the capture")
+        check(wheel(3, top: true, began: true) == .previous, "fresh upward edge gesture was refused")
+        check(wheel(3, top: true) == nil, "one gesture crossed multiple previous pages")
+        check(wheel(dx: 8, began: true) == nil, "horizontal scrolling paged the capture")
+        check(wheel() == .next, "a horizontal event consumed the vertical boundary action")
+        check(wheel(next: false, began: true) == nil, "EOF manufactured a page")
+        check(wheel(.infinity, began: true) == nil && wheel(dx: .nan) == nil,
+              "invalid wheel coordinates were accepted")
+        check(wheel(phased: false) == .next && wheel(phased: false) == .next,
+              "independent physical wheel notches were suppressed")
+        check(wheel(phased: false, inertial: true) == nil, "unphased inertia advanced a page")
+    }
+
+    @MainActor private static func continuousSourcePagingPreservesAuthorityAndHistory() {
+        let driver = Driver()
+        let model = AtlasPagedReaderModel(transport: driver.transport)
+        model.open(root: "/project", path: "file", accessLease: nil)
+        wait("continuous reader open") { !model.busy && model.source != nil }
+        check(!model.canContinuePrevious && !model.canContinueNext, "small complete source has continuation")
+        model.lineInput = "2"; model.goToLine()
+        wait("continuous reader line jump") { !model.busy && model.page?.start == 5 }
+        guard let source = model.source else { preconditionFailure("missing accepted source") }
+        let navigation = model.navigation
+        check(model.selectOriginalBytes(start: 1, end: 12), "original range unavailable")
+        let selection = model.currentByteSelection?.id
+        check(!model.turnPage(.next, source: AtlasSource(path: source.path, text: source.text), navigation: navigation),
+              "same-looking source gained continuation authority")
+        check(!model.turnPage(.next, source: source, navigation: UUID()), "stale navigation paged source")
+        driver.blockWindow()
+        check(model.turnPage(.next, source: source, navigation: navigation), "accepted page would not continue")
+        check(!model.turnPage(.previous, source: source, navigation: navigation), "edge gesture canceled active work")
+        wait("continuous page entered worker") { driver.entered.wait(timeout: .now()) == .success }
+        model.cancel()
+        driver.gate.signal()
+        check(model.source === source && model.navigation == navigation && model.pageArrival == nil
+                && model.currentByteSelection?.id == selection && model.canGoBack,
+              "canceled continuation changed accepted page, selection, arrival, or history")
+        check(model.turnPage(.next, source: source, navigation: navigation), "canceled continuation could not retry")
+        wait("continuous next page") { !model.busy && model.page?.start == 9 }
+        check(model.source?.text == "two\n" && model.pageArrival == .next
+                && model.currentByteSelection?.id == selection && !model.canContinueNext,
+              "continuation lost exact source bytes, range, arrival, or EOF")
+        check(!model.turnPage(.previous, source: source, navigation: navigation), "retired page callback remained live")
+        guard let last = model.source else { preconditionFailure("missing last page") }
+        check(!model.turnPage(.next, source: last, navigation: model.navigation), "EOF continuation was accepted")
+        model.back()
+        wait("continuous paging Back") { !model.busy && model.page?.start == 0 }
+        check(model.page?.end == 13 && !model.canGoBack && model.canGoForward && model.pageArrival == nil,
+              "continuous paging inserted chunks into Back history")
+        model.forward()
+        wait("continuous paging Forward") { !model.busy && model.page?.start == 9 }
+
+        model.lineInput = "2"; model.goToLine()
+        wait("prepare explicit page history") { !model.busy && model.page?.start == 5 }
+        model.next()
+        wait("explicit next retains history") { !model.busy && model.page?.start == 9 }
+        model.back()
+        wait("return to line page") { !model.busy && model.page?.start == 5 }
+        guard let middle = model.source else { preconditionFailure("missing middle page") }
+        let middleNavigation = model.navigation
+        driver.refuseWindow()
+        check(model.turnPage(.previous, source: middle, navigation: middleNavigation), "previous edge refused")
+        wait("failed previous edge") { !model.busy }
+        check(model.source === middle && model.navigation == middleNavigation && model.canGoForward
+                && model.currentByteSelection?.id == selection && model.pageArrival == nil,
+              "failed edge changed source, original selection, Forward, or arrival")
+        check(model.turnPage(.previous, source: middle, navigation: middleNavigation), "previous edge retry refused")
+        wait("continuous previous page") { !model.busy && model.page?.start == 0 }
+        check(model.page?.end == 5 && model.source?.text == "zero\n" && model.pageArrival == .previous
+                && model.canGoForward && !model.canContinuePrevious,
+              "backward continuation skipped bytes or discarded Forward")
+        model.forward()
+        wait("Forward after continuous backward paging") { !model.busy && model.page?.start == 9 }
+        model.back()
+        wait("Back restores latest continuous position") { !model.busy && model.page?.start == 0 }
+        check(model.page?.end == 5, "history restored an obsolete materialized page")
+        model.close()
+        check(model.pageArrival == nil && !model.turnPage(.next, source: middle, navigation: middleNavigation),
+              "closed reader retained continuation authority")
+        wait("continuous reader retired") { driver.snapshot.closed == 1 }
+    }
+
     @MainActor private static func largeCaptureBoundaries() throws {
         check(AtlasReaderLimits.captureBytes == 32 * 1024 * 1024, "live capture ceiling")
         check(AtlasReaderLimits.transferBytes == 4 * 1024 * 1024
@@ -432,6 +538,8 @@ private final class Driver: @unchecked Sendable {
         }
     }
     @MainActor static func main() throws {
+        sourceWheelPagingRequiresDeliberateEdges()
+        continuousSourcePagingPreservesAuthorityAndHistory()
         try largeCaptureBoundaries()
         try boundedLineRanges()
         // Lexical admission never trims/normalizes native identities or treats

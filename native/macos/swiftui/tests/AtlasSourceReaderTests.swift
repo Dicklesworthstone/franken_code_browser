@@ -39,7 +39,10 @@ import Foundation
         noncontiguousSelectionCannotBecomeAnEnclosingRange()
         separateReaderCallbacksRemainIndependent()
         originalByteRangeClearsLocalSelectionWithoutScrolling()
-        print("AtlasSourceReader: 31 native selection, layout, appearance, reading-guide and source-identity scenarios passed")
+        continuousPageArrivalsPreserveViewportAndFocus()
+        pageKeysOnlyContinueAtOwnedEdges()
+        pageCallbacksRetireWithTheirPresentation()
+        print("AtlasSourceReader: 34 native selection, layout, appearance, reading-guide and source-identity scenarios passed")
     }
     static func present(_ reader: AtlasSourceReaderController, _ source: AtlasSource,
                         _ range: NSRange?, navigation: UUID = UUID()) -> Bool {
@@ -821,6 +824,153 @@ import Foundation
         right.textView.setSelectedRange(NSRange(location: 4, length: 3))
         precondition(leftRanges == [NSRange(location: 0, length: 3)]
             && rightRanges == [NSRange(location: 4, length: 3)])
+    }
+
+
+    static func pagingSource(_ marker: String) -> AtlasSource {
+        let wide = String(repeating: "column ", count: 90)
+        return AtlasSource(path: "long.swift", text: (0..<80).map { "\(marker) \($0) \(wide)\n" }.joined())
+    }
+    static func continuousPageArrivalsPreserveViewportAndFocus() {
+        let reader = AtlasSourceReaderController(), window = host(reader)
+        defer { window.close() }
+        let first = pagingSource("first"), next = pagingSource("next")
+        precondition(present(reader, first, nil))
+        _ = layout(reader)
+        reader.scrollView.land(.previous, horizontal: 140)
+        let horizontal = reader.scrollView.contentView.bounds.minX
+        precondition(horizontal > 100 && window.makeFirstResponder(reader.textView))
+        let native = reader.textView, navigation = UUID()
+        func updateNext() {
+            precondition(reader.update(source: next, navigation: navigation, selection: nil, pageArrival: .next) {
+                NSAttributedString(string: next.text, attributes: [
+                    .font: NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
+                ])
+            })
+        }
+        updateNext()
+        _ = layout(reader)
+        precondition(reader.textView === native && window.firstResponder === native,
+                     "accepted page replaced or unfocused the native reader")
+        precondition(reader.scrollView.documentVisibleRect.minY < 1
+            && abs(reader.scrollView.contentView.bounds.minX - horizontal) < 1,
+            "forward arrival did not keep horizontal position at the new page's top")
+        precondition(native.string.utf8.elementsEqual(next.text.utf8), "arrival changed admitted bytes")
+        reader.scrollView.contentView.scroll(to: NSPoint(x: horizontal, y: 100))
+        reader.scrollView.reflectScrolledClipView(reader.scrollView.contentView)
+        let manual = reader.scrollView.contentView.bounds.origin
+        updateNext()
+        reader.view.layoutSubtreeIfNeeded()
+        precondition(reader.scrollView.contentView.bounds.origin == manual,
+                     "repaint replayed an already consumed page arrival")
+
+        let previous = pagingSource("previous")
+        precondition(reader.update(source: previous, navigation: UUID(), selection: nil, pageArrival: .previous) {
+            NSAttributedString(string: previous.text, attributes: [
+                .font: NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
+            ])
+        })
+        _ = layout(reader)
+        precondition(abs(reader.scrollView.documentVisibleRect.maxY - native.bounds.maxY) < 1
+            && abs(reader.scrollView.contentView.bounds.minX - horizontal) < 1,
+            "backward arrival did not land at the preceding page's bottom")
+        precondition(window.firstResponder === native, "backward arrival lost native focus")
+        precondition(native.selectedRange() == NSRange(location: (previous.text as NSString).length, length: 0),
+                     "backward arrival left arrow navigation at the beginning of the page")
+
+        let field = NSTextField(frame: NSRect(x: 20, y: 20, width: 120, height: 24))
+        reader.view.addSubview(field)
+        precondition(window.makeFirstResponder(field))
+        let otherFocus = window.firstResponder
+        let replacement = pagingSource("replacement")
+        precondition(reader.update(source: replacement, navigation: UUID(), selection: nil, pageArrival: .next) {
+            NSAttributedString(string: replacement.text)
+        })
+        precondition(window.firstResponder === otherFocus, "late page arrival reclaimed another control's focus")
+        let target = NSRange(location: 0, length: 11)
+        precondition(reader.update(source: replacement, navigation: UUID(),
+            selection: AtlasReaderSelection(source: replacement, range: target), pageArrival: .previous) {
+            preconditionFailure("explicit target restyled the same source")
+        })
+        precondition(native.selectedRange() == target && reader.scrollView.documentVisibleRect.minY < 1,
+                     "page arrival overrode an explicit exact target")
+    }
+
+    static func pageKeysOnlyContinueAtOwnedEdges() {
+        let reader = AtlasSourceReaderController(), window = host(reader)
+        defer { window.close() }
+        let source = pagingSource("keyboard"), navigation = UUID()
+        var turns: [AtlasSourcePageTurn] = []
+        precondition(reader.update(source: source, navigation: navigation, selection: nil,
+            canPagePrevious: true, canPageNext: true, onPageTurn: { observed, observedNavigation, direction in
+                precondition(observed === source && observedNavigation == navigation)
+                turns.append(direction)
+                return true
+            }) {
+                NSAttributedString(string: source.text, attributes: [
+                    .font: NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
+                ])
+            })
+        _ = layout(reader)
+        precondition(window.makeFirstResponder(reader.textView))
+        func key(_ direction: AtlasSourcePageTurn, repeatKey: Bool = false,
+                 modifiers: NSEvent.ModifierFlags = []) {
+            let characters = direction == .previous ? "\u{f72c}" : "\u{f72d}"
+            guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero,
+                modifierFlags: modifiers, timestamp: 0, windowNumber: window.windowNumber,
+                context: nil, characters: characters, charactersIgnoringModifiers: characters,
+                isARepeat: repeatKey, keyCode: direction == .previous ? 116 : 121) else {
+                preconditionFailure("could not construct native page key")
+            }
+            reader.textView.keyDown(with: event)
+        }
+        key(.next)
+        precondition(turns.isEmpty, "Page Down skipped unread materialized text")
+        reader.scrollView.land(.next, horizontal: 0)
+        key(.previous)
+        precondition(turns == [.previous], "Page Up at the top did not request the preceding page")
+        reader.scrollView.land(.previous, horizontal: 0)
+        key(.next, repeatKey: true)
+        key(.next, modifiers: .shift)
+        precondition(turns == [.previous], "repeat or selection key advanced the capture")
+        reader.scrollView.land(.previous, horizontal: 0)
+        key(.next)
+        precondition(turns == [.previous, .next], "fresh Page Down at the bottom did not continue")
+        reader.scrollView.isHidden = true
+        precondition(!reader.scrollView.pageFromKeyboard(.next), "hidden reader consumed page keys")
+        reader.scrollView.isHidden = false
+        let field = NSTextField(frame: NSRect(x: 20, y: 20, width: 120, height: 24))
+        reader.view.addSubview(field)
+        precondition(window.makeFirstResponder(field))
+        precondition(!reader.scrollView.pageFromKeyboard(.next), "reader paged while another control owned focus")
+        reader.disablePaging()
+        precondition(reader.scrollView.turnPage == nil, "dismantled reader retained page actions")
+    }
+
+    static func pageCallbacksRetireWithTheirPresentation() {
+        let reader = AtlasSourceReaderController()
+        let first = AtlasSource(path: "same.swift", text: "same text")
+        let second = AtlasSource(path: first.path, text: first.text)
+        let navigation = UUID()
+        var calls = 0
+        func update(_ source: AtlasSource, navigation: UUID) {
+            precondition(reader.update(source: source, navigation: navigation, selection: nil,
+                canPagePrevious: true, canPageNext: true, onPageTurn: { _, _, _ in
+                    calls += 1
+                    return true
+                }) { NSAttributedString(string: source.text) })
+        }
+        update(first, navigation: navigation)
+        guard let old = reader.scrollView.turnPage else { preconditionFailure("page callback absent") }
+        update(second, navigation: navigation)
+        precondition(!old(.next) && calls == 0, "same-text replacement revived the old source callback")
+        guard let sameSource = reader.scrollView.turnPage else { preconditionFailure("replacement callback absent") }
+        update(second, navigation: UUID())
+        precondition(!sameSource(.previous) && calls == 0, "old navigation paged the same source")
+        guard let current = reader.scrollView.turnPage else { preconditionFailure("current callback absent") }
+        precondition(current(.next) && calls == 1, "current presentation could not request paging")
+        reader.disablePaging()
+        precondition(!current(.next) && calls == 1, "dismantled presentation callback remained valid")
     }
 
 }

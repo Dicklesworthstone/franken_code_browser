@@ -1,5 +1,28 @@
 import Foundation
 
+enum AtlasSourcePageTurn: Equatable { case previous, next }
+
+/// A page boundary needs a fresh, outward vertical gesture. Retaining this
+/// gate across source replacements prevents trackpad inertia, layout updates,
+/// and a short page that fits in the viewport from draining the whole capture.
+struct AtlasSourceWheelPaging {
+    private var turnedDuringGesture = false
+
+    mutating func turn(deltaX: Double, deltaY: Double, atTop: Bool, atBottom: Bool,
+                       canPrevious: Bool, canNext: Bool, beginsGesture: Bool,
+                       phased: Bool, inertial: Bool) -> AtlasSourcePageTurn? {
+        if beginsGesture { turnedDuringGesture = false }
+        guard deltaX.isFinite, deltaY.isFinite, !inertial,
+              !phased || !turnedDuringGesture, abs(deltaY) > abs(deltaX) else { return nil }
+        let direction: AtlasSourcePageTurn
+        if deltaY > 0, atTop, canPrevious { direction = .previous }
+        else if deltaY < 0, atBottom, canNext { direction = .next }
+        else { return nil }
+        if phased { turnedDuringGesture = true }
+        return direction
+    }
+}
+
 /// One immutable exact UTF-8 observation delivered by the engine. Line ranges
 /// preserve CR/LF/CRLF and never use the atlas's sampled profile as a line count.
 /// Kept only for the selected file; no per-frame source read or line scan.

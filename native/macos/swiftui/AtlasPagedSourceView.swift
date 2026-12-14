@@ -585,7 +585,8 @@ import AppKit
                 // the accepted page/source pair for this presentation update.
                 let page = model.page
                 let presentation = readerPresentation
-                AtlasSourceReader(source: source, navigation: model.navigation,
+                let navigation = model.navigation
+                AtlasSourceReader(source: source, navigation: navigation,
                     selection: model.nativeSelectionRange.map { AtlasReaderSelection(source: source, range: $0) },
                     selectionReset: model.currentByteSelection?.id,
                     wrapsLines: wrapsLines, showsLineNumbers: showsLineNumbers,
@@ -593,6 +594,12 @@ import AppKit
                     firstLineStartsHere: page?.start == 0 || page?.firstLineStartsHere == true,
                     firstPhysicalLine: physicalLineBase(page),
                     usesSyntaxPalette: true, readerCommands: readerCommands,
+                    canPagePrevious: model.canContinuePrevious, canPageNext: model.canContinueNext,
+                    pageArrival: model.pageArrival,
+                    onPageTurn: { source, navigation, direction in
+                        guard !showsHex, readerPresentation == presentation else { return false }
+                        return model.turnPage(direction, source: source, navigation: navigation)
+                    },
                     onSelectionChange: { source, navigation, range in
                         guard !showsHex, readerPresentation == presentation else { return }
                         copyNotice = ""
@@ -608,7 +615,9 @@ import AppKit
                     }
                     return AtlasDocument.style(text: source.text, runs: [])
                 }
-                .id(AtlasReaderPresentationID(navigation: model.navigation, generation: presentation))
+                // Retain AppKit's first responder and wheel-gesture gate across
+                // accepted pages. Leaving this presentation still revokes both.
+                .id(presentation)
             } else {
                 VStack(spacing: 8) {
                     Text(model.busy ? "Opening retained source…" : "Retained source unavailable")
