@@ -120,8 +120,19 @@ impl<'text> Tokens<'text> {
 
     fn name(&self, i: usize) -> Option<Name> {
         let span = *self.spans.get(i)?;
-        if !matches!(span.kind, Tok::Plain | Tok::Type | Tok::Func) { return None; }
         let word = self.word(i);
+        // FMD highlights contextual words as keywords even in a name slot.
+        // Only admit them here, after a declaration introducer. For example,
+        // the two occurrences in "open func open()" have different roles.
+        match span.kind {
+            Tok::Plain | Tok::Type | Tok::Func => {}
+            Tok::Keyword if matches!(word, "open" | "get" | "set" | "willSet" | "didSet"
+                | "actor" | "async" | "await" | "some" | "macro" | "convenience" | "dynamic"
+                | "final" | "indirect" | "lazy" | "mutating" | "nonmutating" | "nonisolated"
+                | "optional" | "override" | "prefix" | "postfix" | "required" | "unowned"
+                | "weak" | "consuming" | "borrowing") => {}
+            _ => return None,
+        }
         // The selection for a single escaped name excludes its backticks. The
         // display spelling is exactly the selected text, including in UTF-16.
         let (start, end, name) = if let Some(name) = word.strip_prefix('\u{60}').and_then(|s| s.strip_suffix('\u{60}')) {

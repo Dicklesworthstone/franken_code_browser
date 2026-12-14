@@ -42,6 +42,40 @@ fn swift_filename_route_is_exact_and_does_not_claim_unrelated_extensions() {
 }
 
 #[test]
+fn contextual_words_remain_navigable_in_name_slots_without_becoming_declarations() {
+    let text = r#"// 🦀 open func decoy() {}
+open class Browser {
+    open func open() {}
+    final func get() -> Int { 1 }
+    func set(_ value: Int) {}
+    var actor: String { get { "fake func open()" } }
+    func async() async { await task() }
+    func if() {}
+    func `if`() {}
+}
+protocol Storage {
+    func get() -> Int
+    func set(_ value: Int)
+}
+"#;
+    for (source, utf16) in [(text.as_bytes().to_vec(), false),
+        ([0xfe, 0xff].into_iter().chain(text.encode_utf16().flat_map(u16::to_be_bytes)).collect(), true)] {
+        let budget = budget();
+        let outline = build(&source, 32, &budget);
+        assert_eq!(names(&outline), ["Browser", "open", "get", "set", "actor", "async", "if",
+            "Storage", "get", "set"]);
+        let open = &outline.candidates()[1];
+        assert_eq!(open.parent_id(), Some(1));
+        assert_eq!(open.kind(), &OutlineItemKind::Method);
+        let before = &text[..text.find("open()").unwrap()];
+        let start = if utf16 { 2 + 2 * before.encode_utf16().count() } else { before.len() };
+        assert_eq!(open.name_range().unwrap().start().get(), start as u64);
+        assert_eq!(outline.candidates()[8].parent_id(), Some(8));
+        assert_eq!(outline.candidates()[9].parent_id(), Some(8));
+    }
+}
+
+#[test]
 fn swift_types_members_and_nested_hierarchy_keep_exact_names_and_kinds() {
     let source = br#"
 struct Panel {
