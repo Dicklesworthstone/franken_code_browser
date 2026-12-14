@@ -234,6 +234,12 @@ impl SavedSessions {
     }
     pub(super) fn execute(&self, handle: u64, command: Command<'_>,
         mut canceled: impl FnMut() -> bool) -> Result<HostResponse, AccessError> {
+        self.dispatch(handle, command, &mut canceled)
+    }
+
+    // Share one command tree across the distinct callback types of C entry points.
+    fn dispatch(&self, handle: u64, command: Command<'_>,
+        canceled: &mut dyn FnMut() -> bool) -> Result<HostResponse, AccessError> {
         let cell = self.get(handle)?;
         let epoch = cell.epoch.load(Ordering::Acquire);
         let mut state = lock(&cell.state)?;

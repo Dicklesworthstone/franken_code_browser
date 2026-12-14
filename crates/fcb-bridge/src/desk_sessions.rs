@@ -199,7 +199,13 @@ impl DeskSessions {
         cell.validate(epoch)?;
         result
     }
-    pub(super) fn execute(&self, handle: u64, command: Command<'_>, canceled: impl FnMut() -> bool)
+    pub(super) fn execute(&self, handle: u64, command: Command<'_>, mut canceled: impl FnMut() -> bool)
+        -> Result<HostResponse, AccessError> {
+        self.dispatch(handle, command, &mut canceled)
+    }
+
+    // Share one command tree across the distinct callback types of C entry points.
+    fn dispatch(&self, handle: u64, command: Command<'_>, canceled: &mut dyn FnMut() -> bool)
         -> Result<HostResponse, AccessError> {
         self.with_session(handle, canceled, |desk, stop| {
             match command {

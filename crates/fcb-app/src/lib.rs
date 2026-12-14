@@ -157,6 +157,15 @@ impl From<RegexError> for AppError { fn from(error: RegexError) -> Self { Self::
 /// redacted stderr diagnostic follows. No caller process exit or signal occurs.
 pub fn run(arguments: &[OsString], stdin: &mut impl Read, stdout: &mut impl Write,
     stderr: &mut impl Write, mut canceled: impl FnMut() -> bool) -> u8 {
+    run_with_io(arguments, stdin, stdout, stderr, &mut canceled)
+}
+
+// Keep the public call ergonomic without compiling the entire command tree
+// again for every host's stream types and cancellation closure. These borrows
+// live only for this synchronous call and require no allocation.
+fn run_with_io(arguments: &[OsString], mut input: &mut dyn Read, mut output: &mut dyn Write,
+    mut diagnostics: &mut dyn Write, mut canceled: &mut dyn FnMut() -> bool) -> u8 {
+    let (stdin, stdout, stderr) = (&mut input, &mut output, &mut diagnostics);
     // Persistent commands read stdin only after explicit --stdio permission.
     if arguments.first().is_some_and(|argument| argument == "desk") {
         return desk::run(&arguments[1..], stdin, stdout, stderr, canceled);
