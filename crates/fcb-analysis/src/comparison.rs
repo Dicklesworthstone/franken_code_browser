@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Byte-exact correspondence between two explicitly retained captures (FCB-056.A).
+//! Byte-exact correspondence between explicitly retained source ranges (FCB-056.A).
 //! Bounded Myers search, with verified common prefix/suffix and an explicit
 //! unresolved gaps around byte-verified interior matches after an edit limit. No path
 //! lookup, source recapture, Git invocation, normalization, or line decoding.
@@ -17,10 +17,11 @@ use std::mem::size_of;
 use fcb_core::{ByteLength, ByteOffset, ByteRange, QueryGeneration,
     ResourceAllocationId, ResourceBudget, ResourceLease};
 use fcb_source::{CaptureRequest, CompleteCapture};
+use fcb_source::confined::range::ObservedExtent;
 
 pub const MAX_DIFF_EDITS: usize = 512;
 pub const MAX_DIFF_SOURCE_BYTES: usize = 16 * 1024 * 1024;
-/// An explicit subrange can be compared inside a larger complete capture.
+/// Bound for explicit ranges in complete captures or retained observations.
 pub const MAX_DIFF_RANGE_BYTES: usize = 1024 * 1024;
 pub const MAX_DIFF_WORK: u64 = 64 * 1024 * 1024;
 
@@ -125,7 +126,7 @@ impl<'a> CaptureComparison<'a> {
     fn build_selected(before: &'a CompleteCapture, after: &'a CompleteCapture,
         before_range: ByteRange, after_range: ByteRange,
         generation: QueryGeneration, limits: ComparisonLimits, budget: &ResourceBudget,
-        allocation: ResourceAllocationId, mut canceled: impl FnMut() -> bool) -> Result<Self, ComparisonError> {
+        allocation: ResourceAllocationId, canceled: impl FnMut() -> bool) -> Result<Self, ComparisonError> {
         let owner = generation.owner();
         if before.request().file().owner() != owner || after.request().file().owner() != owner {
             return Err(ComparisonError::OwnerMismatch);
@@ -134,122 +135,9 @@ impl<'a> CaptureComparison<'a> {
         let b_bounds = after_range.as_usize_bounds().map_err(|_| ComparisonError::InvalidRange)?;
         let a = before.bytes().get(a_bounds.0..a_bounds.1).ok_or(ComparisonError::InvalidRange)?;
         let b = after.bytes().get(b_bounds.0..b_bounds.1).ok_or(ComparisonError::InvalidRange)?;
-        if limits.max_source_bytes > MAX_DIFF_SOURCE_BYTES || a.len() > limits.max_source_bytes
-            || b.len() > limits.max_source_bytes || limits.max_edit_distance > MAX_DIFF_EDITS
-            || limits.max_work > MAX_DIFF_WORK { return Err(ComparisonError::Limits); }
-        if canceled() { return Err(ComparisonError::Canceled); }
-        let d = limits.max_edit_distance;
-        let trace_capacity = (d + 1) * (d + 2) / 2;
-        let span_capacity = 2 * d + 5;
-        let charge = size_of::<Self>() + trace_capacity * size_of::<usize>()
-            + 2 * span_capacity * size_of::<Correspondence>();
-        let lease = budget.try_reserve_managed(owner, allocation, ByteLength::new(charge as u64))
-            .map_err(|_| ComparisonError::ResourceDenied)?;
-        let mut spans = reserve(span_capacity)?;
-        let mut reverse = reserve(span_capacity)?;
-        let mut trace = reserve(trace_capacity)?;
-        let mut work = Work { used: 0, limit: limits.max_work };
-        let mut stats = ComparisonStats::default();
-        let mut different = a.len() != b.len();
-        let mut prefix = 0;
-        while prefix < a.len().min(b.len()) {
-            if !work.spend(&mut canceled)? { break; }
-            if a[prefix] != b[prefix] { different = true; break; }
-            prefix += 1;
-        }
-        let mut suffix = 0;
-        while suffix < a.len().min(b.len()) - prefix {
-            if !work.spend(&mut canceled)? { break; }
-            if a[a.len() - 1 - suffix] != b[b.len() - 1 - suffix] { different = true; break; }
-            suffix += 1;
-        }
-        let old_end = a.len() - suffix;
-        let new_end = b.len() - suffix;
-        append(&mut spans, CorrespondenceKind::Equal, 0, prefix, 0, prefix);
-        let n = old_end - prefix;
-        let m = new_end - prefix;
-        let quality = if n == 0 || m == 0 {
-            append(&mut spans, CorrespondenceKind::Changed, prefix, old_end, prefix, new_end);
-            stats.edit_distance = Some(n + m);
-            ComparisonQuality::Exact
-        } else {
-            let mut result = ComparisonQuality::EditLimit;
-            // Every insert/delete script spends at least the length difference.
-            // If no admitted script can reach the opposite corner, keep the
-            // remaining work for verified interior blocks.
-            let levels = if n.abs_diff(m) <= d { d + 1 } else { 0 };
-            if levels == 0 && work.used == work.limit { result = ComparisonQuality::WorkLimit; }
-            'search: for distance in 0..levels {
-                for diagonal in (-(distance as isize)..=distance as isize).step_by(2) {
-                    if !work.spend(&mut canceled)? { result = ComparisonQuality::WorkLimit; break 'search; }
-                    stats.frontier_cells += 1;
-                    let candidate = predecessor(&trace, distance, diagonal, n, m);
-                    let Some((mut x, _, _)) = candidate else { trace.push(usize::MAX); continue; };
-                    let mut y = (x as isize - diagonal) as usize;
-                    while x < n && y < m {
-                        if !work.spend(&mut canceled)? { result = ComparisonQuality::WorkLimit; break 'search; }
-                        if a[prefix + x] != b[prefix + y] { different = true; break; }
-                        x += 1; y += 1;
-                    }
-                    trace.push(x);
-                    if x == n && y == m {
-                        // Bound backtracking and append work as well as search.
-                        let reconstruction = 4 * (distance as u64 + 1);
-                        if reconstruction > work.limit - work.used {
-                            result = ComparisonQuality::WorkLimit; break 'search;
-                        }
-                        work.used += reconstruction;
-                        let (mut x, mut y) = (n, m);
-                        for level in (0..=distance).rev() {
-                            if canceled() { return Err(ComparisonError::Canceled); }
-                            let k = x as isize - y as isize;
-                            let (sx, px, py) = predecessor(&trace, level, k, n, m)
-                                .ok_or(ComparisonError::InvalidRange)?;
-                            let sy = (sx as isize - k) as usize;
-                            if x > sx { reverse.push(span(CorrespondenceKind::Equal,
-                                prefix + sx, prefix + x, prefix + sy, prefix + y)); }
-                            if level > 0 { reverse.push(span(CorrespondenceKind::Changed,
-                                prefix + px, prefix + sx, prefix + py, prefix + sy)); }
-                            x = px; y = py;
-                        }
-                        for item in reverse.iter().rev() {
-                            append(&mut spans, item.kind, item.before.start().get() as usize,
-                                item.before.end().get() as usize, item.after.start().get() as usize,
-                                item.after.end().get() as usize);
-                        }
-                        stats.edit_distance = Some(distance);
-                        result = ComparisonQuality::Exact;
-                        break 'search;
-                    }
-                }
-            }
-            if result == ComparisonQuality::EditLimit && n.min(m) >= anchors::WINDOW {
-                if trace.is_empty() {
-                    trace.resize(trace_capacity.min(anchors::MAX_SAMPLES), 0);
-                }
-                anchors::refine(a, b, prefix, old_end, new_end, (span_capacity - 3) / 2,
-                    &mut trace, &mut spans, &mut work, &mut canceled)?;
-            } else if result != ComparisonQuality::Exact {
-                append(&mut spans, CorrespondenceKind::Unresolved, prefix, old_end, prefix, new_end);
-            }
-            result
-        };
-        append(&mut spans, CorrespondenceKind::Equal, old_end, a.len(), new_end, b.len());
-        if canceled() { return Err(ComparisonError::Canceled); }
-        stats.work_units = work.used;
-        stats.prefix_equal_bytes = prefix;
-        stats.suffix_equal_bytes = suffix;
-        let relation = if quality == ComparisonQuality::Exact {
-            if stats.edit_distance == Some(0) { ComparisonRelation::Identical } else { ComparisonRelation::Different }
-        } else if different { ComparisonRelation::Different } else { ComparisonRelation::Undetermined };
-        // Translate exactly once, after the bounded algorithm. Full-source
-        // provenance and byte access stay bound to the original captures.
-        for item in &mut spans {
-            item.before = shifted(item.before, before_range.start())?;
-            item.after = shifted(item.after, after_range.start())?;
-        }
-        // Trace and reverse buffers drop now; the lease conservatively retains
-        // their admitted capacity until the result is released, with no copying.
+        let ComparedRanges { spans, quality, relation, stats, lease } = compare_slices(
+            a, b, before_range.start(), after_range.start(), generation, limits,
+            budget, allocation, size_of::<Self>(), canceled)?;
         Ok(Self { before, after, generation, before_range, after_range,
             spans, quality, relation, stats, _lease: lease })
     }
@@ -281,13 +169,239 @@ impl<'a> CaptureComparison<'a> {
     /// Ambiguous insertion boundaries/cross-edit ranges return None. This is
     /// correspondence in THIS alignment, not automatic annotation reattachment.
     pub fn corresponding_after(&self, range: ByteRange) -> Option<ByteRange> {
-        if range.is_empty() { return None; }
-        let item = self.spans.iter().find(|item| item.kind == CorrespondenceKind::Equal
-            && item.before.start() <= range.start() && item.before.end() >= range.end())?;
-        let offset = range.start().get().checked_sub(item.before.start().get())?;
-        let start = item.after.start().get().checked_add(offset)?;
-        ByteRange::new(ByteOffset::new(start), ByteOffset::new(start.checked_add(range.len().get())?)).ok()
+        corresponding_after(&self.spans, range)
     }
+}
+
+/// Correspondence between two explicitly retained, possibly partial observations.
+///
+/// The source owners and revisions stay distinct from the comparison owner. Each
+/// selected range must lie wholly inside its observation's delivered bytes; no
+/// request suffix or unseen part of the file is inferred or read. Empty ranges
+/// are permitted at delivered boundaries. Quality and relation describe only
+/// the selected ranges, even when both observations cover part of a larger file.
+///
+/// The result borrows both original extents and owns only bounded correspondence
+/// storage. Hosts must retain and validate their observation handles separately.
+pub struct ObservedComparison<'a> {
+    before: &'a ObservedExtent,
+    after: &'a ObservedExtent,
+    generation: QueryGeneration,
+    before_range: ByteRange,
+    after_range: ByteRange,
+    spans: Vec<Correspondence>,
+    quality: ComparisonQuality,
+    relation: ComparisonRelation,
+    stats: ComparisonStats,
+    _lease: ResourceLease,
+}
+impl<'a> ObservedComparison<'a> {
+    /// Compare exact original-byte selections without copying, reopening,
+    /// decoding, or promoting either extent to a complete capture. Returned
+    /// ranges use absolute source offsets, including offsets above 4 GiB.
+    /// Both max_source_bytes and each selection must not exceed MAX_DIFF_RANGE_BYTES.
+    /// The generation must belong to the comparison budget, independently of
+    /// either source owner. Admission and refinement share CaptureComparison's
+    /// bounded Myers/interior-anchor engine and cancellation behavior.
+    pub fn build_ranges(before: &'a ObservedExtent, after: &'a ObservedExtent,
+        before_range: ByteRange, after_range: ByteRange,
+        generation: QueryGeneration, limits: ComparisonLimits, budget: &ResourceBudget,
+        allocation: ResourceAllocationId, canceled: impl FnMut() -> bool) -> Result<Self, ComparisonError> {
+        if limits.max_source_bytes > MAX_DIFF_RANGE_BYTES
+            || before_range.len().get() > MAX_DIFF_RANGE_BYTES as u64
+            || after_range.len().get() > MAX_DIFF_RANGE_BYTES as u64 {
+            return Err(ComparisonError::Limits);
+        }
+        if generation.owner() != budget.domain() { return Err(ComparisonError::OwnerMismatch); }
+        let a = before.range_bytes(before_range).map_err(|_| ComparisonError::InvalidRange)?;
+        let b = after.range_bytes(after_range).map_err(|_| ComparisonError::InvalidRange)?;
+        let ComparedRanges { spans, quality, relation, stats, lease } = compare_slices(
+            a, b, before_range.start(), after_range.start(), generation, limits,
+            budget, allocation, size_of::<Self>(), canceled)?;
+        Ok(Self { before, after, generation, before_range, after_range,
+            spans, quality, relation, stats, _lease: lease })
+    }
+    pub fn before(&self) -> &'a ObservedExtent { self.before }
+    pub fn after(&self) -> &'a ObservedExtent { self.after }
+    pub const fn generation(&self) -> QueryGeneration { self.generation }
+    pub const fn before_range(&self) -> ByteRange { self.before_range }
+    pub const fn after_range(&self) -> ByteRange { self.after_range }
+    pub const fn quality(&self) -> ComparisonQuality { self.quality }
+    pub const fn relation(&self) -> ComparisonRelation { self.relation }
+    pub const fn stats(&self) -> ComparisonStats { self.stats }
+    pub fn spans(&self) -> &[Correspondence] { &self.spans }
+    pub fn before_bytes(&self, ordinal: usize) -> Option<&'a [u8]> {
+        self.before.range_bytes(self.spans.get(ordinal)?.before).ok()
+    }
+    pub fn after_bytes(&self, ordinal: usize) -> Option<&'a [u8]> {
+        self.after.range_bytes(self.spans.get(ordinal)?.after).ok()
+    }
+    /// Validate the exact delivered source witnesses and query before delivery.
+    /// Equal requests alone cannot validate a short-read range or substituted
+    /// bytes. Host observation IDs remain an additional host-side requirement.
+    pub fn validate_delivery(&self, before: &ObservedExtent, after: &ObservedExtent,
+        generation: QueryGeneration) -> Result<(), ComparisonError> {
+        if generation != self.generation || !same_observation(self.before, before)
+            || !same_observation(self.after, after) {
+            return Err(ComparisonError::Stale);
+        }
+        Ok(())
+    }
+    /// Only nonempty ranges wholly inside a verified equal span are mapped.
+    /// Crossing edits or unresolved bytes cannot reattach an annotation.
+    pub fn corresponding_after(&self, range: ByteRange) -> Option<ByteRange> {
+        corresponding_after(&self.spans, range)
+    }
+}
+
+fn same_observation(a: &ObservedExtent, b: &ObservedExtent) -> bool {
+    a.request() == b.request() && a.range() == b.range() && a.digest() == b.digest()
+        && a.observed_length() == b.observed_length() && a.final_length() == b.final_length()
+        && a.consistency() == b.consistency()
+}
+
+fn corresponding_after(spans: &[Correspondence], range: ByteRange) -> Option<ByteRange> {
+    if range.is_empty() { return None; }
+    let item = spans.iter().find(|item| item.kind == CorrespondenceKind::Equal
+        && item.before.start() <= range.start() && item.before.end() >= range.end())?;
+    let offset = range.start().get().checked_sub(item.before.start().get())?;
+    let start = item.after.start().get().checked_add(offset)?;
+    ByteRange::new(ByteOffset::new(start), ByteOffset::new(start.checked_add(range.len().get())?)).ok()
+}
+
+struct ComparedRanges {
+    spans: Vec<Correspondence>,
+    quality: ComparisonQuality,
+    relation: ComparisonRelation,
+    stats: ComparisonStats,
+    lease: ResourceLease,
+}
+
+// Both public wrappers validate their typed source authority before reaching
+// this engine. The slices are bounded borrowed bytes; only the selected starts
+// are translated, after refinement, into their original coordinate domains.
+fn compare_slices(a: &[u8], b: &[u8], before_start: ByteOffset, after_start: ByteOffset,
+    generation: QueryGeneration, limits: ComparisonLimits, budget: &ResourceBudget,
+    allocation: ResourceAllocationId, retained_size: usize, mut canceled: impl FnMut() -> bool)
+    -> Result<ComparedRanges, ComparisonError> {
+    let owner = generation.owner();
+    if limits.max_source_bytes > MAX_DIFF_SOURCE_BYTES || a.len() > limits.max_source_bytes
+        || b.len() > limits.max_source_bytes || limits.max_edit_distance > MAX_DIFF_EDITS
+        || limits.max_work > MAX_DIFF_WORK { return Err(ComparisonError::Limits); }
+    if canceled() { return Err(ComparisonError::Canceled); }
+    let d = limits.max_edit_distance;
+    let trace_capacity = (d + 1) * (d + 2) / 2;
+    let span_capacity = 2 * d + 5;
+    let charge = retained_size + trace_capacity * size_of::<usize>()
+        + 2 * span_capacity * size_of::<Correspondence>();
+    let lease = budget.try_reserve_managed(owner, allocation, ByteLength::new(charge as u64))
+        .map_err(|_| ComparisonError::ResourceDenied)?;
+    let mut spans = reserve(span_capacity)?;
+    let mut reverse = reserve(span_capacity)?;
+    let mut trace = reserve(trace_capacity)?;
+    let mut work = Work { used: 0, limit: limits.max_work };
+    let mut stats = ComparisonStats::default();
+    let mut different = a.len() != b.len();
+    let mut prefix = 0;
+    while prefix < a.len().min(b.len()) {
+        if !work.spend(&mut canceled)? { break; }
+        if a[prefix] != b[prefix] { different = true; break; }
+        prefix += 1;
+    }
+    let mut suffix = 0;
+    while suffix < a.len().min(b.len()) - prefix {
+        if !work.spend(&mut canceled)? { break; }
+        if a[a.len() - 1 - suffix] != b[b.len() - 1 - suffix] { different = true; break; }
+        suffix += 1;
+    }
+    let old_end = a.len() - suffix;
+    let new_end = b.len() - suffix;
+    append(&mut spans, CorrespondenceKind::Equal, 0, prefix, 0, prefix);
+    let n = old_end - prefix;
+    let m = new_end - prefix;
+    let quality = if n == 0 || m == 0 {
+        append(&mut spans, CorrespondenceKind::Changed, prefix, old_end, prefix, new_end);
+        stats.edit_distance = Some(n + m);
+        ComparisonQuality::Exact
+    } else {
+        let mut result = ComparisonQuality::EditLimit;
+        // Every insert/delete script spends at least the length difference.
+        // If no admitted script can reach the opposite corner, keep the
+        // remaining work for verified interior blocks.
+        let levels = if n.abs_diff(m) <= d { d + 1 } else { 0 };
+        if levels == 0 && work.used == work.limit { result = ComparisonQuality::WorkLimit; }
+        'search: for distance in 0..levels {
+            for diagonal in (-(distance as isize)..=distance as isize).step_by(2) {
+                if !work.spend(&mut canceled)? { result = ComparisonQuality::WorkLimit; break 'search; }
+                stats.frontier_cells += 1;
+                let candidate = predecessor(&trace, distance, diagonal, n, m);
+                let Some((mut x, _, _)) = candidate else { trace.push(usize::MAX); continue; };
+                let mut y = (x as isize - diagonal) as usize;
+                while x < n && y < m {
+                    if !work.spend(&mut canceled)? { result = ComparisonQuality::WorkLimit; break 'search; }
+                    if a[prefix + x] != b[prefix + y] { different = true; break; }
+                    x += 1; y += 1;
+                }
+                trace.push(x);
+                if x == n && y == m {
+                    // Bound backtracking and append work as well as search.
+                    let reconstruction = 4 * (distance as u64 + 1);
+                    if reconstruction > work.limit - work.used {
+                        result = ComparisonQuality::WorkLimit; break 'search;
+                    }
+                    work.used += reconstruction;
+                    let (mut x, mut y) = (n, m);
+                    for level in (0..=distance).rev() {
+                        if canceled() { return Err(ComparisonError::Canceled); }
+                        let k = x as isize - y as isize;
+                        let (sx, px, py) = predecessor(&trace, level, k, n, m)
+                            .ok_or(ComparisonError::InvalidRange)?;
+                        let sy = (sx as isize - k) as usize;
+                        if x > sx { reverse.push(span(CorrespondenceKind::Equal,
+                            prefix + sx, prefix + x, prefix + sy, prefix + y)); }
+                        if level > 0 { reverse.push(span(CorrespondenceKind::Changed,
+                            prefix + px, prefix + sx, prefix + py, prefix + sy)); }
+                        x = px; y = py;
+                    }
+                    for item in reverse.iter().rev() {
+                        append(&mut spans, item.kind, item.before.start().get() as usize,
+                            item.before.end().get() as usize, item.after.start().get() as usize,
+                            item.after.end().get() as usize);
+                    }
+                    stats.edit_distance = Some(distance);
+                    result = ComparisonQuality::Exact;
+                    break 'search;
+                }
+            }
+        }
+        if result == ComparisonQuality::EditLimit && n.min(m) >= anchors::WINDOW {
+            if trace.is_empty() {
+                trace.resize(trace_capacity.min(anchors::MAX_SAMPLES), 0);
+            }
+            anchors::refine(a, b, prefix, old_end, new_end, (span_capacity - 3) / 2,
+                &mut trace, &mut spans, &mut work, &mut canceled)?;
+        } else if result != ComparisonQuality::Exact {
+            append(&mut spans, CorrespondenceKind::Unresolved, prefix, old_end, prefix, new_end);
+        }
+        result
+    };
+    append(&mut spans, CorrespondenceKind::Equal, old_end, a.len(), new_end, b.len());
+    if canceled() { return Err(ComparisonError::Canceled); }
+    stats.work_units = work.used;
+    stats.prefix_equal_bytes = prefix;
+    stats.suffix_equal_bytes = suffix;
+    let relation = if quality == ComparisonQuality::Exact {
+        if stats.edit_distance == Some(0) { ComparisonRelation::Identical } else { ComparisonRelation::Different }
+    } else if different { ComparisonRelation::Different } else { ComparisonRelation::Undetermined };
+    // Translate exactly once, after the bounded algorithm. Full-source
+    // provenance and byte access stay bound to the original captures.
+    for item in &mut spans {
+        item.before = shifted(item.before, before_start)?;
+        item.after = shifted(item.after, after_start)?;
+    }
+    // Trace and reverse buffers drop now; the lease conservatively retains
+    // their admitted capacity until the result is released, with no copying.
+    Ok(ComparedRanges { spans, quality, relation, stats, lease })
 }
 
 fn shifted(range: ByteRange, start: ByteOffset) -> Result<ByteRange, ComparisonError> {

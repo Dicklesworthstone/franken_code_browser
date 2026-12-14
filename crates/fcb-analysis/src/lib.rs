@@ -24,7 +24,7 @@ pub mod imports;
 pub mod delimiters;
 
 pub use comparison::{CaptureComparison, ComparisonError, ComparisonLimits, ComparisonQuality,
-    ComparisonRelation, ComparisonStats, Correspondence, CorrespondenceKind};
+    ComparisonRelation, ComparisonStats, Correspondence, CorrespondenceKind, ObservedComparison};
 pub use extractor::{ExtractorLimits, OutlineExtractor};
 pub use facts::{FactAuditError, FactAuditor, SourceFact, SourceFactKind};
 pub use inspector::{
