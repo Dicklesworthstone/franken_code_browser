@@ -209,7 +209,7 @@ enum AtlasSearchCaptureFactory {
         guard receiver > 0, receiver != identity.owner,
               identity.owner > 0, identity.manifest > 0, identity.layout > 0, identity.generation > 0,
               witness.hit.id >= 0, witness.hit.id < 1000, witness.file > 0, witness.revision > 0,
-              let length = witness.hit.captureByteLength, length <= 1024 * 1024,
+              let length = witness.hit.captureByteLength, length <= AtlasSearchRegex.sourceByteLimit,
               witness.hit.start < witness.hit.end, witness.hit.end <= length,
               let digest = witness.hit.captureSHA256, digest.utf8.count == 64,
               digest.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),

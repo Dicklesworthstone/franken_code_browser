@@ -18,6 +18,10 @@ fn workspace(files: &[(&str, &[u8])], index: u64) -> (PathBuf, u64) {
     workspace_with_grams(files, index, 0)
 }
 fn workspace_with_grams(files: &[(&str, &[u8])], index: u64, grams: u64) -> (PathBuf, u64) {
+    workspace_with_limits(files, index, grams, 8192, 65536)
+}
+fn workspace_with_limits(files: &[(&str, &[u8])], index: u64, grams: u64,
+    file_bytes: u64, source_bytes: u64) -> (PathBuf, u64) {
     let path = std::env::temp_dir().join(format!("fcb-index-regex-c-{}-{}", std::process::id(),
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
     fs::create_dir_all(&path).unwrap();
@@ -30,7 +34,7 @@ fn workspace_with_grams(files: &[(&str, &[u8])], index: u64, grams: u64) -> (Pat
     let handle = fcb_atlas_create();
     assert_ne!(handle, 0);
     assert!(take(unsafe { fcb_atlas_open(handle, root.as_ptr(), 100) }).contains("\"status\":\"ok\""));
-    let built = take(fcb_atlas_index_prepare(handle, index, 100, 8192, 65536, grams));
+    let built = take(fcb_atlas_index_prepare(handle, index, 100, file_bytes, source_bytes, grams));
     assert!(built.contains("\"capture_complete\":true"), "{built}");
     (path, handle)
 }
@@ -129,6 +133,66 @@ fn c_indexed_regex_scopes_counts_and_pages_original_utf16_after_live_edits() {
     assert!(take(owned_page).contains("\"matched_text\":\"cat22\""));
     let copied = take(fcb_reader_copy_range(reader, 12, 22));
     assert!(copied.contains("\"original_hex\":\"63006100740032003200\""), "{copied}");
+    assert_eq!(fcb_reader_close(reader), 1);
+}
+
+#[test]
+fn c_large_index_finite_handoff_survives_unbounded_partial_search_index_clear_and_close() {
+    let _guard = FFI_TEST_LOCK.lock().unwrap();
+    let mut original = vec![b'x'; 2 * 1024 * 1024];
+    original[17..25].copy_from_slice(b"needle12");
+    let late = original.len() - 8;
+    original[late..].copy_from_slice(b"needle34");
+    let (root, handle) = workspace_with_limits(&[("a.rs", &original), ("b.rs", b"needle56")],
+        1, 4096, 32 * 1024 * 1024, 4 * 1024 * 1024);
+    let index = take(fcb_atlas_index_info(handle));
+    for field in ["\"captured_files\":\"2\"", "\"unavailable_files\":\"0\"",
+        "\"indexed_files\":\"1\"", "\"uncovered_files\":\"1\""] {
+        assert!(index.contains(field), "missing {field}: {index}");
+    }
+    fs::write(root.join("a.rs"), b"changed large live source").unwrap();
+    fs::write(root.join("b.rs"), b"changed small live source").unwrap();
+    let finite = CString::new(r"needle\d{2}").unwrap();
+    let admitted = begin(handle, 2, 1, &finite, 1, 1, 4 * 1024 * 1024, 67_108_864);
+    assert!(admitted.contains("\"status\":\"ok\""), "{admitted}");
+    let found = finish(handle, 2);
+    for field in ["\"matcher_strategy\":\"streamed-complete-capture\"",
+        "\"max_regex_source_bytes\":\"33554432\"", "\"max_match_scalars\":\"8\"",
+        "\"search_complete\":true", "\"match_count_complete\":true",
+        "\"matches_seen\":\"3\"", "\"retained_hits\":\"1\"", "\"fallback_files\":\"1\"",
+        "\"source_occurrence_id\":\"2\"", "\"matched_text\":\"needle34\"",
+        "\"source_bytes_read\":\"0\"", "\"read_calls\":\"0\"", "\"source_limited_files\":\"0\""] {
+        assert!(found.contains(field), "missing {field}: {found}");
+    }
+    let range = format!("\"original_range\":{{\"start\":\"{late}\",\"end\":\"{}\"}}", original.len());
+    assert!(found.contains(&range), "{found}");
+    let reader = fcb_reader_create();
+    assert_ne!(reader, 0);
+    let opened = take(fcb_atlas_search_open_reader(handle, reader, 2, 1));
+    assert!(opened.contains("\"status\":\"ok\""), "{opened}");
+    assert!(opened.contains("\"source_reopened\":false"), "{opened}");
+    let owned_page = fcb_atlas_search_page(handle, 2, 0, 1);
+
+    let unbounded = CString::new(r"needle\d+").unwrap();
+    let admitted = begin(handle, 3, 1, &unbounded, 0, 1, 4 * 1024 * 1024, 67_108_864);
+    assert!(admitted.contains("\"status\":\"ok\""), "{admitted}");
+    let partial = finish(handle, 3);
+    for field in ["\"matcher_strategy\":\"bounded-complete-capture\"",
+        "\"max_regex_source_bytes\":\"1048576\"", "\"max_match_scalars\":null",
+        "\"search_complete\":false", "\"match_count_complete\":false",
+        "\"source_limited_files\":\"1\"", "\"unavailable_files\":\"1\"",
+        "\"examined_files\":\"2\"", "\"scanned_files\":\"1\"", "\"verified_files\":\"1\"",
+        "\"skipped_by_index\":\"0\"", "\"scoped_capture_unavailable_files\":\"0\"",
+        "\"pending_files\":\"0\"", "\"verification_source_bytes\":\"8\"",
+        "\"scanned_input_bytes\":\"8\"", "\"source_bytes_read\":\"0\"", "\"read_calls\":\"0\"",
+        "\"matches_seen\":\"1\"", "\"matched_text\":\"needle56\"", "\"reason\":\"FILE_BYTE_LIMIT\""] {
+        assert!(partial.contains(field), "missing {field}: {partial}");
+    }
+    assert!(take(fcb_atlas_index_clear(handle, 4)).contains("\"status\":\"ok\""));
+    assert_eq!(fcb_atlas_close(handle), 1);
+    assert!(take(owned_page).contains(&range));
+    let copied = take(fcb_reader_copy_range(reader, late as u64, original.len() as u64));
+    assert!(copied.contains("\"original_hex\":\"6e6565646c653334\""), "{copied}");
     assert_eq!(fcb_reader_close(reader), 1);
 }
 

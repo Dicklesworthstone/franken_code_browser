@@ -404,6 +404,7 @@ private struct SearchPageBody: Decodable {
     let expression, primary_needle, query_syntax, predicate_scope, path_filter_domain: String?
     let max_scan_bytes, scanned_input_bytes, expression_excluded_files, expression_scope_files: String?
     let match_policy, transition_limit, transitions, max_regex_source_bytes, max_match_witness_bytes: String?
+    let matcher_strategy, max_match_scalars, source_limited_files: String?
     let worker_step_policy, max_verification_step_bytes: String?
     let max_member_transitions: String?
     let work_limited: Bool?
@@ -414,7 +415,8 @@ private struct SearchPageBody: Decodable {
             scannedInputBytes: scanned_input_bytes, sourceByteLimit: max_regex_source_bytes,
             witnessByteLimit: max_match_witness_bytes, stepPolicy: worker_step_policy,
             stepByteLimit: max_verification_step_bytes, memberTransitionLimit: max_member_transitions,
-            workLimited: work_limited)
+            workLimited: work_limited, matcherStrategy: matcher_strategy, maxMatchScalars: max_match_scalars,
+            sourceLimitedFiles: source_limited_files)
     }
 
     var expressionWire: AtlasSearchExpression.Wire {
@@ -563,7 +565,17 @@ private struct SearchStream {
                 guard expression.advances(old) else { throw invalid() }
             } else if next.expression != nil || previous.expression != nil { throw invalid() }
             if let regex = next.regex, let old = previous.regex {
-                guard regex.advances(old) else { throw invalid() }
+                guard regex.advances(old),
+                      regex.sourceLimitedFiles - old.sourceLimitedFiles <= UInt64(next.examined - previous.examined),
+                      regex.sourceLimitedFiles - old.sourceLimitedFiles <= UInt64(next.unavailable - previous.unavailable) else {
+                    throw invalid()
+                }
+                if regex.sourceLimitedFiles != old.sourceLimitedFiles {
+                    guard next.scanned == previous.scanned, next.matches == previous.matches,
+                          regex.transitions == old.transitions, regex.scannedInputBytes == old.scannedInputBytes else {
+                        throw invalid()
+                    }
+                }
             } else if next.regex != nil || previous.regex != nil { throw invalid() }
         } else {
             guard page.command == beginCommand, next.steps == 0,
@@ -736,6 +748,12 @@ private struct SearchStream {
         guard examined >= expressionExcluded else { throw invalid() }
         let scanned = try count(page.scanned_files, max: examined - expressionExcluded)
         let unavailable = try count(page.unavailable_files, max: examined - expressionExcluded)
+        if let regex {
+            guard regex.sourceLimitedFiles <= UInt64(unavailable),
+                  regex.sourceLimitedFiles + UInt64(scanned) <= UInt64(examined - expressionExcluded) else {
+                throw invalid()
+            }
+        }
         let pending = try count(page.pending_files, max: eligible)
         let retained = try count(page.retained_hits, max: Int(mode.resultWindowCapacity))
         let matches = try number(page.matches_seen)
@@ -841,7 +859,11 @@ private struct SearchStream {
                     && page.stop_reason == baseline.stop) else { throw invalid() }
             if let regex, let originalRegex = baseline.regex {
                 guard regex.query.utf8.elementsEqual(originalRegex.query.utf8),
-                      regex.workLimited == originalRegex.workLimited else { throw invalid() }
+                      regex.workLimited == originalRegex.workLimited,
+                      regex.matcherStrategy == originalRegex.matcherStrategy,
+                      regex.maxMatchScalars == originalRegex.maxMatchScalars,
+                      regex.admittedSourceBytes == originalRegex.admittedSourceBytes,
+                      regex.sourceLimitedFiles == originalRegex.sourceLimitedFiles else { throw invalid() }
             } else if regex != nil || baseline.regex != nil { throw invalid() }
         }
         return SearchState(catalogued: catalogued, eligible: eligible, visibleMissing: visibleMissing,
@@ -895,7 +917,8 @@ private struct SearchStream {
         guard try number(wire.file_id) > 0, try number(wire.source_revision) > 0 else { throw invalid() }
         let start = try number(wire.original_range.start), end = try number(wire.original_range.end)
         let length = try number(wire.capture_byte_length)
-        guard start < end, end <= length, length <= 1024 * 1024,
+        let sourceLimit = mode == .regex ? (state?.regex?.admittedSourceBytes ?? 0) : 1024 * 1024
+        guard start < end, end <= length, length <= sourceLimit,
               wire.capture_sha256.utf8.count == 64,
               wire.capture_sha256.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
               wire.path.encoding == "unix-bytes", wire.path.hex.utf8.count <= 32_768,

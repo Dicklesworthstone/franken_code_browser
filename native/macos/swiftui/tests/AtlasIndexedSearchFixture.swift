@@ -488,10 +488,10 @@ final class IndexedFixture: @unchecked Sendable {
                 value["query_syntax"] = "fcb-bounded-regex/1"; value["match_policy"] = "leftmost-longest-nonoverlapping"
                 value["transition_limit"] = String(AtlasSearchRegex.transitionLimit)
                 value["transitions"] = String(scanned * 20); value["scanned_input_bytes"] = String(inspected)
-                value["max_regex_source_bytes"] = String(AtlasSearchRegex.sourceByteLimit)
+                value["max_regex_source_bytes"] = String(AtlasSearchRegex.completeSourceByteLimit)
                 value["max_match_witness_bytes"] = String(AtlasSearchRegex.witnessByteLimit)
                 value["worker_step_policy"] = "one-complete-capture"
-                value["max_verification_step_bytes"] = String(AtlasSearchRegex.sourceByteLimit)
+                value["max_verification_step_bytes"] = String(AtlasSearchRegex.completeSourceByteLimit)
                 value["max_member_transitions"] = "67108864"; value["work_limited"] = false
                 value["fallback_files"] = String(scanned); value["verification_source_bytes"] = String(inspected)
             }

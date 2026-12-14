@@ -62,7 +62,9 @@ only expression commands parse those operators; Regex has its own commands.\n\
 Regex always counts all complete member matches; LIMIT is 0..4096 retained rows.\n\
 TRANSITIONS is a cumulative verifier allowance, 0..1073741824 for the query.\n\
 Patterns admit 1..1024 UTF-8 bytes, with explicit fcb-bounded-regex/1 syntax.\n\
-Each step considers one complete member, at most 1 MiB original and decoded text.\n\
+Each step considers one complete member. Finite-width patterns use bounded\n\
+windows through captures up to 32 MiB; unbounded patterns remain capped at\n\
+1 MiB original and decoded text. Source/work allowances still bound each query.\n\
 Matches are leftmost-longest and nonoverlapping. Counted repetition, (?:...)\n\
 groups, ASCII \\b/\\B boundaries and prefix/scoped m/s flags are supported.\n\
 ^/$ name the whole capture unless m is active; \\A/\\z always remain absolute.\n\
@@ -115,8 +117,10 @@ Begin admits work without reading source payloads. Step visits at most one file.
 Use step_count (queries) or build_steps (indexes), initially 0, as EXPECTED_STEP.\n\
 A stale step is rejected; inspect progress instead of replaying blindly.\n\
 Query, index-build and clear generations share one increasing repository counter.\n\
-Index preparation captures up to 1 MiB per file; indexed queries reuse those\n\
-bytes with zero live-source reads. An index is memory-only, not a live refresh.\n\
+Index preparation captures up to 32 MiB per file within SOURCE_BYTES. Gram\n\
+construction remains capped at 1 MiB per file; larger captures use exact scan\n\
+fallback. Indexed queries reuse retained bytes with zero live-source reads.\n\
+An index is memory-only, not a live refresh.\n\
 repo-page and repo-hit also accept running query generations. An early page's\n\
 next_offset=null is not EOF for a still-running query. Old accepted rows survive\n\
 canceled replacement work. Explicit cancel targets only the matching generation.\n\
@@ -312,6 +316,7 @@ impl RepositoryCommands {
                     decoded.as_str()
                 } else { text };
                 let options = AtlasSearchOptions { max_matches: count(limit)?, max_source_bytes: count(bytes)?,
+                    max_file_bytes: crate::host::atlas_search::MAX_ATLAS_SEARCH_SOURCE_BYTES,
                     ..AtlasSearchOptions::default() };
                 let generation = number(generation)?;
                 let repo = self.get(number(token)?)?;
@@ -440,7 +445,8 @@ impl RepositoryCommands {
             ("repo-index-begin", [token, generation, files, bytes, grams]) => {
                 let generation = number(generation)?;
                 let options = AtlasIndexOptions { max_files: count(files)?, max_source_bytes: count(bytes)?,
-                    max_index_grams: count(grams)?, ..Default::default() };
+                    max_file_bytes: crate::host::atlas_search::MAX_ATLAS_SEARCH_SOURCE_BYTES,
+                    max_index_grams: count(grams)? };
                 let repo = self.get(number(token)?)?;
                 let response = repo.begin_index(generation, options, &mut *canceled)?;
                 self.progress_reply = repo.work_state().pending_index == Some(generation); Ok(response)

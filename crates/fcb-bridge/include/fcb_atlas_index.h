@@ -16,9 +16,12 @@ extern "C" {
  */
 
 /* Capture and index to completion using the same one-file pipeline as begin/
- * step below. Limits: files 1..4096, file bytes 1..1048576, actual source reads
+ * step below. Limits: files 1..4096, file bytes 1..33554432, actual source reads
  * 1..33554432, retained trigrams 0..2097152. Failed reads consume source budget.
- * Quota-uncovered segments retain source for exact-scan fallback. Inspect
+ * Gram construction remains capped at 1 MiB per file (or the smaller requested
+ * file cap), independently of capture retention. Larger captures and other
+ * quota-uncovered segments retain their complete source for exact-scan fallback;
+ * they are not capture failures or proof of absent matches. Inspect
  * capture_complete, pending_files, unavailable_files and uncovered_files.
  * Membership stays the frozen atlas catalog: no new filenames are discovered.
  * Per-file observations are NOT an atomic workspace snapshot or Git history.
@@ -212,9 +215,11 @@ char *fcb_atlas_search_indexed_begin_window(uint64_t handle, uint64_t generation
  * case-sensitive fcb-bounded-regex/1 profile documented in fcb_atlas_regex.h.
  * The compiled pattern can rule out a compatible indexed capture using
  * necessary literals. Arbitrary pattern text is never a probe. Each search_step
- * verifies at most one complete capture, with the same 1 MiB original/decoded
- * member bounds and 64 Mi-transition member allowance as live Regex. The
- * independent aggregate max_transitions is 0..FCB_ATLAS_REGEX_MAX_TRANSITIONS.
+ * verifies at most one complete capture. Finite-width patterns use bounded
+ * decoder/matcher windows through captures up to 32 MiB of original bytes;
+ * unbounded patterns retain the 1 MiB original/decoded member limits. Both use
+ * the same 64 Mi-transition member allowance as live Regex. The independent
+ * aggregate max_transitions is 0..FCB_ATLAS_REGEX_MAX_TRANSITIONS.
  * max_scan_bytes is 0..33554432; incomplete members do not contribute tentative
  * hits/counts. Excluded, unavailable and uncaptured files remain explicit.
  *
@@ -227,7 +232,13 @@ char *fcb_atlas_search_indexed_begin_window(uint64_t handle, uint64_t generation
  * fields. source_bytes_read and read_calls stay zero. regex_literal_probes
  * reports 0..16 conditions. skipped_by_index counts proved negatives.
  * verified_files counts exact scans, including fallback_files which lack
- * applicable negative evidence. Count completeness is
+ * applicable negative evidence. source_limited_files counts retained captures
+ * excluded by the pattern's original-byte limit before verification. Those
+ * members count as examined/unavailable, not verified or skipped_by_index; in
+ * particular a captured file above 1 MiB makes an unbounded query explicitly
+ * partial while later eligible members can still match. matcher_strategy,
+ * max_match_scalars and source/step bounds follow fcb_atlas_regex.h.
+ * Count completeness is
  * separate from omitted rows, byte/work limits and capture completeness.
  *
  * Use ordinary search_step/page/overlay/focus/open_reader after begin. Each

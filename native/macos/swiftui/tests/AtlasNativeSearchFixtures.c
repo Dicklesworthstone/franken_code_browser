@@ -233,7 +233,7 @@ char *fcb_atlas_search_begin_regex(uint64_t handle, uint64_t generation, const c
                                  uint64_t path_kind, const char *path, uint64_t matches, uint64_t files,
                                  uint64_t file_bytes, uint64_t source_bytes, uint64_t transitions, uint64_t flags) {
     assert(handle == 11 && generation == 1 && pattern && !strcmp(pattern, expected_regex));
-    assert(matches == 64 && files == 4096 && file_bytes == 1024 * 1024
+    assert(matches == 64 && files == 4096 && file_bytes == 32 * 1024 * 1024
         && source_bytes == 32 * 1024 * 1024 && transitions == 1073741824 && flags == 0);
     check_scope(extensions, filenames);
     assert(path_kind == expected_path_kind);

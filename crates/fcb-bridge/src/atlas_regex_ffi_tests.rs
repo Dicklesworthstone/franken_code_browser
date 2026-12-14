@@ -92,6 +92,70 @@ fn c_regex_counts_variable_utf16_matches_and_replays_exact_captures_after_change
 }
 
 #[test]
+fn c_finite_regex_replays_large_utf16_and_hands_exact_late_bytes_to_an_independent_reader() {
+    let _guard = FFI_TEST_LOCK.lock().unwrap();
+    for little_endian in [true, false] {
+        let encode = |text: &str| -> Vec<u8> {
+            text.encode_utf16().flat_map(|unit| if little_endian {
+                unit.to_le_bytes()
+            } else { unit.to_be_bytes() }).collect()
+        };
+        let prefix = format!("\u{feff}needle12 {}😀", "界".repeat(600_000));
+        let late = encode(&prefix).len() as u64;
+        let matched = encode("needle34\0");
+        let original = encode(&format!("{prefix}needle34\0"));
+        assert!(original.len() > 1024 * 1024);
+        let witness: String = matched.iter().map(|byte| format!("{byte:02x}")).collect();
+        let (root, handle) = workspace(&[("source.rs", &original)]);
+        let pattern = CString::new(r"needle\d{2}\0?").unwrap();
+        let admitted = take(unsafe { fcb_atlas_search_begin_regex(handle, 1, pattern.as_ptr(),
+            std::ptr::null(), std::ptr::null(), 0, std::ptr::null(),
+            1, 100, 32 * 1024 * 1024, 4 * 1024 * 1024, 67_108_864, 0) });
+        for field in ["\"status\":\"ok\"", "\"source_bytes_read\":\"0\"",
+            "\"matcher_strategy\":\"streamed-complete-capture\"", "\"max_match_scalars\":\"9\"",
+            "\"max_regex_source_bytes\":\"33554432\"", "\"max_verification_step_bytes\":\"33554432\""] {
+            assert!(admitted.contains(field), "missing {field}: {admitted}");
+        }
+        // No foreign borrow survives the call, including for the large path.
+        let mut expired_pattern = pattern.into_bytes_with_nul();
+        expired_pattern.fill(b'x');
+        let first = finish(handle, 1);
+        for field in ["\"search_complete\":true", "\"match_count_complete\":true",
+            "\"matches_seen\":\"2\"", "\"retained_hits\":\"1\"",
+            "\"source_occurrence_id\":\"1\"", "\"source_limited_files\":\"0\""] {
+            assert!(first.contains(field), "missing {field}: {first}");
+        }
+        assert!(first.contains(&format!("\"source_bytes_read\":\"{}\"", original.len())), "{first}");
+        assert!(first.contains(&format!("\"scanned_input_bytes\":\"{}\"", original.len())), "{first}");
+        fs::write(root.join("source.rs"), b"changed live source without a match").unwrap();
+
+        let admitted = take(fcb_atlas_search_begin_live_window(handle, 2, 1, 1, 1, 1));
+        assert!(admitted.contains("\"status\":\"ok\""), "{admitted}");
+        let later = finish(handle, 2);
+        for field in ["\"source_bytes_read\":\"0\"", "\"read_calls\":\"0\"",
+            "\"matches_seen\":\"2\"", "\"source_occurrence_id\":\"2\"",
+            "\"matched_text\":\"needle34\\u0000\""] {
+            assert!(later.contains(field), "missing {field}: {later}");
+        }
+        let range = format!("\"original_range\":{{\"start\":\"{late}\",\"end\":\"{}\"}}",
+            late + matched.len() as u64);
+        assert!(later.contains(&range), "{later}");
+        assert!(later.contains(&format!("\"original_hex\":\"{witness}\"")), "{later}");
+        let reader = fcb_reader_create();
+        assert_ne!(reader, 0);
+        let opened = take(fcb_atlas_search_open_reader(handle, reader, 2, 1));
+        assert!(opened.contains("\"status\":\"ok\""), "{opened}");
+        assert!(opened.contains("\"source_reopened\":false"), "{opened}");
+        let owned_page = fcb_atlas_search_page(handle, 2, 0, 1);
+        assert_eq!(fcb_atlas_close(handle), 1);
+        assert!(take(owned_page).contains(&range));
+        let copied = take(fcb_reader_copy_range(reader, late, late + matched.len() as u64));
+        assert!(copied.contains(&format!("\"original_hex\":\"{witness}\"")), "{copied}");
+        assert_eq!(fcb_reader_close(reader), 1);
+    }
+}
+
+#[test]
 fn c_regex_count_only_and_work_exhaustion_have_independent_coverage() {
     let _guard = FFI_TEST_LOCK.lock().unwrap();
     let (_, handle) = workspace(&[("a.rs", b"a1 a22 a333")]);

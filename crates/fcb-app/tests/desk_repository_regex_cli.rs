@@ -125,3 +125,43 @@ fn zero_global_work_allowance_finishes_with_pending_coverage_and_no_source_io() 
     assert_eq!(result.get("matches_seen").number(), 0);
     assert!(!rows[terminal].get("repository_work_pending").flag());
 }
+
+
+#[test]
+fn stdio_admits_large_finite_regex_and_index_captures_and_copies_the_late_match() {
+    let root = fixture();
+    let mut bytes = vec![b'x'; 2 * 1024 * 1024];
+    bytes[17..25].copy_from_slice(b"needle12");
+    let late = bytes.len() - 8; bytes[late..].copy_from_slice(b"needle34");
+    fs::write(root.join("src/a.rs"), &bytes).unwrap();
+    let mut s = Script::default();
+    s.push(&format!("repo-open\t{}", root.display()), false);
+    let begun = s.push("repo-begin-regex\t1\t1\t1\t4194304\t67108864\tworkspace\t-\tneedle[0-9]{2}", false);
+    let first = s.push("repo-step\t1\t1\t0", false);
+    s.push("repo-begin-live-window\t1\t2\t1\t1\t1\t1", false);
+    let later = s.push("repo-step\t1\t2\t0", false);
+    let opened = s.push("repo-hit\t1\t2\t1", true);
+    let copied = s.push("copy\t1", false);
+    s.push("repo-index-begin\t1\t3\t1\t4194304\t4096", false);
+    let indexed = s.push("repo-index-step\t1\t3\t0", false);
+    s.push("quit", false);
+    let (exit, rows) = invoke(&s.text); assert_eq!(exit, EXIT_PARTIAL);
+    assert_eq!(rows[begun].get("result").get("matcher_strategy").text(), "streamed-complete-capture");
+    let result = rows[first].get("result");
+    assert!(result.get("match_count_complete").flag());
+    assert_eq!(result.get("matches_seen").number(), 2);
+    assert_eq!(result.get("source_bytes_read").number(), bytes.len() as u64);
+    let replay = rows[later].get("result");
+    assert_eq!(replay.get("source_bytes_read").number(), 0);
+    assert_eq!(replay.get("read_calls").number(), 0);
+    assert_eq!(replay.get("hits").array()[0].get("matched_text").text(), "needle34");
+    assert_eq!(replay.get("hits").array()[0].get("original_range").get("start").number(), late as u64);
+    assert!(!rows[opened].get("result").get("source_reopened").flag());
+    assert_eq!(rows[copied].get("result").get("original_hex").text(), hex(b"needle34"));
+    let captures = rows[indexed].get("result");
+    assert!(captures.get("capture_complete").flag());
+    assert_eq!(captures.get("captured_files").number(), 1);
+    assert_eq!(captures.get("unavailable_files").number(), 0);
+    assert_eq!(captures.get("indexed_files").number(), 0);
+    assert_eq!(captures.get("uncovered_files").number(), 1);
+}

@@ -81,9 +81,15 @@ impl Default for AtlasSearchOptions {
 }
 impl AtlasSearchOptions {
     fn validate(self) -> Result<(), AtlasSearchError> {
+        self.validate_captures()?;
+        if self.max_file_bytes > 1024 * 1024 { return Err(AtlasSearchError::InvalidLimits); }
+        Ok(())
+    }
+
+    fn validate_captures(self) -> Result<(), AtlasSearchError> {
         if !(1..=MAX_ATLAS_SEARCH_HITS).contains(&self.max_matches)
             || !(1..=MAX_ATLAS_SEARCH_FILES).contains(&self.max_files)
-            || !(1..=1024 * 1024).contains(&self.max_file_bytes)
+            || !(1..=MAX_ATLAS_SEARCH_SOURCE_BYTES).contains(&self.max_file_bytes)
             || !(1..=MAX_ATLAS_SEARCH_SOURCE_BYTES).contains(&self.max_source_bytes) {
             return Err(AtlasSearchError::InvalidLimits);
         }
@@ -94,6 +100,10 @@ impl AtlasSearchOptions {
         // A count-only request retains no rows. All source/file bounds and the
         // maximum retained-row allowance keep their existing admission rules.
         Self { max_matches: self.max_matches.max(1), ..self }.validate()
+    }
+
+    fn validate_counted_captures(self) -> Result<(), AtlasSearchError> {
+        Self { max_matches: self.max_matches.max(1), ..self }.validate_captures()
     }
 }
 

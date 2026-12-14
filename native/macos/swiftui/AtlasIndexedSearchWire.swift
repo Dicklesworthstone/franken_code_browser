@@ -181,7 +181,7 @@ struct AtlasIndexedHit: Decodable, Sendable, Equatable {
         let actualText = try wire.optionalText("matched_text")
         pathHex = try path.text("hex")
         guard ordinal > 0, ordinal <= 1000, file > 0, revision > 0, start < end, end <= bytes,
-              bytes <= 1024 * 1024, digest.utf8.count == 64,
+              bytes <= AtlasSearchRegex.sourceByteLimit, digest.utf8.count == 64,
               digest.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
               try path.text("encoding") == "unix-bytes", display.utf8.count <= 65_536,
               !pathHex.isEmpty, pathHex.utf8.count <= 32_768, pathHex.utf8.count.isMultiple(of: 2) else {
@@ -508,8 +508,13 @@ struct AtlasIndexedQueryPage {
             throw AtlasIndexWire.invalid()
         }
         if mode.isTextual {
-            guard examined == expressionExcluded + scanned + skipped + captureUnavailable,
-                  unavailable <= captureUnavailable + scanned else { throw AtlasIndexWire.invalid() }
+            // A retained capture can exceed an unbounded pattern's 1 MiB
+            // source ceiling. Such a refusal examines the member without
+            // scanning it or proving an index negative, and remains unavailable.
+            let sourceLimited = Int(regex?.sourceLimitedFiles ?? 0)
+            guard examined == expressionExcluded + scanned + skipped + captureUnavailable + sourceLimited,
+                  unavailable >= captureUnavailable + sourceLimited,
+                  unavailable <= captureUnavailable + sourceLimited + scanned else { throw AtlasIndexWire.invalid() }
             if let regex {
                 // Older engines and patterns without a necessary literal
                 // must still account for every capture as a fallback scan.
@@ -584,6 +589,7 @@ struct AtlasIndexedQueryPage {
             && basis.catalogReceipt.scope.containsFile($0.rawPathBytes)
             && (mode == .regex
                 ? ($0.hit.structure == nil && $0.hit.regex != nil
+                    && ($0.hit.captureByteLength ?? UInt64.max) <= (regex?.admittedSourceBytes ?? 0)
                     && ($0.hit.excerpt?.matchesSourceText($0.hit.actualText ?? "") != false))
                 : mode.isTextual
                 ? ($0.hit.structure == nil && $0.hit.regex == nil && (expression == nil || $0.hit.actualText != nil)
@@ -639,7 +645,17 @@ struct AtlasIndexedAccumulator {
             } else if n.expression != nil || p.expression != nil { throw AtlasIndexWire.invalid() }
             if let regex = n.regex, let previous = p.regex {
                 guard n.regexLiteralProbes == p.regexLiteralProbes, regex.advances(previous),
-                      n.fallback - p.fallback <= n.scanned - p.scanned else { throw AtlasIndexWire.invalid() }
+                      n.fallback - p.fallback <= n.scanned - p.scanned,
+                      regex.sourceLimitedFiles - previous.sourceLimitedFiles <= UInt64(n.examined - p.examined),
+                      regex.sourceLimitedFiles - previous.sourceLimitedFiles <= UInt64(n.unavailable - p.unavailable) else {
+                    throw AtlasIndexWire.invalid()
+                }
+                if regex.sourceLimitedFiles != previous.sourceLimitedFiles {
+                    guard n.scanned == p.scanned, n.skipped == p.skipped, n.matches == p.matches,
+                          n.verificationBytes == p.verificationBytes,
+                          regex.transitions == previous.transitions,
+                          regex.scannedInputBytes == previous.scannedInputBytes else { throw AtlasIndexWire.invalid() }
+                }
                 if n.skipped != p.skipped {
                     guard n.matches == p.matches, n.verificationBytes == p.verificationBytes,
                           n.unavailable == p.unavailable, regex.transitions == previous.transitions,
@@ -721,7 +737,9 @@ extension AtlasSearchRegex.Wire {
             scannedInputBytes: wire.optionalText("scanned_input_bytes"), sourceByteLimit: wire.optionalText("max_regex_source_bytes"),
             witnessByteLimit: wire.optionalText("max_match_witness_bytes"), stepPolicy: wire.optionalText("worker_step_policy"),
             stepByteLimit: wire.optionalText("max_verification_step_bytes"),
-            memberTransitionLimit: wire.optionalText("max_member_transitions"), workLimited: wire.optionalFlag("work_limited"))
+            memberTransitionLimit: wire.optionalText("max_member_transitions"), workLimited: wire.optionalFlag("work_limited"),
+            matcherStrategy: wire.optionalText("matcher_strategy"), maxMatchScalars: wire.optionalText("max_match_scalars"),
+            sourceLimitedFiles: wire.optionalText("source_limited_files"))
     }
 }
 

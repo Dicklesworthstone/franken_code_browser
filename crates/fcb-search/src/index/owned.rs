@@ -144,7 +144,7 @@ impl OwnedEphemeralIndex {
     /// even if none of the required trigrams occur in the raw segment.
     pub fn regex_candidate(&self, file: FileId, generation: fcb_core::QueryGeneration,
         pattern: &crate::regex::RegexPattern) -> Result<LiteralCandidate, IndexError> {
-        use crate::regex::MAX_REGEX_SOURCE_BYTES;
+        use crate::regex::{MAX_REGEX_SOURCE_BYTES, MAX_REGEX_FINITE_CAPTURE_BYTES};
         if file.owner() != self.id.owner() || generation.owner() != self.id.owner() {
             return Err(IndexError::OwnerMismatch);
         }
@@ -152,10 +152,13 @@ impl OwnedEphemeralIndex {
             .map_err(|_| IndexError::InvalidManifest)?;
         let segment = &self.segments[ordinal];
         let bytes = self.documents[ordinal].capture.bytes().len();
-        // UTF-16 can expand to three UTF-8 bytes per two-byte code unit.
-        // A scalar represented by a surrogate pair stays within this bound.
-        if bytes > MAX_REGEX_SOURCE_BYTES || !segment.utf8 &&
-            (segment.valid_utf16.is_none() || bytes / 2 * 3 > MAX_REGEX_SOURCE_BYTES) {
+        let finite = pattern.max_match_scalars().is_some();
+        let source_limit = if finite { MAX_REGEX_FINITE_CAPTURE_BYTES } else { MAX_REGEX_SOURCE_BYTES };
+        // Unbounded patterns still use the whole decoded-source verifier.
+        // Finite patterns decode bounded windows, so valid UTF-16 expansion
+        // does not remove an otherwise certified negative segment.
+        if bytes > source_limit || !segment.utf8 &&
+            (segment.valid_utf16.is_none() || !finite && bytes / 2 * 3 > MAX_REGEX_SOURCE_BYTES) {
             return Ok(LiteralCandidate::Fallback);
         }
         let options = QueryOptions::new(generation);

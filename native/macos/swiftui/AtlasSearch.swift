@@ -197,12 +197,17 @@ enum AtlasSearchText {
 /// source spelling used to activate one exact captured occurrence.
 struct AtlasSearchRegex: Equatable, Sendable {
     static let transitionLimit: UInt64 = 1_073_741_824
-    static let sourceByteLimit: UInt64 = 1024 * 1024
+    static let sourceByteLimit: UInt64 = 32 * 1024 * 1024
+    static let completeSourceByteLimit: UInt64 = 1024 * 1024
     static let witnessByteLimit = 16 * 1024
     static let windowCapacity: UInt64 = 64
     let query: String
     let transitions, scannedInputBytes: UInt64
     let workLimited: Bool
+    var matcherStrategy: String = "bounded-complete-capture"
+    var maxMatchScalars: UInt64? = nil
+    var admittedSourceBytes: UInt64 = AtlasSearchRegex.completeSourceByteLimit
+    var sourceLimitedFiles: UInt64 = 0
 
     static func validPattern(_ pattern: String) -> Bool {
         !pattern.isEmpty && pattern.utf8.count <= 1024 && !pattern.utf8.contains(0)
@@ -210,11 +215,16 @@ struct AtlasSearchRegex: Equatable, Sendable {
     static func == (a: Self, b: Self) -> Bool {
         a.query.utf8.elementsEqual(b.query.utf8) && a.transitions == b.transitions
             && a.scannedInputBytes == b.scannedInputBytes && a.workLimited == b.workLimited
+            && a.matcherStrategy == b.matcherStrategy && a.maxMatchScalars == b.maxMatchScalars
+            && a.admittedSourceBytes == b.admittedSourceBytes && a.sourceLimitedFiles == b.sourceLimitedFiles
     }
     func advances(_ previous: Self) -> Bool {
         query.utf8.elementsEqual(previous.query.utf8) && transitions >= previous.transitions
             && scannedInputBytes >= previous.scannedInputBytes
             && (!previous.workLimited || workLimited)
+            && matcherStrategy == previous.matcherStrategy && maxMatchScalars == previous.maxMatchScalars
+            && admittedSourceBytes == previous.admittedSourceBytes
+            && sourceLimitedFiles >= previous.sourceLimitedFiles
     }
 
     static func queryFailure(in data: Data) -> AtlasSearchError? {
@@ -239,12 +249,16 @@ struct AtlasSearchRegex: Equatable, Sendable {
         let transitionLimit, transitions, scannedInputBytes: String?
         let sourceByteLimit, witnessByteLimit, stepPolicy, stepByteLimit, memberTransitionLimit: String?
         let workLimited: Bool?
+        var matcherStrategy: String? = nil
+        var maxMatchScalars: String? = nil
+        var sourceLimitedFiles: String? = nil
 
         func admit(mode: AtlasSearchMode, query: String, caseSensitive: Bool?,
                    countAllMatches: Bool?) throws -> AtlasSearchRegex? {
             guard mode == .regex else {
                 guard [matchPolicy, transitionLimit, transitions, sourceByteLimit, witnessByteLimit,
-                       stepPolicy, stepByteLimit, memberTransitionLimit].allSatisfy({ $0 == nil }), workLimited == nil else {
+                       stepPolicy, stepByteLimit, memberTransitionLimit, matcherStrategy, maxMatchScalars, sourceLimitedFiles]
+                    .allSatisfy({ $0 == nil }), workLimited == nil else {
                     throw AtlasSearchError.invalidResponse
                 }
                 return nil
@@ -253,20 +267,36 @@ struct AtlasSearchRegex: Equatable, Sendable {
                 guard let value, let number = UInt64(value), String(number) == value else { return nil }
                 return number
             }
+            let maximumSourceBytes: UInt64
+            switch matcherStrategy {
+            case "streamed-complete-capture":
+                guard let width = number(maxMatchScalars), width > 0, width < 256 else {
+                    throw AtlasSearchError.invalidResponse
+                }
+                maximumSourceBytes = AtlasSearchRegex.sourceByteLimit
+            case .none, "bounded-complete-capture":
+                guard maxMatchScalars == nil else { throw AtlasSearchError.invalidResponse }
+                maximumSourceBytes = AtlasSearchRegex.completeSourceByteLimit
+            default: throw AtlasSearchError.invalidResponse
+            }
             guard AtlasSearchRegex.validPattern(query), requestedMode == "regex",
                   realizedMode == "decoded-text-regex", syntax == "fcb-bounded-regex/1",
                   matchPolicy == "leftmost-longest-nonoverlapping",
                   caseSensitive == true, countAllMatches == true,
                   number(transitionLimit) == AtlasSearchRegex.transitionLimit,
-                  number(sourceByteLimit) == AtlasSearchRegex.sourceByteLimit,
+                  number(sourceByteLimit) == maximumSourceBytes,
                   number(witnessByteLimit) == UInt64(AtlasSearchRegex.witnessByteLimit),
                   number(memberTransitionLimit) == 67_108_864,
-                  stepPolicy == "one-complete-capture", number(stepByteLimit) == AtlasSearchRegex.sourceByteLimit,
+                  stepPolicy == "one-complete-capture", number(stepByteLimit) == maximumSourceBytes,
                   let transitions = number(transitions), transitions <= AtlasSearchRegex.transitionLimit,
                   let scanned = number(scannedInputBytes), scanned <= 32 * 1024 * 1024,
+                  let sourceLimited = number(sourceLimitedFiles ?? "0"), sourceLimited <= 4096,
                   let workLimited else { throw AtlasSearchError.invalidResponse }
             return AtlasSearchRegex(query: query, transitions: transitions,
-                scannedInputBytes: scanned, workLimited: workLimited)
+                scannedInputBytes: scanned, workLimited: workLimited,
+                matcherStrategy: matcherStrategy ?? "bounded-complete-capture",
+                maxMatchScalars: number(maxMatchScalars), admittedSourceBytes: maximumSourceBytes,
+                sourceLimitedFiles: sourceLimited)
         }
     }
 }
@@ -360,7 +390,7 @@ enum AtlasSearchMode: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .text: return "Exact, case-sensitive decoded text in the admitted files."
         case .expression: return "Quoted phrases, required terms, -excluded terms, path: and lang: filters. All terms apply to the same captured file; results select the first positive term."
-        case .regex: return "Case-sensitive Unicode scalar patterns with groups, classes, counts, and ASCII \\b / \\B word boundaries. The m/s flags control LF line anchors and dot-all: (?m) / (?-s) change following syntax in the enclosing group, while (?m-s:...) scopes changes. Matches are leftmost-longest and nonoverlapping. Complete captures admit at most 1 MiB of original and decoded text; all matches in completed files are counted within the work limit."
+        case .regex: return "Case-sensitive Unicode scalar patterns with groups, classes, counts, and ASCII \\b / \\B word boundaries. The m/s flags control LF line anchors and dot-all: (?m) / (?-s) change following syntax in the enclosing group, while (?m-s:...) scopes changes. Matches are leftmost-longest and nonoverlapping. The sidebar's direct and captured-index searches admit finite-width patterns on captures up to 32 MiB with bounded source buffers; unbounded patterns admit 1 MiB of original and decoded text. All matches in completed files are counted within the work limit."
         case .symbols: return "Heuristic declaration candidates with optional Unicode lowercase matching. Use lexical named ancestors, such as Service.run or api::module::run, to narrow a name; compiler resolution and references are not claimed."
         case .headings: return "Markdown heading names with optional Unicode lowercase matching, canonical slugs and original source ranges."
         case .occurrences: return "Whole-token names with optional Unicode lowercase matching, including comments and literals. Shared token rules preserve original spelling and byte ranges without normalization; results do not establish compiler-resolved references. Atlas captures admit up to 1 MiB per file; Reader and saved-repository captures admit up to 32 MiB. Unsupported text encoding remains outside coverage."

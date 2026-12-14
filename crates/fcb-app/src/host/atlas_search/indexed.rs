@@ -51,7 +51,7 @@ impl Default for AtlasIndexOptions {
 impl AtlasIndexOptions {
     fn validate(self) -> Result<(), AtlasSearchError> {
         AtlasSearchOptions { max_matches: 1, max_files: self.max_files,
-            max_file_bytes: self.max_file_bytes, max_source_bytes: self.max_source_bytes }.validate()?;
+            max_file_bytes: self.max_file_bytes, max_source_bytes: self.max_source_bytes }.validate_captures()?;
         if self.max_index_grams > MAX_ATLAS_INDEX_GRAMS { return Err(AtlasSearchError::InvalidLimits); }
         Ok(())
     }

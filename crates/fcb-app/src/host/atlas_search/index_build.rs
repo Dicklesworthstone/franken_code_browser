@@ -154,7 +154,10 @@ impl RetainedAtlasSearch {
         let capacity = options.max_files.min(capture_scope.eligible);
         let builder = OwnedIndexBuilder::new(manifest, SourceRetentionLimits {
             max_files: capacity, max_source_bytes: options.max_source_bytes as u64, max_path_bytes: 0,
-        }, IndexLimits { max_source_bytes_per_file: options.max_file_bytes,
+        }, IndexLimits {
+            // Keep gram construction bounded independently of source retention.
+            // Larger complete captures remain explicit exact-scan fallbacks.
+            max_source_bytes_per_file: options.max_file_bytes.min(1024 * 1024),
             max_source_bytes_total: options.max_source_bytes as u64, max_total_grams: options.max_index_grams,
             max_scratch_bytes: 4 * 1024 * 1024, ..Default::default() },
             &self.budget, source_id, index_id, &mut *canceled)?;

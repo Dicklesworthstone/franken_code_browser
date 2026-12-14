@@ -94,7 +94,7 @@ extension AtlasIndexedSearchTransport {
         // Keep one metadata universe across scope edits. Source capture applies
         // the initial selected scope before its 4096-file/32 MiB limits.
         try polling(flag) { poll, context in root.withCString { indexedOpen(h, $0, UInt64(AtlasSearchPathScope.maximumVisibleFiles), poll, context) } }
-    }, indexBegin: { h, g in try take(indexedBuildBegin(h, g, 4096, 1024 * 1024, 32 * 1024 * 1024, 2 * 1024 * 1024)) },
+    }, indexBegin: { h, g in try take(indexedBuildBegin(h, g, 4096, 32 * 1024 * 1024, 32 * 1024 * 1024, 2 * 1024 * 1024)) },
     indexStep: { h, g, flag in try polling(flag) { indexedBuildStep(h, g, $0, $1) } },
     queryBegin: { h, g, index, query in try query.withCString { try take(indexedQueryBegin(h, g, index, $0, 1000, 32 * 1024 * 1024)) } },
     queryStep: { h, g, flag in try polling(flag) { indexedQueryStep(h, g, $0, $1) } },
@@ -128,7 +128,7 @@ extension AtlasIndexedSearchTransport {
     }, scopedIndexBegin: { h, g, scope, pathScope in
         try scope.withCStrings { extensions, filenames in
             try pathScope.withCString { kind, path in
-                try take(indexedScopedBuildBegin(h, g, 4096, 1024 * 1024, 32 * 1024 * 1024,
+                try take(indexedScopedBuildBegin(h, g, 4096, 32 * 1024 * 1024, 32 * 1024 * 1024,
                     2 * 1024 * 1024, extensions, filenames, kind, path))
             }
         }

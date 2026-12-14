@@ -604,6 +604,18 @@ survive canceled or failed replacements. See
 [later result windows](native/macos/README.md#later-result-windows-in-a-captured-index).
 Executable and physical-Mac verification remain pending.
 
+**Large finite Regex now reaches the main search and Reading Desk.** Sidebar
+Regex and **Captured index** can verify complete captures up to **32 MiB** using
+bounded decoder and matcher windows, including UTF-16 and late matches. Finite
+patterns such as `needle[0-9]{2}` and `(?:TODO|FIXME)` share the same engine with
+Reading Desk searches across their admitted captures. Unbounded patterns keep
+their 1 MiB original/decoded limit. Index retention expands independently of
+the 1 MiB gram-building ceiling, so larger sources use exact-scan fallback.
+Malformed suffixes or exhausted work cannot publish tentative member counts;
+retained result windows and reader activation preserve exact original bytes.
+The separate progressive **Search project Regex…** profile remains described
+below. Regression sources are included; executable qualification remains pending.
+
 **Regex queries reuse the captured workspace.** Select **Regex** with
 **Captured index** to try new patterns against the same retained source bytes.
 Queries and later result windows perform no source reads; **Refresh** captures

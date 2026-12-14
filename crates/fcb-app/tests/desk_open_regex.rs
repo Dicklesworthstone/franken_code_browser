@@ -570,3 +570,74 @@ fn empty_scope_and_empty_captures_have_complete_zero_counts() {
     assert_eq!(page.get("complete_sources").number(), 1);
     counters(&page);
 }
+
+#[test]
+fn finite_large_and_expanded_captures_keep_frozen_windows_and_exact_selection() {
+    for encoding in [1, 2] {
+        let mut s = session();
+        let mut large = vec![b'x'; 2 * 1024 * 1024];
+        large[17..25].copy_from_slice(b"needle12");
+        let late = large.len() - 8; large[late..].copy_from_slice(b"needle34");
+        let large_pane = keep(&mut s, source(1, 1, &large));
+        let prefix = format!("\u{feff}{}", "界".repeat(400_000));
+        let expanded = encoded(&format!("{prefix}needle56"), encoding);
+        let expanded_pane = keep(&mut s, source(2, 2, &expanded));
+        let frozen = s.model().revision();
+        let first = begin(&mut s, 1, r"needle\d{2}", 1, 4 * 1024 * 1024, true, 0);
+        assert!(first.get("match_count_complete").flag());
+        assert_eq!(first.get("regex_strategy").text(), "finite-windowed");
+        assert_eq!(first.get("max_regex_source_bytes").number(), 32 * 1024 * 1024);
+        assert_eq!(first.get("max_match_scalars").number(), 8);
+        assert_eq!(first.get("matches_seen").number(), 3);
+        assert_eq!(first.get("complete_sources").number(), 2);
+        assert_eq!(first.get("unavailable_sources").number(), 0);
+        assert_eq!(first.get("scanned_bytes").number(), (large.len() + expanded.len()) as u64);
+        counters(&first);
+
+        keep(&mut s, source(3, 3, b"needle77"));
+        let second = next(&mut s, 1, 2);
+        assert_eq!(second.get("source_count").number(), 2);
+        assert_eq!(second.get("scope_model_revision").number(), frozen);
+        assert_eq!(second.get("matches_seen").number(), 3);
+        let hit = &second.get("hits").array()[0];
+        assert_eq!(hit.get("source_occurrence_id").number(), 2);
+        assert_eq!(hit.get("scope_occurrence_id").number(), 2);
+        assert_eq!(hit.get("original_range").get("start").number(), late as u64);
+        assert_eq!(hit.get("matched_text").text(), "needle34");
+        assert_eq!(activate(&mut s, 2, 0), large_pane);
+        assert_eq!(json(&s.copy_selection(s.model().revision(), large_pane, || false).unwrap())
+            .get("original_hex").text(), hex(b"needle34"));
+        counters(&second);
+
+        let third = next(&mut s, 2, 3);
+        assert_eq!(third.get("matches_seen").number(), 3);
+        assert_eq!(third.get("next_start_after"), &Json::Null);
+        witness(&third.get("hits").array()[0], "needle56", &prefix, encoding);
+        assert_eq!(activate(&mut s, 3, 0), expanded_pane);
+        assert_eq!(json(&s.copy_selection(s.model().revision(), expanded_pane, || false).unwrap())
+            .get("original_hex").text(), hex(&encoded("needle56", encoding)));
+        counters(&third);
+    }
+}
+
+#[test]
+fn finite_desk_malformed_suffix_and_whole_member_byte_limits_publish_no_tentative_counts() {
+    let mut s = session();
+    let mut large = vec![b'x'; 2 * 1024 * 1024];
+    large[..8].copy_from_slice(b"needle12"); large.push(0xff);
+    keep(&mut s, source(1, 1, &large));
+    keep(&mut s, source(2, 2, b"needle34"));
+    let refused = begin(&mut s, 1, r"needle\d{2}\z", 8, 8, true, 0);
+    assert_eq!(refused.get("matches_seen").number(), 0);
+    assert_eq!(refused.get("scanned_bytes").number(), 0);
+    assert!(!refused.get("match_count_complete").flag());
+    counters(&refused);
+
+    let found = begin(&mut s, 2, r"needle\d{2}", 8, 4 * 1024 * 1024, true, 0);
+    assert_eq!(found.get("matches_seen").number(), 1);
+    assert_eq!(found.get("complete_sources").number(), 1);
+    assert_eq!(found.get("unavailable_sources").number(), 1);
+    assert_eq!(found.get("hits").array()[0].get("matched_text").text(), "needle34");
+    assert!(!found.get("match_count_complete").flag());
+    counters(&found);
+}

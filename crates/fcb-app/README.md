@@ -1545,9 +1545,11 @@ Rust hosts call `RetainedAtlasSearch::begin_regex_scoped`; C consumers use
 `fcb_atlas_search_begin_regex` from `fcb_atlas_regex.h`, followed by the ordinary
 search step, page, overlay, focus and captured-reader calls. Admission compiles
 the pattern and freezes membership without reading source. Each worker step
-verifies at most one complete file, capped at 1 MiB of original and decoded
-bytes, with cancellation checks during matching. This whole-capture step is
-different from the literal verifier's 64 KiB continuation boundary.
+verifies at most one complete file with cancellation checks during matching.
+Finite-width patterns use bounded decoder/matcher windows across captures up to
+32 MiB; callers can admit that size through `max_file_bytes`. Unbounded patterns
+retain the 1 MiB original/decoded limit and clamp source admission before I/O.
+This whole-member acceptance boundary is separate from the internal windows.
 
 The host accepts at most 4,096 files, 32 MiB of source and 4,096 retained rows.
 `max_transitions` separately bounds aggregate matching work across the query,
@@ -1583,9 +1585,20 @@ extracts up to 16 necessary literal probes. For `load.*config|save.*result`
 the index can skip a file only when it rules out both alternatives. Optional
 terms cannot exclude files. Possible matches, uncovered segments and uncertain
 decoding always go to the full matcher. Only those scans consume verification
-bytes. The native project sheet uses this captured route. The CLI
-also offers the continuous finite-width `--whole-file --regex` route above.
+bytes. Index preparation can retain captures up to 32 MiB while gram
+construction stays capped at 1 MiB per member; larger captures take exact-scan
+fallback. The native sidebar uses this captured route. Repository stdio
+`repo-begin-regex` and `repo-index-begin` admit the expanded captures within
+their existing aggregate source allowance. The separate progressive catalog
+Regex route retains its current 1 MiB complete-capture profile. The CLI also
+offers the continuous finite-width `--whole-file --regex` route above.
 Selecting Regex does not reinterpret it as a literal query.
+Receipts identify `matcher_strategy` as `streamed-complete-capture` with a
+finite `max_match_scalars`, or `bounded-complete-capture` with null width. The
+source and step ceilings follow that strategy. `source_limited_files` counts
+members refused before verification; these remain unavailable coverage and are
+neither scans nor index negatives. Retained result windows preserve this policy
+and the original exclusion count.
 The shared `RegexAccumulator` provides cumulative limits and occurrence windows;
 `RegexQueryPlan` and `ManifestRegexQuery` provide leased, owner-checked queries
 over existing `SearchManifest` captures for reusable library and CLI consumers.

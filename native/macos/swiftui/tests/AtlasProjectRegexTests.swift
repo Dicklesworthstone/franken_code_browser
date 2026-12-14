@@ -181,6 +181,74 @@ public func markProjectRegexCanceled(_ context: UnsafeMutableRawPointer?) {
         try install(4, imported(0, generation: 2, offset: 2), index: 1); expectImport(2, 1)
         _ = try laterTarget.openReader(100)
     }
+    private static func largeFiniteFlow() throws {
+        try setup()
+        let query = "[a-z][0-9]{1,2}|\\0"
+        query.withCString { expectRegex($0) }
+        let prefix = 2 * 1024 * 1024
+        let bytes = prefix + 24
+        func largePage(_ command: String, step: Int, running: Bool, start: Int = 0) -> Object {
+            var value = page(command, step: step, running: running, start: start)
+            value["needle"] = query
+            value["matcher_strategy"] = "streamed-complete-capture"
+            value["max_match_scalars"] = "3"
+            value["max_regex_source_bytes"] = "33554432"
+            value["max_verification_step_bytes"] = "33554432"
+            if step > 0 {
+                value["scanned_input_bytes"] = String(bytes)
+                value["source_bytes_read"] = String(bytes)
+                value["result_capture_bytes"] = String(bytes)
+            }
+            value["hits"] = (value["hits"] as! [Object]).map { original in
+                var row = original
+                row["capture_byte_length"] = String(bytes)
+                let range = original["original_range"] as! [String: String]
+                row["original_range"] = [
+                    "start": String(prefix + Int(range["start"]!)!),
+                    "end": String(prefix + Int(range["end"]!)!)]
+                return row
+            }
+            return value
+        }
+        try install(1, largePage("begin-regex", step: 0, running: true))
+        try install(2, largePage("step", step: 1, running: false))
+        for start in 1...2 {
+            try install(3, largePage("page", step: 1, running: false, start: start), index: UInt32(start - 1))
+        }
+        let report = try run(AtlasSearchInput(root: "/project", query: query, mode: .regex))
+        check(report.complete && report.regex?.maxMatchScalars == 3
+            && report.hits[2].start == UInt64(prefix + 22),
+            "Direct finite Regex accepts exact UTF-16 ranges beyond one MiB")
+        let target = report.capture!.target(report.hits[2])!
+        var transfer = imported(2)
+        transfer["capture_byte_length"] = String(bytes)
+        transfer["original_range"] = ["start": String(prefix + 22), "end": String(bytes)]
+        var reader = transfer["reader"] as! Object
+        reader["captured_bytes"] = String(bytes); transfer["reader"] = reader
+        try install(4, transfer); expectImport(1, 3)
+        _ = try target.openReader(100)
+        check(target.capturedBytes == UInt64(bytes) && fixtureCount(8) == 1,
+            "Large live results hand off retained bytes without reopening a path")
+    }
+    private static func sourceLimitedFlow() throws {
+        try setup()
+        var limited = page("step", step: 1, running: false)
+        limited["source_limited_files"] = "1"
+        limited["scanned_files"] = "0"; limited["unavailable_files"] = "1"
+        limited["scanned_input_bytes"] = "0"; limited["transitions"] = "0"
+        limited["source_bytes_read"] = "0"; limited["read_calls"] = "0"
+        limited["search_complete"] = false; limited["match_count_complete"] = false
+        limited["matches_seen"] = "0"; limited["retained_hits"] = "0"; limited["displayed_hits"] = "0"
+        limited["result_captured_matches"] = "0"; limited["result_capture_bytes"] = "0"
+        limited["hits"] = [Object](); limited["next_offset"] = NSNull()
+        limited["truncated"] = false; limited["has_more_matches"] = false
+        limited["next_match_offset"] = NSNull()
+        try install(2, limited)
+        let report = try run(input())
+        check(!report.complete && report.hits.isEmpty && report.regex?.sourceLimitedFiles == 1
+            && report.regex?.scannedInputBytes == 0,
+            "A live source-size refusal stays explicit coverage without source reads or tentative counts")
+    }
     private static func rejection(_ label: String, change: (inout Object) -> Void) throws {
         try setup()
         var value = page("step", step: 1, running: false)
@@ -229,6 +297,10 @@ public func markProjectRegexCanceled(_ context: UnsafeMutableRawPointer?) {
     }
     static func main() throws {
         try validFlow(); retired()
+        try largeFiniteFlow(); retired()
+        try sourceLimitedFlow(); retired()
+        try rejection("unavailable source-size accounting") { $0["source_limited_files"] = "1" }
+        try rejection("canonical source-size accounting") { $0["source_limited_files"] = "01" }
         try scopedFlow(); retired()
         try partialWorkFlow(); retired()
         for field in ["requested_mode", "realized_mode", "query_syntax", "match_policy", "transition_limit",

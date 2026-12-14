@@ -486,3 +486,156 @@ fn indexed_regex_never_hides_invalid_text_oversized_decoding_or_gram_quota_fallb
         assert_eq!(weak.get("fallback_files").number(), 4);
     }
 }
+
+
+#[test]
+fn large_index_captures_keep_bounded_grams_and_exact_zero_io_late_regex_windows() {
+    let mut original = vec![b'x'; 2 * 1024 * 1024];
+    original[17..25].copy_from_slice(b"needle12");
+    let late = original.len() - 8; original[late..].copy_from_slice(b"needle34");
+    let fixture = Fixture::new(&[("src/a.rs", &original), ("src/b.rs", b"unrelated")]);
+    let atlas = fixture.open(); let mut search = RetainedAtlasSearch::new(&atlas).unwrap();
+    let limits = AtlasIndexOptions { max_file_bytes: 32 * 1024 * 1024, ..options(4096) };
+    let captured = json(&search.prepare_index(&atlas, 1, limits, || false).unwrap());
+    assert!(captured.get("capture_complete").flag());
+    assert_eq!(captured.get("captured_files").number(), 2);
+    assert_eq!(captured.get("unavailable_files").number(), 0);
+    assert_eq!(captured.get("indexed_files").number(), 1);
+    assert_eq!(captured.get("uncovered_files").number(), 1);
+    assert_eq!(captured.get("indexed_source_bytes").number(), original.len() as u64 + 9);
+    fs::write(fixture.0.join("src/a.rs"), b"new live bytes").unwrap();
+
+    begin(&mut search, &atlas, 2, r"needle\d{2}", 0, 1);
+    let first = json(&finish(&mut search, &atlas, 2));
+    assert!(first.get("search_complete").flag());
+    assert!(first.get("match_count_complete").flag());
+    assert_eq!(first.get("matcher_strategy").text(), "streamed-complete-capture");
+    assert_eq!(first.get("max_regex_source_bytes").number(), 32 * 1024 * 1024);
+    assert_eq!(first.get("max_match_scalars").number(), 8);
+    assert_eq!(first.get("matches_seen").number(), 2);
+    assert_eq!(first.get("retained_hits").number(), 1);
+    assert_eq!(first.get("verified_files").number(), 1);
+    assert_eq!(first.get("fallback_files").number(), 1);
+    assert_eq!(first.get("skipped_by_index").number(), 1);
+    assert_eq!(first.get("verification_source_bytes").number(), original.len() as u64);
+    assert_eq!(first.get("scanned_input_bytes").number(), original.len() as u64);
+    let digest = first.get("hits").array()[0].get("capture_sha256").text().to_owned();
+
+    begin(&mut search, &atlas, 3, r"needle\d{2}", 1, 1);
+    let later = json(&finish(&mut search, &atlas, 3));
+    assert_eq!(later.get("matches_seen").number(), 2);
+    assert_eq!(later.get("hits").array().len(), 1);
+    assert_eq!(later.get("next_match_offset"), &Json::Null);
+    let hit = &later.get("hits").array()[0];
+    assert_eq!(hit.get("source_occurrence_id").number(), 2);
+    assert_eq!(hit.get("original_range").get("start").number(), late as u64);
+    assert_eq!(hit.get("matched_text").text(), "needle34");
+    assert_eq!(hit.get("capture_sha256").text(), digest);
+
+    search.clear_index(&atlas, 4, || false).unwrap();
+    let (mut reader, linked) = search.open_reader(&atlas, owner(9874), 3, 1, || false).unwrap();
+    assert!(!json(&linked).get("source_reopened").flag());
+    assert_eq!(reader.capture().bytes(), original);
+    let selected = json(&reader.search_regex_page(1, r"needle\d{2}", 1, 1,
+        original.len() as u64, || false).unwrap());
+    assert_eq!(selected.get("hits").array()[0].get("original_hex").text(), hex(b"needle34"));
+    assert_eq!(selected.get("hits").array()[0].get("original_range").get("start").number(), late as u64);
+}
+
+#[test]
+fn finite_utf16_expansion_allows_exact_matches_and_certified_zero_byte_index_negatives() {
+    for encoding in [1, 2] {
+        let prefix = format!("\u{feff}{}", "界".repeat(400_000));
+        let bytes = encoded(&format!("{prefix}needle42"), encoding);
+        let fixture = Fixture::new(&[("a.rs", &bytes)]);
+        let atlas = fixture.open(); let mut search = RetainedAtlasSearch::new(&atlas).unwrap();
+        search.prepare_index(&atlas, 1, options(4096), || false).unwrap();
+        search.begin_indexed_regex_scoped(&atlas, 2, 1, r"absent\d{2}",
+            AtlasSearchScope::all(), 0, 0, 0, MAX_ATLAS_REGEX_TRANSITIONS, || false).unwrap();
+        let excluded = json(&finish(&mut search, &atlas, 2));
+        assert!(excluded.get("search_complete").flag());
+        assert_eq!(excluded.get("matches_seen").number(), 0);
+        assert_eq!(excluded.get("skipped_by_index").number(), 1);
+        assert_eq!(excluded.get("verification_source_bytes").number(), 0);
+        assert_eq!(excluded.get("scanned_input_bytes").number(), 0);
+
+        begin(&mut search, &atlas, 3, r"needle\d{2}", 0, 1);
+        let positive = json(&finish(&mut search, &atlas, 3));
+        assert!(positive.get("search_complete").flag());
+        assert_eq!(positive.get("matches_seen").number(), 1);
+        assert_eq!(positive.get("verification_source_bytes").number(), bytes.len() as u64);
+        assert_eq!(positive.get("hits").array()[0].get("original_range").get("start").number(),
+            encoded(&prefix, encoding).len() as u64);
+        assert_eq!(positive.get("hits").array()[0].get("original_hex").text(), hex(&encoded("needle42", encoding)));
+
+        // A valid negative for the finite verifier is not proof that the
+        // whole decoded-source verifier can admit this same UTF-16 member.
+        search.begin_indexed_regex_scoped(&atlas, 4, 1, r"absent\d+",
+            AtlasSearchScope::all(), 0, 0, 0, MAX_ATLAS_REGEX_TRANSITIONS, || false).unwrap();
+        let bounded = json(&finish(&mut search, &atlas, 4));
+        assert!(!bounded.get("search_complete").flag());
+        assert_eq!(bounded.get("skipped_by_index").number(), 0);
+        assert_eq!(bounded.get("pending_files").number(), 1);
+        assert_eq!(bounded.get("stop_reason").text(), "verification-byte-limit");
+    }
+}
+
+#[test]
+fn finite_index_fallback_never_publishes_a_malformed_large_prefix_or_fabricates_eof() {
+    let mut bytes = vec![b'x'; 2 * 1024 * 1024];
+    bytes[..8].copy_from_slice(b"needle42");
+    bytes.push(0xff);
+    let fixture = Fixture::new(&[("a.rs", &bytes)]);
+    let atlas = fixture.open(); let mut search = RetainedAtlasSearch::new(&atlas).unwrap();
+    search.prepare_index(&atlas, 1, AtlasIndexOptions {
+        max_file_bytes: 32 * 1024 * 1024, ..options(4096)
+    }, || false).unwrap();
+    search.begin_indexed_regex_scoped(&atlas, 2, 1, r"needle\d{2}\z",
+        AtlasSearchScope::all(), 0, 1, 8, MAX_ATLAS_REGEX_TRANSITIONS, || false).unwrap();
+    let refused = json(&finish(&mut search, &atlas, 2));
+    assert_eq!(refused.get("pending_files").number(), 1);
+    assert_eq!(refused.get("matches_seen").number(), 0);
+    assert_eq!(refused.get("verification_source_bytes").number(), 0);
+    assert_eq!(refused.get("stop_reason").text(), "verification-byte-limit");
+    assert!(!refused.get("match_count_complete").flag());
+
+    begin(&mut search, &atlas, 3, r"needle\d{2}", 0, 1);
+    let malformed = json(&finish(&mut search, &atlas, 3));
+    assert_eq!(malformed.get("fallback_files").number(), 1);
+    assert_eq!(malformed.get("unavailable_files").number(), 1);
+    assert_eq!(malformed.get("matches_seen").number(), 0);
+    assert_eq!(malformed.get("retained_hits").number(), 0);
+    assert_eq!(malformed.get("diagnostics").array()[0].get("reason").text(), "unsupported-text");
+    assert!(!malformed.get("match_count_complete").flag());
+}
+
+
+#[test]
+fn indexed_unbounded_patterns_report_unscanned_source_exclusions_and_search_later_captures() {
+    let large = vec![b'x'; 2 * 1024 * 1024];
+    let fixture = Fixture::new(&[("a.rs", &large), ("b.rs", b"needle42")]);
+    let atlas = fixture.open(); let mut search = RetainedAtlasSearch::new(&atlas).unwrap();
+    search.prepare_index(&atlas, 1, AtlasIndexOptions {
+        max_file_bytes: 32 * 1024 * 1024, ..options(4096)
+    }, || false).unwrap();
+    begin(&mut search, &atlas, 2, r"needle\d+", 0, 1);
+    let found = json(&finish(&mut search, &atlas, 2));
+    assert_eq!(found.get("matcher_strategy").text(), "bounded-complete-capture");
+    assert_eq!(found.get("max_regex_source_bytes").number(), 1024 * 1024);
+    assert_eq!(found.get("max_match_scalars"), &Json::Null);
+    assert_eq!(found.get("eligible_captured_files").number(), 2);
+    assert_eq!(found.get("scoped_capture_unavailable_files").number(), 0);
+    assert_eq!(found.get("examined_files").number(), 2);
+    assert_eq!(found.get("scanned_files").number(), 1);
+    assert_eq!(found.get("verified_files").number(), 1);
+    assert_eq!(found.get("skipped_by_index").number(), 0);
+    assert_eq!(found.get("source_limited_files").number(), 1);
+    assert_eq!(found.get("unavailable_files").number(), 1);
+    assert_eq!(found.get("pending_files").number(), 0);
+    assert_eq!(found.get("verification_source_bytes").number(), 8);
+    assert_eq!(found.get("scanned_input_bytes").number(), 8);
+    assert_eq!(found.get("matches_seen").number(), 1);
+    assert_eq!(found.get("hits").array()[0].get("matched_text").text(), "needle42");
+    assert_eq!(found.get("diagnostics").array()[0].get("reason").text(), "FILE_BYTE_LIMIT");
+    assert!(!found.get("match_count_complete").flag());
+}

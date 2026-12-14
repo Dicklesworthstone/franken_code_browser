@@ -54,7 +54,7 @@ char *fcb_atlas_open_file_with_policy_cancelable(uint64_t h, const char *root,
     file_length = length; policy = selected_policy; ++calls; poll_now(poll, ctx); return result();
 }
 char *fcb_atlas_index_begin(uint64_t h, uint64_t g, uint64_t files, uint64_t per_file, uint64_t bytes, uint64_t grams) {
-    assert(h == handle && g == 1 && files == 4096 && per_file == 1024 * 1024 && bytes == 32 * 1024 * 1024 && grams == 2 * 1024 * 1024);
+    assert(h == handle && g == 1 && files == 4096 && per_file == 32 * 1024 * 1024 && bytes == 32 * 1024 * 1024 && grams == 2 * 1024 * 1024);
     ++calls; return result();
 }
 char *fcb_atlas_index_begin_scoped(uint64_t h, uint64_t g, uint64_t files, uint64_t per_file,

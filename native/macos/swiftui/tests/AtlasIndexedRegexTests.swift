@@ -33,7 +33,86 @@ import Foundation
         } catch AtlasSearchError.invalidResponse { checks += 1 }
     }
 
+    private static func sourceLimitedReceipt(_ original: [String: Any]) -> [String: Any] {
+        guard original["search_strategy"] as? String == "retained-capture-regex" else { return original }
+        var value = original
+        let examined = Int(original["examined_files"] as! String)!
+        value["source_limited_files"] = String(examined)
+        value["scanned_files"] = "0"; value["verified_files"] = "0"; value["fallback_files"] = "0"
+        value["unavailable_files"] = String(examined)
+        value["scanned_input_bytes"] = "0"; value["verification_source_bytes"] = "0"
+        value["transitions"] = "0"
+        value["search_complete"] = false; value["match_count_complete"] = false
+        return value
+    }
+    @MainActor private static func sourceLimitedCapture() throws {
+        for corruption in [Optional<String>.none, "0", "2", "01", "-1", "4097", "missing"] {
+            let fixture = IndexedFixture()
+            fixture.configure { $0.files = 1; $0.hitCount = 0; $0.captureBytes = 2 * 1024 * 1024; $0.fallback = true }
+            fixture.patch { _, original in
+                var value = sourceLimitedReceipt(original)
+                if let corruption, original["search_strategy"] as? String == "retained-capture-regex",
+                   original["examined_files"] as? String == "1" {
+                    if corruption == "missing" { value.removeValue(forKey: "source_limited_files") }
+                    else { value["source_limited_files"] = corruption }
+                }
+                return value
+            }
+            do {
+                let report = try run(AtlasIndexedSearch(transport: fixture.regexTransport), query: "needle[0-9]+")
+                check(corruption == nil && !report.complete && report.hits.isEmpty
+                    && report.regex?.sourceLimitedFiles == 1 && report.regex?.scannedInputBytes == 0,
+                    "An oversized unbounded Regex member remains explicit unavailable coverage without a scan")
+            } catch AtlasSearchError.invalidResponse {
+                check(corruption != nil, "A valid unscanned Regex size exclusion was rejected")
+            }
+        }
+    }
+
     @MainActor static func main() throws {
+        try sourceLimitedCapture()
+        do {
+            let fixture = IndexedFixture()
+            fixture.configure {
+                $0.files = 1; $0.hitCount = 1; $0.captureBytes = 2 * 1024 * 1024
+                $0.regexText = "needle12"; $0.regexOriginalHex = "6e6565646c653132"
+                $0.regexBaseOffset = 2 * 1024 * 1024 - 8
+            }
+            fixture.patch { _, original in
+                var value = original
+                if original["search_strategy"] as? String == "retained-capture-regex" {
+                    value["matcher_strategy"] = "streamed-complete-capture"
+                    value["max_match_scalars"] = "8"
+                    value["max_regex_source_bytes"] = "33554432"
+                    value["max_verification_step_bytes"] = "33554432"
+                }
+                return value
+            }
+            let report = try run(AtlasIndexedSearch(transport: fixture.regexTransport), query: "needle[0-9]{2}")
+            check(report.complete && report.regex?.admittedSourceBytes == 32 * 1024 * 1024
+                && report.regex?.maxMatchScalars == 8 && report.hits[0].start == 2 * 1024 * 1024 - 8,
+                "Finite Regex accepts exact matches beyond the old complete-scanner limit")
+            let target = report.capture!.target(report.hits[0])!
+            check(target.capturedBytes == 2 * 1024 * 1024 && target.regex?.originalHex == "6e6565646c653132",
+                "Large finite Regex retains its independent exact source capability")
+            _ = try target.openReader(100)
+            check(fixture.count("source:") == 1, "Opening a large match imports its retained capture")
+        }
+        for (key, value) in [("matcher_strategy", "unknown"), ("max_match_scalars", "0"),
+            ("max_match_scalars", "256"), ("max_regex_source_bytes", "1048576"),
+            ("max_verification_step_bytes", "1048576")] {
+            try reject { _, original in
+                var changed = original
+                if original["search_strategy"] as? String == "retained-capture-regex" {
+                    changed["matcher_strategy"] = "streamed-complete-capture"
+                    changed["max_match_scalars"] = "8"
+                    changed["max_regex_source_bytes"] = "33554432"
+                    changed["max_verification_step_bytes"] = "33554432"
+                    changed[key] = value
+                }
+                return changed
+            }
+        }
         do {
             let fixture = IndexedFixture()
             fixture.configure { $0.regexText = "needle"; $0.regexOriginalHex = "6e6565646c65"; $0.hitCount = 1 }

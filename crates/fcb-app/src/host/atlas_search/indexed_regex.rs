@@ -14,8 +14,9 @@ impl RetainedAtlasSearch {
     /// consume this query. Each step scans at most one whole admitted capture;
     /// source reads and read calls remain zero. Row limits do not stop counting.
     ///
-    /// Original and decoded source are each capped at 1 MiB per member, with
-    /// separate aggregate source-byte and transition limits. Missing captures,
+    /// Finite-width patterns verify complete captures up to 32 MiB through
+    /// bounded windows. Unbounded patterns retain the 1 MiB original/decoded
+    /// cap. Aggregate source-byte and transition limits apply. Missing captures,
     /// unsupported text and incomplete verification remain explicit coverage
     /// gaps. The pattern is never sent to the literal candidate prefilter.
     #[allow(clippy::too_many_arguments)]
@@ -71,7 +72,7 @@ impl RetainedAtlasSearch {
         let unavailable = usage.capture_unavailable();
         let pending = eligible_files.checked_sub(unavailable).ok_or(AtlasSearchError::WrongAtlas)?;
         let regex = RegexSummary { compiled, max_source_bytes: max_scan_bytes as usize,
-            max_transitions, transitions: 0, scanned_input_bytes: 0, work_limited: false,
+            max_transitions, transitions: 0, scanned_input_bytes: 0, source_limited_files: 0, work_limited: false,
             source_occurrences: reserve(max_matches)? };
         let accumulator = RegexAccumulator::new(RegexOptions { max_matches, skip_matches: result_offset,
             max_bytes_scanned: max_scan_bytes, max_transitions })?;
@@ -108,13 +109,14 @@ impl RetainedAtlasSearch {
         let file = work.captures.files.get(work.captures.cursor).copied().ok_or(AtlasSearchError::WrongAtlas)?;
         let index = self.structure_index(work.captures.generation)?;
         let capture = index.capture(file).ok_or(AtlasSearchError::WrongAtlas)?;
-        if capture.bytes().len() > MAX_REGEX_SOURCE_BYTES {
+        let regex = snapshot.regex.as_ref().ok_or(AtlasSearchError::WrongAtlas)?;
+        if capture.bytes().len() > regex.compiled.source_limit() {
             work.captures.cursor += 1; snapshot.examined += 1;
+            snapshot.regex.as_mut().ok_or(AtlasSearchError::WrongAtlas)?.source_limited_files += 1;
             snapshot.unavailable(file, "FILE_BYTE_LIMIT"); return Ok(());
         }
         // Resolve negatives before charging a complete verification. This also
         // permits a zero-byte scan to finish when every member is excluded.
-        let regex = snapshot.regex.as_ref().ok_or(AtlasSearchError::WrongAtlas)?;
         let generation = fcb::QueryGeneration::new(file.owner(), snapshot.generation)
             .map_err(|_| AtlasSearchError::IdentityExhausted)?;
         let probe = index.regex_candidate(file, generation, &regex.compiled.pattern)?;
@@ -134,11 +136,11 @@ impl RetainedAtlasSearch {
             snapshot.stop_reason = Some(AtlasSearchStop::VerificationByteLimit);
             return Ok(());
         }
-        let scratch = regex_workspace_bytes(capture.bytes().len(), work.accumulator.next_options().max_matches)?
+        let scratch = work.accumulator.windowed_scratch_bytes(capture.bytes().len(), &regex.compiled.pattern)?
             .checked_add(WITNESS_SCRATCH_BYTES).ok_or(AppError::Admission)?;
         let _lease = self.budget.try_reserve_managed(self.manifest.owner(), work.scan_id,
             ByteLength::new(scratch as u64)).map_err(|_| AppError::Admission)?;
-        let member = work.accumulator.scan_capture_with_transition_limit(capture.bytes(), &regex.compiled.pattern,
+        let member = work.accumulator.scan_capture_windowed_with_transition_limit(capture.bytes(), &regex.compiled.pattern,
             DEFAULT_REGEX_TRANSITIONS, &mut || canceled() || atlas.validate_active().is_err())?;
         self.validate(atlas)?; check(canceled)?;
         let report = member.result;

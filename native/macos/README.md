@@ -2204,8 +2204,12 @@ scope and file contents; already opened readers keep their accepted captures.
 The captured index can skip a file when its trigrams rule out every possible
 match. For example, `load.*config|save.*result` requires both words from at
 least one branch. The full matcher still verifies every candidate and scans
-files lacking compatible postings. Skips consume no verification bytes. If a
-later scope includes files outside the original capture, or the capture omitted
+files lacking compatible postings. Skips consume no verification bytes. Index
+preparation retains captures up to 32 MiB while gram construction stays capped
+at 1 MiB per member; larger retained captures use exact-scan fallback. Sources
+that exceed the current pattern's limit remain unavailable coverage, even when
+they were captured successfully. If a later scope includes files outside the
+original capture, or the capture omitted
 files, those gaps remain explicit partial coverage until a suitable refresh.
 
 The pattern language and occurrence policy match retained-reader Regex Find:
@@ -2233,10 +2237,15 @@ original bytes and one-based occurrence ordinal within its file; the submitted
 pattern stays separate. A result's local row number is never treated as its
 source occurrence number.
 
-The project profile admits **4,096 files**, **1 MiB of original and decoded
-text per capture**, **32 MiB of aggregate source work**, **1,024 pattern bytes**
-and **256 engine states**. Verifier work has a **67,108,864-transition limit per
-capture** and **1,073,741,824 transitions across the query**. A file that cannot
+The project profile admits **4,096 files**, **32 MiB of aggregate source work**,
+**1,024 pattern bytes** and **256 engine states**. Finite-width patterns such as
+`needle[0-9]{2}` or `(?:TODO|FIXME)` verify complete captures up to **32 MiB**
+through bounded decoder and matcher windows. This includes UTF-16 whose decoded
+text expands beyond the old 1 MiB limit. Unbounded patterns using `*`, `+` or
+`{m,}` retain the **1 MiB original and decoded source limits**; direct searches
+reject oversized members before reading them. Verifier work has a
+**67,108,864-transition limit per capture** and **1,073,741,824 transitions across
+the query**. A file that cannot
 finish contributes no tentative matches or count; earlier completed files remain
 available with explicitly partial coverage. A member work limit can leave that
 file unavailable while other admitted files continue. Aggregate exhaustion stops
@@ -2476,9 +2485,12 @@ an additional match proves the navigation-row limit was exceeded. Changing the
 choice starts a fresh query. Symbols, Headings and Occurrences also offer counting
 when **Captured index** is enabled, within their declared extraction policy and
 source limits. Live structural queries keep their bounded-result contracts.
-Live capture and index preparation admit at most 4,096 files, 1 MiB per file and 32 MiB of
-aggregate source-read work. A prepared index additionally admits at most 2,097,152 grams;
-files without usable gram coverage use retained-source verification. Each
+Live Text and Expression capture admit at most 4,096 files, 1 MiB per file and
+32 MiB of aggregate source-read work. Captured-index preparation uses the same
+file-count and aggregate limits but can retain a complete file up to 32 MiB.
+A prepared index admits at most 2,097,152 grams, with gram construction capped
+at 1 MiB per file; larger captures and files without usable gram coverage use
+retained-source verification. Each
 expression has a separate **256 MiB verification-work budget**, shared across
 all required, excluded and primary probes. Rechecking the same capture for
 several terms spends that budget again. A limit can leave partial results even

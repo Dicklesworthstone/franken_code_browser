@@ -1,18 +1,19 @@
 #![forbid(unsafe_code)]
 
 //! Explicit Regex search over complete, granted source captures. Each worker
-//! step visits at most one member of the frozen scope; unlike literal search,
-//! its verifier consumes one whole capture, capped at 1 MiB of original and
-//! decoded text and by a cumulative transition allowance. Retained indexes may
-//! exclude files only using the compiled pattern's necessary literal conditions.
+//! step visits at most one member of the frozen scope. Finite-width patterns
+//! reuse the bounded streaming verifier across complete captures up to 32 MiB;
+//! unbounded patterns keep the 1 MiB original/decoded admission limit. Both
+//! consume a cumulative transition allowance. Retained indexes may exclude
+//! files only using the compiled pattern's necessary literal conditions.
 
 use super::*;
 use super::progressive::SearchExecution;
 use crate::workspace;
 use fcb::search::CaptureRequest;
 use fcb::search::regex::{RegexAccumulator, RegexCoverage, RegexOptions, RegexPattern,
-    RegexResult, DEFAULT_REGEX_TRANSITIONS, MAX_REGEX_SOURCE_BYTES, REGEX_PATTERN_WORKSPACE_BYTES,
-    regex_workspace_bytes};
+    RegexResult, DEFAULT_REGEX_TRANSITIONS, MAX_REGEX_SOURCE_BYTES, MAX_REGEX_FINITE_CAPTURE_BYTES,
+    REGEX_PATTERN_WORKSPACE_BYTES};
 use fcb::source::{CaptureEncodingMap, SpanKind, detect_encoding};
 
 #[path = "indexed_regex.rs"]
@@ -26,6 +27,12 @@ pub const MAX_ATLAS_REGEX_MATCH_BYTES: usize = 16 * 1024;
 const WITNESS_SCRATCH_BYTES: usize = 8 * 1024 * 1024;
 
 struct AdmittedRegex { pattern: RegexPattern, _lease: ResourceLease }
+impl AdmittedRegex {
+    fn source_limit(&self) -> usize {
+        if self.pattern.max_match_scalars().is_some() { MAX_REGEX_FINITE_CAPTURE_BYTES }
+        else { MAX_REGEX_SOURCE_BYTES }
+    }
+}
 
 pub(super) struct RegexSummary {
     compiled: Arc<AdmittedRegex>,
@@ -33,6 +40,9 @@ pub(super) struct RegexSummary {
     max_transitions: u64,
     transitions: u64,
     scanned_input_bytes: u64,
+    // Members rejected by the original-byte admission limit before decoding.
+    // Indexed queries must not misclassify these as verified or index-pruned.
+    source_limited_files: usize,
     work_limited: bool,
     // Stable one-based ordinals within each original source. Query hit IDs are
     // separate: later result windows restart their bounded retained hit table.
@@ -44,13 +54,21 @@ impl RegexSummary {
         out.literal(",\"mode\":\"decoded-text-regex\",\"requested_mode\":\"regex\",\"realized_mode\":\"decoded-text-regex\"")?;
         out.literal(",\"query_syntax\":\"fcb-bounded-regex/1\",\"match_policy\":\"leftmost-longest-nonoverlapping\"")?;
         out.literal(",\"worker_step_policy\":\"one-complete-capture\",\"max_verification_step_bytes\":")?;
-        out.integer(MAX_REGEX_SOURCE_BYTES as u64)?;
-        out.literal(",\"max_regex_source_bytes\":")?; out.integer(MAX_REGEX_SOURCE_BYTES as u64)?;
+        out.integer(self.compiled.source_limit() as u64)?;
+        out.literal(",\"max_regex_source_bytes\":")?; out.integer(self.compiled.source_limit() as u64)?;
+        out.literal(",\"matcher_strategy\":")?;
+        out.quoted(if self.compiled.pattern.max_match_scalars().is_some() {
+            "streamed-complete-capture"
+        } else { "bounded-complete-capture" })?;
+        out.literal(",\"max_match_scalars\":")?;
+        if let Some(width) = self.compiled.pattern.max_match_scalars() { out.integer(width as u64)?; }
+        else { out.literal("null")?; }
         out.literal(",\"max_match_witness_bytes\":")?; out.integer(MAX_ATLAS_REGEX_MATCH_BYTES as u64)?;
         out.literal(",\"transition_limit\":")?; out.integer(self.max_transitions)?;
         out.literal(",\"max_member_transitions\":")?; out.integer(DEFAULT_REGEX_TRANSITIONS)?;
         out.literal(",\"transitions\":")?; out.integer(self.transitions)?;
         out.literal(",\"scanned_input_bytes\":")?; out.integer(self.scanned_input_bytes)?;
+        out.literal(",\"source_limited_files\":")?; out.integer(self.source_limited_files as u64)?;
         out.literal(",\"work_limited\":")?; out.boolean(self.work_limited)?;
         Ok(())
     }
@@ -65,7 +83,7 @@ impl RegexSummary {
     pub(super) fn replay(&self, max_matches: usize) -> Result<Self, AtlasSearchError> {
         Ok(Self { compiled: Arc::clone(&self.compiled), max_source_bytes: self.max_source_bytes,
             max_transitions: self.max_transitions, transitions: 0, scanned_input_bytes: 0,
-            work_limited: self.work_limited, source_occurrences: reserve(max_matches)? })
+            source_limited_files: self.source_limited_files, work_limited: self.work_limited, source_occurrences: reserve(max_matches)? })
     }
 
     fn record_work(&mut self, accumulator: &RegexAccumulator) {
@@ -117,11 +135,11 @@ impl RetainedAtlasSearch {
     /// The existing step/page/overlay/activation APIs retain exact captures.
     #[allow(clippy::too_many_arguments)]
     pub fn begin_regex_scoped(&mut self, atlas: &AtlasSession, generation: u64,
-        pattern: &str, scope: AtlasSearchScope, options: AtlasSearchOptions,
+        pattern: &str, scope: AtlasSearchScope, mut options: AtlasSearchOptions,
         max_transitions: u64, mut canceled: impl FnMut() -> bool)
         -> Result<HostResponse, AtlasSearchError> {
         self.validate(atlas)?; self.attempt(generation)?;
-        options.validate_counted()?;
+        options.validate_counted_captures()?;
         if max_transitions > MAX_ATLAS_REGEX_TRANSITIONS { return Err(AtlasSearchError::InvalidLimits); }
         if !scope.case_sensitive() { return Err(AtlasSearchError::RegexCaseUnsupported); }
         check(&mut canceled)?;
@@ -129,6 +147,9 @@ impl RetainedAtlasSearch {
         let pattern_lease = self.budget.try_reserve_managed(self.manifest.owner(), pattern_id,
             ByteLength::new(REGEX_PATTERN_WORKSPACE_BYTES as u64)).map_err(|_| AppError::Admission)?;
         let compiled = Arc::new(AdmittedRegex { pattern: RegexPattern::compile(pattern)?, _lease: pattern_lease });
+        // Do not read a large file only to discover that this pattern requires
+        // the bounded whole-capture verifier. Preserve a smaller caller quota.
+        options.max_file_bytes = options.max_file_bytes.min(compiled.source_limit());
         let (eligible_files, scope_region) = scope.admission_counts(atlas, &mut canceled)?;
         let scope_bytes = if scope.is_all() { 0 } else {
             eligible_files.checked_mul(size_of::<FileId>()).ok_or(AppError::Admission)?
@@ -147,7 +168,7 @@ impl RetainedAtlasSearch {
             ByteLength::new(charge as u64)).map_err(|_| AppError::Admission)?;
         let scope_files = scope.freeze(atlas, eligible_files, &mut canceled)?;
         let regex = RegexSummary { compiled, max_source_bytes: options.max_source_bytes,
-            max_transitions, transitions: 0, scanned_input_bytes: 0, work_limited: false,
+            max_transitions, transitions: 0, scanned_input_bytes: 0, source_limited_files: 0, work_limited: false,
             source_occurrences: reserve(options.max_matches)? };
         let accumulator = RegexAccumulator::new(RegexOptions { max_matches: options.max_matches,
             skip_matches: 0, max_bytes_scanned: options.max_source_bytes as u64, max_transitions })?;
@@ -185,6 +206,7 @@ impl RetainedAtlasSearch {
         let entry = catalog.entry(file).ok_or(AtlasSearchError::WrongAtlas)?;
         if entry.observed_bytes() > work.options.max_file_bytes as u64 {
             snapshot.examined += 1;
+            snapshot.regex.as_mut().ok_or(AtlasSearchError::WrongAtlas)?.source_limited_files += 1;
             snapshot.unavailable(file, "FILE_BYTE_LIMIT"); return Ok(());
         }
         let revision = SourceRevision::new(self.manifest.owner(), snapshot.generation)
@@ -202,12 +224,12 @@ impl RetainedAtlasSearch {
                 snapshot.examined += 1; snapshot.unavailable(file, error.code()); return Ok(());
             }
         };
-        let scratch = regex_workspace_bytes(capture.bytes().len(), work.accumulator.next_options().max_matches)?
+        let regex = snapshot.regex.as_ref().ok_or(AtlasSearchError::WrongAtlas)?;
+        let scratch = work.accumulator.windowed_scratch_bytes(capture.bytes().len(), &regex.compiled.pattern)?
             .checked_add(WITNESS_SCRATCH_BYTES).ok_or(AppError::Admission)?;
         let _lease = self.budget.try_reserve_managed(self.manifest.owner(), work.scan_id,
             ByteLength::new(scratch as u64)).map_err(|_| AppError::Admission)?;
-        let regex = snapshot.regex.as_ref().ok_or(AtlasSearchError::WrongAtlas)?;
-        let member = work.accumulator.scan_capture_with_transition_limit(capture.bytes(), &regex.compiled.pattern,
+        let member = work.accumulator.scan_capture_windowed_with_transition_limit(capture.bytes(), &regex.compiled.pattern,
             DEFAULT_REGEX_TRANSITIONS,
             &mut || canceled() || atlas.validate_active().is_err())?;
         self.validate(atlas)?; check(canceled)?;
@@ -298,12 +320,12 @@ impl RetainedAtlasSearch {
             work.preceding_matches = next_matches; work.cursor += 1; return Ok(());
         }
         let options = work.accumulator.next_options();
-        let scratch = regex_workspace_bytes(source.capture.bytes().len(), options.max_matches)?
+        let regex = snapshot.regex.as_ref().ok_or(AtlasSearchError::WrongAtlas)?;
+        let scratch = work.accumulator.windowed_scratch_bytes(source.capture.bytes().len(), &regex.compiled.pattern)?
             .checked_add(WITNESS_SCRATCH_BYTES).ok_or(AppError::Admission)?;
         let _lease = self.budget.try_reserve_managed(self.manifest.owner(), work.scan_id,
             ByteLength::new(scratch as u64)).map_err(|_| AppError::Admission)?;
-        let regex = snapshot.regex.as_ref().ok_or(AtlasSearchError::WrongAtlas)?;
-        let member = work.accumulator.scan_capture_with_transition_limit(source.capture.bytes(), &regex.compiled.pattern,
+        let member = work.accumulator.scan_capture_windowed_with_transition_limit(source.capture.bytes(), &regex.compiled.pattern,
             DEFAULT_REGEX_TRANSITIONS,
             &mut || canceled() || atlas.validate_active().is_err())?;
         self.validate(atlas)?; check(canceled)?;

@@ -153,8 +153,11 @@ an atomic filesystem snapshot, Git history or watcher qualification. This is a
 bounded in-memory per-file trigram index, not persistent/out-of-core storage or
 a global inverted index. Counters are not a measured speedup or RSS measurement.
 
-Preparation admits at most 4096 files, 1 MiB per capture and 32 MiB actual source
-reads; failed reads consume that allowance. The aggregate gram limit is 2097152.
+Preparation admits at most 4096 files, 32 MiB per capture and 32 MiB actual source
+reads; failed reads consume that allowance. Gram construction remains capped at
+1 MiB per file (or the smaller requested file cap), independently of capture
+retention. Larger complete captures remain available for exact-scan fallback.
+The aggregate gram limit is 2097152.
 Queries retain at most 4096 hits and admit at most 32 MiB verification bytes.
 Source pins, old/new overlap, aggregate segments, per-file scratch, query output
 and response buffers are separately reserved. A construction step includes
