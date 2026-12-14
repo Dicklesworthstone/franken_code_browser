@@ -11,6 +11,9 @@ use fcb_search::regex::{MAX_REGEX_MATCHES, MAX_REGEX_SOURCE_BYTES, RegexCoverage
 use super::{PagedHit, PagedMemberData, PagedSearchError, PagedSnapshot};
 use crate::search::snapshot_scope::SnapshotScope;
 
+mod filter;
+pub use filter::{SavedRegexFilter, SavedRegexIndexStats};
+
 #[derive(Clone, Copy, Debug)]
 pub struct SavedRegexHit {
     pub target: PagedHit,
@@ -34,6 +37,7 @@ pub struct SavedRegexStats {
     pub scanned_bytes: u64,
     pub transitions: u64,
     pub matches_seen: u64,
+    pub index: SavedRegexIndexStats,
 }
 
 pub struct SavedRegexReport {
@@ -46,7 +50,8 @@ impl SavedRegexReport {
     pub fn stats(&self) -> &SavedRegexStats { &self.stats }
     pub fn hits(&self) -> &[SavedRegexHit] { &self.hits }
     pub fn is_complete(&self) -> bool {
-        self.stats.membership_complete && self.stats.files_searched == self.stats.members
+        self.stats.membership_complete
+            && self.stats.files_searched + self.stats.index.excluded_files == self.stats.members
     }
     pub fn skipped_matches(&self) -> u64 { self.offset.min(self.stats.matches_seen) }
     pub fn has_more_matches(&self) -> bool {
@@ -75,6 +80,34 @@ pub fn search<R: Read + Seek>(archive: &mut PagedSnapshot<R>, scope: SnapshotSco
     generation: QueryGeneration, pattern: &RegexPattern, options: RegexOptions,
     budget: &ResourceBudget, allocations: [ResourceAllocationId; 3],
     mut canceled: impl FnMut() -> bool) -> Result<SavedRegexReport, PagedSearchError> {
+    if canceled() { return Err(PagedSearchError::Canceled); }
+    let selection = scope.select(archive.directory())?;
+    execute(archive, selection, generation, pattern, None, options, budget, allocations, &mut canceled)
+}
+
+/// Verify candidates admitted by a completed, pattern-bound saved index filter.
+/// The filter freezes scope and encoding-qualified negatives before source I/O.
+/// A zero byte/work allowance can therefore finish when every member is proved
+/// impossible. All remaining members use the same exact capture verifier.
+#[allow(clippy::too_many_arguments)]
+pub fn search_indexed<R: Read + Seek>(archive: &mut PagedSnapshot<R>, generation: QueryGeneration,
+    filter: &SavedRegexFilter<'_>, options: RegexOptions, budget: &ResourceBudget,
+    allocations: [ResourceAllocationId; 3], mut canceled: impl FnMut() -> bool)
+    -> Result<SavedRegexReport, PagedSearchError> {
+    if canceled() { return Err(PagedSearchError::Canceled); }
+    filter.validate(archive.directory())?;
+    let selection = crate::search::snapshot_scope::SnapshotSelection {
+        members: filter.selection.members.clone(), captured: filter.selection.captured,
+        complete: filter.selection.complete,
+    };
+    execute(archive, selection, generation, filter.pattern, Some(filter), options, budget, allocations, &mut canceled)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute<R: Read + Seek>(archive: &mut PagedSnapshot<R>, selection: crate::search::snapshot_scope::SnapshotSelection,
+    generation: QueryGeneration, pattern: &RegexPattern, filter: Option<&SavedRegexFilter<'_>>,
+    options: RegexOptions, budget: &ResourceBudget, allocations: [ResourceAllocationId; 3],
+    canceled: &mut impl FnMut() -> bool) -> Result<SavedRegexReport, PagedSearchError> {
     let owner = archive.directory().owner();
     if generation.owner() != owner { return Err(PagedSearchError::OwnerMismatch); }
     let [rows_id, source_id, scratch_id] = allocations;
@@ -82,7 +115,6 @@ pub fn search<R: Read + Seek>(archive: &mut PagedSnapshot<R>, scope: SnapshotSco
         return Err(PagedSearchError::InvalidLimits);
     }
     if canceled() { return Err(PagedSearchError::Canceled); }
-    let selection = scope.select(archive.directory())?;
     let charge = size_of::<SavedRegexReport>() + options.max_matches * size_of::<SavedRegexHit>();
     let lease = budget.try_reserve_managed(owner, rows_id, ByteLength::new(charge as u64))
         .map_err(|_| PagedSearchError::ResourceDenied)?;
@@ -90,12 +122,20 @@ pub fn search<R: Read + Seek>(archive: &mut PagedSnapshot<R>, scope: SnapshotSco
     hits.try_reserve_exact(options.max_matches).map_err(|_| PagedSearchError::ResourceDenied)?;
     if hits.capacity() > options.max_matches { return Err(PagedSearchError::ResourceDenied); }
     let mut stats = SavedRegexStats { members: selection.members.len(), captured: selection.captured,
-        membership_complete: selection.complete, ..Default::default() };
+        membership_complete: selection.complete, index: filter.map(SavedRegexFilter::stats).unwrap_or_default(),
+        ..Default::default() };
     for ordinal in selection.members {
         if canceled() { return Err(PagedSearchError::Canceled); }
         let member = archive.directory().member(ordinal).ok_or(PagedSearchError::InvalidHit)?;
         let PagedMemberData::Captured { byte_length, .. } = member.data else { continue; };
-        if byte_length > MAX_REGEX_SOURCE_BYTES || byte_length as u64 > options.max_bytes_scanned.saturating_sub(stats.verified_bytes) {
+        if byte_length > MAX_REGEX_SOURCE_BYTES {
+            stats.byte_limited += 1;
+            continue;
+        }
+        if let Some(filter) = filter {
+            if filter.decision(ordinal)? == crate::search::snapshot_index::IndexDecision::Excluded { continue; }
+        }
+        if byte_length as u64 > options.max_bytes_scanned.saturating_sub(stats.verified_bytes) {
             stats.byte_limited += 1;
             continue;
         }
@@ -107,9 +147,9 @@ pub fn search<R: Read + Seek>(archive: &mut PagedSnapshot<R>, scope: SnapshotSco
         let scratch = regex_workspace_bytes(byte_length, local.max_matches).map_err(matcher_error)?;
         let _scratch = budget.try_reserve_managed(owner, scratch_id, ByteLength::new(scratch as u64))
             .map_err(|_| PagedSearchError::ResourceDenied)?;
-        let source = archive.load(ordinal, budget, source_id, &mut canceled)?;
+        let source = archive.load(ordinal, budget, source_id, &mut *canceled)?;
         stats.verified_bytes += byte_length as u64;
-        let result = scan_regex_capture(source.bytes(), pattern, local, &mut canceled).map_err(matcher_error)?;
+        let result = scan_regex_capture(source.bytes(), pattern, local, &mut *canceled).map_err(matcher_error)?;
         stats.scanned_bytes += result.scanned_bytes;
         stats.transitions += result.transitions;
         match result.coverage {

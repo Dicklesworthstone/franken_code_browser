@@ -241,6 +241,7 @@ private final class AtlasSavedSession: @unchecked Sendable {
     @ObservationIgnored private var lastQueryAttempt: UInt64 = 0
     @ObservationIgnored private var lastExpressionAttempt: UInt64 = 0
     @ObservationIgnored private var requiresExpressionIndexReceipt = false
+    @ObservationIgnored private var requiresRegexIndexReceipt = false
     @ObservationIgnored private var lastStructureAttempt: UInt64 = 0
     @ObservationIgnored private var lastIndexAttempt: UInt64 = 0
     @ObservationIgnored private var lastIndexBuildAttempt: UInt64 = 0
@@ -355,11 +356,15 @@ private final class AtlasSavedSession: @unchecked Sendable {
     }
     var canSearch: Bool {
         guard canOperate, info != nil else { return false }
-        return searchMode == .regex ? transport.regexSearch != nil : searchMode.structure != nil || indexStateKnown
+        return searchMode == .regex ? transport.regexSearch != nil && indexStateKnown : searchMode.structure != nil || indexStateKnown
     }
     var regexIsCurrent: Bool {
         guard searchMode == .regex, let page = regexPage, page.identity == info?.identity else { return false }
         return page.request.pattern.utf8.elementsEqual(searchInput.utf8) && page.request.scope == structureScope
+    }
+    var canContinueRegexSearch: Bool {
+        guard canSearch, regexIsCurrent, let page = regexPage else { return false }
+        return page.index.matchesSubmittedIndex(generation: info?.index?.generation, pin: info?.index?.pin)
     }
     var searchIsCurrent: Bool {
         guard let searchPage, searchMode == searchPage.searchMode, info?.identity == searchPage.identity,
@@ -454,6 +459,7 @@ private final class AtlasSavedSession: @unchecked Sendable {
                 model.regexPage = nil; model.lastRegexAttempt = 0
                 model.expressionPage = nil; model.expressionGeneration = nil; model.lastExpressionAttempt = 0
                 model.requiresExpressionIndexReceipt = false
+                model.requiresRegexIndexReceipt = false
                 model.structurePage = nil; model.structureGeneration = nil; model.lastStructureAttempt = 0
                 model.indexStateKnown = true; model.indexPath = nil; model.lastIndexAttempt = 0; model.indexPinInput = ""
                 model.clearIndexBuild()
@@ -677,12 +683,12 @@ private final class AtlasSavedSession: @unchecked Sendable {
                     identity: info.identity, generation: generation, pin: pin)
                 guard model.session === lease, !model.closed else { throw AtlasSavedError.canceled }
                 try model.acceptIndex(index, attempt: generation, lease: lease)
-                model.notice = "Attached the saved index. New literal searches use verified posting pages and exact captured-source checks."
+                model.notice = "Attached the saved index. Text, Expression and Regex searches use verified postings and exact captured-source checks."
             } catch {
                 let failure = Self.message(error)
                 let recovered = await model.reconcileIndex(lease)
                 model.notice = recovered ? "\(failure) Recovered the accepted index without reopening its path."
-                    : "\(failure) Index acceptance is unconfirmed. Reload index status before attaching another index or starting a literal search."
+                    : "\(failure) Index acceptance is unconfirmed. Reload index status before attaching another index or starting a text search."
             }
         }
     }
@@ -696,7 +702,7 @@ private final class AtlasSavedSession: @unchecked Sendable {
                     identity: info.identity, generation: generation)
                 guard model.session === lease, !model.closed else { throw AtlasSavedError.canceled }
                 try model.acceptIndex(nil, attempt: generation, lease: lease)
-                model.notice = "Detached the index. New literal searches scan captured source directly; accepted results remain available."
+                model.notice = "Detached the index. New text searches scan captured source directly; accepted results remain available."
             } catch {
                 let failure = Self.message(error)
                 let recovered = await model.reconcileIndex(lease)
@@ -2139,7 +2145,7 @@ private final class AtlasSavedSession: @unchecked Sendable {
     }
 
     func loadRegexWindow(offset: UInt64, from page: AtlasSavedRegexPage) {
-        guard regexIsCurrent, let accepted = regexPage, accepted.request == page.request,
+        guard canContinueRegexSearch, let accepted = regexPage, accepted.request == page.request,
               page.identity == info?.identity, offset != accepted.request.offset,
               offset == accepted.nextOffset || offset == 0 ||
                 (accepted.request.offset >= accepted.request.matches && offset == accepted.request.offset - accepted.request.matches) else { return }
@@ -2166,7 +2172,12 @@ private final class AtlasSavedSession: @unchecked Sendable {
                   model.structureScope == request.scope, model.searchInput.utf8.elementsEqual(request.pattern.utf8) else {
                 throw AtlasSavedError.canceled
             }
+            guard (!model.requiresRegexIndexReceipt || page.index.hasReceipt),
+                  page.index.matchesSubmittedIndex(generation: info.index?.generation, pin: info.index?.pin) else {
+                throw AtlasSavedError.invalidResponse
+            }
             if let previous, !page.sameSearch(as: previous) { throw AtlasSavedError.invalidResponse }
+            model.requiresRegexIndexReceipt = model.requiresRegexIndexReceipt || page.index.hasReceipt
             model.regexPage = page
             model.notice = page.complete ? "Finished counting regex matches in the selected saved scope."
                 : "Regex coverage is partial. The reported count covers the searched source."
@@ -2865,7 +2876,7 @@ private final class AtlasSavedSession: @unchecked Sendable {
         clearTrailWrite()
         clearTrailExport()
         searchPage = nil; queryGeneration = nil; lastQueryAttempt = 0; searchInput = ""
-        regexPage = nil; lastRegexAttempt = 0
+        regexPage = nil; lastRegexAttempt = 0; requiresRegexIndexReceipt = false
         expressionPage = nil; expressionGeneration = nil; lastExpressionAttempt = 0; requiresExpressionIndexReceipt = false
         structurePage = nil; structureGeneration = nil; lastStructureAttempt = 0
         indexPath = nil; indexStateKnown = true; lastIndexAttempt = 0; indexPinInput = ""

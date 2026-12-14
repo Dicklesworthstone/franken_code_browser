@@ -203,6 +203,15 @@ impl RegexPattern {
     /// At most sixteen probes, each at least three UTF-8 bytes. Their total
     /// length never exceeds the original pattern length, even under repetition.
     pub fn literal_probe_count(&self) -> usize { self.literals.count() }
+
+    /// Visit every exact literal in the compiled necessary-condition plan.
+    /// This bounded iterator does not short-circuit Boolean branches. It is
+    /// useful when preparing index candidates before evaluating the plan for
+    /// each source. A literal is not independently required by every branch;
+    /// only [`Self::literal_filter`] can combine the resulting evidence.
+    pub fn literal_probes(&self) -> impl Iterator<Item = &str> + '_ {
+        self.literals.probes()
+    }
 }
 
 fn reserve<T>(items: &mut Vec<T>, count: usize) -> Result<(), RegexError> {

@@ -169,6 +169,57 @@ import Dispatch
         precondition(!skippedMember.complete && skippedMember.matchesSeen == 0 && skippedMember.byteLimited == 1)
         partial["match_count_complete"] = true
         rejected("unsearched member was counted as an exhaustive zero") { _ = try decode(partial, q) }
+
+        func indexed(_ original: [String: Any], generation: UInt64? = 7) -> [String: Any] {
+            var out = original
+            out.merge(["index_used": generation != nil,
+                "strategy": generation == nil ? "direct-verified-member-scan" : "indexed-regex-literal-filter",
+                "index_generation": generation.map { String($0) as Any } ?? NSNull(),
+                "index_pin": generation == nil ? NSNull() : String(repeating: "a", count: 64) as Any,
+                "index_policy": generation == nil ? "direct-verified-member-scan" : "necessary-exact-literals-with-source-fallback",
+                "index_eligible_files": generation == nil ? "0" : "1",
+                "index_excluded_files": "0", "index_candidate_files": "0",
+                "index_fallback_files": generation == nil ? "0" : "1", "index_literal_probes": "0",
+                "index_posting_list_lookups": "0", "index_posting_entries_visited": "0",
+                "index_posting_membership_lookups": "0", "index_page_bytes_read": "0",
+                "index_page_loads": "0", "index_cache_hits": "0"] as [String: Any], uniquingKeysWith: { _, new in new })
+            return out
+        }
+        let indexedFirst = try decode(indexed(first), q)
+        let indexedNext = try decode(indexed(wire(nextRequest)), nextRequest)
+        precondition(indexedFirst.index.hasReceipt && indexedFirst.index.fallback == 1
+            && indexedFirst.index.generation == 7 && indexedNext.sameSearch(as: indexedFirst))
+        precondition(indexedFirst.index.matchesSubmittedIndex(generation: 7, pin: String(repeating: "a", count: 64)))
+        precondition(!indexedFirst.index.matchesSubmittedIndex(generation: nil, pin: nil))
+        var warm = indexed(wire(nextRequest))
+        warm["index_cache_hits"] = "12"
+        let warmedPage = try decode(warm, nextRequest)
+        precondition(warmedPage.sameSearch(as: indexedFirst), "cache residency changed query identity")
+        let replacement = try decode(indexed(wire(nextRequest), generation: 8), nextRequest)
+        precondition(!replacement.sameSearch(as: indexedFirst), "different index generation joined one result window")
+        let modernDirect = try decode(indexed(first, generation: nil), q)
+        precondition(modernDirect.index.hasReceipt && modernDirect.index.generation == nil)
+
+        var excluded = indexed(partial)
+        excluded["byte_limited_files"] = "0"
+        excluded["index_excluded_files"] = "1"
+        excluded["index_fallback_files"] = "0"
+        excluded["index_literal_probes"] = "1"
+        let negative = try decode(excluded, q)
+        precondition(negative.complete && negative.matchesSeen == 0 && negative.filesSearched == 0
+            && negative.verifiedBytes == 0 && negative.index.excluded == 1)
+        for (field, wrong) in [("index_eligible_files", "0" as Any), ("index_excluded_files", "2"),
+            ("index_candidate_files", "1"), ("index_fallback_files", "1"), ("index_literal_probes", "0"),
+            ("index_literal_probes", "17"),
+            ("index_generation", NSNull()), ("index_pin", NSNull()), ("index_used", false),
+            ("index_policy", "direct-verified-member-scan"), ("strategy", "direct-verified-member-scan"),
+            ("match_count_complete", false), ("byte_limited_files", "1")] {
+            var bad = excluded; bad[field] = wrong
+            rejected("inconsistent indexed negative proof accepted") { _ = try decode(bad, q) }
+        }
+        var missingIndex = excluded
+        missingIndex.removeValue(forKey: "index_posting_entries_visited")
+        rejected("partial index receipt accepted") { _ = try decode(missingIndex, q) }
     }
 
     private static func savedRawScopesBindCoverageAndMembership() throws {

@@ -287,6 +287,68 @@ final class SavedRepositoryFixture: @unchecked Sendable {
         out["last_index_attempt"] = String(generation)
         return out
     }
+    /// Fixed "x" matches in the existing raw-name UTF-8 member. These receipts
+    /// follow the actually attached fixture index; production engine tests own
+    /// literal planning and posting elimination. This member always falls back.
+    func modernRegexPage(_ owner: UInt64, request: AtlasSavedRegexRequest) -> String? {
+        precondition(!Thread.isMainThread && searchVectors && !expansionVectors && !longOccurrence
+            && request.pattern == "x" && request.scope == .member(rawPath))
+        return locked {
+            guard let session = sessions[owner] else { return nil }
+            log.append("regex:\(owner):\(request.generation):\(request.offset)")
+            let member = members[1], total: UInt64 = 200
+            let skipped = min(request.offset, total), kept = min(request.matches, total - skipped)
+            let end = skipped + kept
+            let indexed = session.indexGeneration != nil
+            let hits: [[String: Any]] = (skipped..<end).map { ordinal in
+                ["member_ordinal": "1", "path": path(member.path, member.display),
+                 "source_digest": member.digest!, "observed_bytes": String(member.bytes!.count),
+                 "occurrence_id": String(ordinal + 1), "scope_occurrence_id": String(ordinal + 1),
+                 "original_range": ["start": String(ordinal + 2), "end": String(ordinal + 3)]]
+            }
+            var out = header(owner, "regex-search")
+            out.merge(["query_generation": String(request.generation), "pattern": request.pattern,
+                "mode": "decoded-text-regex", "case_sensitive": true,
+                "scope": "saved-member", "scope_path_hex": hex(member.path),
+                "scope_known_members": "1", "scope_captured_members": "1", "scope_membership_complete": true,
+                "match_count_complete": true, "matches_seen": String(total), "retained_hits": String(kept),
+                "result_offset": String(request.offset), "skipped_matches": String(skipped),
+                "has_more_matches": end < total,
+                "next_match_offset": kept > 0 && end < total ? String(end) as Any : NSNull(),
+                "files_searched": "1", "byte_limited_files": "0", "decoded_limited_files": "0",
+                "work_limited_files": "0", "unsupported_text_files_count": "0",
+                "member_payload_bytes_loaded": String(member.bytes!.count), "scanned_input_bytes": String(member.bytes!.count),
+                "transitions": "1000", "max_transitions": String(request.transitions),
+                "max_scan_bytes": String(request.scanBytes), "max_matches": String(request.matches),
+                "index_used": indexed, "strategy": indexed ? "indexed-regex-literal-filter" : "direct-verified-member-scan",
+                "index_generation": session.indexGeneration.map { String($0) as Any } ?? NSNull(),
+                "index_pin": session.indexPin.map { $0 as Any } ?? NSNull(),
+                "index_policy": indexed ? "necessary-exact-literals-with-source-fallback" : "direct-verified-member-scan",
+                "index_eligible_files": indexed ? "1" : "0", "index_excluded_files": "0",
+                "index_candidate_files": "0", "index_fallback_files": indexed ? "1" : "0", "index_literal_probes": "0",
+                "index_posting_list_lookups": "0", "index_posting_entries_visited": "0",
+                "index_posting_membership_lookups": "0", "index_page_bytes_read": "0",
+                "index_page_loads": "0", "index_cache_hits": "0", "hits": hits] as [String: Any],
+                uniquingKeysWith: { _, new in new })
+            if let fault, fault.hasPrefix("regex-index-") {
+                self.fault = nil
+                switch fault {
+                case "regex-index-generation": out["index_generation"] = "99"
+                case "regex-index-pin": out["index_pin"] = String(repeating: "f", count: 64)
+                case "regex-index-downgrade":
+                    for key in ["index_generation", "index_pin", "index_policy", "index_eligible_files",
+                        "index_excluded_files", "index_candidate_files", "index_fallback_files", "index_literal_probes",
+                        "index_posting_list_lookups", "index_posting_entries_visited", "index_posting_membership_lookups",
+                        "index_page_bytes_read", "index_page_loads", "index_cache_hits"] {
+                        out.removeValue(forKey: key)
+                    }
+                    out["index_used"] = false; out["strategy"] = "direct-verified-member-scan"
+                default: preconditionFailure("Unexpected Regex index fixture fault")
+                }
+            }
+            return encode(out)
+        }
+    }
     func searchHits(_ needle: String, caseSensitive: Bool = true) -> [QueryHit] {
         // Independent fixed vectors; no substitute matcher or offset inference.
         guard searchVectors else { return [] }
@@ -1255,6 +1317,7 @@ final class SavedRepositoryFixture: @unchecked Sendable {
         try decoderContracts()
         try await actualModelNavigationAndIndependentReaders()
         try await regexKeepsExactRangesAndVerifiedWindows()
+        try await regexIndexReceiptsKeepWindowsAndHitsDistinct()
         try await savedImagesUseCapturedProviderAndSurviveArchiveClosure()
         try await savedImagesRevokeOnReplacementAndPreserveFailedReplacement()
 #if canImport(ImageIO) && canImport(CoreGraphics) && canImport(CryptoKit)
@@ -1369,6 +1432,104 @@ final class SavedRepositoryFixture: @unchecked Sendable {
         history.forward()
         precondition(history.current === tail && tail.reader.page?.identity.pathBytes == rawPath)
         history.close(); model.close()
+    }
+
+    @MainActor private static func regexIndexReceiptsKeepWindowsAndHitsDistinct() async throws {
+        let fixture = SavedRepositoryFixture(searchVectors: true)
+        var transport = fixture.savedTransport
+        transport.regexSearch = { owner, request in fixture.modernRegexPage(owner, request: request) }
+        let model = AtlasSavedRepositoryModel(transport: transport)
+        model.open(path: "/saved/indexed-regex.fcbs", accessLease: nil)
+        await wait("indexed Regex archive opening") { !model.busy }
+        let firstPin = String(repeating: "a", count: 64), secondPin = String(repeating: "b", count: 64)
+        model.attachIndex(path: "/saved/first.fcbd", pin: firstPin, accessLease: nil)
+        await wait("first Regex index attachment") { !model.busy }
+        precondition(model.index?.generation == 1 && model.index?.pin == firstPin)
+        model.searchMode = .regex; model.structureScope = .member(fixture.rawPath); model.searchInput = "x"
+        model.search(); await wait("indexed Regex first window") { !model.busy }
+        guard let first = model.regexPage else { preconditionFailure(model.notice) }
+        precondition(first.index.hasReceipt && first.index.generation == 1 && first.index.pin == firstPin
+            && first.hits.count == 128 && first.nextOffset == 128 && model.canContinueRegexSearch,
+            "A modern Regex receipt must bind the accepted attachment before enabling another window")
+
+        for fault in ["regex-index-generation", "regex-index-pin"] {
+            let calls = fixture.calls.filter { $0.hasPrefix("regex:") }.count
+            fixture.corruptNext(fault); model.search()
+            await wait("foreign Regex index receipt did not settle") { !model.busy }
+            precondition(fixture.calls.filter { $0.hasPrefix("regex:") }.count == calls + 1
+                && model.regexPage?.request == first.request && model.canContinueRegexSearch,
+                "A fresh search cannot publish another generation or pin's index proof")
+        }
+        model.loadRegexWindow(offset: 128, from: first)
+        await wait("indexed Regex later window") { !model.busy }
+        guard let later = model.regexPage else { preconditionFailure(model.notice) }
+        precondition(later.request.offset == 128 && later.hits.count == 72 && later.sameSearch(as: first))
+        model.loadRegexWindow(offset: 0, from: later)
+        await wait("indexed Regex first window restore") { !model.busy }
+        guard let beforeReplacement = model.regexPage else { preconditionFailure(model.notice) }
+
+        model.attachIndex(path: "/saved/replacement.fcbd", pin: secondPin, accessLease: nil)
+        await wait("replacement Regex index attachment") { !model.busy }
+        precondition(model.index?.generation == 2 && model.index?.pin == secondPin
+            && model.regexPage?.request == beforeReplacement.request && model.regexIsCurrent
+            && model.canSearch && !model.canContinueRegexSearch,
+            "Replacing the index keeps accepted rows while disabling windows from its former plan")
+        let beforeBlockedWindow = fixture.calls
+        model.loadRegexWindow(offset: 128, from: beforeReplacement)
+        precondition(fixture.calls == beforeBlockedWindow && !model.busy,
+            "An old index plan cannot start another Regex window")
+        let priorHit = try await model.openRegexHit(beforeReplacement.hits[0], from: beforeReplacement,
+            readerTransport: fixture.readerTransport())
+        precondition(priorHit.reader.currentByteSelection?.start == 2 && priorHit.reader.currentByteSelection?.end == 3,
+            "An accepted exact source hit remains openable after index replacement")
+        priorHit.reader.close()
+        model.search(); await wait("replacement Regex plan") { !model.busy }
+        guard let replacement = model.regexPage else { preconditionFailure(model.notice) }
+        precondition(replacement.index.generation == 2 && replacement.index.pin == secondPin
+            && model.canContinueRegexSearch, "A fresh search establishes the replacement plan")
+
+        model.detachIndex(); await wait("Regex index detach") { !model.busy }
+        precondition(model.index == nil && model.regexPage?.request == replacement.request
+            && model.regexIsCurrent && !model.canContinueRegexSearch,
+            "Detaching keeps accepted matches without merging indexed and direct windows")
+        let beforeDetachedWindow = fixture.calls
+        model.loadRegexWindow(offset: 128, from: replacement)
+        precondition(fixture.calls == beforeDetachedWindow && !model.busy)
+        let detachedHit = try await model.openRegexHit(replacement.hits[0], from: replacement,
+            readerTransport: fixture.readerTransport())
+        precondition(detachedHit.reader.currentByteSelection?.start == 2 && detachedHit.reader.currentByteSelection?.end == 3,
+            "Detaching an index cannot revoke an already accepted member's exact hit")
+        detachedHit.reader.close()
+        model.search(); await wait("modern direct Regex search") { !model.busy }
+        guard let direct = model.regexPage else { preconditionFailure(model.notice) }
+        precondition(direct.index.hasReceipt && direct.index.generation == nil && direct.index.pin == nil
+            && model.canContinueRegexSearch, "A fresh direct scan restores window navigation after detach")
+        fixture.corruptNext("regex-index-downgrade"); model.search()
+        await wait("Regex receipt downgrade") { !model.busy }
+        precondition(model.regexPage?.request == direct.request,
+            "Modern index evidence cannot disappear from a later generation on the same archive")
+        model.clearSearch(); model.searchInput = "x"
+        fixture.corruptNext("regex-index-downgrade"); model.search()
+        await wait("Regex downgrade after Clear") { !model.busy }
+        precondition(model.regexPage == nil, "Clear cannot erase the archive's modern Regex receipt requirement")
+        model.search(); await wait("modern Regex recovery after Clear") { !model.busy }
+        guard let recovered = model.regexPage else { preconditionFailure(model.notice) }
+
+        fixture.corruptNext("index-unknown")
+        model.attachIndex(path: "/saved/unconfirmed.fcbd", pin: firstPin, accessLease: nil)
+        await wait("unconfirmed Regex index attachment") { !model.busy }
+        precondition(!model.indexStateKnown && !model.canSearch && !model.canContinueRegexSearch
+            && model.regexPage?.request == recovered.request,
+            "Unconfirmed index effects block new Regex searches while accepted rows remain available")
+        let beforeUnknown = fixture.calls
+        model.search(); model.loadRegexWindow(offset: 128, from: recovered)
+        precondition(fixture.calls == beforeUnknown && !model.busy)
+        model.reloadIndex(); await wait("Regex index reconciliation") { !model.busy }
+        precondition(model.indexStateKnown && model.index?.generation == 4 && model.canSearch
+            && !model.canContinueRegexSearch, "Recovered index status still requires a fresh plan for older rows")
+        model.search(); await wait("Regex search with reconciled attachment") { !model.busy }
+        precondition(model.regexPage?.index.generation == 4 && model.canContinueRegexSearch)
+        model.close()
     }
 
     @MainActor private static func readerQueriesUseSavedSourceAndKeepHistory() async throws {

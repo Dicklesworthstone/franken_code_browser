@@ -78,6 +78,9 @@ impl SnapshotPostings {
         }
         Ok(())
     }
+    pub(crate) fn regex_filterable(&self, ordinal: usize, decoded_limit: usize) -> bool {
+        self.rows.get(ordinal).is_some_and(|row| row.regex_filterable(decoded_limit))
+    }
     pub fn raw_candidates(&self, needle: &[u8]) -> PostingCandidates<'_> { self.candidates(needle, false) }
     pub fn text_candidates(&self, needle: &str) -> PostingCandidates<'_> { self.candidates(needle.as_bytes(), true) }
     /// ASCII case variants and safe UTF-16 spellings intersect without dropping

@@ -104,10 +104,114 @@ struct AtlasSavedRegexHit: Decodable, Sendable, Identifiable {
     }
 }
 
+/// A query-time index proof stays attached to its result window. Posting-page
+/// cache traffic can change on a repeat scan; the pinned plan and classification
+/// must agree before two windows are presented as one search.
+struct AtlasSavedRegexIndexReceipt: Equatable, Sendable {
+    let hasReceipt: Bool
+    let generation: UInt64?
+    let pin: String?
+    let policy: String
+    let eligible, excluded, candidates, fallback, literalProbes: UInt64
+    let postingListLookups, postingEntriesVisited, postingMembershipLookups: UInt64
+    let pageBytesRead, pageLoads, cacheHits: UInt64
+
+    static let legacyDirect = Self(hasReceipt: false, generation: nil, pin: nil,
+        policy: "direct-verified-member-scan", eligible: 0, excluded: 0, candidates: 0,
+        fallback: 0, literalProbes: 0, postingListLookups: 0, postingEntriesVisited: 0,
+        postingMembershipLookups: 0, pageBytesRead: 0, pageLoads: 0, cacheHits: 0)
+
+    func matchesSubmittedIndex(generation: UInt64?, pin: String?) -> Bool {
+        !hasReceipt || (self.generation == generation && self.pin == pin)
+    }
+    func samePlan(as other: Self) -> Bool {
+        hasReceipt == other.hasReceipt && generation == other.generation && pin == other.pin
+            && policy == other.policy && eligible == other.eligible && excluded == other.excluded
+            && candidates == other.candidates && fallback == other.fallback && literalProbes == other.literalProbes
+    }
+    func validate(captured: UInt64, searched: UInt64, byteLimited: UInt64,
+                  decodedLimited: UInt64, workLimited: UInt64, unsupported: UInt64) throws {
+        guard eligible <= captured, excluded <= eligible, candidates <= eligible - excluded,
+              fallback == eligible - excluded - candidates else { throw AtlasSavedError.invalidResponse }
+        if generation != nil {
+            // Every admitted capture is classified before applying source work
+            // limits. Oversized captures remain byte-limited, even with an index.
+            guard captured - eligible <= byteLimited, searched <= eligible - excluded else {
+                throw AtlasSavedError.invalidResponse
+            }
+            var remaining = eligible - excluded - searched
+            for count in [decodedLimited, workLimited, unsupported] {
+                guard count <= remaining else { throw AtlasSavedError.invalidResponse }
+                remaining -= count
+            }
+        }
+    }
+    static func decode(_ data: Data) throws -> Self {
+        let receipt = try JSONDecoder().decode(Wire.self, from: data).receipt
+        guard (receipt.generation == nil) == (receipt.pin == nil) else { throw AtlasSavedError.invalidResponse }
+        if let generation = receipt.generation {
+            guard generation > 0, AtlasSavedWire.digest(receipt.pin!), receipt.literalProbes <= 16,
+                  receipt.policy == "necessary-exact-literals-with-source-fallback",
+                  receipt.excluded == 0 || receipt.literalProbes > 0 else {
+                throw AtlasSavedError.invalidResponse
+            }
+        } else {
+            guard receipt.policy == "direct-verified-member-scan", receipt.eligible == 0,
+                  receipt.excluded == 0, receipt.candidates == 0, receipt.fallback == 0,
+                  receipt.literalProbes == 0, receipt.postingListLookups == 0,
+                  receipt.postingEntriesVisited == 0, receipt.postingMembershipLookups == 0,
+                  receipt.pageBytesRead == 0, receipt.pageLoads == 0, receipt.cacheHits == 0 else {
+                throw AtlasSavedError.invalidResponse
+            }
+        }
+        return receipt
+    }
+    private struct Wire: Decodable {
+        let receipt: AtlasSavedRegexIndexReceipt
+        enum CodingKeys: String, CodingKey {
+            case index_used, strategy, index_generation, index_pin, index_policy, index_eligible_files
+            case index_excluded_files, index_candidate_files, index_fallback_files, index_literal_probes
+            case index_posting_list_lookups, index_posting_entries_visited, index_posting_membership_lookups
+            case index_page_bytes_read, index_page_loads, index_cache_hits
+        }
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            let fields: [CodingKeys] = [.index_generation, .index_pin, .index_policy, .index_eligible_files,
+                .index_excluded_files, .index_candidate_files, .index_fallback_files, .index_literal_probes,
+                .index_posting_list_lookups, .index_posting_entries_visited, .index_posting_membership_lookups,
+                .index_page_bytes_read, .index_page_loads, .index_cache_hits]
+            let used = try c.decode(Bool.self, forKey: .index_used)
+            let strategy = try c.decode(String.self, forKey: .strategy)
+            guard fields.contains(where: { c.contains($0) }) else {
+                guard !used, strategy == "direct-verified-member-scan" else { throw AtlasSavedError.invalidResponse }
+                receipt = .legacyDirect
+                return
+            }
+            guard fields.allSatisfy({ c.contains($0) }) else { throw AtlasSavedError.invalidResponse }
+            let generation = try c.decode(AtlasSavedSearchOptional<AtlasSavedNumber>.self, forKey: .index_generation).value?.value
+            guard used == (generation != nil), strategy == (used ? "indexed-regex-literal-filter" : "direct-verified-member-scan") else {
+                throw AtlasSavedError.invalidResponse
+            }
+            func number(_ key: CodingKeys) throws -> UInt64 {
+                try c.decode(AtlasSavedNumber.self, forKey: key).value
+            }
+            receipt = AtlasSavedRegexIndexReceipt(hasReceipt: true, generation: generation,
+                pin: try c.decode(AtlasSavedSearchOptional<String>.self, forKey: .index_pin).value,
+                policy: try c.decode(String.self, forKey: .index_policy), eligible: try number(.index_eligible_files),
+                excluded: try number(.index_excluded_files), candidates: try number(.index_candidate_files),
+                fallback: try number(.index_fallback_files), literalProbes: try number(.index_literal_probes),
+                postingListLookups: try number(.index_posting_list_lookups), postingEntriesVisited: try number(.index_posting_entries_visited),
+                postingMembershipLookups: try number(.index_posting_membership_lookups), pageBytesRead: try number(.index_page_bytes_read),
+                pageLoads: try number(.index_page_loads), cacheHits: try number(.index_cache_hits))
+        }
+    }
+}
+
 struct AtlasSavedRegexPage: Sendable {
     let identity: AtlasSavedIdentity
     let request: AtlasSavedRegexRequest
     let scopeReceipt: AtlasSavedSearchScopeReceipt
+    let index: AtlasSavedRegexIndexReceipt
     let hits: [AtlasSavedRegexHit]
     let matchesSeen: UInt64
     let nextOffset: UInt64?
@@ -117,6 +221,7 @@ struct AtlasSavedRegexPage: Sendable {
 
     func sameSearch(as other: Self) -> Bool {
         guard identity == other.identity && request.samePolicy(as: other.request) && scopeReceipt == other.scopeReceipt
+            && index.samePlan(as: other.index)
             && matchesSeen == other.matchesSeen && complete == other.complete && filesSearched == other.filesSearched
             && byteLimited == other.byteLimited && decodedLimited == other.decodedLimited
             && workLimited == other.workLimited && unsupported == other.unsupported
@@ -133,23 +238,27 @@ struct AtlasSavedRegexPage: Sendable {
             let w = try JSONDecoder().decode(Wire.self, from: data)
             let scope = try AtlasSavedSearchScopeReceipt.decode(data, identity: identity, expected: request.scope,
                 requiresReceipt: true)
+            let index = try AtlasSavedRegexIndexReceipt.decode(data)
             let seen = w.matches_seen.value, retained = w.retained_hits.value
             let window = try AtlasSavedResultWindow.decode(data, expected: request.offset, seen: seen, retained: retained,
                 legacyMore: false, requiresReceipt: true)
             let searched = w.files_searched.value, loaded = w.member_payload_bytes_loaded.value
             let scanned = w.scanned_input_bytes.value, work = w.transitions.value
             let rows = w.hits.values
+            try index.validate(captured: scope.captured, searched: searched,
+                byteLimited: w.byte_limited_files.value, decodedLimited: w.decoded_limited_files.value,
+                workLimited: w.work_limited_files.value, unsupported: w.unsupported_text_files_count.value)
             guard w.query_generation.value == request.generation, w.pattern.utf8.elementsEqual(request.pattern.utf8),
-                  w.mode == "decoded-text-regex", w.strategy == "direct-verified-member-scan", !w.index_used, w.case_sensitive,
+                  w.mode == "decoded-text-regex", w.case_sensitive,
                   w.max_matches.value == request.matches, w.max_scan_bytes.value == request.scanBytes,
                   w.max_transitions.value == request.transitions, work <= request.transitions,
                   loaded <= request.scanBytes, scanned <= loaded, seen <= scanned, seen == 0 || searched > 0,
-                  w.match_count_complete == (scope.complete && searched == scope.members),
+                  w.match_count_complete == (scope.complete && searched <= scope.members && index.excluded == scope.members - searched),
                   retained == UInt64(rows.count), retained == min(request.matches, seen - window.skipped) else {
                 throw AtlasSavedError.invalidResponse
             }
             var unaccounted = scope.captured
-            for count in [searched, w.byte_limited_files.value, w.decoded_limited_files.value,
+            for count in [searched, index.excluded, w.byte_limited_files.value, w.decoded_limited_files.value,
                           w.work_limited_files.value, w.unsupported_text_files_count.value] {
                 guard count <= unaccounted else { throw AtlasSavedError.invalidResponse }
                 unaccounted -= count
@@ -180,7 +289,7 @@ struct AtlasSavedRegexPage: Sendable {
                 previous = hit
             }
             guard UInt64(paths.count) <= searched else { throw AtlasSavedError.invalidResponse }
-            return Self(identity: identity, request: request, scopeReceipt: scope, hits: rows, matchesSeen: seen,
+            return Self(identity: identity, request: request, scopeReceipt: scope, index: index, hits: rows, matchesSeen: seen,
                 nextOffset: window.next, complete: w.match_count_complete, filesSearched: searched,
                 byteLimited: w.byte_limited_files.value, decodedLimited: w.decoded_limited_files.value,
                 workLimited: w.work_limited_files.value, unsupported: w.unsupported_text_files_count.value,

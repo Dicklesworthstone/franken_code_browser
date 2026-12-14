@@ -1397,7 +1397,7 @@ and physical-Mac qualification remain pending.
 
 ## Saved repository search indexes
 
-In **Saved Repository → Search → Literal** or **Expression**, expand **Saved search index**
+In **Saved Repository → Search → Literal**, **Expression**, or **Regex**, expand **Saved search index**
 and choose **Build and save index…** to create an FCBD index from the archive
 already open in the app. Choose a new destination in the save panel. The build
 uses the retained archive descriptor and verifies captured members; it does not
@@ -1486,6 +1486,23 @@ selection. Short or incompatible primary terms retain exact source fallback.
 Structural searches retain direct source extraction. The accepted query reports
 which policy actually ran.
 
+Regex searches also use an attached index. The compiled pattern identifies
+necessary exact literals and combines them according to its alternatives and
+required terms. For example, `(?:TODO|FIXME)[^\n]*` can skip an eligible member
+only when the index rules out both markers. Every remaining candidate is
+loaded, digest-verified and matched against the complete saved source. Original
+byte ranges, occurrence order and result-window counts use the same matcher as
+an unindexed search.
+
+The Regex result summary shows how many members the index excluded without
+reading their source and how many require direct checks. Short or unconstrained
+patterns, uncovered or malformed text, and encodings without compatible evidence
+retain direct scanning. Original and decoded source limits still apply; index
+evidence cannot turn a member outside those limits into a complete miss. Regex
+counts include verified matches, and complete coverage accounts for both searched
+members and certified exclusions. A negative singleton can therefore complete
+without a source payload read.
+
 Each accepted literal or expression result reports its own index generation,
 eliminated members, direct-scan fallbacks and postings visited. Expression results
 also distinguish posting candidates from fallback members. Those member counters
@@ -1496,14 +1513,21 @@ or compatible index elimination. An empty filtered scope can complete without
 reading posting pages, while a work-limited scan keeps its explicit partial coverage.
 
 **Reload index status** refreshes cumulative page I/O without reopening either
-selected path. **Detach index** changes subsequent literal and expression searches,
-including newly requested result windows. The expression, scope, matching and
+selected path. **Detach index** changes subsequent literal, expression and Regex searches.
+Regex windows retain their query-time index generation, trusted pin, and source
+classifications. Attaching, replacing or detaching an index requires a fresh
+Regex search before requesting another result window; previously accepted hits
+remain available to open. Warm-cache page I/O can differ between windows without
+changing their search identity.
+
+Literal and expression searches also use the current attachment for newly
+requested result windows. The expression, scope, matching and
 counting options stay fixed across those windows; each new generation uses the
 index attached when it is submitted. Existing metadata pages and exact-reader
 receipts retain their original query-time index pin, generation and diagnostics.
 A rejected replacement preserves the prior index and accepted results. Lost or
 canceled replies recover the accepted generation without repeating the scan.
-If status remains unknown, new index changes and literal/expression searches wait
+If status remains unknown, new index changes and literal/expression/Regex searches wait
 for a successful reload or archive close; retained results and readers remain
 usable. Both possible index grants stay retained until that outcome is known,
 and entered work drains before closure releases archive and index access.

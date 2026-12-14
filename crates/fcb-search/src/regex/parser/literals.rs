@@ -36,6 +36,13 @@ impl LiteralPlan {
 
     pub(in crate::regex) fn count(&self) -> usize { self.probes }
 
+    pub(in crate::regex) fn probes(&self) -> impl Iterator<Item = &str> + '_ {
+        self.program.iter().filter_map(|op| match *op {
+            Op::Contains(start, end) => Some(&self.text[start..end]),
+            Op::Both(..) | Op::Either(..) => None,
+        })
+    }
+
     pub(in crate::regex) fn evaluate(&self, mut present: impl FnMut(&str) -> bool) -> Option<bool> {
         let root = self.program.len().checked_sub(1)?;
         Some(self.evaluate_at(root, &mut present))

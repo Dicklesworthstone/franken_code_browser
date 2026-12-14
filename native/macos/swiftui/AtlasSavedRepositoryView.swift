@@ -620,7 +620,7 @@ private final class AtlasSavedIndexRefreshAccess {
                 ForEach(AtlasSavedSearchMode.allCases) { mode in Text(mode.label).tag(mode) }
             }.pickerStyle(.segmented).disabled(!model.canOperate).padding(.leading, 8)
             savedSearchScopeControl
-            if model.searchMode.structure == nil && model.searchMode != .regex { indexPane }
+            if model.searchMode.structure == nil { indexPane }
             if model.searchMode == .literal || model.searchMode == .hexBytes { literalSearchPane }
             else if model.searchMode == .regex { regexSearchPane }
             else if model.searchMode == .expression { expressionSearchPane }
@@ -1951,6 +1951,14 @@ private final class AtlasSavedIndexRefreshAccess {
                 }
                 Text("\(page.complete ? "" : "At least ")\(page.matchesSeen) matches · \(page.filesSearched) files searched")
                     .font(.caption.weight(.semibold))
+                if page.index.generation != nil {
+                    Text("The saved index ruled out \(page.index.excluded) files without reading their source. \(page.index.fallback) files require direct checks.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                if !page.index.matchesSubmittedIndex(generation: archive.index?.generation, pin: archive.index?.pin) {
+                    Text("The attached index changed. Search again before requesting another window. These matches remain available.")
+                        .font(.caption).foregroundStyle(.orange)
+                }
                 Text("Verified member bytes: \(page.verifiedBytes) · scanned input bytes: \(page.scannedBytes) · regex transitions: \(page.transitions)")
                     .font(.caption2).foregroundStyle(.secondary)
                 if !page.complete {
@@ -1988,7 +1996,7 @@ private final class AtlasSavedIndexRefreshAccess {
                         if let next = page.nextOffset { archive.loadRegexWindow(offset: next, from: page) }
                     }.disabled(page.nextOffset == nil)
                 }.controlSize(.small)
-                .disabled(!archive.regexIsCurrent || !available || !archive.canOperate || navigating)
+                .disabled(!archive.canContinueRegexSearch || !available || navigating)
             } else {
                 Text("Enter a pattern to search captured members. Opening a match selects its original bytes, including UTF-16 text and matches longer than a page.")
                     .font(.callout).foregroundStyle(.secondary)

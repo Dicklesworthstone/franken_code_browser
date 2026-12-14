@@ -245,6 +245,9 @@ impl<R: Read + Seek> PagedPostings<R> {
         if self.archive != directory.digest() || self.rows.len() != directory.len() { return Err(SnapshotIndexError::SourceMismatch); }
         Ok(())
     }
+    pub(crate) fn regex_filterable(&self, ordinal: usize, decoded_limit: usize) -> bool {
+        self.rows.get(ordinal).is_some_and(|row| row.regex_filterable(decoded_limit))
+    }
     pub fn raw_candidates(&mut self, needle: &[u8]) -> PagedPostingCandidates<'_> { self.candidates(needle, false) }
     pub fn text_candidates(&mut self, needle: &str) -> PagedPostingCandidates<'_> { self.candidates(needle.as_bytes(), true) }
     pub fn text_candidates_matching(&mut self, needle: &str, case_sensitive: bool) -> PagedPostingCandidates<'_> {

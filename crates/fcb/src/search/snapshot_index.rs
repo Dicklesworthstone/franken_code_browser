@@ -109,6 +109,19 @@ fn validate_semantics(value: u32) -> Result<u32, SnapshotIndexError> {
 }
 #[derive(Clone, Debug)]
 struct Row { coverage: Coverage, length: u64, digest: Sha256Digest, start: usize, count: usize }
+impl Row {
+    /// A Regex negative must not turn an input outside its decoded-size domain
+    /// into a complete miss. UTF-16 needs at most three UTF-8 bytes per code
+    /// unit after its BOM; unknown/byte-only rows have no text certificate.
+    fn regex_filterable(&self, decoded_limit: usize) -> bool {
+        let limit = decoded_limit as u64;
+        if self.coverage.utf8() { self.length <= limit }
+        else if self.coverage.utf16() {
+            self.length.saturating_sub(2).checked_div(2)
+                .and_then(|units| units.checked_mul(3)).is_some_and(|bytes| bytes <= limit)
+        } else { false }
+    }
+}
 
 /// Immutable per-file segments. Metadata probes are O(files); this is not a
 /// global inverted posting list. Source payloads are never retained here.
@@ -138,6 +151,9 @@ impl SnapshotIndex {
         if self.owner != directory.owner() { return Err(SnapshotIndexError::OwnerMismatch); }
         if self.archive != directory.digest() || self.rows.len() != directory.len() { return Err(SnapshotIndexError::SourceMismatch); }
         Ok(())
+    }
+    pub(crate) fn regex_filterable(&self, ordinal: usize, decoded_limit: usize) -> bool {
+        self.rows.get(ordinal).is_some_and(|row| row.regex_filterable(decoded_limit))
     }
     /// Exact text uses compatible UTF-8 or validated UTF-16 necessary grams.
     /// Malformed, legacy unqualified and too-short members retain fallback;

@@ -7,6 +7,19 @@ fn candidate(pattern: &str, text: &str) -> Option<bool> {
 }
 
 #[test]
+fn probe_inventory_includes_every_branch_before_boolean_short_circuiting() {
+    let pattern = RegexPattern::compile(r"(?:alpha|bravo).*(?:charlie|delta)").unwrap();
+    assert_eq!(pattern.literal_probes().collect::<Vec<_>>(), ["alpha", "bravo", "charlie", "delta"]);
+    assert_eq!(pattern.literal_probe_count(), 4);
+    let mut visited = Vec::new();
+    assert_eq!(pattern.literal_filter(|literal| { visited.push(literal.to_owned()); true }), Some(true));
+    assert_eq!(visited, ["alpha", "charlie"], "evaluation intentionally skips satisfied alternatives");
+    for syntax in [r"alpha|x", r"(?:alpha)?x", r".{1,3}"] {
+        assert_eq!(RegexPattern::compile(syntax).unwrap().literal_probes().count(), 0);
+    }
+}
+
+#[test]
 fn alternative_paths_keep_their_own_conditions_and_never_require_an_optional_term() {
     let pattern = r"(?m)^(?:find.*owner|load.+path)(?:\s+extra)?$";
     for text in ["find owner", "loader.path", "path load", "load path extra"] {
