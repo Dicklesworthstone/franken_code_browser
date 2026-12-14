@@ -13,6 +13,7 @@
 
 use franken_markdown::highlight::{Span, Tok, highlight_into};
 use super::source_map::SourceMap;
+use super::output::SymbolOutput;
 
 use super::{MAX_RECURSIVE_SCOPES, SymbolCandidate, SymbolError, SymbolLanguage, mapped};
 use crate::{OutlineItemKind, imports::{ImportError, validate_javascript_context}};
@@ -698,10 +699,9 @@ impl<'text> Tokens<'text> {
     }
 }
 
-pub(super) fn extract(map: &SourceMap<'_>, language: SymbolLanguage, line_starts: &[usize], limit: usize,
-    canceled: &mut impl FnMut() -> bool) -> Result<(Vec<SymbolCandidate>, bool), SymbolError> {
+pub(super) fn extract(map: &SourceMap<'_>, language: SymbolLanguage, line_starts: &[usize], output: &mut SymbolOutput<'_>,
+    canceled: &mut impl FnMut() -> bool) -> Result<(), SymbolError> {
     let tokens = Tokens::new(map.decoded_text(), language, canceled)?;
-    let mut candidates = reserved(limit)?;
     let mut scopes = reserved(MAX_RECURSIVE_SCOPES + 1)?;
     scopes.push(Scope { cursor: 0, end: tokens.spans.len(), parent: None, context: Context::Module });
     // An exported declaration list is traversed on the existing cursor.
@@ -720,19 +720,19 @@ pub(super) fn extract(map: &SourceMap<'_>, language: SymbolLanguage, line_starts
             if pattern_end.is_some() { None } else { tokens.binding(keyword, name_at, scope, true, canceled)? }
         } else { tokens.declaration(i, scope, canceled)? };
         let next = if let Some(declaration) = declaration {
-            if candidates.len() == limit { return Ok((candidates, true)); }
+            if output.legacy_full() { return Ok(()); }
             if declaration.next <= i || declaration.next > scope.end { return Err(SymbolError::InvalidEvidence); }
             let start = tokens.spans[i].start;
             let end = tokens.spans[declaration.next - 1].end;
             let name = declaration.name;
             if name.start < start || name.end > end || name.start >= name.end { return Err(SymbolError::InvalidEvidence); }
             if name.end - name.start > 4096 { return Err(SymbolError::ComplexityLimit); }
-            let id = candidates.len() as u64 + 1;
-            candidates.push(SymbolCandidate { id, parent: scope.parent, depth: scopes.len() - 1,
-                name: map.copy_name(&tokens.text[name.start..name.end])?, kind: declaration.kind,
+            let id = output.next_id()?;
+            output.emit(SymbolCandidate { id, parent: scope.parent, depth: scopes.len() - 1,
+                name: map.copy_name(&tokens.text[name.start..name.end])?.into(), ancestry: None, kind: declaration.kind,
                 range: mapped(map, start as u64, end as u64)?,
                 name_range: Some(mapped(map, name.start as u64, name.end as u64)?), scope_name: None,
-                line: line_starts.partition_point(|&line| line <= start) as u64 });
+                line: line_starts.partition_point(|&line| line <= start) as u64 }, declaration.body.is_some(), canceled)?;
             if let Some((cursor, end, context)) = declaration.body {
                 if scopes.len() == MAX_RECURSIVE_SCOPES + 1 { return Err(SymbolError::ComplexityLimit); }
                 scopes.last_mut().ok_or(SymbolError::InvalidEvidence)?.cursor = declaration.next;
@@ -749,5 +749,5 @@ pub(super) fn extract(map: &SourceMap<'_>, language: SymbolLanguage, line_starts
         if next <= i || next > scope.end { return Err(SymbolError::InvalidEvidence); }
         scopes.last_mut().ok_or(SymbolError::InvalidEvidence)?.cursor = next;
     }
-    Ok((candidates, false))
+    Ok(())
 }

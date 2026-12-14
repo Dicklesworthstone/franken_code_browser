@@ -5,7 +5,7 @@
 use std::mem::size_of;
 use fcb_search::{SearchMode, UnicodeNormalization};
 use fcb_search::normalized::{NormalizedCursor, SourceScalar, matched_text_capacity};
-use super::{CapturedSymbols, SymbolError, SymbolLanguage, SymbolNameMode, SymbolScopeName, MAX_RECURSIVE_SCOPES};
+use super::{CapturedSymbols, SymbolCandidate, SymbolError, SymbolLanguage, SymbolNameMode, SymbolScopeName, MAX_RECURSIVE_SCOPES};
 
 pub const MAX_SYMBOL_QUERY_BYTES: usize = 1024;
 const GO_RECEIVER_BASIS: &str = "go-declared-receiver-v1";
@@ -84,42 +84,8 @@ impl CapturedSymbols<'_> {
     pub fn qualified_name(&self, id: u64, mut canceled: impl FnMut() -> bool)
         -> Result<Option<QualifiedSymbolName<'_>>, SymbolError> {
         check(&mut canceled)?;
-        let mut candidate = self.candidate(id).ok_or(SymbolError::NotFound)?;
-        if candidate.name_range().is_none() { return Ok(None); }
-        let separator = separator(self.language());
-        let mut result = QualifiedSymbolName {
-            names: [""; MAX_RECURSIVE_SCOPES + 1], count: 1,
-            separator, basis: SYMBOL_QUALIFICATION_BASIS, bytes: candidate.name().len(),
-        };
-        result.names[0] = candidate.name();
-        let declared = match &candidate.scope_name {
-            Some(SymbolScopeName::GoReceiver { name, .. }) => Some((name.as_str(), GO_RECEIVER_BASIS)),
-            Some(SymbolScopeName::CppDeclarator(Some(name))) => Some((name.as_str(), "cpp-written-declarator-v1")),
-            Some(SymbolScopeName::CppDeclarator(None)) => return Ok(None),
-            _ => None,
-        };
-        if let Some((qualifier, basis)) = declared {
-            result.names[1] = qualifier;
-            result.count = 2;
-            result.bytes = result.bytes.checked_add(separator.len()).and_then(|n| n.checked_add(qualifier.len()))
-                .ok_or(SymbolError::ResourceDenied)?;
-            result.basis = basis;
-            return Ok(Some(result));
-        }
-        while let Some(parent) = candidate.parent_id() {
-            check(&mut canceled)?;
-            if parent >= candidate.id() || result.count == result.names.len() {
-                return Err(SymbolError::InvalidEvidence);
-            }
-            candidate = self.candidate(parent).ok_or(SymbolError::InvalidEvidence)?;
-            let Some(name) = candidate.lexical_scope_name() else { break; };
-            result.bytes = result.bytes.checked_add(separator.len())
-                .and_then(|bytes| bytes.checked_add(name.len()))
-                .ok_or(SymbolError::ResourceDenied)?;
-            result.names[result.count] = name;
-            result.count += 1;
-        }
-        Ok((result.count > 1).then_some(result))
+        let candidate = self.candidate(id).ok_or(SymbolError::NotFound)?;
+        qualified_candidate(candidate, self.language(), |parent| self.candidate(parent), &mut canceled)
     }
 
     /// Preserve bare leaf matching, and additionally recognize a suffix of
@@ -140,6 +106,77 @@ impl CapturedSymbols<'_> {
             .flat_map(|name| name.rsplit(qualified.separator));
         matches_components(candidate.name(), qualified.separator, names, needle, mode, case_sensitive, &mut canceled)
     }
+}
+
+fn qualified_candidate<'symbols>(mut candidate: &'symbols SymbolCandidate, language: SymbolLanguage,
+    mut lookup: impl FnMut(u64) -> Option<&'symbols SymbolCandidate>, canceled: &mut impl FnMut() -> bool)
+    -> Result<Option<QualifiedSymbolName<'symbols>>, SymbolError> {
+    check(canceled)?;
+        if candidate.name_range().is_none() { return Ok(None); }
+        let separator = separator(language);
+        let mut result = QualifiedSymbolName {
+            names: [""; MAX_RECURSIVE_SCOPES + 1], count: 1,
+            separator, basis: SYMBOL_QUALIFICATION_BASIS, bytes: candidate.name().len(),
+        };
+        result.names[0] = candidate.name();
+        let declared = match &candidate.scope_name {
+            Some(SymbolScopeName::GoReceiver { name, .. }) => Some((name.as_str(), GO_RECEIVER_BASIS)),
+            Some(SymbolScopeName::CppDeclarator(Some(name))) => Some((name.as_str(), "cpp-written-declarator-v1")),
+            Some(SymbolScopeName::CppDeclarator(None)) => return Ok(None),
+            _ => None,
+        };
+        if let Some((qualifier, basis)) = declared {
+            result.names[1] = qualifier;
+            result.count = 2;
+            result.bytes = result.bytes.checked_add(separator.len()).and_then(|n| n.checked_add(qualifier.len()))
+                .ok_or(SymbolError::ResourceDenied)?;
+            result.basis = basis;
+            return Ok(Some(result));
+        }
+        if let Some(mut ancestor) = candidate.ancestry.as_deref() {
+            let mut child_id = candidate.id();
+            loop {
+                check(canceled)?;
+                if ancestor.id >= child_id || result.count == result.names.len() {
+                    return Err(SymbolError::InvalidEvidence);
+                }
+                let Some(name) = ancestor.lexical_name() else { break; };
+                result.bytes = result.bytes.checked_add(separator.len())
+                    .and_then(|bytes| bytes.checked_add(name.len())).ok_or(SymbolError::ResourceDenied)?;
+                result.names[result.count] = name;
+                result.count += 1;
+                child_id = ancestor.id;
+                let Some(parent) = ancestor.parent.as_deref() else { break; };
+                ancestor = parent;
+            }
+        } else {
+        while let Some(parent) = candidate.parent_id() {
+            check(canceled)?;
+            if parent >= candidate.id() || result.count == result.names.len() {
+                return Err(SymbolError::InvalidEvidence);
+            }
+            candidate = lookup(parent).ok_or(SymbolError::InvalidEvidence)?;
+            let Some(name) = candidate.lexical_scope_name() else { break; };
+            result.bytes = result.bytes.checked_add(separator.len())
+                .and_then(|bytes| bytes.checked_add(name.len()))
+                .ok_or(SymbolError::ResourceDenied)?;
+            result.names[result.count] = name;
+            result.count += 1;
+        }
+        }
+        Ok((result.count > 1).then_some(result))
+    }
+
+
+pub(super) fn matches_candidate(candidate: &SymbolCandidate, language: SymbolLanguage, needle: &str,
+    mode: SymbolNameMode, case_sensitive: bool, canceled: &mut impl FnMut() -> bool)
+    -> Result<bool, SymbolError> {
+    if symbol_name_matches(candidate.name(), needle, mode, case_sensitive, &mut *canceled)? {
+        return Ok(true);
+    }
+    let Some(qualified) = qualified_candidate(candidate, language, |_| None, canceled)? else { return Ok(false); };
+    let names = qualified.names[1..qualified.count].iter().flat_map(|name| name.rsplit(qualified.separator));
+    matches_components(candidate.name(), qualified.separator, names, needle, mode, case_sensitive, canceled)
 }
 
 impl OwnedQualifiedSymbolName {

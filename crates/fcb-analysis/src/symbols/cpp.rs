@@ -17,6 +17,7 @@
 
 use franken_markdown::highlight::{Span, Tok, highlight_into};
 use super::source_map::SourceMap;
+use super::output::SymbolOutput;
 
 use super::{MAX_RECURSIVE_SCOPES, SymbolCandidate, SymbolError, SymbolScopeName, mapped};
 use crate::OutlineItemKind;
@@ -151,8 +152,8 @@ impl<'text> Tokens<'text> {
             }
         }
         let mut significant = reserved(spans.len())?;
-        // One lookahead establishes omission without retaining all directives.
-        // The shared build charge includes 32 scratch bytes per output item.
+        // Legacy outlines retain one lookahead; matching windows admit one
+        // compact directive descriptor per physical source line.
         let mut macros = reserved(limit + 1)?;
         let mut directive_end = 0;
         let mut last_significant_end = 0;
@@ -730,28 +731,29 @@ fn macro_definition(text: &str, spans: &[Span], line_end: usize,
 /// Merge macros in source order, including directives in otherwise opaque
 /// function bodies. Preprocessor names have no C++ namespace parent.
 fn append_macros(tokens: &Tokens<'_>, map: &SourceMap<'_>, line_starts: &[usize],
-    cursor: &mut usize, before: usize, limit: usize, candidates: &mut Vec<SymbolCandidate>,
+    cursor: &mut usize, before: usize, output: &mut SymbolOutput<'_>,
     canceled: &mut impl FnMut() -> bool) -> Result<bool, SymbolError> {
     while let Some(definition) = tokens.macros.get(*cursor).filter(|definition| definition.start <= before) {
         check(canceled)?;
-        if candidates.len() == limit { return Ok(true); }
+        if output.legacy_full() { return Ok(true); }
         let name = definition.name;
         if name.end - name.start > 4096 { return Err(SymbolError::ComplexityLimit); }
-        candidates.push(SymbolCandidate { id: candidates.len() as u64 + 1, parent: None, depth: 0,
-            name: map.copy_name(&tokens.text[name.start..name.end])?, kind: OutlineItemKind::Macro,
+        let id = output.next_id()?;
+        output.emit(SymbolCandidate { id, parent: None, depth: 0, ancestry: None,
+            name: map.copy_name(&tokens.text[name.start..name.end])?.into(), kind: OutlineItemKind::Macro,
             range: mapped(map, definition.start as u64, definition.end as u64)?,
             name_range: Some(mapped(map, name.start as u64, name.end as u64)?), scope_name: None,
-            line: line_starts.partition_point(|&line| line <= definition.start) as u64 });
+            line: line_starts.partition_point(|&line| line <= definition.start) as u64 }, false, canceled)?;
         *cursor += 1;
     }
     Ok(false)
 }
 
-pub(super) fn extract(map: &SourceMap<'_>, line_starts: &[usize], limit: usize,
-    canceled: &mut impl FnMut() -> bool) -> Result<(Vec<SymbolCandidate>, bool), SymbolError> {
-    let tokens = Tokens::new(map.decoded_text(), line_starts, limit, canceled)?;
+pub(super) fn extract(map: &SourceMap<'_>, line_starts: &[usize], output: &mut SymbolOutput<'_>,
+    canceled: &mut impl FnMut() -> bool) -> Result<(), SymbolError> {
+    let macro_limit = if output.is_window() { line_starts.len() } else { output.limit() };
+    let tokens = Tokens::new(map.decoded_text(), line_starts, macro_limit, canceled)?;
     let mut macro_cursor = 0;
-    let mut candidates = reserved(limit)?;
     let mut scopes = reserved(MAX_RECURSIVE_SCOPES + 1)?;
     scopes.push(Scope { cursor: 0, end: tokens.spans.len(), parent: None, depth: 0, container: Container::Namespace });
     while let Some(scope) = scopes.last().copied() {
@@ -759,7 +761,7 @@ pub(super) fn extract(map: &SourceMap<'_>, line_starts: &[usize], limit: usize,
         let start = scope.cursor;
         if start >= scope.end { scopes.pop(); continue; }
         if append_macros(&tokens, map, line_starts, &mut macro_cursor, tokens.spans[start].start,
-            limit, &mut candidates, canceled)? { return Ok((candidates, true)); }
+            output, canceled)? { return Ok(()); }
         let declaration = if matches!(scope.container, Container::Enumerators) {
             let Some(member) = tokens.enumerator(scope, canceled)? else {
                 // Its next comma is ambiguous. Resume after the enum rather
@@ -804,20 +806,20 @@ pub(super) fn extract(map: &SourceMap<'_>, line_starts: &[usize], limit: usize,
                 else { tokens.callable(i, scope, canceled)? }
         };
         let next = if let Some(declaration) = declaration {
-            if candidates.len() == limit { return Ok((candidates, true)); }
+            if output.legacy_full() { return Ok(()); }
             let name = declaration.name;
             let begin = tokens.spans[start].start;
             if name.start < begin || name.end > declaration.end || name.start >= name.end {
                 return Err(SymbolError::InvalidEvidence);
             }
             if name.end - name.start > 4096 { return Err(SymbolError::ComplexityLimit); }
-            let id = candidates.len() as u64 + 1;
-            candidates.push(SymbolCandidate { id, parent: scope.parent, depth: scope.depth,
-                name: map.copy_name(&tokens.text[name.start..name.end])?, kind: declaration.kind,
+            let id = output.next_id()?;
+            output.emit(SymbolCandidate { id, parent: scope.parent, depth: scope.depth, ancestry: None,
+                name: map.copy_name(&tokens.text[name.start..name.end])?.into(), kind: declaration.kind,
                 range: mapped(map, begin as u64, declaration.end as u64)?,
                 name_range: Some(mapped(map, name.start as u64, name.end as u64)?),
                 scope_name: tokens.declarator_scope(declaration.declarator_scope, map, canceled)?,
-                line: line_starts.partition_point(|&line| line <= begin) as u64 });
+                line: line_starts.partition_point(|&line| line <= begin) as u64 }, declaration.body.is_some(), canceled)?;
             if let Some(body) = declaration.body {
                 scopes.last_mut().ok_or(SymbolError::InvalidEvidence)?.cursor = declaration.next;
                 scopes.push(Scope { cursor: body.open + 1, end: body.close, parent: Some(id),
@@ -829,7 +831,6 @@ pub(super) fn extract(map: &SourceMap<'_>, line_starts: &[usize], limit: usize,
         if next <= start { return Err(SymbolError::InvalidEvidence); }
         scopes.last_mut().ok_or(SymbolError::InvalidEvidence)?.cursor = next;
     }
-    let limited = append_macros(&tokens, map, line_starts, &mut macro_cursor, usize::MAX,
-        limit, &mut candidates, canceled)?;
-    Ok((candidates, limited))
+    append_macros(&tokens, map, line_starts, &mut macro_cursor, usize::MAX, output, canceled)?;
+    Ok(())
 }

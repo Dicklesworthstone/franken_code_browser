@@ -10,6 +10,7 @@
 //! Header/name/body evidence always maps back to the original captured bytes.
 
 use super::source_map::SourceMap;
+use super::output::SymbolOutput;
 use franken_markdown::highlight::{Span, Tok, highlight_into};
 
 use super::{MAX_RECURSIVE_SCOPES, SymbolCandidate, SymbolError, mapped};
@@ -58,7 +59,7 @@ struct Declaration {
 struct Scope {
     indent: usize,
     start: usize,
-    candidate: Option<usize>,
+    candidate: Option<u64>,
     class: bool,
     body_indent: Option<usize>,
 }
@@ -402,13 +403,13 @@ fn close(
     scope: Scope,
     end: usize,
     map: &SourceMap<'_>,
-    out: &mut [SymbolCandidate],
+    output: &mut SymbolOutput<'_>,
 ) -> Result<(), SymbolError> {
     if scope.body_indent.is_none() {
         return Err(SymbolError::InvalidEvidence);
     }
-    if let Some(index) = scope.candidate {
-        out[index].range = mapped(map, scope.start as u64, end as u64)?;
+    if let Some(id) = scope.candidate {
+        output.finalize_range(id, mapped(map, scope.start as u64, end as u64)?)?;
     }
     Ok(())
 }
@@ -416,13 +417,11 @@ fn close(
 pub(super) fn extract(
     map: &SourceMap<'_>,
     line_starts: &[usize],
-    max_items: usize,
+    output: &mut SymbolOutput<'_>,
     canceled: &mut impl FnMut() -> bool,
-) -> Result<(Vec<SymbolCandidate>, bool), SymbolError> {
+) -> Result<(), SymbolError> {
     let tokens = Tokens::new(map.decoded_text(), canceled)?;
-    let mut out: Vec<SymbolCandidate> = reserve(max_items)?;
     let mut scopes: Vec<Scope> = reserve(MAX_RECURSIVE_SCOPES)?;
-    let mut limited = false;
     let mut at = 0;
     let mut previous_end = 0;
     while at < tokens.spans.len() {
@@ -436,7 +435,7 @@ pub(super) fn extract(
                 scopes.pop().ok_or(SymbolError::InvalidEvidence)?,
                 previous_end,
                 map,
-                &mut out,
+                output,
             )?;
         }
         let in_class = scopes.last().is_some_and(|scope| scope.class);
@@ -455,28 +454,27 @@ pub(super) fn extract(
             let end = tokens.spans[statement.end - 1].end;
             let name = tokens.spans[declaration.name];
             let class = declaration.kind == OutlineItemKind::Class;
-            let index = if out.len() == max_items {
-                limited = true;
+            let id = if output.legacy_full() {
                 None
             } else {
                 let owned = map.copy_name(tokens.word(declaration.name))?;
                 let parent = scopes
                     .last()
-                    .and_then(|scope| scope.candidate)
-                    .map(|index| out[index].id);
-                let index = out.len();
-                out.push(SymbolCandidate {
-                    id: index as u64 + 1,
+                    .and_then(|scope| scope.candidate);
+                let id = output.next_id()?;
+                output.emit(SymbolCandidate {
+                    id,
                     parent,
                     depth: scopes.len(),
-                    name: owned,
+                    name: owned.into(),
+                    ancestry: None,
                     kind: declaration.kind,
                     range: mapped(map, start as u64, end as u64)?,
                     name_range: Some(mapped(map, name.start as u64, name.end as u64)?),
                     scope_name: None,
                     line: line_starts.partition_point(|&line| line <= start) as u64,
-                });
-                Some(index)
+                }, declaration.block, canceled)?;
+                Some(id)
             };
             if declaration.block {
                 if scopes.len() == MAX_RECURSIVE_SCOPES {
@@ -485,7 +483,7 @@ pub(super) fn extract(
                 scopes.push(Scope {
                     indent: statement.indent,
                     start,
-                    candidate: index,
+                    candidate: id,
                     class,
                     body_indent: None,
                 });
@@ -495,10 +493,10 @@ pub(super) fn extract(
         at = statement.end;
     }
     while let Some(scope) = scopes.pop() {
-        close(scope, previous_end, map, &mut out)?;
+        close(scope, previous_end, map, output)?;
     }
     check(canceled)?;
-    Ok((out, limited))
+    Ok(())
 }
 
 #[cfg(test)]
@@ -735,8 +733,9 @@ mod tests {
         assert_eq!(budget.accounting().reserved().get(), 0);
         let map = SourceMap::build(source, fcb_source::detect_encoding(source), &mut || false).unwrap();
         let mut calls = 0;
+        let mut output = SymbolOutput::new(SymbolLanguage::Python, source.len(), 32, None, 0).unwrap();
         assert!(matches!(
-            extract(&map, &[0], 32, &mut || {
+            extract(&map, &[0], &mut output, &mut || {
                 calls += 1;
                 calls == 12
             }),

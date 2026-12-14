@@ -15,6 +15,7 @@
 //! mapped back through the capture's encoding map.
 
 use franken_markdown::highlight::{Span, Tok, highlight_into};
+use super::output::SymbolOutput;
 use super::source_map::SourceMap;
 
 use super::{MAX_RECURSIVE_SCOPES, SymbolCandidate, SymbolError, mapped};
@@ -331,10 +332,9 @@ impl<'text> Tokens<'text> {
     }
 }
 
-pub(super) fn extract(map: &SourceMap<'_>, line_starts: &[usize], limit: usize,
-    canceled: &mut impl FnMut() -> bool) -> Result<(Vec<SymbolCandidate>, bool), SymbolError> {
+pub(super) fn extract(map: &SourceMap<'_>, line_starts: &[usize], output: &mut SymbolOutput<'_>,
+    canceled: &mut impl FnMut() -> bool) -> Result<(), SymbolError> {
     let tokens = Tokens::new(map.decoded_text(), canceled)?;
-    let mut candidates = reserved(limit)?;
     let mut scopes = reserved(MAX_RECURSIVE_SCOPES + 1)?;
     scopes.push(Scope { cursor: 0, end: tokens.spans.len(), parent: None, protocol: false });
     while let Some(scope) = scopes.last().copied() {
@@ -345,19 +345,20 @@ pub(super) fn extract(map: &SourceMap<'_>, line_starts: &[usize], limit: usize,
             let next = i + 1;
             if next < scope.end && tokens.word(next) == "(" { tokens.after_group(next) } else { next }
         } else if let Some(declaration) = tokens.declaration(i, scope, canceled)? {
-            if candidates.len() == limit { return Ok((candidates, true)); }
+            if output.legacy_full() { return Ok(()); }
             let name = declaration.name;
             let start = tokens.spans[i].start;
             if name.start < start || name.end > declaration.end || name.start >= name.end {
                 return Err(SymbolError::InvalidEvidence);
             }
             if name.end - name.start > 4096 { return Err(SymbolError::ComplexityLimit); }
-            let id = candidates.len() as u64 + 1;
-            candidates.push(SymbolCandidate { id, parent: scope.parent, depth: scopes.len() - 1,
-                name: map.copy_name(&tokens.text[name.start..name.end])?, kind: declaration.kind,
+            let id = output.next_id()?;
+            output.emit(SymbolCandidate { id, parent: scope.parent, depth: scopes.len() - 1,
+                name: map.copy_name(&tokens.text[name.start..name.end])?.into(), kind: declaration.kind,
                 range: mapped(map, start as u64, declaration.end as u64)?,
                 name_range: Some(mapped(map, name.start as u64, name.end as u64)?), scope_name: None,
-                line: line_starts.partition_point(|&line| line <= start) as u64 });
+                ancestry: None, line: line_starts.partition_point(|&line| line <= start) as u64 },
+                declaration.body.is_some(), canceled)?;
             if let Some((open, close)) = declaration.body {
                 scopes.last_mut().ok_or(SymbolError::InvalidEvidence)?.cursor = declaration.next;
                 scopes.push(Scope { cursor: open + 1, end: close, parent: Some(id), protocol: declaration.protocol });
@@ -368,5 +369,5 @@ pub(super) fn extract(map: &SourceMap<'_>, line_starts: &[usize], limit: usize,
         if next <= i { return Err(SymbolError::InvalidEvidence); }
         scopes.last_mut().ok_or(SymbolError::InvalidEvidence)?.cursor = next;
     }
-    Ok((candidates, false))
+    Ok(())
 }

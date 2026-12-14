@@ -10,6 +10,7 @@
 
 use franken_markdown::highlight::{Span, Tok, highlight_into};
 use super::source_map::SourceMap;
+use super::output::SymbolOutput;
 
 use super::{MAX_RECURSIVE_SCOPES, SymbolCandidate, SymbolError, SymbolScopeName, mapped};
 use crate::OutlineItemKind;
@@ -401,10 +402,9 @@ impl<'text> Tokens<'text> {
     }
 }
 
-pub(super) fn extract(map: &SourceMap<'_>, line_starts: &[usize], max_items: usize,
-    canceled: &mut impl FnMut() -> bool) -> Result<(Vec<SymbolCandidate>, bool), SymbolError> {
+pub(super) fn extract(map: &SourceMap<'_>, line_starts: &[usize], output: &mut SymbolOutput<'_>,
+    canceled: &mut impl FnMut() -> bool) -> Result<(), SymbolError> {
     let tokens = Tokens::new(map.decoded_text(), canceled)?;
-    let mut out = reserved(max_items)?;
     let mut scopes = reserved(MAX_RECURSIVE_SCOPES + 1)?;
     scopes.push(Scope { cursor: 0, end: tokens.spans.len(), parent: None, depth: 0, context: Context::Items });
     while let Some(scope) = scopes.last().copied() {
@@ -417,15 +417,15 @@ pub(super) fn extract(map: &SourceMap<'_>, line_starts: &[usize], max_items: usi
         let mut parent = scope.parent;
         let mut depth = scope.depth;
         if let Some(declaration) = item.declaration {
-            if out.len() == max_items { return Ok((out, true)); }
+            if output.legacy_full() { return Ok(()); }
             let start = tokens.spans[declaration.keyword].start;
             let end = tokens.spans[tokens.after_group(declaration.end) - 1].end;
             let name_range = declaration.name.map(|name| mapped(map, name.start as u64, name.end as u64)).transpose()?;
             let (name, scope_name) = tokens.display_name(&declaration, map, canceled)?;
-            let id = out.len() as u64 + 1;
-            out.push(SymbolCandidate { id, parent: scope.parent, depth: scope.depth, name,
+            let id = output.next_id()?;
+            output.emit(SymbolCandidate { id, parent: scope.parent, depth: scope.depth, name: name.into(), ancestry: None,
                 kind: declaration.kind, range: mapped(map, start as u64, end as u64)?, name_range, scope_name,
-                line: line_starts.partition_point(|&offset| offset <= start) as u64 });
+                line: line_starts.partition_point(|&offset| offset <= start) as u64 }, item.body.is_some(), canceled)?;
             parent = Some(id);
             depth += 1;
         }
@@ -435,5 +435,5 @@ pub(super) fn extract(map: &SourceMap<'_>, line_starts: &[usize], max_items: usi
         }
     }
     checkpoint(canceled)?;
-    Ok((out, false))
+    Ok(())
 }

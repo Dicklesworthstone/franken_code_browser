@@ -14,7 +14,7 @@
 //! compiler-semantic claims. Python bounds declaration scopes and indentation
 //! iteratively without inspecting the contents of opaque multiline strings.
 
-use std::mem::size_of;
+use std::{mem::size_of, sync::Arc};
 use fcb_core::{ByteLength, ByteRange, FileId,
     QueryGeneration, ResourceAllocationId, ResourceBudget, ResourceLease, SourceRevision};
 use fcb_source::{CaptureRequest, DetectedEncoding, detect_encoding};
@@ -31,6 +31,8 @@ mod go;
 mod python;
 mod cpp;
 mod qualified;
+mod output;
+use output::{SymbolOutput, SymbolQuery};
 pub use qualified::{OwnedQualifiedSymbolName, QualifiedSymbolName, SYMBOL_QUALIFICATION_BASIS,
     MAX_SYMBOL_QUERY_BYTES, symbol_name_matches, symbol_name_match_scratch_bytes};
 
@@ -112,7 +114,8 @@ pub struct SymbolCandidate {
     id: u64,
     parent: Option<u64>,
     depth: usize,
-    name: String,
+    name: Arc<String>,
+    ancestry: Option<Arc<output::SymbolAncestor>>,
     kind: OutlineItemKind,
     range: ByteRange,
     name_range: Option<ByteRange>,
@@ -160,12 +163,13 @@ impl SymbolCandidate {
     pub const fn line(&self) -> u64 { self.line }
     pub const fn evidence_level(&self) -> &'static str { "heuristic-outline-candidate" }
     pub fn matches_name(&self, needle: &str, mode: SymbolNameMode) -> bool {
-        match mode { SymbolNameMode::Exact => self.name == needle,
+        match mode { SymbolNameMode::Exact => self.name() == needle,
             SymbolNameMode::Prefix => self.name.starts_with(needle), SymbolNameMode::Contains => self.name.contains(needle) }
     }
 }
 
-/// Borrows the exact source; results cannot outlive it. IDs are outline-local.
+/// Borrows the exact source; results cannot outlive it. IDs are source-global
+/// declaration ordinals within this exact immutable capture.
 /// Retain the object for activation rather than applying an ordinal to another
 /// capture with the same pathname. No FileId is ever inferred from a path.
 pub struct CapturedSymbols<'source> {
@@ -176,6 +180,9 @@ pub struct CapturedSymbols<'source> {
     encoding: DetectedEncoding,
     candidates: Vec<SymbolCandidate>,
     limited: bool,
+    seen: u64,
+    matched: u64,
+    complete: bool,
     fallback: bool,
     _lease: ResourceLease,
 }
@@ -185,16 +192,45 @@ impl<'source> CapturedSymbols<'source> {
     pub fn build(source: &'source [u8], request: CaptureRequest, generation: QueryGeneration,
         language: SymbolLanguage, encoding: Option<DetectedEncoding>, max_items: usize,
         budget: &ResourceBudget, allocation: ResourceAllocationId,
+        canceled: impl FnMut() -> bool) -> Result<Self, SymbolError> {
+        Self::build_inner(source, request, generation, language, encoding, max_items, None,
+            budget, allocation, canceled)
+    }
+
+    /// Scan every admitted declaration while retaining only a matching window.
+    /// Skips count matches, not declaration IDs. Empty needles match all names,
+    /// and a zero-row window still reports complete counts. The 4,096-row cap
+    /// bounds retained results; it does not truncate the declaration scan.
+    pub fn build_matching_window(source: &'source [u8], request: CaptureRequest, generation: QueryGeneration,
+        language: SymbolLanguage, encoding: Option<DetectedEncoding>, needle: &str,
+        mode: SymbolNameMode, case_sensitive: bool, max_items: usize, skip_matches: u64,
+        budget: &ResourceBudget, allocation: ResourceAllocationId,
+        canceled: impl FnMut() -> bool) -> Result<Self, SymbolError> {
+        Self::build_inner(source, request, generation, language, encoding, max_items,
+            Some(SymbolQuery { needle, mode, case_sensitive, skip_matches }), budget, allocation, canceled)
+    }
+
+    fn build_inner(source: &'source [u8], request: CaptureRequest, generation: QueryGeneration,
+        language: SymbolLanguage, encoding: Option<DetectedEncoding>, max_items: usize,
+        query: Option<SymbolQuery<'_>>, budget: &ResourceBudget, allocation: ResourceAllocationId,
         mut canceled: impl FnMut() -> bool) -> Result<Self, SymbolError> {
         if generation.owner() != request.file().owner() { return Err(SymbolError::OwnerMismatch); }
         if request.range().is_some() { return Err(SymbolError::InvalidEvidence); }
         if source.len() > MAX_SYMBOL_SOURCE_BYTES { return Err(SymbolError::SourceLimit); }
-        if !(1..=MAX_SYMBOL_ITEMS).contains(&max_items) { return Err(SymbolError::InvalidLimits); }
+        if max_items > MAX_SYMBOL_ITEMS || (query.is_none() && max_items == 0) {
+            return Err(SymbolError::InvalidLimits);
+        }
         if canceled() { return Err(SymbolError::Canceled); }
+        let matching_scratch = match query {
+            Some(query) if !query.needle.is_empty() =>
+                symbol_name_match_scratch_bytes(query.needle, query.mode, query.case_sensitive)?,
+            _ => 0,
+        };
         let encoding = encoding.unwrap_or_else(|| detect_encoding(source));
         if encoding == DetectedEncoding::Unsupported { return Err(SymbolError::UnsupportedEncoding); }
         let decoded_capacity = SourceMap::decoded_capacity(source.len(), encoding)?;
-        let charge = build_charge(source.len(), decoded_capacity, max_items)?;
+        let mut charge = build_charge(source.len(), decoded_capacity, max_items)?
+            .checked_add(matching_scratch).ok_or(SymbolError::ResourceDenied)?;
         // Borrowed source bytes retain their host's separate source reservation.
         // This lease admits transient decode/lexical work and output together;
         // it shrinks to retained output only after all scratch has been dropped.
@@ -202,38 +238,41 @@ impl<'source> CapturedSymbols<'source> {
             .map_err(|_| SymbolError::ResourceDenied)?;
         let map = SourceMap::build(source, encoding, &mut canceled)?;
         let line_starts = source_line_starts(map.decoded_text(), &mut canceled)?;
+        let possible_parents = if query.is_some() {
+            let (possible, ancestry_bytes) = output::ancestry_admission(map.decoded_text(), max_items, &mut canceled)?;
+            // At most one compact C++ directive descriptor per physical line.
+            let macro_scratch = if language == SymbolLanguage::Cpp {
+                line_starts.len().checked_add(1).and_then(|lines| lines.checked_mul(4 * size_of::<usize>()))
+                    .ok_or(SymbolError::ResourceDenied)?
+            } else { 0 };
+            charge = charge.checked_add(ancestry_bytes).and_then(|bytes| bytes.checked_add(macro_scratch))
+                .ok_or(SymbolError::ResourceDenied)?;
+            lease.reconcile(ByteLength::new(charge as u64)).map_err(|_| SymbolError::ResourceDenied)?;
+            possible
+        } else { 0 };
         if canceled() { return Err(SymbolError::Canceled); }
-        let (candidates, limited) = match language {
-            SymbolLanguage::Rust => rust::extract(&map, &line_starts, max_items, &mut canceled)?,
+        let mut output = SymbolOutput::new(language, source.len(), max_items, query, possible_parents)?;
+        match language {
+            SymbolLanguage::Rust => rust::extract(&map, &line_starts, &mut output, &mut canceled)?,
             SymbolLanguage::JavaScript | SymbolLanguage::TypeScript | SymbolLanguage::Jsx | SymbolLanguage::Tsx =>
-                javascript::extract(&map, language, &line_starts, max_items, &mut canceled)?,
-            SymbolLanguage::Swift => swift::extract(&map, &line_starts, max_items, &mut canceled)?,
+                javascript::extract(&map, language, &line_starts, &mut output, &mut canceled)?,
+            SymbolLanguage::Swift => swift::extract(&map, &line_starts, &mut output, &mut canceled)?,
             SymbolLanguage::Java | SymbolLanguage::CSharp =>
-                managed::extract(&map, language, &line_starts, max_items, &mut canceled)?,
-            SymbolLanguage::Go => go::extract(&map, &line_starts, max_items, &mut canceled)?,
-            SymbolLanguage::Python => python::extract(&map, &line_starts, max_items, &mut canceled)?,
-            SymbolLanguage::Cpp => cpp::extract(&map, &line_starts, max_items, &mut canceled)?,
-        };
-        let fallback = candidates.is_empty() && !source.is_empty();
+                managed::extract(&map, language, &line_starts, &mut output, &mut canceled)?,
+            SymbolLanguage::Go => go::extract(&map, &line_starts, &mut output, &mut canceled)?,
+            SymbolLanguage::Python => python::extract(&map, &line_starts, &mut output, &mut canceled)?,
+            SymbolLanguage::Cpp => cpp::extract(&map, &line_starts, &mut output, &mut canceled)?,
+        }
         if canceled() { return Err(SymbolError::Canceled); }
         drop(line_starts);
         drop(map);
-        let retained = candidates.iter().try_fold(
-            candidates.capacity().checked_mul(size_of::<SymbolCandidate>())
-                .and_then(|bytes| bytes.checked_add(size_of::<Self>()))
-                .ok_or(SymbolError::ResourceDenied)?,
-            |bytes, candidate| {
-                let qualifier_bytes = match &candidate.scope_name {
-                    Some(SymbolScopeName::GoReceiver { name, .. } | SymbolScopeName::CppDeclarator(Some(name))) => name.capacity(),
-                    _ => 0,
-                };
-                bytes.checked_add(candidate.name.capacity()).and_then(|n| n.checked_add(qualifier_bytes))
-                    .ok_or(SymbolError::ResourceDenied)
-            })?;
-        if retained > charge { return Err(SymbolError::ResourceDenied); }
-        lease.reconcile(ByteLength::new(retained as u64)).map_err(|_| SymbolError::ResourceDenied)?;
+        let result = output.finish()?;
+        if result.retained_bytes > charge { return Err(SymbolError::ResourceDenied); }
+        lease.reconcile(ByteLength::new(result.retained_bytes as u64)).map_err(|_| SymbolError::ResourceDenied)?;
         if canceled() { return Err(SymbolError::Canceled); }
-        Ok(Self { source, request, generation, language, encoding, candidates, limited, fallback, _lease: lease })
+        Ok(Self { source, request, generation, language, encoding, candidates: result.candidates,
+            limited: result.limited, seen: result.seen, matched: result.matched, complete: result.complete,
+            fallback: result.seen == 0 && !source.is_empty(), _lease: lease })
     }
     pub const fn file(&self) -> FileId { self.request.file() }
     pub const fn revision(&self) -> SourceRevision { self.request.revision() }
@@ -242,11 +281,17 @@ impl<'source> CapturedSymbols<'source> {
     pub const fn encoding(&self) -> DetectedEncoding { self.encoding }
     pub fn candidates(&self) -> &[SymbolCandidate] { &self.candidates }
     pub const fn output_limited(&self) -> bool { self.limited }
+    /// Recognized declarations visited, including unmatched and skipped rows.
+    pub const fn total_candidates_seen(&self) -> u64 { self.seen }
+    /// Matches before window skip and retention; exact when scan_complete.
+    pub const fn total_matches_counted(&self) -> u64 { self.matched }
+    /// False only for a legacy prefix stopped by its retained-row limit.
+    pub const fn scan_complete(&self) -> bool { self.complete }
     /// No recognized declaration, not proof that the file contains no symbols.
     pub const fn no_recognized_declarations(&self) -> bool { self.fallback }
     pub fn candidate(&self, id: u64) -> Option<&SymbolCandidate> {
-        let index = usize::try_from(id.checked_sub(1)?).ok()?;
-        self.candidates.get(index)
+        self.candidates.binary_search_by_key(&id, |candidate| candidate.id)
+            .ok().map(|index| &self.candidates[index])
     }
     pub fn validate_delivery(&self, file: FileId, revision: SourceRevision, generation: QueryGeneration) -> Result<(), SymbolError> {
         if file.owner() != self.file().owner() || revision.owner() != self.file().owner()
@@ -290,7 +335,8 @@ fn build_charge(source_bytes: usize, decoded_capacity: usize, max_items: usize)
         // The common name allocator enforces this aggregate output allowance,
         // including synthesized Rust impl labels, before allocating any name.
         .and_then(|bytes| decoded_capacity.checked_mul(2).and_then(|names| bytes.checked_add(names)))
-        .and_then(|bytes| max_items.checked_mul(size_of::<SymbolCandidate>() + 32)
+        // Shared name allocations and the legacy C++ directive lookahead.
+        .and_then(|bytes| max_items.checked_mul(size_of::<SymbolCandidate>() + 96)
             .and_then(|items| bytes.checked_add(items)))
         .and_then(|bytes| MAX_LINES.checked_mul(size_of::<usize>()).and_then(|lines| bytes.checked_add(lines)))
         .and_then(|bytes| (MAX_RECURSIVE_SCOPES + 1).checked_mul(12 * size_of::<usize>())
@@ -442,7 +488,8 @@ mod tests {
         assert_eq!(outline.name_bytes(1).unwrap().unwrap(), b"kept");
         let retained = size_of::<CapturedSymbols<'_>>()
             + outline.candidates.capacity() * size_of::<SymbolCandidate>()
-            + outline.candidates.iter().map(|candidate| candidate.name.capacity()).sum::<usize>();
+            + outline.candidates.iter().map(|candidate| candidate.name.capacity()
+                + size_of::<String>() + 3 * size_of::<usize>()).sum::<usize>();
         assert_eq!(budget.accounting().managed().get(), retained as u64);
         assert!(budget.accounting().peak_reserved().get() > retained as u64 * 100);
         assert!(budget.accounting().peak_reserved().get() <= 16 * 1024 * 1024);

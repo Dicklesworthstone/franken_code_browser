@@ -12,6 +12,7 @@
 //! Delimiter traversal and declaration walking are iterative and bounded.
 
 use super::source_map::SourceMap;
+use super::output::SymbolOutput;
 use franken_markdown::highlight::{Span, Tok, highlight_into};
 
 use super::{MAX_RECURSIVE_SCOPES, SymbolCandidate, SymbolError, SymbolScopeName, mapped};
@@ -488,15 +489,13 @@ impl<'text> Tokens<'text> {
     }
 }
 
-struct Output<'map, 'source> {
+struct Output<'map, 'source, 'query> {
     map: &'map SourceMap<'source>,
     line_starts: &'map [usize],
-    candidates: Vec<SymbolCandidate>,
-    limit: usize,
-    limited: bool,
+    output: &'map mut SymbolOutput<'query>,
 }
 
-impl Output<'_, '_> {
+impl Output<'_, '_, '_> {
     fn add(
         &mut self,
         tokens: &Tokens<'_>,
@@ -505,28 +504,29 @@ impl Output<'_, '_> {
         start: usize,
         end: usize,
         parent: Option<u64>,
+        scope_name: Option<SymbolScopeName>,
+        has_children: bool,
+        canceled: &mut impl FnMut() -> bool,
     ) -> Result<Option<u64>, SymbolError> {
         if tokens.word(name) == "_" {
             return Ok(None);
         }
-        if self.candidates.len() == self.limit {
-            self.limited = true;
-            return Ok(None);
-        }
+        if self.output.legacy_full() { return Ok(None); }
         let span = tokens.spans[name];
         let spelling = self.map.copy_name(tokens.word(name))?;
-        let id = self.candidates.len() as u64 + 1;
-        self.candidates.push(SymbolCandidate {
+        let id = self.output.next_id()?;
+        self.output.emit(SymbolCandidate {
             id,
             parent,
             depth: usize::from(parent.is_some()),
-            name: spelling,
+            name: spelling.into(),
+            ancestry: None,
             kind,
             range: mapped(self.map, start as u64, end as u64)?,
             name_range: Some(mapped(self.map, span.start as u64, span.end as u64)?),
-            scope_name: None,
+            scope_name,
             line: self.line_starts.partition_point(|&line| line <= start) as u64,
-        });
+        }, has_children, canceled)?;
         Ok(Some(id))
     }
 
@@ -548,7 +548,7 @@ impl Output<'_, '_> {
         }
         if let Some(name) = tokens.embedded_name(start, type_limit) {
             self.add(tokens, name, OutlineItemKind::Property, tokens.spans[start].start,
-                end.byte, Some(parent))?;
+                end.byte, Some(parent), None, false, canceled)?;
             return Ok(());
         }
         if start >= type_limit || !tokens.identifier(start) {
@@ -569,7 +569,7 @@ impl Output<'_, '_> {
         while name < after_names {
             checkpoint(canceled)?;
             self.add(tokens, name, OutlineItemKind::Property, tokens.spans[start].start,
-                end.byte, Some(parent))?;
+                end.byte, Some(parent), None, false, canceled)?;
             name += 2;
         }
         Ok(())
@@ -603,7 +603,7 @@ impl Output<'_, '_> {
                             || tokens.type_end(after, end.tokens, canceled)? == Some(end.tokens);
                         if complete {
                             self.add(tokens, start, OutlineItemKind::Method, tokens.spans[start].start,
-                                end.byte, Some(parent))?;
+                                end.byte, Some(parent), None, false, canceled)?;
                         }
                     }
                 }
@@ -642,20 +642,18 @@ impl Output<'_, '_> {
                 "=" if body + 1 == end.tokens => return Ok(false),
                 _ => OutlineItemKind::TypeAlias,
             };
-            let parent = self.add(tokens, start, kind, evidence_start, end.byte, None)?;
             // Direct aliases also have an explicit local body; referenced
             // aliases and receiver target types require resolution and are not
             // followed. A suppressed/truncated parent cannot orphan children.
             if tokens.word(body) == "=" {
                 body += 1;
             }
-            if let Some(parent) = parent {
-                if matches!(tokens.word(body), "struct" | "interface")
-                    && tokens.word(body + 1) == "{"
-                    && tokens.group_end(body + 1, end.tokens) == Some(end.tokens)
-                {
-                    self.members(tokens, body + 1, tokens.word(body) == "interface", parent, canceled)?;
-                }
+            let has_children = matches!(tokens.word(body), "struct" | "interface")
+                && tokens.word(body + 1) == "{"
+                && tokens.group_end(body + 1, end.tokens) == Some(end.tokens);
+            let parent = self.add(tokens, start, kind, evidence_start, end.byte, None, None, has_children, canceled)?;
+            if let Some(parent) = parent.filter(|_| has_children) {
+                self.members(tokens, body + 1, tokens.word(body) == "interface", parent, canceled)?;
             }
             return Ok(false);
         }
@@ -699,6 +697,9 @@ impl Output<'_, '_> {
                 evidence_start,
                 end.byte,
                 None,
+                None,
+                false,
+                canceled,
             )?;
             name += 2;
         }
@@ -709,16 +710,14 @@ impl Output<'_, '_> {
 pub(super) fn extract(
     map: &SourceMap<'_>,
     line_starts: &[usize],
-    limit: usize,
+    output: &mut SymbolOutput<'_>,
     canceled: &mut impl FnMut() -> bool,
-) -> Result<(Vec<SymbolCandidate>, bool), SymbolError> {
+) -> Result<(), SymbolError> {
     let tokens = Tokens::new(map.decoded_text(), canceled)?;
     let mut output = Output {
         map,
         line_starts,
-        candidates: reserved(limit)?,
-        limit,
-        limited: false,
+        output,
     };
     let mut i = 0;
     while i < tokens.spans.len() {
@@ -730,14 +729,16 @@ pub(super) fn extract(
         let keyword = tokens.word(i);
         if tokens.spans[i].kind == Tok::Keyword && keyword == "func" {
             if let Some((name, kind, end)) = tokens.function(i, tokens.spans.len(), canceled)? {
-                let added = output.add(&tokens, name, kind, tokens.spans[i].start, end.byte, None)?;
-                if added.is_some() && let Some(base) = tokens.receiver_type(i + 1) {
-                    let span = tokens.spans[base];
-                    let candidate = output.candidates.last_mut().ok_or(SymbolError::InvalidEvidence)?;
-                    candidate.scope_name = Some(SymbolScopeName::GoReceiver {
-                        name: map.copy_name(tokens.word(base))?,
-                        original_range: mapped(map, span.start as u64, span.end as u64)?,
-                    });
+                if tokens.word(name) != "_" && !output.output.legacy_full() {
+                    let scope_name = if let Some(base) = tokens.receiver_type(i + 1) {
+                        let span = tokens.spans[base];
+                        Some(SymbolScopeName::GoReceiver {
+                            name: map.copy_name(tokens.word(base))?,
+                            original_range: mapped(map, span.start as u64, span.end as u64)?,
+                        })
+                    } else { None };
+                    output.add(&tokens, name, kind, tokens.spans[i].start, end.byte,
+                        None, scope_name, false, canceled)?;
                 }
                 i = end.next;
                 continue;
@@ -787,7 +788,7 @@ pub(super) fn extract(
         // never start scanning declarations in the middle of an initializer.
         i = tokens.end(i, tokens.spans.len(), canceled)?.next;
     }
-    Ok((output.candidates, output.limited))
+    Ok(())
 }
 
 #[cfg(test)]
