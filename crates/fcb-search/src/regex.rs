@@ -36,6 +36,7 @@
 //! EOF from read boundaries, pauses and incomplete work.
 
 mod capture;
+mod finite_capture;
 mod collection;
 mod engine;
 mod manifest;
@@ -45,6 +46,8 @@ mod stream;
 use fcb_core::{ByteRange, DecodedUtf8Range};
 use std::sync::Arc;
 pub use capture::{regex_workspace_bytes, scan_regex_capture};
+pub use finite_capture::{regex_finite_workspace_bytes, scan_regex_finite_capture,
+    MAX_REGEX_FINITE_CAPTURE_BYTES};
 pub use collection::{RegexAccumulator, RegexCollectionStats, RegexMemberResult};
 pub use engine::scan_regex_text;
 pub use stream::{RegexStreamCursor, REGEX_STREAM_WORKSPACE_BYTES};

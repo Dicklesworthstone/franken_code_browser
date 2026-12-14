@@ -7,7 +7,8 @@
 //! for an already captured source universe.
 
 use super::{RegexCoverage, RegexError, RegexMatch, RegexOptions, RegexPattern,
-    RegexResult, MAX_REGEX_SOURCE_BYTES, regex_workspace_bytes, scan_regex_capture};
+    RegexResult, MAX_REGEX_SOURCE_BYTES, MAX_REGEX_FINITE_CAPTURE_BYTES,
+    regex_workspace_bytes, regex_finite_workspace_bytes, scan_regex_capture, scan_regex_finite_capture};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct RegexCollectionStats {
@@ -89,6 +90,16 @@ impl RegexAccumulator {
         regex_workspace_bytes(source_bytes, options.max_matches)
     }
 
+    /// Scratch for windowed finite-width verification, or the ordinary complete
+    /// scanner for an unbounded pattern. Whole admission and counters are shared.
+    pub fn windowed_scratch_bytes(&self, source_bytes: usize, pattern: &RegexPattern) -> Result<usize, RegexError> {
+        if pattern.max_match_scalars().is_none() { return self.scratch_bytes(source_bytes); }
+        let options = self.next_options();
+        if self.canceled || self.failure.is_some() || source_bytes > MAX_REGEX_FINITE_CAPTURE_BYTES
+            || source_bytes as u64 > options.max_bytes_scanned { return Ok(0); }
+        regex_finite_workspace_bytes(options.max_matches)
+    }
+
     /// Search one complete original-byte domain and charge the exact engine
     /// receipt. Incomplete members add their inspected bytes/work but no hits
     /// or occurrences. Later members can still use any remaining allowance.
@@ -106,6 +117,24 @@ impl RegexAccumulator {
     pub fn scan_capture_with_transition_limit(&mut self, bytes: &[u8], pattern: &RegexPattern,
         max_member_transitions: u64, canceled: impl FnMut() -> bool)
         -> Result<RegexMemberResult, RegexError> {
+        self.scan_capture_using(bytes, pattern, max_member_transitions, false, canceled)
+    }
+
+    /// Verify finite patterns using the shared streaming matcher, and unbounded
+    /// patterns using the ordinary complete scanner with its 1 MiB ceiling.
+    /// No row or count from an incomplete member is charged to the collection.
+    /// This additive route admits finite members up to 32 MiB without growing
+    /// decoder/matcher scratch with the source. Source ownership stays external.
+    pub fn scan_capture_windowed_with_transition_limit(&mut self, bytes: &[u8], pattern: &RegexPattern,
+        max_member_transitions: u64, canceled: impl FnMut() -> bool)
+        -> Result<RegexMemberResult, RegexError> {
+        self.scan_capture_using(bytes, pattern, max_member_transitions,
+            pattern.max_match_scalars().is_some(), canceled)
+    }
+
+    fn scan_capture_using(&mut self, bytes: &[u8], pattern: &RegexPattern,
+        max_member_transitions: u64, finite: bool, mut canceled: impl FnMut() -> bool)
+        -> Result<RegexMemberResult, RegexError> {
         if let Some(error) = self.failure { return Err(error); }
         if self.canceled {
             return Ok(RegexMemberResult {
@@ -115,7 +144,8 @@ impl RegexAccumulator {
         }
         let mut options = self.next_options();
         options.max_transitions = options.max_transitions.min(max_member_transitions);
-        let result = match scan_regex_capture(bytes, pattern, options, canceled) {
+        let result = match if finite { scan_regex_finite_capture(bytes, pattern, options, &mut canceled) }
+            else { scan_regex_capture(bytes, pattern, options, &mut canceled) } {
             Ok(result) => result,
             Err(error) => { self.failure = Some(error); return Err(error); }
         };
