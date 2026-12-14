@@ -47,13 +47,14 @@ struct AtlasViewportCost: Equatable, Sendable {
 }
 
 enum AtlasViewportPreviewState: String, Sendable {
-    case cold, queued, loading, ready, markdown, sourceFallback, empty, readerOnly, unavailable, capacityLimited
+    case cold, queued, loading, ready, plainSource, markdown, sourceFallback, empty, readerOnly, unavailable, capacityLimited
     var label: String {
         switch self {
         case .cold: return "Zoom in to load source"
         case .queued: return "Source preview queued"
         case .loading: return "Loading source preview"
         case .ready: return "Captured source preview"
+        case .plainSource: return "Captured plain source · syntax coloring unavailable"
         case .markdown: return "Captured Markdown preview"
         case .sourceFallback: return "Markdown preview unavailable — captured source shown"
         case .empty: return "Empty captured file"
@@ -69,9 +70,14 @@ enum AtlasViewportPreviewState: String, Sendable {
 struct AtlasViewportSourceTransport: Sendable {
     let load: @Sendable (String, String, UInt64, AtlasSearchCancellation) throws -> AtlasProjectSourcePacket?
     var artifacts: AtlasViewportArtifactTransport? = nil
+    // A separate complete observation under the same root grant. Injected
+    // transports cannot accidentally fall through to the live filesystem.
+    var plain: (@Sendable (String, String, AtlasSearchCancellation) throws -> String?)? = nil
     static let live = Self(load: { root, path, handle, cancellation in
         try AtlasProjectWorker.source(root: root, path: path, handle: handle, cancellation: cancellation)
-    }, artifacts: .live)
+    }, artifacts: .live, plain: { root, path, cancellation in
+        try AtlasProjectWorker.read(root: root, path: path, cancellation: cancellation)
+    })
 }
 
 struct AtlasViewportArtifactTransport: Sendable {
@@ -124,6 +130,7 @@ private final class AtlasViewportFontEnvironment: @unchecked Sendable {
 }
 
 struct AtlasViewportPreparation: Equatable, Sendable {
+    var plainSource = false
     var glyphArchiveHit = false
     var rasterArchiveHit = false
     var shapedDocuments = 0
@@ -357,35 +364,57 @@ final class AtlasViewportWorker: Sendable {
            reuse.base.source.path.utf8.elementsEqual(work.entry.rawPath) {
             base = reuse.base
             reusedSource = true
+            preparation.plainSource = reuse.preparation.plainSource
         } else {
             reusedSource = false
             guard work.entry.observedBytes <= UInt64(AtlasViewportLimits.sourceFileBytes) else {
                 return .refused(.readerOnly)
             }
-            let packet: AtlasProjectSourcePacket
+            let capture: AtlasHighlightCapture
+            let sourceKey: [UInt8]?
+            let wireBytes: Int
             do {
-                guard let value = try transport.load(work.root, path, work.sourceCacheHandle, work.cancellation) else {
-                    return work.cancellation.isCanceled ? .canceled : .refused(.unavailable)
+                if let packet = try transport.load(work.root, path, work.sourceCacheHandle, work.cancellation) {
+                    guard !work.cancellation.isCanceled else { return .canceled }
+                    guard packet.json.count <= AtlasViewportLimits.responseBytes else { return .refused(.readerOnly) }
+                    let wire = try JSONDecoder().decode(BoundedCapture.self, from: packet.json)
+                    capture = wire.capture
+                    preparation.plainSource = wire.plainSource
+                    // Uncolored glyphs must never read or overwrite a syntax artifact.
+                    sourceKey = wire.plainSource ? nil : packet.key
+                    wireBytes = packet.json.count
+                } else {
+                    // A valid file can fit the text budget but exceed the Rust
+                    // response limit once every lexical run is encoded. Make
+                    // one scoped read. Never combine it with an older capture.
+                    guard !work.cancellation.isCanceled else { return .canceled }
+                    guard let read = transport.plain,
+                          let text = try read(work.root, path, work.cancellation) else {
+                        return work.cancellation.isCanceled ? .canceled : .refused(.unavailable)
+                    }
+                    guard !work.cancellation.isCanceled else { return .canceled }
+                    guard text.utf8.count <= AtlasViewportLimits.sourceFileBytes else { return .refused(.readerOnly) }
+                    guard !text.utf8.contains(0) else { return .refused(.unavailable) }
+                    capture = BoundedCapture.plain(text)
+                    preparation.plainSource = true
+                    sourceKey = nil
+                    wireBytes = text.utf8.count
                 }
-                packet = value
+            } catch AtlasProjectIOError.limit {
+                return work.cancellation.isCanceled ? .canceled : .refused(.readerOnly)
             } catch { return work.cancellation.isCanceled ? .canceled : .refused(.unavailable) }
             guard !work.cancellation.isCanceled else { return .canceled }
-            guard packet.json.count <= AtlasViewportLimits.responseBytes else { return .refused(.readerOnly) }
-            let wire: BoundedCapture
-            do { wire = try JSONDecoder().decode(BoundedCapture.self, from: packet.json) }
-            catch AtlasProjectIOError.limit { return .refused(.readerOnly) }
-            catch { return .refused(.unavailable) }
-            let capture = wire.capture, bytes = capture.text.utf8.count, units = capture.text.utf16.count
+            let bytes = capture.text.utf8.count, units = capture.text.utf16.count
             guard bytes <= AtlasViewportLimits.sourceFileBytes else { return .refused(.readerOnly) }
             // Admit source/JSON/attributed-text, cold CTLines, replay arrays and
             // raster overlap BEFORE CoreText allocation. These conservative
             // native estimates supplement the exact glyph/run/pixel caps; they
             // are not a claim about AppKit's private or total process memory.
-            let working = packet.json.count * 2 + units * 96 + capture.runs.count * 1024
+            let working = wireBytes * 2 + units * 96 + capture.runs.count * 1024
                 + AtlasViewportLimits.fileRasterPixels * 8 + 8 * 1024 * 1024
             guard working <= AtlasViewportLimits.preparationBytes else { return .refused(.readerOnly) }
             guard bytes <= work.limits.sourceBytes else { return .refused(.capacityLimited) }
-            artifacts = AtlasViewportArtifacts(root: work.root, path: path, sourceKey: packet.key,
+            artifacts = AtlasViewportArtifacts(root: work.root, path: path, sourceKey: sourceKey,
                 handle: work.sourceCacheHandle, workingBytes: working, transport: transport.artifacts,
                 cancellation: work.cancellation)
             guard !work.cancellation.isCanceled else { return .canceled }
@@ -549,18 +578,30 @@ final class AtlasViewportWorker: Sendable {
 
     private struct BoundedCapture: Decodable {
         let capture: AtlasHighlightCapture
+        let plainSource: Bool
+        static func plain(_ text: String) -> AtlasHighlightCapture {
+            AtlasHighlightCapture(schema: "fcb.source-document/1", text: text, runs: text.isEmpty ? [] :
+                [.init(start: "0", length: String(text.utf16.count), role: "plain")])
+        }
         private enum CodingKeys: CodingKey { case schema, text, runs }
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
             let schema = try c.decode(String.self, forKey: .schema)
             let text = try c.decode(String.self, forKey: .text)
-            guard schema == "fcb.source-document/1", text.utf8.count <= AtlasViewportLimits.sourceFileBytes else {
-                throw AtlasProjectIOError.limit
-            }
+            guard schema == "fcb.source-document/1", !text.utf8.contains(0) else { throw AtlasProjectIOError.invalidResponse }
+            guard text.utf8.count <= AtlasViewportLimits.sourceFileBytes else { throw AtlasProjectIOError.limit }
             var input = try c.nestedUnkeyedContainer(forKey: .runs), runs: [AtlasHighlightCapture.Run] = []
-            if let count = input.count, count > AtlasViewportLimits.captureRuns { throw AtlasProjectIOError.limit }
             var cursor = 0
             let length = text.utf16.count
+            if let count = input.count, count > AtlasViewportLimits.captureRuns {
+                // Retain the complete authoritative text without decoding,
+                // trusting or allocating an over-budget span inventory.
+                guard count <= length else { throw AtlasProjectIOError.invalidResponse }
+                capture = Self.plain(text)
+                plainSource = true
+                return
+            }
+            plainSource = false
             while !input.isAtEnd {
                 guard runs.count < AtlasViewportLimits.captureRuns else { throw AtlasProjectIOError.limit }
                 let run = try input.decode(AtlasHighlightCapture.Run.self)

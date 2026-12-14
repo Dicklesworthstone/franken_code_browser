@@ -142,6 +142,9 @@ private final class ReleaseProbe {
         try await denseRegionHasNoPrefixStarvation()
         try await readerOnlyMetadataDoesNotCrowdOutSource()
         try await stationaryViewportBackfillsUnavailableSource()
+        try await plainCaptureSurvivesReflow()
+        try await denseSyntaxUsesSameCaptureWithoutArtifacts()
+        try await plainCaptureHonorsRefusalsAndCancellation()
         try await cheaperVisibleSourceBackfillsCapacityRefusal()
         try await capacityProbesStopWithoutSweepingTheViewport()
         try await newestDemandWaitsForEnteredCapture()
@@ -172,7 +175,7 @@ private final class ReleaseProbe {
         try await pressureRecoveryRestoresStationaryDemandInStages()
         try await pressureRecoveryRetriesCapacityWithUnchangedDemand()
         try await pressureRespectsHiddenClosedAndReinstalledViews()
-        print("AtlasViewportResidency: 35 real worker/demand/placement/lifetime/cache/pressure scenarios passed")
+        print("AtlasViewportResidency: 38 real worker/demand/placement/lifetime/cache/pressure scenarios passed")
     }
 
     static func navigationUsesAllMetadata() {
@@ -297,6 +300,100 @@ private final class ReleaseProbe {
         precondition(fixture.snapshot.paths == ["/fixture/first.rs", "/fixture/second.rs", "/fixture/first.rs"])
         model.close()
         try await until { model.retainedNativeSlots == 0 }
+    }
+
+    static func plainCaptureSurvivesReflow() async throws {
+        let fixture = ViewportFixture(initiallyUnavailable: true), reads = ReleaseRecord()
+        let path = "src/e\u{301}.rs", text = "\u{feff}let café = \"😀\";\r\n"
+        var transport = fixture.transport
+        transport.plain = { root, member, cancellation in
+            precondition(root == "/fixture" && member.utf8.elementsEqual(path.utf8) && !cancellation.isCanceled)
+            reads.append(main: Thread.isMainThread)
+            return text
+        }
+        let model = residency(transport: transport)
+        for x in [0.0, 300.0] {
+            let file = entry(1, path, x: x)
+            precondition(model.install(root: "/fixture", entries: [file], layoutRevision: UUID(),
+                accessLease: nil, preservingCaptures: x != 0))
+            model.updateViewport(rect(file), scale: 4, selectedPath: path)
+            try await until { model.previewStates[file.id] == .plainSource && !model.isLoading }
+            guard let document = model.document(forRawPath: file.rawPath) else { preconditionFailure() }
+            precondition(document.source.text.utf8.elementsEqual(text.utf8) && document.capture.runs.count == 1)
+            precondition(document.capture.validatedRuns()?.first?.0 == NSRange(location: 0, length: text.utf16.count))
+            precondition(document.capture.runs[0].role == "plain" && !model.tiles.isEmpty)
+            precondition(model.tiles.allSatisfy { $0.parcelRect == rect(file) })
+            precondition(model.preparation(forRawPath: file.rawPath)?.plainSource == true)
+        }
+        precondition(fixture.snapshot.paths.count == 1 && reads.snapshot == [false],
+            "reflow must preserve the original plain capture, even if syntax is now available")
+        model.close()
+        try await until { model.retainedNativeSlots == 0 }
+    }
+
+    static func denseSyntaxUsesSameCaptureWithoutArtifacts() async throws {
+        let count = AtlasViewportLimits.captureRuns + 1
+        let text = String(repeating: "1+", count: count / 2) + "1"
+        var json = "{\"schema\":\"fcb.source-document/1\",\"text\":\"\(text)\",\"runs\":["
+        for index in 0..<count {
+            if index > 0 { json += "," }
+            let role = index.isMultiple(of: 2) ? "number" : "operator"
+            json += "{\"start\":\"\(index)\",\"length\":\"1\",\"role\":\"\(role)\"}"
+        }
+        let data = Data((json + "]}").utf8)
+        precondition(data.count < AtlasViewportLimits.responseBytes)
+        let transport = AtlasViewportSourceTransport(load: { _, _, handle, _ in
+            precondition(handle == 17)
+            return AtlasProjectSourcePacket(json: data, key: [UInt8](repeating: 7, count: 32))
+        }, artifacts: AtlasViewportArtifactTransport(environment: { _ in preconditionFailure() },
+            load: { _, _, _, _ in preconditionFailure() }, store: { _, _, _, _, _ in preconditionFailure() }),
+            plain: { _, _, _ in preconditionFailure("the complete source is already in the packet") })
+        let model = residency(transport: transport), file = entry(1, "dense.rs")
+        precondition(model.install(root: "/fixture", entries: [file], layoutRevision: UUID(),
+            accessLease: nil, sourceCacheHandle: 17, cacheLease: ViewportAccess()))
+        model.updateViewport(rect(file), scale: 4, selectedPath: nil)
+        try await until { model.previewStates[file.id] == .plainSource && !model.isLoading }
+        precondition(model.document(forRawPath: file.rawPath)?.capture.runs.count == 1)
+        precondition(model.document(forRawPath: file.rawPath)?.source.text.utf8.elementsEqual(text.utf8) == true)
+        precondition(model.tiles.reduce(0) { $0 + $1.sourceRange.length } == count)
+        model.close()
+        try await until { model.retainedNativeSlots == 0 }
+    }
+
+    static func plainCaptureHonorsRefusalsAndCancellation() async throws {
+        let file = entry(1, "guard.rs")
+        let invalid = AtlasViewportSourceTransport(load: { _, _, _, _ in
+            let bad = "{\"schema\":\"fcb.source-document/1\",\"text\":\"abc\",\"runs\":[]}"
+            return AtlasProjectSourcePacket(json: Data(bad.utf8), key: nil)
+        }, plain: { _, _, _ in preconditionFailure("malformed packets must not authorize a second read") })
+        let rejected = residency(transport: invalid)
+        precondition(rejected.install(root: "/fixture", entries: [file], layoutRevision: UUID(), accessLease: nil))
+        rejected.updateViewport(rect(file), scale: 4, selectedPath: nil)
+        try await until { rejected.previewStates[file.id] == .unavailable && !rejected.isLoading }
+        precondition(rejected.documents.isEmpty)
+        rejected.close()
+
+        let fixture = ViewportFixture(blockFirst: true, initiallyUnavailable: true)
+        var transport = fixture.transport
+        transport.plain = { _, _, _ in preconditionFailure("a canceled highlight miss cannot start new I/O") }
+        let canceled = residency(transport: transport)
+        precondition(canceled.install(root: "/fixture", entries: [file], layoutRevision: UUID(), accessLease: nil))
+        canceled.updateViewport(rect(file), scale: 4, selectedPath: nil)
+        try await until { fixture.snapshot.paths.count == 1 }
+        canceled.close()
+        fixture.firstGate?.signal()
+        try await until { !canceled.isLoading && canceled.retainedNativeSlots == 0 }
+        precondition(canceled.documents.isEmpty)
+
+        var limits = AtlasViewportLimits()
+        limits.sourceBytes = 3
+        let tooLarge = residency(limits: limits, transport: AtlasViewportSourceTransport(
+            load: { _, _, _, _ in nil }, plain: { _, _, _ in "😀" }))
+        precondition(tooLarge.install(root: "/fixture", entries: [file], layoutRevision: UUID(), accessLease: nil))
+        tooLarge.updateViewport(rect(file), scale: 4, selectedPath: nil)
+        try await until { tooLarge.previewStates[file.id] == .capacityLimited && !tooLarge.isLoading }
+        precondition(tooLarge.documents.isEmpty && tooLarge.residentCost.sourceBytes == 0)
+        tooLarge.close()
     }
 
     static func cheaperVisibleSourceBackfillsCapacityRefusal() async throws {

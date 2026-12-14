@@ -257,6 +257,7 @@ struct AtlasViewportLayout: Sendable {
     private func publishedState(_ prepared: AtlasViewportPreparedSource) -> AtlasViewportPreviewState {
         if prepared.document.source.text.isEmpty { return .empty }
         if prepared.document.presentation == .markdown { return .markdown }
+        if prepared.preparation.plainSource { return .plainSource }
         return prepared.markdownRequested ? .sourceFallback : .ready
     }
 
