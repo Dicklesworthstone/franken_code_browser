@@ -192,3 +192,41 @@ fn exported_multiline_and_dot_all_flags_copy_the_literal_crlf_bytes() {
     assert!(take(fcb_reader_copy_hit(handle, 2, 0)).contains("READER_SESSION_STALE_QUERY"));
     assert_eq!(fcb_reader_close(handle), 1);
 }
+
+#[test]
+fn exported_finite_regex_pages_search_large_captures_and_keep_exact_hit_authority() {
+    let _guard = FFI_TEST_LOCK.lock().unwrap();
+    let prefix = fcb::search::regex::MAX_REGEX_SOURCE_BYTES + 1;
+    let mut bytes = format!("{}id123 id9", " ".repeat(prefix)).into_bytes();
+    let length = bytes.len() as u64;
+    let handle = supplied(&bytes);
+    bytes.fill(0);
+    let pattern = "id[0-9]{1,3}";
+    let first = find(handle, 1, pattern, 0, 1, length, 0);
+    assert!(first.contains("\"status\":\"ok\""), "{first}");
+    assert!(first.contains("\"matches_seen\":\"2\""));
+    assert!(first.contains("\"match_count_complete\":true"));
+    assert!(first.contains(&format!("\"scanned_bytes\":\"{length}\"")));
+    assert!(first.contains(&format!("\"original_range\":{{\"start\":\"{prefix}\",\"end\":\"{}\"}}", prefix + 5)));
+    assert!(first.contains("\"original_hex\":\"6964313233\""));
+    let last = find(handle, 2, pattern, 1, 1, length, 0);
+    assert!(last.contains("\"status\":\"ok\""), "{last}");
+    assert!(last.contains("\"occurrence_id\":\"2\""));
+    assert!(last.contains("\"has_more_matches\":false"));
+    assert!(last.contains("\"original_hex\":\"696439\""));
+    assert!(last.contains("\"additional_source_bytes_read\":\"0\""));
+    for (generation, rejected, allowance, code) in [
+        (3, "id[0-9]+", length, "READER_REGEX_SOURCE_LIMIT"),
+        (4, pattern, length - 1, "READER_REGEX_BYTE_LIMIT"),
+    ] {
+        let error = find(handle, generation, rejected, 0, 1, allowance, 0);
+        assert!(error.contains(code), "{error}");
+        let copy = take(fcb_reader_copy_hit(handle, 2, 0));
+        assert!(copy.contains("\"original_hex\":\"696439\""), "{copy}");
+        assert!(copy.contains("\"additional_source_bytes_read\":\"0\""));
+    }
+    let selected = take(fcb_reader_hit(handle, 2, 0, 64));
+    assert!(selected.contains(&format!("\"original_range\":{{\"start\":\"{}\",\"end\":\"{length}\"}}", prefix + 6)));
+    assert!(selected.contains("\"additional_source_bytes_read\":\"0\""));
+    assert_eq!(fcb_reader_close(handle), 1);
+}

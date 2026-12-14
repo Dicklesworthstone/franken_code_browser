@@ -7,12 +7,13 @@ private let regexText = "😀 a1 b222 \0 c3 d4"
 private let regexBytes: [UInt8] = [255, 254]
     + regexText.utf16.flatMap { [UInt8($0 & 255), UInt8($0 >> 8)] }
 private let regexPattern = "[ab][0-9]+"
+private let finiteRegexPattern = "[ab][0-9]{1,3}"
 private let regexPagingPattern = "[a-z][0-9]+"
 private let regexOptions = AtlasReaderFindOptions(mode: .regex)
 private typealias RegexFixtureHit = (start: UInt64, end: UInt64, utf8Start: UInt64, utf8End: UInt64, text: String)
 private func regexHits(_ pattern: String) -> [RegexFixtureHit] {
     switch pattern {
-    case regexPattern: [(8, 12, 5, 7, "a1"), (14, 22, 8, 12, "b222")]
+    case regexPattern, finiteRegexPattern: [(8, 12, 5, 7, "a1"), (14, 22, 8, 12, "b222")]
     case regexPagingPattern:
         [(8, 12, 5, 7, "a1"), (14, 22, 8, 12, "b222"),
          (28, 32, 15, 17, "c3"), (34, 38, 18, 20, "d4")]
@@ -250,12 +251,32 @@ private final class RegexTransport: @unchecked Sendable {
         rejects("regex selection trusted changed original bytes") {
             _ = try AtlasReaderPage.decode(regexJSON(changedBytes), info: info, request: .hit(target))
         }
+        for bytes in [UInt64(1024 * 1024 + 2), AtlasReaderLimits.captureBytes] {
+            var largeHeader = regexHeader("info"); largeHeader["captured_bytes"] = String(bytes)
+            let largeInfo = try AtlasReaderInfo.decode(regexJSON(largeHeader), handle: 7, path: "/project/regex")
+            var largePacket = regexPacket(pattern: finiteRegexPattern, limit: 2)
+            largePacket["captured_bytes"] = String(bytes); largePacket["scanned_bytes"] = String(bytes)
+            var rows = largePacket["hits"] as! [[String: Any]]
+            rows[0]["original_range"] = ["start": String(bytes - 12), "end": String(bytes - 8)]
+            rows[1]["original_range"] = ["start": String(bytes - 8), "end": String(bytes)]
+            largePacket["hits"] = rows
+            let large = try AtlasReaderFindReport.decode(regexJSON(largePacket), info: largeInfo,
+                generation: 1, needle: finiteRegexPattern, options: regexOptions, startAfter: 0)
+            check(large.complete && large.matchesSeen == 2 && large.hits.count == 2
+                && large.target(at: 1)?.end == bytes && large.target(at: 1)?.originalHex == "6200320032003200",
+                "complete large-source regex lost its EOF witness")
+            var partialLarge = largePacket; partialLarge["scanned_bytes"] = String(bytes - 2)
+            rejects("large regex accepted a prefix as complete coverage") {
+                _ = try AtlasReaderFindReport.decode(regexJSON(partialLarge), info: largeInfo,
+                    generation: 1, needle: finiteRegexPattern, options: regexOptions, startAfter: 0)
+            }
+        }
         let tooLarge = String(AtlasReaderFindReport.maximumRegexSourceBytes + 1)
         var oversizedHeader = regexHeader("info"); oversizedHeader["captured_bytes"] = tooLarge
-        let oversizedInfo = try AtlasReaderInfo.decode(regexJSON(oversizedHeader), handle: 7, path: "/project/regex")
         var oversizedPacket = regexPacket()
         oversizedPacket["captured_bytes"] = tooLarge; oversizedPacket["scanned_bytes"] = tooLarge
         rejects("regex source beyond the native profile was accepted") {
+            let oversizedInfo = try AtlasReaderInfo.decode(regexJSON(oversizedHeader), handle: 7, path: "/project/regex")
             _ = try AtlasReaderFindReport.decode(regexJSON(oversizedPacket), info: oversizedInfo,
                 generation: 1, needle: regexPattern, options: regexOptions, startAfter: 0)
         }

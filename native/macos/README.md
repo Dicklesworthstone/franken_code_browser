@@ -3874,8 +3874,9 @@ independent strict-RCH execution and physical-Mac qualification remain pending.
 
 ### Regex in the Observed Range Reader
 
-Choose **Regex** to search beyond the retained reader's 1 MiB Regex capture
-limit. For example, `\bTODO\b|FIXME[0-9]{0,3}` finds exact markers, and
+Choose **Regex** to search a bounded observation of the opened file, including
+files beyond the complete retained reader's 32 MiB limit. For example,
+`\bTODO\b|FIXME[0-9]{0,3}` finds exact markers, and
 `(?m)^ERROR[^\n]{0,80}` includes a bounded part of an error line. The pattern
 must have a finite maximum match length. Use a bound such as `{1,80}` for a live
 stream; unbounded `*`, `+` and `{m,}` return `REGEX_UNBOUNDED_MATCH`. The shared
@@ -4516,7 +4517,8 @@ independent strict-RCH execution and physical-Mac qualification remain pending.
 ### Regular expressions in retained readers
 
 Choose **Regex** to search a complete retained source with patterns such as
-`error[0-9]+`, `(send|receive)_request` or `fn\s+[A-Za-z_][A-Za-z_0-9]*`.
+`error[0-9]{1,6}`, `(send|receive)_request` or
+`fn\s{1,8}[A-Za-z_][A-Za-z_0-9]{0,80}`.
 The same Find controls work in pinned readers and retained readers opened from
 saved sources. Search, later result pages and exact selection use the original
 immutable capture after the live file changes; they do not reread its path.
@@ -4563,16 +4565,28 @@ ends. Repeated letters on one side of `-` are idempotent; a flag listed on both
 sides is refused. Leading flag-only groups keep their zero AST/instruction cost.
 Case-insensitive `(?i)` remains unsupported.
 
-The first native profile admits **1 MiB of original source and 1 MiB of decoded
-UTF-8**, patterns up to **1,024 UTF-8 bytes**, and at most **256 engine states**.
-Matching has a finite transition budget. An admitted result row retains at most
-**16 KiB of decoded text and 16 KiB of original bytes**. Each selected match
-uses its own exact text and original-byte witness, including UTF-16 surrogate
-pairs and NUL. Larger input, work exhaustion, malformed decoding or an oversized
-retained match produces a clear error; no shortened match or tentative count
-is presented. The current source page remains readable through failure or
-cancellation. Existing Text, Expression and Hex bytes searches retain their
-separate source limits.
+Finite-width patterns can search the **full 32 MiB retained capture** through
+the shared streaming matcher, using only its immutable bytes. For example,
+use `error[0-9]{1,6}` to find errors with one to six digits. Original byte
+positions, UTF-16 surrogate pairs, NUL and interior BOM scalars remain exact
+across decoder windows. UTF-16 text expanding beyond 1 MiB of decoded UTF-8
+also uses this route without retaining a second complete decoded source.
+
+Unbounded `*`, `+` and open upper counts such as `{1,}` remain available when
+both the original source and its decoded UTF-8 fit **1 MiB**. Larger sources
+require a proven finite maximum of at most **255 consumed Unicode scalars**;
+bounded alternatives and repetition counts must also fit the existing
+**256 engine states** and **1,024 UTF-8 pattern bytes**. Both routes retain the
+same **64 Mi transition/probe work allowance**, so expensive patterns can still
+reach their matching-work limit before a large capture is fully searched.
+
+An admitted result row retains at most **16 KiB of decoded text and 16 KiB of
+original bytes**. Each selected match uses its own exact text and original-byte
+witness. Work exhaustion, malformed decoding or an oversized retained match
+produces a clear error; no shortened match or tentative count is presented.
+The current source page and previous accepted Find selection remain available
+through failure or cancellation. Existing Text, Expression and Hex bytes
+searches retain their separate limits.
 
 The additive `fcb_reader_find_regex_page` ABI carries a pattern and an occurrence
 offset. Its flags are reserved and must be zero; the receipt identifies

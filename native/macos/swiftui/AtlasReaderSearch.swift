@@ -59,14 +59,14 @@ enum AtlasReaderFindMode: String, CaseIterable, Identifiable, Sendable {
         case .literal: "Find literal text in this retained file (⌘F); move between matches with ⌘G and ⇧⌘G."
         case .hexBytes: "Find exact original bytes, including NUL, BOMs and malformed text. Enter hexadecimal byte pairs, for example FF 00 7A. Spaces between pairs are optional; up to 4096 bytes."
         case .expression: "Required terms, quoted phrases and -excluded terms across this retained file. For example: \"request failed\" timeout -deprecated. Up to 1024 UTF-8 bytes; use project search for path or language filters."
-        case .regex: "Case-sensitive Unicode patterns in retained sources up to 1 MiB: groups, alternatives, character classes and * + ?. Finds the longest match at the earliest position, then continues after it. Empty matches, flags, lookaround and backreferences are unavailable."
+        case .regex: "Case-sensitive Unicode patterns across retained sources up to 32 MiB. Use finite repetition counts such as {1,6} for larger sources; unbounded * and + require at most 1 MiB of original and decoded text. Supports groups, alternatives, classes, m/s flags and word boundaries. Finds the longest match at the earliest position. Empty matches, lookaround and backreferences are unavailable."
         }
     }
     var placeholder: String {
         switch self {
         case .literal: "Find in retained file…"
         case .expression: "Expression in retained file…"
-        case .regex: "Regex, e.g. error[0-9]+…"
+        case .regex: "Regex, e.g. error[0-9]{1,6}…"
         case .hexBytes: "Hex bytes, e.g. FF 00 7A…"
         }
     }
@@ -131,7 +131,7 @@ struct AtlasReaderFindReport: Sendable {
     static let maximumNeedleBytes = 4096
     static let maximumExpressionBytes = 1024
     static let maximumRegexBytes = 1024
-    static let maximumRegexSourceBytes: UInt64 = 1024 * 1024
+    static let maximumRegexSourceBytes = AtlasReaderLimits.captureBytes
     static let maximumWitnessBytes: UInt64 = 16_384
     static let maximumMatchedTextBytes = 16_384
     let identity: AtlasReaderIdentity

@@ -182,12 +182,17 @@ char *fcb_reader_find_expression_page(uint64_t handle, uint64_t generation,
 
 /* Explicit case-sensitive Unicode-scalar Regex Find. Syntax version
  * "fcb-bounded-regex/1" supports literals, dot (except LF), groups, alternation,
- * classes/ranges, * + ?, strict capture-boundary ^/$ and ASCII \d/\w/\s.
- * Lookaround, backreferences, flags, lazy/counted repetition and empty-match
- * patterns are refused with a REGEX_* diagnostic. No literal prefilter applies.
+ * classes/ranges, * + ?, repetition counts, ASCII \d/\w/\s and \b/\B,
+ * capture-boundary ^/$ and \A/\z, and lexical/scoped m/s flags. Lookaround,
+ * backreferences, other flags, lazy repetition and empty-match patterns are
+ * refused with a REGEX_* diagnostic.
  *
  * The first-party matcher admits at most 1024 UTF-8 pattern bytes, 256 compiled
- * states, 1 MiB of original AND decoded source and 64 Mi transition work units.
+ * states and 64 Mi transition/probe work units. Finite-width patterns (maximum
+ * 255 consumed scalars) use the shared streaming matcher over the complete
+ * retained capture, up to 32 MiB original bytes, with no filesystem reads.
+ * Unbounded repetition keeps the complete matcher's 1 MiB original AND decoded
+ * source admission. Neither route increases the matching-work allowance.
  * max_scan_bytes must cover the entire original capture; an incomplete scan
  * returns an error, preserving the previous accepted search. The matcher never
  * treats a byte-limited prefix as EOF. flags must be 0 (reserved).

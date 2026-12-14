@@ -54,7 +54,7 @@ enum AtlasReaderError: Error, Sendable {
             case "REGEX_STATE_LIMIT", "REGEX_NESTING_LIMIT":
                 return "The regular expression exceeds the bounded engine's state or nesting limit. Simplify its groups or alternatives."
             case "READER_REGEX_SOURCE_LIMIT":
-                return "Regex Find currently supports complete retained captures up to 1 MiB in both original bytes and decoded text. Text, Expression and Hex bytes Find keep their existing limits."
+                return "Unbounded regex repetition requires at most 1 MiB of original and decoded text. For larger retained sources, use finite counts such as {1,6} instead of + or {0,80} instead of *; finite-width patterns can search the full 32 MiB capture."
             case "READER_REGEX_BYTE_LIMIT":
                 return "Regex Find requires the complete retained capture. The scan byte allowance ended before the entire source was admitted."
             case "READER_REGEX_UNSUPPORTED_TEXT":
