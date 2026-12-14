@@ -7,8 +7,9 @@
 use std::{mem::size_of, path::Path, sync::{Arc, Mutex, MutexGuard, TryLockError,
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering}}};
 use fcb_app::host::{HostResponse, observed_reader::{ObservedReaderSession,
-    ObservedReaderError, ObservedReaderEncoding, ObservedReaderSearchKind}, reader::ReaderColumnKind};
-use fcb_core::{ArenaOwnerId, ByteLength, ResourceAllocationId, ResourceBudget, ResourceLease};
+    ObservedReaderError, ObservedReaderEncoding, ObservedReaderSearchKind,
+    ObservedReaderComparisonLimits}, reader::ReaderColumnKind};
+use fcb_core::{ArenaOwnerId, ByteLength, ByteRange, ResourceAllocationId, ResourceBudget, ResourceLease};
 
 pub(super) const MAX_SESSIONS: usize = 4;
 
@@ -236,6 +237,48 @@ impl ObservedReaderSessions {
         cell.validate(epoch)?;
         result.map_err(AccessError::from)
     }
+    /// Compare two distinct retained observation owners. Lock in numeric owner
+    /// order, using try-lock only: reciprocal requests never wait or deadlock.
+    /// Both cells and their permits remain alive through response construction;
+    /// no registry lock, source I/O, or observation replacement occurs here.
+    pub(super) fn compare_ranges(&self, before: u64, before_observation: u64, before_range: ByteRange,
+        after: u64, after_observation: u64, after_range: ByteRange, generation: u64,
+        limits: ObservedReaderComparisonLimits, mut canceled: impl FnMut() -> bool)
+        -> Result<HostResponse, AccessError> {
+        if before == after { return Err(AccessError::InvalidArgument); }
+        let before_cell = self.get(before)?;
+        let after_cell = self.get(after)?;
+        let before_epoch = before_cell.epoch.load(Ordering::Acquire);
+        let after_epoch = after_cell.epoch.load(Ordering::Acquire);
+        let (first, second) = if before < after {
+            (&before_cell, &after_cell)
+        } else { (&after_cell, &before_cell) };
+        let mut first_state = lock(&first.state)?;
+        let mut second_state = lock(&second.state)?;
+        before_cell.validate(before_epoch)?;
+        after_cell.validate(after_epoch)?;
+        let (before_reader, after_reader) = if before < after {
+            (first_state.as_mut().ok_or(AccessError::NotOpen)?,
+                second_state.as_ref().ok_or(AccessError::NotOpen)?)
+        } else {
+            (second_state.as_mut().ok_or(AccessError::NotOpen)?,
+                first_state.as_ref().ok_or(AccessError::NotOpen)?)
+        };
+        let id = super::reader_sessions::fresh_handle().map_err(|_| AccessError::IdentityExhausted)?;
+        let owner = ArenaOwnerId::new(id).map_err(|_| AccessError::IdentityExhausted)?;
+        let mut stop = || before_cell.validate(before_epoch).is_err()
+            || after_cell.validate(after_epoch).is_err() || canceled();
+        let result = before_reader.compare_retained_ranges(before_observation, before_range,
+            after_reader, after_observation, after_range, owner, generation, limits, &mut stop);
+        // Poll the caller before the final epoch checks: a callback may itself
+        // retire either owner while returning false. No stale receipt escapes.
+        let user_canceled = canceled();
+        before_cell.validate(before_epoch)?;
+        after_cell.validate(after_epoch)?;
+        if user_canceled { return Err(AccessError::Canceled); }
+        result.map_err(AccessError::from)
+    }
+
     /// Stream a fresh observation of the admitted file to one chosen NEW
     /// destination. The cell, source grant and admission permit survive until
     /// the writer returns; no registry lock encloses source or destination I/O.
@@ -305,3 +348,7 @@ mod tests;
 #[cfg(all(test, unix))]
 #[path = "observed_reader_export_sessions_tests.rs"]
 mod export_tests;
+
+#[cfg(all(test, unix))]
+#[path = "observed_reader_comparison_sessions_tests.rs"]
+mod comparison_tests;

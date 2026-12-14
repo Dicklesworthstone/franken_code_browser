@@ -440,3 +440,6 @@ mod selection_tests;
 
 #[path = "observed_reader_export_ffi.rs"]
 mod export;
+
+#[path = "observed_reader_comparison_ffi.rs"]
+mod comparison;

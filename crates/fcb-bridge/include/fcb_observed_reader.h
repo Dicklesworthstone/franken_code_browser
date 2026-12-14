@@ -432,6 +432,51 @@ char *fcb_observed_reader_observe_hit(uint64_t handle, uint64_t generation,
 uint8_t fcb_observed_reader_cancel(uint64_t handle);
 uint8_t fcb_observed_reader_close(uint64_t handle);
 
+/* Compare two explicitly retained observed passages, including windows in files
+ * larger than complete-capture admission. No stat, pathname reopen, payload
+ * reread, decoding, or replacement observation occurs. Run on a worker. Distinct
+ * before/after handles must belong to this loaded library; both owners are held
+ * through the bounded response. Cancel/close of EITHER owner revokes delivery.
+ * Concurrent use returns Busy without waiting; reciprocal pairs cannot deadlock.
+ *
+ * Each [start,end) is an absolute original-byte interval inside that exact
+ * observation's requested_visible_range intersected with captured_range, at
+ * most 262144 bytes. Decoder context outside that interval is not selectable.
+ * Empty intervals at observed points are valid; unknown holes and evicted IDs
+ * are explicit errors. Ranges may split UTF-8/UTF-16 units or malformed input.
+ *
+ * generation strictly increases per before handle across admitted attempts,
+ * including cancellation and across separate comparison views. It is separate
+ * from search generations. max_edit_distance <= 512; max_work <= 67108864.
+ * Zero work/edit allowances are valid and may return unresolved regions.
+ *
+ * fcb.observed-reader/1 command=compare-ranges retains the before reader's normal
+ * top-level owner/file/path header. comparison_scope=retained-observed-ranges;
+ * before_input_range/after_input_range bound the absolute span partition.
+ * before_source/after_source preserve each ORIGINAL owner/file/source_revision,
+ * observation ID, path, encoding, requested/captured ranges, observed lengths,
+ * extent SHA-256, consistency and original observation I/O receipt. Additional
+ * I/O is zero, source_reopened=false and whole_file_comparison=false.
+ * comparison_owner is a fresh private analysis identity, not a reader handle.
+ *
+ * Inspect comparison_complete, comparison_quality and relation: exactness and
+ * equality describe only these selected immutable passages, never a whole live
+ * file, coherent snapshot, history, rename or annotation reattachment. Metadata
+ * consistency and an extent digest are not whole-file immutable identity.
+ * The entire bounded partition has at most 1029 spans, including unresolved
+ * interiors; no source payload is embedded. Equal spans are byte verified.
+ *
+ * Copy through fcb_observed_reader_copy using the SAME owner/observation and
+ * original span range while retained, or use the host's already frozen input
+ * bytes. Navigation/close/eviction cannot authorize rereading an old identity.
+ * Refinement must reuse the same retained identities and input ranges; failure
+ * does not replace a previously accepted host result. Non-null JSON is owned
+ * independently; release once with fcb_free_string from this loaded library. */
+char *fcb_observed_reader_compare_ranges(
+    uint64_t before_handle, uint64_t before_observation, uint64_t before_start, uint64_t before_end,
+    uint64_t after_handle, uint64_t after_observation, uint64_t after_start, uint64_t after_end,
+    uint64_t generation, uint64_t max_edit_distance, uint64_t max_work);
+
 #ifdef __cplusplus
 }
 #endif

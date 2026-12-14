@@ -23,11 +23,13 @@
 //! match witnesses. Showing surrounding current bytes is a separate window
 //! observation; it cannot silently replace the bytes behind an older hit.
 
+mod comparison;
 mod export;
 mod lines;
 pub(crate) mod position;
 mod search;
 mod selection;
+pub use comparison::ObservedReaderComparisonLimits;
 pub use export::{MAX_OBSERVED_READER_EXPORT_BYTES, MAX_OBSERVED_READER_EXPORT_CHUNK_BYTES,
     MAX_OBSERVED_READER_EXPORT_READ_CALLS, MAX_OBSERVED_READER_EXPORT_WRITE_CALLS};
 pub use lines::{MAX_OBSERVED_READER_LINES, MAX_OBSERVED_READER_LINE_READ_CALLS,
@@ -44,6 +46,7 @@ use fcb::search::{CaptureRequest, DetectedEncoding, ExtentConsistency, ExtentErr
     ExtentWindowRequest, FileRangeReader, ObservedExtent, QueryGeneration,
     ResourceAllocationId, ResourceBudget};
 use fcb::source::{NormalizedPath, SourceError};
+use fcb::analysis::comparison::ComparisonError;
 use fcb::store::{Sha256, Sha256Digest};
 use fcb_core::ResourceLease;
 use crate::{AppError, EXIT_OK, EXIT_PARTIAL, MANAGED_BYTES, input, workspace};
@@ -75,6 +78,7 @@ impl ObservedReaderEncoding {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ObservedReaderError {
     App(AppError), Source(SourceError), Extent(ExtentError), View(ExtentViewError),
+    Comparison(ComparisonError),
     InvalidPath, InvalidLimits, InvalidRange, MissingObservation, ObservationChanged,
     StaleQuery, MissingHit, SearchHitChanged, SearchContextUnavailable, ExpressionScopeUnsupported, LineMissing, LineScanByteLimit,
     LineOutputByteLimit, LineReadCallLimit, PositionColumnMissing, PositionScanByteLimit,
@@ -87,6 +91,7 @@ impl ObservedReaderError {
             Self::Extent(error) | Self::App(AppError::Extent(error)) => extent_canceled(*error),
             Self::View(error) | Self::App(AppError::View(error)) => view_canceled(*error),
             Self::App(error) => error.is_canceled(),
+            Self::Comparison(ComparisonError::Canceled) => true,
             _ => false,
         }
     }
@@ -96,6 +101,7 @@ impl std::fmt::Display for ObservedReaderError {
         match self {
             Self::App(error) => write!(f, "{error}"), Self::Source(error) => write!(f, "{error}"),
             Self::Extent(error) => write!(f, "{error}"), Self::View(error) => write!(f, "{error}"),
+            Self::Comparison(error) => write!(f, "{error}"),
             Self::InvalidPath => f.write_str("OBSERVED_READER_INVALID_PATH"),
             Self::InvalidLimits => f.write_str("OBSERVED_READER_INVALID_LIMITS"),
             Self::InvalidRange => f.write_str("OBSERVED_READER_INVALID_RANGE"),
@@ -123,6 +129,7 @@ impl From<AppError> for ObservedReaderError { fn from(error: AppError) -> Self {
 impl From<SourceError> for ObservedReaderError { fn from(error: SourceError) -> Self { Self::Source(error) } }
 impl From<ExtentError> for ObservedReaderError { fn from(error: ExtentError) -> Self { Self::Extent(error) } }
 impl From<ExtentViewError> for ObservedReaderError { fn from(error: ExtentViewError) -> Self { Self::View(error) } }
+impl From<ComparisonError> for ObservedReaderError { fn from(error: ComparisonError) -> Self { Self::Comparison(error) } }
 impl From<OutputError> for ObservedReaderError { fn from(error: OutputError) -> Self { Self::App(error.into()) } }
 
 // Keep raw payloads, not decoder maps: eight worst-case non-ASCII maps would
@@ -157,6 +164,7 @@ pub struct ObservedReaderSession {
     next_slot: usize,
     last_observation: u64,
     last_query_attempt: u64,
+    last_comparison_attempt: u64,
     query: Option<Arc<search::AcceptedSearch>>,
     next_allocation: u64,
     source_bytes_read: u64,
@@ -234,7 +242,7 @@ impl ObservedReaderSession {
         check(canceled)?;
         Ok(Self { reader, search_file, path, initial_length: ByteLength::new(metadata.len()),
             observations: std::array::from_fn(|_| None), next_slot: 0, last_observation: 0,
-            last_query_attempt: 0, query: None,
+            last_query_attempt: 0, last_comparison_attempt: 0, query: None,
             next_allocation: 2, source_bytes_read: 0, read_calls: 0, budget, _lease: lease })
     }
 
@@ -379,7 +387,7 @@ impl ObservedReaderSession {
     /// partial UTF-8/UTF-16 units without claiming that they form logical text.
     /// Decoder context outside the requested visible window is not selectable.
     /// No decoding, source I/O or new observation occurs.
-    pub fn retained_byte_selection(&mut self, observation: u64, selection: ByteRange,
+    pub fn retained_byte_selection(&self, observation: u64, selection: ByteRange,
         mut canceled: impl FnMut() -> bool) -> Result<RetainedObservedSelection<'_>, ObservedReaderError> {
         check(&mut canceled)?;
         if selection.is_empty() || selection.len().get() > MAX_OBSERVED_READER_WINDOW_BYTES as u64 {
