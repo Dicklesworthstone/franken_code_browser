@@ -136,10 +136,23 @@ fn exact_display_limit_and_zero_limit_keep_cross_file_lookahead() {
     let mut args = fixture.search_args(&pin, "needle"); args.extend([OsString::from("--limit"), OsString::from("1")]);
     let (exit, full, _) = invoke(&args, || false);
     assert_eq!(exit, EXIT_OK); assert!(!full.get("truncated").flag());
+    assert_eq!(full.get("hits").array().len(), 1);
+    assert_eq!(full.get("hits").array()[0].get("original_range").get("start").number(), 0);
+    assert_eq!(full.get("hits").array()[0].get("original_range").get("end").number(), 6);
     *args.last_mut().unwrap() = "0".into();
     let (exit, zero, _) = invoke(&args, || false);
     assert_eq!(exit, EXIT_PARTIAL); assert!(zero.get("truncated").flag());
-    assert_eq!(zero.get("matches_seen").number(), 1); assert!(zero.get("hits").array().is_empty());
+    // Noncounting zero-row queries preserve their explicit no-matcher mode:
+    // a verified candidate is not itself an observed occurrence.
+    assert_eq!(zero.get("matches_seen").number(), 0); assert!(zero.get("hits").array().is_empty());
+    assert_eq!(zero.get("scanned_bytes").number(), 0);
+    assert_eq!(zero.get("index_candidates").number(), 1);
+    assert!(!zero.get("matches_seen_exact").flag());
+    args.push("--count-all".into());
+    let (exit, counted, _) = invoke(&args, || false);
+    assert_eq!(exit, EXIT_OK); assert_eq!(counted.get("matches_seen").number(), 1);
+    assert!(counted.get("matches_seen_exact").flag()); assert!(counted.get("hits").array().is_empty());
+    assert_eq!(counted.get("scanned_bytes").number(), 6);
 }
 
 #[test]

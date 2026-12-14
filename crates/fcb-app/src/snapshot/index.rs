@@ -15,13 +15,15 @@ use fcb::search::snapshot_scope::SnapshotScope;
 use fcb::search::expression::{ExpressionPlan, ExpressionOptions, ExpressionQuery};
 use fcb::search::paged_snapshot::{PagedQuery, PagedQueryOptions,
     IndexedNeedle, SnapshotDirectory, PagedSnapshotError};
+use fcb::search::paged_snapshot::regex::{search_indexed, SavedRegexFilter};
+use fcb::search::regex::{RegexOptions, RegexPattern, MAX_REGEX_PATTERN_BYTES, REGEX_PATTERN_WORKSPACE_BYTES};
 use fcb::search::snapshot::Sha256Digest;
 use fcb::search::snapshot_index::{SnapshotIndex, SnapshotIndexError, SavedIndexStats, MAX_POSTINGS_BYTES, MAX_INDEX_GRAMS};
 use fcb_core::ResourceLease;
 use crate::{allocation, file_id, generation, owner, revision, input};
 use crate::output::{Output, MAX_RESPONSE_BYTES};
 use super::{Failure, Effect, begin, failure_output, write_new, hex, decimal, catalog, matching,
-    MAX_ARGUMENTS, MAX_ARGUMENT_BYTES, MAX_SINGLE_ARGUMENT, MANAGED_BYTES, expression,
+    MAX_ARGUMENTS, MAX_ARGUMENT_BYTES, MAX_SINGLE_ARGUMENT, MANAGED_BYTES, expression, regex,
     EXIT_OK, EXIT_NO_MATCH, EXIT_ERROR, EXIT_PARTIAL, EXIT_CANCELED};
 
 const HELP: &str = "fcb snapshot index build SNAPSHOT --output NEW_INDEX [--inverted | --paged] [--json]\n\
@@ -29,11 +31,14 @@ fcb snapshot index refresh NEW_SNAPSHOT --base OLD_SNAPSHOT --index OLD_INDEX\n\
     --index-digest TRUSTED_OLD_SHA256 [--base-paged] --output NEW_INDEX [--inverted | --paged] [--json]\n\
 fcb snapshot index inspect SNAPSHOT --index INDEX --index-digest TRUSTED_SHA256 [--paged] [--json]\n\
 fcb snapshot index search SNAPSHOT --index INDEX --index-digest TRUSTED_SHA256\n\
-    (--text LITERAL | --raw-hex HEX | --query EXPRESSION) [--paged] [--limit N] [--json]\n\
+    (--text LITERAL | --raw-hex HEX | --query EXPRESSION | --regex PATTERN) [--paged] [--limit N] [--json]\n\
 Search options: --ignore-case (text or expression), --count-all, --skip-matches N.\n\
-Expression work: --max-scan-bytes N, default 256 MiB of original source bytes in the shared predicate/primary pass.\n\
+Expression/Regex work: --max-scan-bytes N, default 256 MiB of original source bytes.\n\
 Expressions support the ordinary snapshot search grammar and all three index layouts.\n\
 Mandatory positive literals prefilter candidates; every predicate uses the same verified member.\n\
+Regex supports the ordinary case-sensitive snapshot syntax and all three index layouts.\n\
+The compiled necessary-literal Boolean plan filters only qualified negatives; all candidates and fallback members are exactly verified.\n\
+Regex keeps the 1 MiB original/decoded member caps and complete-scope counts, including count-only --limit 0.\n\
 Search scope: whole archive by default, or --directory PATH | --directory-hex HEX | --member NAME | --member-hex HEX.\n\
 Match offsets consume verified matches, not index candidates; all index layouts share result order.\n\
 Repeat the same archive digest, query and options with next_match_offset for later rows.\n\
@@ -66,7 +71,7 @@ Ordinary snapshot search needs no index or pin and remains the full-scan fallbac
 enum Action { Help, Build, Refresh, Inspect, Search }
 struct Options {
     action: Action, archive: Option<PathBuf>, output: Option<PathBuf>, index: Option<PathBuf>,
-    pin: Option<Sha256Digest>, text: Option<String>, raw: Option<Vec<u8>>, expression: Option<String>, json: bool,
+    pin: Option<Sha256Digest>, text: Option<String>, raw: Option<Vec<u8>>, expression: Option<String>, regex: Option<String>, json: bool,
     limit: usize, build: IndexLimits, catalog: Option<PathBuf>, catalog_pin: Option<Sha256Digest>,
     base: Option<PathBuf>, base_catalog: Option<PathBuf>, base_catalog_pin: Option<Sha256Digest>,
     inverted: bool, paged: bool, base_paged: bool, max_index_page_bytes: u64,
@@ -91,7 +96,7 @@ fn takes_value(arg: &str) -> bool {
     matches!(arg, "--output" | "--index" | "--index-digest" | "--text" | "--raw-hex" | "--limit"
         | "--max-grams" | "--max-file-bytes" | "--max-source-bytes" | "--catalog" | "--catalog-digest"
         | "--base" | "--base-catalog" | "--base-catalog-digest" | "--skip-matches"
-        | "--directory" | "--directory-hex" | "--member" | "--member-hex" | "--query" | "--max-scan-bytes"
+        | "--directory" | "--directory-hex" | "--member" | "--member-hex" | "--query" | "--regex" | "--max-scan-bytes"
         | "--max-index-page-bytes")
 }
 fn wants_json(args: &[OsString]) -> bool {
@@ -118,7 +123,7 @@ fn parse(args: &[OsString]) -> Result<Options, Failure> {
         _ => return Err(Failure::new("SAVED_INDEX_UNKNOWN_COMMAND")),
     };
     let mut out = Options { action, archive: None, output: None, index: None, pin: None, text: None,
-        raw: None, expression: None, json: false, limit: 100, build: IndexLimits::default(), catalog: None, catalog_pin: None,
+        raw: None, expression: None, regex: None, json: false, limit: 100, build: IndexLimits::default(), catalog: None, catalog_pin: None,
         base: None, base_catalog: None, base_catalog_pin: None, inverted: false, paged: false,
         base_paged: false, max_index_page_bytes: MAX_POSTINGS_BYTES as u64,
         ignore_case: false, count_all_matches: false, skip_matches: 0, member: None, directory: None, max_scan_bytes: 256 * 1024 * 1024 };
@@ -142,6 +147,7 @@ fn parse(args: &[OsString]) -> Result<Options, Failure> {
             "--directory" | "--directory-hex" => 1048576, "--member" | "--member-hex" => 2097152,
             "--query" => 4194304, "--max-scan-bytes" => 8388608,
             "--base-paged" => 16777216, "--max-index-page-bytes" => 33554432,
+            "--regex" => 67108864,
             _ => return Err(Failure::new("CLI_UNKNOWN_OPTION")),
         };
         if seen & bit != 0 { return Err(Failure::new("CLI_DUPLICATE_OPTION")); }
@@ -171,6 +177,10 @@ fn parse(args: &[OsString]) -> Result<Options, Failure> {
             if text.len() != 64 { return Err(Failure::new("SAVED_INDEX_INVALID_PIN")); }
             out.pin = Some(Sha256Digest::new(hex(text, 32)?.try_into().map_err(|_| Failure::new("SAVED_INDEX_INVALID_PIN"))?));
             continue;
+        }
+        if option == "--regex" {
+            if text.len() > MAX_REGEX_PATTERN_BYTES { return Err(Failure::new("REGEX_PATTERN_TOO_LONG")); }
+            out.regex = Some(text.to_owned()); continue;
         }
         if option == "--text" || option == "--query" {
             if text.len() > 1024 { return Err(Failure::new("CLI_INVALID_NEEDLE")); }
@@ -205,11 +215,12 @@ fn parse(args: &[OsString]) -> Result<Options, Failure> {
             && seen & !(1 | 2 | 4 | 8 | 128 | 256 | 512 | catalog_options | 4096 | 8192 | 16384 | 32768 | 65536 | 16777216 | 33554432) == 0,
         Action::Inspect => out.archive.is_some() && out.index.is_some() && out.pin.is_some() && seen & !(1 | 4 | 8 | catalog_options | 65536) == 0,
         Action::Search => out.archive.is_some() && out.index.is_some() && out.pin.is_some()
-            && usize::from(out.text.is_some()) + usize::from(out.raw.is_some()) + usize::from(out.expression.is_some()) == 1
+            && usize::from(out.text.is_some()) + usize::from(out.raw.is_some()) + usize::from(out.expression.is_some())
+                + usize::from(out.regex.is_some()) == 1
             && (!out.ignore_case || out.text.is_some() || out.expression.is_some())
-            && (seen & 8388608 == 0 || out.expression.is_some())
+            && (seen & 8388608 == 0 || out.expression.is_some() || out.regex.is_some())
             && !(out.member.is_some() && out.directory.is_some())
-            && seen & !(1 | 4 | 8 | 16 | 32 | 64 | catalog_options | 65536 | 131072 | 262144 | 524288 | 1048576 | 2097152 | 4194304 | 8388608) == 0,
+            && seen & !(1 | 4 | 8 | 16 | 32 | 64 | catalog_options | 65536 | 131072 | 262144 | 524288 | 1048576 | 2097152 | 4194304 | 8388608 | 67108864) == 0,
     };
     if !valid || (out.inverted && out.paged) { return Err(Failure::new("CLI_INCOMPATIBLE_OPTIONS")); }
     if action == Action::Search { out.search_scope().validate()?; }
@@ -264,6 +275,15 @@ fn execute(options: &Options, out: &mut Output, budget: &ResourceBudget, effect:
     let expression_plan = options.expression.as_deref().map(|raw|
         ExpressionPlan::parse_with_matching(owner(), raw, !options.ignore_case,
             budget, allocation(157), allocation(1000))).transpose()?;
+    // Keep this reservation alive through both filter preparation and exact
+    // source verification. Syntax errors take precedence over all input I/O.
+    let regex_plan = options.regex.as_deref().map(|raw| -> Result<_, Failure> {
+        let lease = budget.try_reserve_managed(owner(), allocation(170),
+            ByteLength::new(REGEX_PATTERN_WORKSPACE_BYTES as u64))
+            .map_err(|_| Failure::new("SNAPSHOT_RESOURCE_DENIED"))?;
+        let pattern = RegexPattern::compile(raw).map_err(|error| Failure::new(error.code()))?;
+        Ok((pattern, lease))
+    }).transpose()?;
     let source = input::absolute(options.archive.as_deref().ok_or_else(|| Failure::new("CLI_MISSING_SOURCE"))?)?;
     // Refuse an existing output before paying source/index build work.
     let destination = options.output.as_ref().map(|path| input::absolute(path)).transpose()?;
@@ -275,7 +295,8 @@ fn execute(options: &Options, out: &mut Output, budget: &ResourceBudget, effect:
         }
     }
     if options.action == Action::Refresh { return refresh::execute(options, out, budget, effect, canceled); }
-    if options.paged { return paging::execute(options, expression_plan.as_ref(), out, budget, effect, canceled); }
+    if options.paged { return paging::execute(options, expression_plan.as_ref(),
+        regex_plan.as_ref().map(|(pattern, _)| pattern), out, budget, effect, canceled); }
     let mut archive = catalog::open(&source, options.catalog.as_deref(), options.catalog_pin,
         budget, [allocation(151), allocation(161)], canceled)?;
     if !options.json && !archive.directory().fully_verified_on_open() {
@@ -335,6 +356,19 @@ fn execute(options: &Options, out: &mut Output, budget: &ResourceBudget, effect:
             Ok(())
         });
     }
+    if let Some((pattern, _)) = &regex_plan {
+        let filter = index.regex_filter(archive.directory(), options.search_scope(), pattern, budget, canceled)?;
+        let report = search_indexed(&mut archive, generation(), &filter, regex_options(options), budget,
+            [allocation(172), allocation(173), allocation(174)], &mut *canceled)?;
+        return regex::render(regex_presentation(options), &archive,
+            options.regex.as_deref().ok_or_else(|| Failure::new("CLI_INVALID_NEEDLE"))?, &report, out, canceled, |out| {
+                expression_index_fields(out, index.stats(), pin)?;
+                inverted::regex_fields(out, index.inverted())?;
+                out.literal(",\"index_bytes\":")?; out.integer(index_bytes as u64)?;
+                out.literal(",\"index_pin_scope\":\"full-artifact-sha256\",\"index_body_verified_on_open\":true")?;
+                Ok(())
+            });
+    }
     let report = {
         let needle = match (&options.text, &options.raw) {
             (Some(text), None) => IndexedNeedle::text_matching(owner(), text, !options.ignore_case, budget, allocation(157)),
@@ -377,8 +411,17 @@ fn expression_presentation(options: &Options) -> expression::Presentation<'_> {
         max_matches: options.limit, max_scan_bytes: options.max_scan_bytes,
         json: options.json, index_available: true }
 }
-/// These counts describe the whole pinned index, while expression result
-/// counters describe the selected raw scope after its metadata predicates.
+fn regex_presentation(options: &Options) -> regex::Presentation<'_> {
+    regex::Presentation { command: "snapshot-index-search", scope: options.search_scope(),
+        max_scan_bytes: options.max_scan_bytes, skip_matches: options.skip_matches,
+        count_all_matches: options.count_all_matches, json: options.json, index_available: true }
+}
+fn regex_options(options: &Options) -> RegexOptions {
+    RegexOptions { max_matches: options.limit, skip_matches: options.skip_matches,
+        max_bytes_scanned: options.max_scan_bytes, ..Default::default() }
+}
+/// These counts describe the whole pinned index, while expression/Regex result
+/// counters describe only the selected raw scope and admitted query work.
 fn expression_index_fields(out: &mut Output, stats: SavedIndexStats, pin: Sha256Digest) -> Result<(), Failure> {
     out.literal(",\"index_digest\":")?; out.quoted(&pin.to_hex())?;
     out.literal(",\"pin_policy\":\"separately-retained-trusted-build-digest\"")?;
@@ -451,6 +494,7 @@ mod tests {
         assert!(!wants_json(&args(&["build", "saved", "--output", "--json"])));
         assert!(!wants_json(&args(&["search", "saved", "--text", "--json"])));
         assert!(!wants_json(&args(&["search", "saved", "--query", "--json"])));
+        assert!(!wants_json(&args(&["search", "saved", "--regex", "--json"])));
         assert!(!wants_json(&args(&["search", "saved", "--max-scan-bytes", "--json"])));
         assert!(wants_json(&args(&["search", "saved", "--text", "--json", "--json"])));
         assert!(!wants_json(&args(&["inspect", "--", "--json"])));

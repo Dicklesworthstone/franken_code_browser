@@ -13,7 +13,8 @@ impl From<PagedPostingError> for Failure {
     }
 }
 
-pub(super) fn execute(options: &Options, expression_plan: Option<&ExpressionPlan>, out: &mut Output, budget: &ResourceBudget,
+pub(super) fn execute(options: &Options, expression_plan: Option<&ExpressionPlan>, regex_plan: Option<&RegexPattern>,
+    out: &mut Output, budget: &ResourceBudget,
     effect: &mut Effect, canceled: &mut impl FnMut() -> bool) -> Result<u8, Failure> {
     let source = options.archive.as_deref().ok_or_else(|| Failure::new("CLI_MISSING_SOURCE"))?;
     let mut archive = catalog::open(source, options.catalog.as_deref(), options.catalog_pin,
@@ -75,6 +76,21 @@ pub(super) fn execute(options: &Options, expression_plan: Option<&ExpressionPlan
             io_fields(out, index.io_stats(), index.file_bytes(), index.cache_capacity_bytes())
         });
     }
+    if let Some(pattern) = regex_plan {
+        let filter = SavedRegexFilter::paged(&mut index, archive.directory(), options.search_scope(),
+            pattern, budget, allocation(171), &mut *canceled)?;
+        let report = search_indexed(&mut archive, generation(), &filter, regex_options(options), budget,
+            [allocation(172), allocation(173), allocation(174)], &mut *canceled)?;
+        if !options.json {
+            out.literal("Index pages and source members are verified when read; unread backing integrity remains unchecked.\n")?;
+        }
+        return regex::render(regex_presentation(options), &archive,
+            options.regex.as_deref().ok_or_else(|| Failure::new("CLI_INVALID_NEEDLE"))?, &report, out, canceled, |out| {
+                expression_index_fields(out, index.stats(), pin)?;
+                layout_fields(out, "regex-literal-posting-intersection")?;
+                io_metadata_fields(out, index.io_stats(), index.file_bytes(), index.cache_capacity_bytes())
+            });
+    }
     let report = {
         let needle = match (&options.text, &options.raw) {
             (Some(text), None) => IndexedNeedle::text_matching(owner(), text, !options.ignore_case, budget, allocation(157)),
@@ -113,18 +129,27 @@ pub(super) fn execute(options: &Options, expression_plan: Option<&ExpressionPlan
 }
 pub(super) fn fields(out: &mut Output) -> Result<(), Failure> { search_fields(out, false) }
 fn search_fields(out: &mut Output, ignore_case: bool) -> Result<(), Failure> {
+    layout_fields(out, if ignore_case { "ascii-case-variant-posting-intersection" } else { "rarest-posting-intersection" })
+}
+fn layout_fields(out: &mut Output, strategy: &str) -> Result<(), Failure> {
     out.literal(",\"index_layout\":\"demand-paged-postings-v1\",\"candidate_strategy\":")?;
-    out.quoted(if ignore_case { "ascii-case-variant-posting-intersection" } else { "rarest-posting-intersection" })?;
+    out.quoted(strategy)?;
     out.literal(",\"index_pin_scope\":\"page-manifest-envelope-sha256\",\"index_body_verified_on_open\":false,\"index_page_verification\":\"sha256-before-use\"")?;
     out.literal(",\"index_page_bytes\":")?; out.integer(POSTING_PAGE_BYTES as u64)?; Ok(())
 }
 fn io_fields(out: &mut Output, io: PostingPageIo, file_bytes: u64, capacity: usize) -> Result<(), Failure> {
-    out.literal(",\"index_bytes\":")?; out.integer(file_bytes)?;
-    out.literal(",\"index_open_bytes_read\":")?; out.integer(io.manifest_bytes_read)?;
+    io_metadata_fields(out, io, file_bytes, capacity)?;
     out.literal(",\"index_page_bytes_read\":")?; out.integer(io.page_bytes_read)?;
-    out.literal(",\"index_read_calls\":")?; out.integer(io.read_calls)?;
     out.literal(",\"index_page_loads\":")?; out.integer(io.page_loads)?;
     out.literal(",\"index_page_cache_hits\":")?; out.integer(io.cache_hits)?;
+    Ok(())
+}
+// Regex reports supply query-delta page counters themselves. The envelope and
+// cache metadata remain shared without emitting duplicate JSON property names.
+fn io_metadata_fields(out: &mut Output, io: PostingPageIo, file_bytes: u64, capacity: usize) -> Result<(), Failure> {
+    out.literal(",\"index_bytes\":")?; out.integer(file_bytes)?;
+    out.literal(",\"index_open_bytes_read\":")?; out.integer(io.manifest_bytes_read)?;
+    out.literal(",\"index_read_calls\":")?; out.integer(io.read_calls)?;
     out.literal(",\"index_page_evictions\":")?; out.integer(io.evictions)?;
     out.literal(",\"index_cache_capacity_bytes\":")?; out.integer(capacity as u64)?;
     Ok(())

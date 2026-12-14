@@ -2503,6 +2503,8 @@ verification remains pending.
 ```sh
 fcb snapshot search repository.fcbs --regex 'TODO[^\n]*' --directory src --count-all --limit 25 --json
 fcb snapshot search repository.fcbs --regex 'TODO[^\n]*' --directory src --count-all --skip-matches 25 --limit 25 --json
+fcb snapshot index search repository.fcbs --index repository.fcbd --index-digest TRUSTED_SHA256 --paged \
+  --regex '(?:TODO|FIXME)[^\n]*' --directory src --count-all --limit 25 --json
 ```
 
 The archive supplies all source bytes. The command verifies each admitted member
@@ -2512,10 +2514,40 @@ regex search. Anchors apply to one whole member at a time. UTF-8 and BOM-marked
 UTF-16 are supported. Both original and decoded input are capped at 1 MiB per
 member. The byte and matcher-work budgets apply across the selected scope.
 
-Keep the archive digest, scope, pattern, and budgets fixed when following
+Saved Regex can use all three trusted substring-index layouts: per-member FCBI,
+resident global FCBO (built with `--inverted`, detected on search), and
+demand-paged FCBD (`--paged`). The native
+Saved Repository Regex mode uses its attached FCBD index automatically. The
+compiled Regex supplies a bounded Boolean plan of necessary exact literals;
+the existing encoding-aware substring probes combine their negative evidence
+according to that plan. Alternatives preserve every possible branch. Remaining
+candidates are loaded, digest-verified, decoded and matched normally, with
+unchanged original byte ranges and scope occurrence IDs.
+
+An absent necessary literal can avoid a source payload read and its source-byte
+and matcher-work charge. A singleton proved negative can therefore finish even
+with a zero source-byte budget. Missing index coverage, unknown or malformed
+text, short or unconstrained patterns, and UTF-16 members whose decoded size
+cannot be certified within the Regex cap keep the direct verification path.
+Original-byte and decoded-size refusals retain their partial status; the index
+cannot turn an unsupported member into a complete miss. Changed required index
+pages fail the query before a completed negative report is published.
+
+Indexed responses use `strategy: "indexed-regex-literal-filter"` and
+`index_policy: "necessary-exact-literals-with-source-fallback"`. They report the
+query-time pin (and native attachment generation), unique literal probe count,
+eligible/candidate/fallback/excluded file counts, posting work, and page I/O.
+These classifications cover all selected captured members within the original
+byte cap, before source budgets admit individual files; they are not counts of
+loaded files. Direct responses retain `direct-verified-member-scan` and zero
+index counters. Complete coverage accounts for both fully searched members and
+certified exclusions, while unavailable members remain incomplete.
+
+Keep the archive digest, scope, pattern, budgets, and index identity fixed when following
 `next_match_offset`. The count includes every occurrence in fully searched
 members. Unavailable members, decoding failures, and exhausted budgets keep
-the result partial. Use `--count-all --limit 0` for a count-only response.
+the result partial. Native pagination requires a fresh search if the attached
+index changes. Use `--count-all --limit 0` for a count-only response.
 
 ## Limit saved text and expression searches to a folder or file
 

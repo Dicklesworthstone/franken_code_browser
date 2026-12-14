@@ -49,6 +49,14 @@ impl QueryIndex {
                 options, scope, skip_matches, count_all_matches, budget, allocations)?,
         })
     }
+    pub(super) fn regex_filter<'pattern>(&self, directory: &SnapshotDirectory, scope: SnapshotScope<'_>,
+        pattern: &'pattern RegexPattern, budget: &ResourceBudget, canceled: &mut impl FnMut() -> bool)
+        -> Result<SavedRegexFilter<'pattern>, Failure> {
+        Ok(match self {
+            Self::Segments(index) => SavedRegexFilter::indexed(index, directory, scope, pattern, budget, allocation(171), canceled)?,
+            Self::Postings(index) => SavedRegexFilter::postings(index, directory, scope, pattern, budget, allocation(171), canceled)?,
+        })
+    }
 }
 
 pub(super) fn encode(index: &SnapshotIndex, inverted: bool, budget: &ResourceBudget,
@@ -63,11 +71,18 @@ pub(super) fn fields(out: &mut Output, inverted: bool) -> Result<(), Failure> {
     search_fields(out, inverted, false)
 }
 pub(super) fn search_fields(out: &mut Output, inverted: bool, ignore_case: bool) -> Result<(), Failure> {
+    layout_fields(out, inverted, if ignore_case && inverted { "ascii-case-variant-posting-intersection" }
+        else if ignore_case { "per-member-ascii-case-variant-probes" }
+        else if inverted { "rarest-posting-intersection" } else { "per-member-probes" })
+}
+pub(super) fn regex_fields(out: &mut Output, inverted: bool) -> Result<(), Failure> {
+    layout_fields(out, inverted, if inverted { "regex-literal-posting-intersection" }
+        else { "per-member-regex-literal-probes" })
+}
+fn layout_fields(out: &mut Output, inverted: bool, strategy: &str) -> Result<(), Failure> {
     out.literal(",\"index_layout\":")?;
     out.quoted(if inverted { "global-postings-v1" } else { "per-member-grams-v1" })?;
     out.literal(",\"candidate_strategy\":")?;
-    out.quoted(if ignore_case && inverted { "ascii-case-variant-posting-intersection" }
-        else if ignore_case { "per-member-ascii-case-variant-probes" }
-        else if inverted { "rarest-posting-intersection" } else { "per-member-probes" })?;
+    out.quoted(strategy)?;
     Ok(())
 }

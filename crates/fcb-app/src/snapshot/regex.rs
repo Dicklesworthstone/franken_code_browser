@@ -3,7 +3,10 @@
 //! Explicit offline search. Neither saved paths nor optional indexes supply
 //! authority to read a live source. Compile before opening any archive.
 
-use fcb::search::paged_snapshot::regex::search;
+use std::io::{Read, Seek};
+use fcb::search::paged_snapshot::PagedSnapshot;
+use fcb::search::paged_snapshot::regex::{search, SavedRegexFilter, SavedRegexReport};
+use fcb::search::snapshot_scope::SnapshotScope;
 use fcb::search::regex::{RegexOptions, RegexPattern, DEFAULT_REGEX_TRANSITIONS,
     MAX_REGEX_SOURCE_BYTES, REGEX_PATTERN_WORKSPACE_BYTES};
 use super::{ByteLength, Failure, Output, RawPath, ResourceBudget, Settings, allocation,
@@ -23,15 +26,42 @@ pub(super) fn execute(settings: &Settings, expression: &str, out: &mut Output, b
         max_bytes_scanned: settings.max_scan_bytes, ..Default::default() };
     let report = search(&mut archive, scope, generation(), &pattern, options, budget,
         [allocation(152), allocation(153), allocation(154)], &mut *canceled)?;
+    render(Presentation { command: "snapshot-search", scope, max_scan_bytes: settings.max_scan_bytes,
+        skip_matches: settings.skip_matches, count_all_matches: settings.count_all_matches,
+        json: settings.json, index_available: false }, &archive, expression, &report, out, canceled, |_| Ok(()))
+}
+
+pub(super) struct Presentation<'a> {
+    pub command: &'static str,
+    pub scope: SnapshotScope<'a>,
+    pub max_scan_bytes: u64,
+    pub skip_matches: u64,
+    pub count_all_matches: bool,
+    pub json: bool,
+    pub index_available: bool,
+}
+
+/// Direct and indexed searches retain one exact occurrence/count/coverage
+/// contract. Index metadata and verified page I/O supplement source witnesses.
+pub(super) fn render<R: Read + Seek>(settings: Presentation<'_>, archive: &PagedSnapshot<R>,
+    expression: &str, report: &SavedRegexReport, out: &mut Output, canceled: &mut impl FnMut() -> bool,
+    index_fields: impl FnOnce(&mut Output) -> Result<(), Failure>) -> Result<u8, Failure> {
+    if canceled() { return Err(Failure::canceled()); }
+    let scope = settings.scope;
     let stats = report.stats();
     let complete = report.is_complete();
     let retained = report.hits().len();
     let truncated = stats.matches_seen > retained as u64;
     if settings.json {
-        begin(out, "snapshot-search")?;
+        begin(out, settings.command)?;
         paged::summary(out, archive.directory())?;
+        index_fields(out)?;
         out.literal(",\"mode\":\"decoded-text-regex\",\"pattern\":")?; out.quoted(expression)?;
-        out.literal(",\"identity_scope\":\"response-local\",\"strategy\":\"direct-verified-member-scan\",\"index_used\":false")?;
+        out.literal(",\"identity_scope\":\"response-local\",\"strategy\":")?;
+        out.quoted(if settings.index_available { "indexed-regex-literal-filter" } else { "direct-verified-member-scan" })?;
+        out.literal(",\"index_used\":")?; out.boolean(settings.index_available)?;
+        out.literal(",\"index_policy\":")?;
+        out.quoted(if settings.index_available { SavedRegexFilter::POLICY } else { "direct-verified-member-scan" })?;
         out.literal(",\"case_sensitive\":true,\"normalization\":\"exact\",\"anchor_scope\":\"whole-captured-member\"")?;
         out.literal(",\"match_semantics\":\"leftmost-longest-nonoverlapping\"")?;
         matching::scope_fields(out, scope, stats.members, stats.captured, stats.membership_complete, complete)?;
@@ -44,7 +74,18 @@ pub(super) fn execute(settings: &Settings, expression: &str, out: &mut Output, b
             ("work_limited_files", stats.work_limited as u64), ("member_payload_bytes_loaded", stats.verified_bytes),
             ("member_read_calls", archive.load_stats().read_calls), ("scanned_input_bytes", stats.scanned_bytes),
             ("max_scan_bytes", settings.max_scan_bytes), ("max_regex_source_bytes", MAX_REGEX_SOURCE_BYTES as u64),
-            ("transitions", stats.transitions), ("max_transitions", DEFAULT_REGEX_TRANSITIONS)] {
+            ("transitions", stats.transitions), ("max_transitions", DEFAULT_REGEX_TRANSITIONS),
+            ("index_eligible_files", stats.index.eligible_files as u64),
+            ("index_literal_probes", stats.index.literal_probes as u64),
+            ("index_excluded_files", stats.index.excluded_files as u64),
+            ("index_candidate_files", stats.index.candidate_files as u64),
+            ("index_fallback_files", stats.index.fallback_files as u64),
+            ("index_posting_list_lookups", stats.index.posting_list_lookups as u64),
+            ("index_posting_entries_visited", stats.index.posting_entries_visited as u64),
+            ("index_posting_membership_lookups", stats.index.posting_membership_lookups as u64),
+            ("index_page_bytes_read", stats.index.page_bytes_read),
+            ("index_page_loads", stats.index.page_loads),
+            ("index_cache_hits", stats.index.cache_hits)] {
             out.literal(",")?; out.quoted(key)?; out.literal(":")?; out.integer(value)?;
         }
         matching::window_fields(out, settings.skip_matches, report.skipped_matches(), retained,
@@ -59,6 +100,12 @@ pub(super) fn execute(settings: &Settings, expression: &str, out: &mut Output, b
         if !complete {
             out.literal("Fully searched members: ")?; out.literal(&stats.files_searched.to_string())?;
             out.literal(" of ")?; out.literal(&stats.members.to_string())?; out.literal(" known.\n")?;
+        }
+        if settings.index_available {
+            out.literal("Index-certified exclusions: ")?; out.literal(&stats.index.excluded_files.to_string())?;
+            out.literal("; candidates: ")?; out.literal(&stats.index.candidate_files.to_string())?;
+            out.literal("; fallback members: ")?; out.literal(&stats.index.fallback_files.to_string())?;
+            out.literal(". Every admitted candidate and fallback member is digest-verified before matching.\n")?;
         }
     }
     for (i, hit) in report.hits().iter().enumerate() {

@@ -123,10 +123,15 @@ fn utf16_raw_mode_and_short_queries_keep_the_existing_fallback_and_range_contrac
     let pin = pin(&invoke(&build_args(&archive, &index, true), || false).1);
     let (exit, found) = invoke(&search_args(&archive, &index, &pin, "ana"), || false);
     assert_eq!(exit, EXIT_OK); assert_eq!(found.get("hits").array().len(), 4);
-    assert_eq!(found.get("index_fallback_files").number(), 1);
+    // Semantic-v3 UTF-16 certificates qualify this multi-scalar literal for
+    // exact posting probes while retaining the ordinary source verifier.
+    assert_eq!(found.get("index_fallback_files").number(), 0);
+    assert_eq!(found.get("index_candidates").number(), 2);
     let hits = found.get("hits").array();
     assert_eq!(hits[0].get("original_range").get("start").number(), 1);
+    assert_eq!(hits[0].get("original_range").get("end").number(), 4);
     assert_eq!(hits[2].get("original_range").get("start").number(), 4);
+    assert_eq!(hits[2].get("original_range").get("end").number(), 10);
     let (exit, short) = invoke(&search_args(&archive, &index, &pin, "a"), || false);
     assert_eq!(exit, EXIT_OK); assert_eq!(short.get("index_fallback_files").number(), 2);
     let args = vec!["snapshot".into(), "index".into(), "search".into(), archive.into_os_string(), "--index".into(), index.into_os_string(),

@@ -54,7 +54,7 @@ fn parity(direct: &Json, indexed: &Json) {
     for field in ["mode", "case_sensitive", "normalization", "expression", "primary_needle",
         "scope", "scope_path_hex", "scope_known_members", "scope_captured_members",
         "scope_membership_complete", "scope_complete", "workspace_complete", "truncated",
-        "count_all_matches", "skip_matches", "skipped_matches", "has_more_matches", "next_match_offset",
+        "count_all_matches", "result_offset", "skipped_matches", "has_more_matches", "next_match_offset",
         "matches_seen_exact", "match_count_complete", "metadata_examined", "metadata_excluded_files",
         "scope_files", "unavailable_files_count", "matches_seen", "stored_hits", "matching_files",
         "retained_matching_files", "hits"] {
@@ -78,7 +78,7 @@ fn all_layouts_intersect_raw_scope_metadata_predicates_and_match_windows() {
         entry(b"src/c.rs", b"needle required forbidden"),
         entry(b"src/d.py", b"needle required"),
         entry(b"src/nested/\xff.rs", b"needle required needle"),
-        SnapshotEntry { path: b"src-other/lost.rs", observed_bytes: 99, data: SnapshotData::Unavailable("missing") },
+        SnapshotEntry { path: b"src-other/lost.rs", observed_bytes: 99, data: SnapshotData::Unavailable("SOURCE_UNAVAILABLE") },
     ], true);
     let query = "needle required -forbidden lang:rust";
     let tail = ["--directory", "src", "--count-all", "--skip-matches", "1", "--limit", "2"];
@@ -105,7 +105,7 @@ fn all_layouts_intersect_raw_scope_metadata_predicates_and_match_windows() {
 #[test]
 fn index_negatives_close_with_zero_scan_work_but_candidates_and_unknown_scopes_stay_partial() {
     let f = Fixture::new(&[entry(b"src/a.rs", b"needle required"), entry(b"src/b.rs", b"filler required"),
-        SnapshotEntry { path: b"lost.rs", observed_bytes: 6, data: SnapshotData::Unavailable("missing") }], false);
+        SnapshotEntry { path: b"lost.rs", observed_bytes: 6, data: SnapshotData::Unavailable("SOURCE_UNAVAILABLE") }], false);
     for index in indexes(&f, None) {
         let (exit, absent) = invoke(&args(&f, Some(&index), "needle required",
             &["--member", "src/b.rs", "--count-all", "--limit", "0", "--max-scan-bytes", "0"]));
